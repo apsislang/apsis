@@ -105,7 +105,7 @@ pub struct TypeExpr {
     pub is_linear: bool,
     pub name: String,
     pub args: Vec<TypeArg>,
-    pub refinement: Option<(Expr, Expr)>,
+    pub refinement: Option<Box<(Expr, Expr)>>,
     pub span: Span,
 }
 
@@ -124,16 +124,16 @@ pub enum Stmt {
     Let {
         is_mut: bool,
         name: String,
-        ty: Option<TypeExpr>,
-        init: Expr,
+        ty: Option<Box<TypeExpr>>,
+        init: Box<Expr>,
         span: Span,
     },
     Return {
-        expr: Option<Expr>,
+        expr: Option<Box<Expr>>,
         span: Span,
     },
     Expr {
-        expr: Expr,
+        expr: Box<Expr>,
         span: Span,
     },
 }

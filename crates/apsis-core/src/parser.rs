@@ -431,7 +431,7 @@ impl Parser {
                 ));
             }
             let hi = self.parse_add_expr()?;
-            Some((lo, hi))
+            Some(Box::new((lo, hi)))
         } else {
             None
         };
@@ -568,7 +568,7 @@ impl Parser {
             let expr = if self.peek().kind != TokenKind::RBrace
                 && self.peek().kind != TokenKind::Semi
             {
-                Some(self.parse_expr()?)
+                Some(Box::new(self.parse_expr()?))
             } else {
                 None
             };
@@ -590,12 +590,12 @@ impl Parser {
             let ty = if self.eat(&TokenKind::Colon) {
                 let t = self.parse_type_expr()?;
                 self.expect(&TokenKind::Eq, "`=` after explicit binding type (use `name: Type = expr`, not `:=`)")?;
-                Some(t)
+                Some(Box::new(t))
             } else {
                 self.expect(&TokenKind::ColonEq, "`:=` in inferred binding")?;
                 None
             };
-            let init = self.parse_expr()?;
+            let init = Box::new(self.parse_expr()?);
             self.eat(&TokenKind::Semi);
             return Ok(Stmt::Let {
                 is_mut,
@@ -606,7 +606,7 @@ impl Parser {
             });
         }
 
-        let expr = self.parse_expr()?;
+        let expr = Box::new(self.parse_expr()?);
         self.eat(&TokenKind::Semi);
         Ok(Stmt::Expr { expr, span: start })
     }

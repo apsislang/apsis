@@ -18,12 +18,8 @@ pub fn parse_source(source: &str) -> Result<Module, Diagnostic> {
 pub fn check_source(source: &str) -> Result<(Module, CheckSummary), Vec<Diagnostic>> {
     let module = parse_source(source).map_err(|e| vec![e])?;
     let mut checker = Checker::new();
-    let summary = checker.check_module(&module);
-    if checker.diagnostics.is_empty() {
-        Ok((module, summary))
-    } else {
-        Err(checker.diagnostics)
-    }
+    let summary = checker.check_module(&module)?;
+    Ok((module, summary))
 }
 
 #[cfg(test)]

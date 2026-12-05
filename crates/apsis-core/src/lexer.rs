@@ -200,10 +200,8 @@ pub fn tokenize(src: &str) -> Result<Vec<Token>, Diagnostic> {
             let mut is_float = false;
             while i < bytes.len() {
                 let c = bytes[i] as char;
-                if c.is_ascii_digit() {
-                    i += 1;
-                    col += 1;
-                } else if c == '_' && i + 1 < bytes.len() && (bytes[i + 1] as char).is_ascii_digit()
+                if c.is_ascii_digit()
+                    || (c == '_' && i + 1 < bytes.len() && (bytes[i + 1] as char).is_ascii_digit())
                 {
                     i += 1;
                     col += 1;

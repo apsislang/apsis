@@ -93,7 +93,7 @@ impl Checker {
         }
     }
 
-    pub fn check_module(&mut self, module: &Module) -> CheckSummary {
+    pub fn check_module(&mut self, module: &Module) -> Result<CheckSummary, Vec<Diagnostic>> {
         // Pass 1: Register declarations (units, spaces, types, enums, fn signatures)
         for item in &module.items {
             match item {
@@ -155,11 +155,16 @@ impl Checker {
             }
         }
 
-        CheckSummary {
+        let summary = CheckSummary {
             units: self.units.len(),
             spaces: self.spaces.len(),
             types: self.types.len(),
             functions: fn_count,
+        };
+        if self.diagnostics.is_empty() {
+            Ok(summary)
+        } else {
+            Err(std::mem::take(&mut self.diagnostics))
         }
     }
 
@@ -360,7 +365,7 @@ impl Checker {
                     ..
                 } => {
                     // Reject direct copy of an unconsumed linear variable (`q2 := q1`)
-                    if let Expr::Path { segments, span: pspan } = init {
+                    if let Expr::Path { segments, span: pspan } = init.as_ref() {
                         if segments.len() == 1 {
                             if let Some(b) = scope.get(&segments[0]) {
                                 if b.ty.is_linear() {
@@ -437,17 +442,15 @@ impl Checker {
             (
                 Ty::Scalar { unit: u_exp, .. },
                 Ty::Scalar { unit: u_act, .. },
-            ) => {
-                if u_exp != u_act {
-                    self.diagnostics.push(Diagnostic::error(
-                        "E0204",
-                        format!(
-                            "SI unit mismatch: expected `{:?}`, found `{:?}`",
-                            u_exp, u_act
-                        ),
-                        span,
-                    ));
-                }
+            ) if u_exp != u_act => {
+                self.diagnostics.push(Diagnostic::error(
+                    "E0204",
+                    format!(
+                        "SI unit mismatch: expected `{:?}`, found `{:?}`",
+                        u_exp, u_act
+                    ),
+                    span,
+                ));
             }
             (
                 Ty::Pose {
@@ -460,16 +463,14 @@ impl Checker {
                     to: t2,
                     unit: u2,
                 },
-            ) => {
-                if f1 != f2 || t1 != t2 || u1 != u2 {
-                    self.diagnostics.push(Diagnostic::error(
-                        "E0205",
-                        format!(
-                            "coordinate frame mismatch: expected `Pose[{f1} -> {t1}]`, found `Pose[{f2} -> {t2}]`"
-                        ),
-                        span,
-                    ));
-                }
+            ) if f1 != f2 || t1 != t2 || u1 != u2 => {
+                self.diagnostics.push(Diagnostic::error(
+                    "E0205",
+                    format!(
+                        "coordinate frame mismatch: expected `Pose[{f1} -> {t1}]`, found `Pose[{f2} -> {t2}]`"
+                    ),
+                    span,
+                ));
             }
             (
                 Ty::SpatialVec {
@@ -482,14 +483,12 @@ impl Checker {
                     space: s2,
                     unit: u2,
                 },
-            ) => {
-                if k1 != k2 || s1 != s2 || u1 != u2 {
-                    self.diagnostics.push(Diagnostic::error(
-                        "E0205",
-                        format!("spatial frame mismatch: expected `{k1}[{s1}]`, found `{k2}[{s2}]`"),
-                        span,
-                    ));
-                }
+            ) if k1 != k2 || s1 != s2 || u1 != u2 => {
+                self.diagnostics.push(Diagnostic::error(
+                    "E0205",
+                    format!("spatial frame mismatch: expected `{k1}[{s1}]`, found `{k2}[{s2}]`"),
+                    span,
+                ));
             }
             _ => {}
         }
