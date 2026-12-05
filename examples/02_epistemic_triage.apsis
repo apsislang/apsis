@@ -1,0 +1,30 @@
+// 02_epistemic_triage.apsis — Taint isolation, ~Budget, Claim[T] & @crystallize
+unit ms
+
+enum TriageRoute {
+    AutoResolve { ticket_kind: u8 in 1..=12, confidence: f32 in 0.0..=1.0 },
+    HumanQueue  { priority: u8 in 1..=5 },
+}
+
+fn dispatch_ticket(route: TriageRoute) with !DB {
+    db.insert_triage(route)
+}
+
+@crystallize(min_traces: 10000)
+fn handle_telemetry_alert(
+    raw: Untrusted[Str],
+    inout budget: ~Budget[Tokens: 800, Time: 40_ms],
+) -> Result[TriageRoute, SecurityError] with !Infer, !DB {
+    clean := sanitize_prompt(raw)?
+
+    proposal: Claim[TriageRoute] = infer_route(clean, inout budget)
+
+    // Epistemic Gate: Claim[TriageRoute] MUST pass .verify_or() before !DB call
+    verified_route := proposal.verify_or(
+        |r| is_confident(r),
+        TriageRoute.HumanQueue { priority: 2 },
+    )
+
+    dispatch_ticket(verified_route)
+    return Ok(verified_route)
+}

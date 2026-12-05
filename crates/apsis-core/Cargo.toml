@@ -1,0 +1,9 @@
+[package]
+name = "apsis-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Zero-dependency Stage-0 frontend and Tier-1 algebraic/epistemic verifier for Apsis"
+
+[lib]
+path = "src/lib.rs"

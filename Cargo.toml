@@ -1,0 +1,13 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/apsis-core",
+    "crates/apsis-cli",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "Apache-2.0 WITH LLVM-exception"
+homepage = "https://apsislang.org"
+repository = "https://github.com/evdnx/apsislang"

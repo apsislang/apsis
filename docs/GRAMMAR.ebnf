@@ -1,0 +1,182 @@
+(* ========================================================================= *)
+(* Apsis Formal Surface Grammar (EBNF)                                       *)
+(* Website: https://apsislang.org | Extension: .apsis                        *)
+(* Unambiguous LL(k) surface syntax separating Type[...] from Expr[...]      *)
+(* ========================================================================= *)
+
+Module          = { Attribute } { Item } ;
+
+(* --- Attributes & Annotations --- *)
+Attribute       = "@" Ident [ "(" [ ArgList ] ")" ] ;
+
+(* --- Top-Level Items --- *)
+Item            = ImportDecl
+                | UnitDecl
+                | SpaceDecl
+                | TypeDecl
+                | EnumDecl
+                | TraitDecl
+                | ImplDecl
+                | FnDecl
+                | ConstDecl ;
+
+ImportDecl      = "import" Path [ "." "{" IdentList "}" ] [ ";" ] ;
+UnitDecl        = "unit" Ident [ "=" UnitExpr ] [ ";" ] ;
+SpaceDecl       = "space" Ident [ ";" ] ;
+
+TypeDecl        = { Attribute } [ "distinct" | "linear" ] "type" Ident [ GenericParams ]
+                  "=" TypeBody [ InvariantBlock ] ;
+
+TypeBody        = "{" [ FieldDeclList ] "}"
+                | TypeExpr ;
+
+FieldDeclList   = FieldDecl { "," FieldDecl } [ "," ] ;
+FieldDecl       = Ident ":" TypeExpr [ "@" RangeExpr ] [ "=" Expr ] ;
+
+InvariantBlock  = "invariant" "{" ExprList "}" ;
+
+EnumDecl        = { Attribute } "enum" Ident [ GenericParams ] "{" [ VariantList ] "}" ;
+VariantList     = Variant { "," Variant } [ "," ] ;
+Variant         = Ident [ "{" [ FieldDeclList ] "}" | "(" [ TypeList ] ")" ] ;
+
+TraitDecl       = { Attribute } "trait" Ident [ GenericParams ] "{" { TraitItem } "}" ;
+TraitItem       = "const" Ident ":" TypeExpr [ ";" ]
+                | "type" Ident [ ";" ]
+                | FnSig [ Block ] ;
+
+ImplDecl        = "impl" [ GenericParams ] TypePath [ "for" TypeExpr ]
+                  [ WhereClause ] "{" { FnDecl | ConstDecl } "}" ;
+
+ConstDecl       = "const" Ident ":" TypeExpr "=" Expr [ ";" ] ;
+
+(* --- Functions, Contracts & Effects --- *)
+FnDecl          = { Attribute } FnSig [ ContractList ] Block ;
+FnSig           = "fn" Ident [ GenericParams ] "(" [ ParamList ] ")"
+                  [ "->" TypeExpr ] [ EffectClause ] [ WhereClause ] ;
+
+GenericParams   = "[" GenericParam { "," GenericParam } [ "," ] "]" ;
+GenericParam    = Ident [ ":" TypeBound ] ;
+TypeBound       = TypePath { "+" TypePath } ;
+WhereClause     = "where" WherePred { "," WherePred } ;
+WherePred       = Ident ":" TypeBound | Expr ;
+
+ParamList       = Param { "," Param } [ "," ] ;
+Param           = [ ParamMode ] Ident ":" TypeExpr ;
+ParamMode       = "inout" | "take" | "mut" ;
+
+EffectClause    = "with" EffectCap { "," EffectCap } ;
+EffectCap       = "!" Ident ;
+
+ContractList    = { Contract } ;
+Contract        = "requires" Expr
+                | "ensures" ( ClosureExpr | Expr )
+                | "decreases" Expr ;
+
+(* --- Type Expressions (Strictly Disjoint from Value Expressions) --- *)
+TypeExpr        = [ "~" | "dyn" ] BaseType [ "in" RangeExpr ] ;
+
+BaseType        = TypePath [ "[" TypeArgList "]" ] ;
+TypePath        = Ident { "." Ident } ;
+
+TypeArgList     = TypeArg { "," TypeArg } [ "," ] ;
+TypeArg         = Ident ":" ( TypeExpr | UnitOrDimExpr )
+                | FrameArrow
+                | ShapeBracket
+                | TypeOrUnitExpr ;
+
+FrameArrow      = Ident "->" Ident ;
+ShapeBracket    = "[" [ DimList ] "]" ;
+DimList         = UnitOrDimExpr { "," UnitOrDimExpr } ;
+
+(* Unit & Symbolic Dimension Algebra inside Type Brackets *)
+TypeOrUnitExpr  = UnitTerm { ( "*" | "/" ) UnitTerm } ;
+UnitOrDimExpr   = UnitTerm { ( "+" | "-" | "*" | "/" ) UnitTerm } ;
+UnitTerm        = ( TypePath | IntLit ) [ "^" [ "-" ] IntLit ]
+                | "(" UnitOrDimExpr ")" ;
+
+(* --- Statements & Blocks --- *)
+Block           = "{" { Stmt } "}" ;
+
+Stmt            = LetStmt
+                | AssignStmt
+                | ReturnStmt
+                | IfStmt
+                | MatchStmt
+                | WhileStmt
+                | ForStmt
+                | GhostStmt
+                | ExprStmt ;
+
+LetStmt         = [ "mut" ] Pattern ( ":=" Expr | ":" TypeExpr "=" Expr ) [ ";" ] ;
+AssignStmt      = Expr ( "=" | "+=" | "-=" | "*=" | "/=" ) Expr [ ";" ] ;
+ReturnStmt      = "return" [ Expr ] [ ";" ] ;
+GhostStmt       = "ghost" Block ;
+IfStmt          = "if" Expr Block [ "else" ( IfStmt | Block ) ] ;
+MatchStmt       = "match" Expr "{" { MatchArm } "}" ;
+MatchArm        = Pattern [ "if" Expr ] "=>" ( Block | Expr [ "," ] ) ;
+WhileStmt       = "while" Expr [ "invariant" Expr ] [ "decreases" Expr ] Block ;
+ForStmt         = "for" Pattern "in" Expr Block ;
+ExprStmt        = Expr [ ";" ] ;
+
+Pattern         = "_"
+                | [ "mut" | "inout" | "take" ] Ident
+                | "(" [ Pattern { "," Pattern } ] ")"
+                | TypePath [ "{" [ FieldPatList ] "}" | "(" [ PatternList ] ")" ]
+                | Literal ;
+
+FieldPatList    = FieldPat { "," FieldPat } [ "," ] [ ".." ] ;
+FieldPat        = Ident [ ":" Pattern ] ;
+PatternList     = Pattern { "," Pattern } ;
+
+(* --- Value Expressions (Precedence Low -> High) --- *)
+Expr            = PipeExpr ;
+PipeExpr        = LogicOrExpr { "|>" LogicOrExpr } ;
+LogicOrExpr     = LogicAndExpr { "||" LogicAndExpr } ;
+LogicAndExpr    = CmpExpr { "&&" CmpExpr } ;
+CmpExpr         = RangeExpr [ ( "==" | "!=" | "<" | "<=" | ">" | ">=" ) RangeExpr ] ;
+RangeExpr       = AddExpr [ ( ".." | "..=" ) AddExpr ] ;
+AddExpr         = MulExpr { ( "+" | "-" ) MulExpr } ;
+MulExpr         = UnaryExpr { ( "*" | "/" | "%" ) UnaryExpr } ;
+
+UnaryExpr       = ( "-" | "!" | "inout" | "take" ) UnaryExpr
+                | PostfixExpr ;
+
+PostfixExpr     = PrimaryExpr { PostfixOp } ;
+PostfixOp       = "?"
+                | "." Ident [ "[" TypeArgList "]" ] [ "(" [ ArgList ] ")" ]
+                | "[" TypeArgList "]" "(" [ ArgList ] ")"
+                | "(" [ ArgList ] ")"
+                | "[" Expr "]"
+                | Block ;
+
+PrimaryExpr     = Literal
+                | CustomLiteral
+                | ClosureExpr
+                | HandleExpr
+                | MatchStmt
+                | IfStmt
+                | "(" [ ExprList ] ")"
+                | "[" [ ExprList ] "]"
+                | Path [ "{" [ FieldInitList ] "}" ] ;
+
+ClosureExpr     = "|" [ ClosureParams ] "|" ( Block | Expr )
+                | "||" ( Block | Expr ) ;
+ClosureParams   = Param { "," Param } ;
+
+HandleExpr      = "handle" ( Block | Expr ) "with" Expr ;
+
+ArgList         = Arg { "," Arg } [ "," ] ;
+Arg             = [ Ident ":" ] [ "inout" | "take" ] Expr ;
+FieldInitList   = FieldInit { "," FieldInit } [ "," ] ;
+FieldInit       = Ident ":" Expr | Ident ;
+ExprList        = Expr { "," Expr } [ "," ] ;
+IdentList       = Ident { "," Ident } [ "," ] ;
+TypeList        = TypeExpr { "," TypeExpr } [ "," ] ;
+Path            = Ident { "." Ident } ;
+
+(* --- Lexical Tokens --- *)
+CustomLiteral   = Ident StringLit ;               (* e.g., dna"ACGT", sql"SELECT 1" *)
+Literal         = FloatUnitLit | IntUnitLit | StringLit | BoolLit ;
+FloatUnitLit    = Digits "." Digits [ Exp ] [ "_" Ident ] ; (* e.g., 10.0_W, 0.5_m *)
+IntUnitLit      = Digits [ "_" Ident ] ;                    (* e.g., 400_ms, 0_B   *)
+BoolLit         = "true" | "false" ;

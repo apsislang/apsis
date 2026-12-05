@@ -1,0 +1,274 @@
+# Apsis Language Specification
+
+**Website:** https://apsislang.org  
+**Source Extension:** `.apsis` | **Toolchain:** `apsis` (`apsisc`, `apsisd`, `apsis-lsp`)
+
+**Apsis** (*apsislang*) is a statically typed, zero-garbage-collection, self-hosting systems and intelligence programming language. Named after the **apsis** in orbital mechanics—the two extreme points of a single orbit (**periapsis**, closest approach to bare silicon and deterministic timing; **apoapsis**, highest-altitude abstraction across neural networks, physical world models, and distributed clusters)—Apsis binds bare-metal systems engineering and frontier probabilistic computing under a single conserved mathematical type system, with **zero runtime or toolchain dependence on C++ or LLVM**.
+
+---
+
+## 1. Architectural Philosophy: Periapsis to Apoapsis, Small Core
+
+Modern engineering stacks suffer from an **Eight-Language Tax**: firmware and kernels are written in C or Rust, ML models are trained in Python, hot kernels are rewritten in C++ and CUDA, robotics pipelines are glued together with ROS and YAML, shaders live in GLSL/MSL, schemas live in Protobuf/SQL, and quantum circuits are scripted in Qiskit. Every boundary introduces serialization overhead, silent unit/frame bugs, memory unsafety, and semantic drift.
+
+Conversely, baking every scientific and systems domain directly into a monolithic language grammar creates an unmaintainable, slow compiler. Apsis solves both problems through **The Apsis Quartet** (four orthogonal core laws) paired with **Zero-Cost Domain Hooks**:
+
+1. **Value Exclusivity without Lifetimes:** Mutable Value Semantics (`let`, `inout`, `take`) + deterministic region/DMA arenas (`Arena`) deliver Rust-grade memory and concurrency safety with zero garbage collection and zero `'a` lifetime annotations.
+2. **Unified Static Geometry & Physics:** SI dimensional units (`unit`), chain-canceling 3D coordinate frames (`space` / `Pose[A -> B]`), symbolic tensor shapes (`Tensor[T, Shape]`), range refinements (`in lo..=hi`), and bit-exact hardware layouts (`@layout`) are checked at compile time with zero runtime storage overhead.
+3. **Epistemic Provenance & Algebraic Capabilities:** Untrusted inputs (`Untrusted[T]`) and probabilistic outputs (`Claim[T]` from LLMs, noisy sensors, world-model rollouts, or QPU shots) are distinct from deterministic values (`T`). Functions declare side-effect capabilities (`with !IO, !Actuator, !Infer`), and no `Claim[T]` can reach a side-effecting capability without passing a deterministic `.verify(...)` gate.
+4. **Linear Resource & Physical Envelopes:** Substructural linear types (`~Budget`, `~Qubit`, `~Cap`) enforce conservation laws—bounding tokens, tail latency, heap bytes, wattage (`@envelope`), and quantum No-Cloning at compile time.
+
+Everything else—machine learning (`std.nn`), robotics world models (`std.world`), bioinformatics (`std.bio`), relational analytics (`std.db`), spatial shaders (`std.ui`), cryptography (`std.crypto`), and quantum circuits (`std.quantum`)—lives in modular libraries powered by compile-time literals (`@literal`), sub-byte memory traits (`BitPack`), and verified algebraic IR fusion rules (`@rewrite`).
+
+---
+
+## 2. Lexical Structure & Ergonomic Syntax
+
+Apsis prioritizes visual clarity, minimal punctuation, and LL(k)-friendly unambiguous grammar (formally specified in [GRAMMAR.ebnf](GRAMMAR.ebnf)) for both human engineers and compiler-integrated verification tools.
+
+### 2.1 Bindings, Algebraic Data Types & Pattern Matching
+* `name := expr` declares an immutable binding with local type inference.
+* `name: Type = expr` declares an immutable binding with an explicit type annotation.
+* `mut` permits mutation within the declaring lexical scope.
+* `type` defines product types (records) and aliases; `enum` defines tagged sum types with exhaustive `match`. Apsis has **no `null`**, **no `undefined`**, and **no implicit numeric widening**.
+* Generic and parameterized types uniformly use square brackets (`Result[T, E]`, `Array[T, N]`, `Tensor[bf16, [B, N, D]]`).
+* Closures uniformly use pipe syntax: `|x| expr` or `|x, y| { ... }`.
+
+```rust
+node_id := "apsis-flight-01"
+mut tick_count: u64 = 0
+
+type TelemetryPacket = {
+    seq_id: u32,
+    altitude: f32[m],
+    valid: bool,
+}
+
+enum FaultAction {
+    Continue,
+    ThrottleDown { target_pct: u8 in 0..=100 },
+    Abort { code: u16, reason: Str },
+}
+```
+
+### 2.2 Explicit Error Propagation & Functional Pipelines
+Apsis has **no exceptions** and **no hidden stack unwinding**. Fallible operations return `Result[T, E]` or `Option[T]` and propagate via postfix `?`. Data transformations compose left-to-right with `|>`.
+
+```rust
+fn load_calibration(path: Str) -> Result[CalibMatrix, IOError] with !IO {
+    return fs.read_bytes(path)?
+        |> cbor.decode[CalibMatrix]()?
+        |> validate_orthogonality()
+}
+```
+
+---
+
+## 3. Memory Model, Concurrency, Hardware Control & Envelopes
+
+Apsis operates with **zero garbage collection** and **zero hidden heap allocations**, scaling down to `@profile(freestanding)` microcontrollers, OS kernels, avionics, and high-frequency trading engines.
+
+### 3.1 Mutable Value Semantics (MVS)
+Inspired by Val/Hylo and Swift exclusivity laws, Apsis eliminates Rust's borrow-checker lifetime virality (`'a`, `RefCell`, `Pin`) via three parameter conventions:
+* **`x: T` (Default `let` borrow):** Logical immutable value. Primitives and small structs (`<= 16` bytes) pass in registers; larger values pass by zero-copy non-aliasing read-only pointer automatically.
+* **`inout x: T` (Exclusive mutation):** Grants unique mutable access across the call. Both the signature and call site (`update(inout state)`) mark `inout` explicitly. The compiler statically forbids overlapping `inout` projections (`swap(inout arr[i], inout arr[i])` is rejected unless `i != j` is proven).
+* **`take x: T` (Ownership transfer):** Consumes `x` and invalidates the caller's binding at compile time, enabling zero-copy buffer handoff across threads, arenas, or hardware devices.
+
+### 3.2 Lexical Region Arenas, Memory Places & Bit-Exact `@layout`
+* **Deterministic Arenas (`Arena`):** Dynamic collections (`Vec`, `Map`, `Str`) allocate into an explicit or scope-bound `Arena`, freeing entire object graphs in `O(1)` pointer bump reset at scope exit with zero fragmentation.
+* **Explicit Memory Residency (`Place`):** Buffers and tensors carry static memory-space provenance (`Host`, `Unified`, `Device[gpu]`, `MMIO`, `Enclave`). On unified-memory silicon (Apple Silicon, Grace Hopper, Jetson DMA), CPU and GPU/NPU share zero-copy `Unified` arenas; across discrete PCIe buses, cross-device movement requires an explicit `transfer(take buf, to: gpu0)`.
+* **Bit-Exact `@layout` Clauses:** Enforces exact bit widths, offsets, alignment, and endianness for MMIO hardware registers, CPU instruction words, and zero-copy wire protocols.
+
+```rust
+@layout(bits: 32, endian: Little, align: 4)
+type UartControlReg = {
+    enable:   u1  @ 0..1,
+    baud_div: u16 @ 1..17,
+    parity:   u2  @ 17..19,
+    reserved: u13 @ 19..32 = 0,
+}
+
+fn write_uart(base_addr: PhysAddr, reg: UartControlReg) with !Unsafe, !MMIO {
+    mmio.write_volatile[UartControlReg](base_addr, reg)
+}
+```
+
+### 3.3 Physical Execution Envelopes (`@envelope`), `@enclave` & Safety Profiles
+* **`@envelope(...)`:** Unifies real-time, memory, and thermodynamic hardware constraints into one statically checked contract:
+  * `wcet: 100_us` — Proves static Worst-Case Execution Time bounds (forbidding unbounded loops, recursion, and dynamic dispatch).
+  * `max_heap: 0_B` — Guarantees zero dynamic allocation along the entire call graph.
+  * `watts: 8.0_W` — Guides the backend scheduler to cap SIMD/tensor issue width, emit DVFS hints, or select quantized kernels within thermal budgets.
+* **`@enclave`:** Compiles security-critical or safety-interlock functions into hardware Trusted Execution Environments (ARM TrustZone/CCA, RISC-V PMP/Keystone, Intel TDX, Apple Secure Enclave).
+* **Certification Profiles (`@profile(do178c_a)`, `@profile(iso26262_d)`, `@profile(freestanding)`):** Enforces subset rules and emits machine-checkable proof certificates alongside compiled binaries.
+
+### 3.4 Structured Concurrency, Zero-Copy Channels & Hardware Interrupts
+Because Apsis has no shared mutable references (`&mut` aliasing soup), multi-threading requires **no `Send`/`Sync` trait proliferation and no `'static` lifetime bounds**:
+* **Structured Task Scopes (`task.scope`):** Child tasks launched inside `task.scope(|inout s| ...)` may read outer `let` bindings directly by zero-copy const pointer and mutate disjoint slices via `inout` (`inout buf[0..mid]`, `inout buf[mid..len]`). All child tasks are guaranteed to join before scope exit.
+* **Ownership-Transfer Channels (`Chan[T]`):** Sending across tasks uses `tx.send(take packet)`—transferring arena/buffer ownership in `O(1)` pointer handoff with zero deep copies and zero data races.
+* **Hardware Interrupt Service Routines (`@isr`):** Functions marked `@isr(irq: N)` implicitly enforce `@envelope(max_heap: 0_B)` and may only communicate with main contexts via lock-free `Atomic[T]` or single-producer `RingBuf[T, N]`.
+
+---
+
+## 4. Two-Tier Static Verification, Traits & Contracts
+
+Most formal verification languages fail in practice because invoking an external SMT solver on every expression destroys compile times. Apsis uses a **Two-Tier Verification Engine**:
+* **Tier 1 (Sub-millisecond Native Algebraic Solver):** Handles SI unit Abelian-group algebra, 3D reference-frame chain cancellation, linear range propagation, and affine tensor-shape unification directly in the compiler with deterministic `< 1 ms` latency.
+* **Tier 2 (Cached SMT Engine — `apsis-smt` / Z3):** Dispatches nonlinear `requires`, `ensures`, `invariant`, and bit-vector equivalence obligations to parallel SMT workers, caching proof hashes in `apsis.lock` so unchanged functions verify in `< 0.5 ms` and emitting concrete **counterexample inputs** on failure.
+
+### 4.1 Refinement Subtypes, `distinct` Types & `ghost` Proofs
+* **Refinement Subtypes:** Constrain scalars or records (`u16 in 1..=4096`, `f32[m] in 0.0_m..=120_000.0_m`). Verified statically when bounds are provable, checked once at deserialization boundaries, and compiled into logit masks during structured AI `infer`.
+* **Nominal `distinct` Types:** Prevents mixing structurally identical primitives (`distinct type PhysAddr = usize` vs. `distinct type VirtAddr = usize`).
+* **Design-by-Contract & `ghost` State:** Functions specify `requires` preconditions, `ensures` postconditions, loop `decreases` variants, and `ghost` proof logic erased completely from machine code.
+
+```rust
+unit m
+unit s
+
+type Altitude = f32[m] in 0.0_m..=120_000.0_m
+type VerticalVel = f32[m/s] in -1_000.0_m/s..=10_000.0_m/s
+
+fn safe_descent_rate(alt: Altitude, vel: VerticalVel) -> VerticalVel
+    requires alt > 10.0_m
+    ensures |rate| rate <= 0.0_m/s && rate >= -50.0_m/s
+{
+    target := -(alt * 0.15 / 1.0_s)
+    return clamp(target, -50.0_m/s, 0.0_m/s)
+}
+```
+
+### 4.2 Static Traits & Bounded Polymorphism (`trait` / `impl` / `where`)
+* **Zero-Cost Static Dispatch (Default):** Generic constraints (`fn norm[T: Numeric](v: Vec3[World, T])`) monomorphize in release builds and representation-polymorphize in dev builds.
+* **Explicit Existentials (`dyn Trait`):** Type-erased vtable dispatch is opt-in via `dyn Trait` and is statically rejected inside `@envelope(wcet: ...)` call graphs where indirect jump targets would prevent exact WCET bounds.
+
+```rust
+trait BitPack {
+    const BITS_PER_ELEM: usize
+    fn pack_lane(src: Array[Self, 32]) -> u64
+    fn unpack_lane(bits: u64) -> Array[Self, 32]
+}
+```
+
+---
+
+## 5. Algebraic Effects, Epistemic Safety & Progressive Crystallization
+
+Apsis treats probabilistic AI models and noisy physical sensors as first-class citizens while making prompt injection, hallucinated side effects, and runaway token/latency spend **compile-time type errors**.
+
+### 5.1 Algebraic Capabilities (`with !Effect`) & Zero-Mock Deterministic Replay
+* **Pure by Default:** Any function without a `with !Effect` clause is mathematically pure and deterministic—safe for compile-time evaluation, lock-free parallelization, memoization, and contract verification.
+* **Explicit Capability Rows:** Side effects are tracked in signatures (`!IO`, `!Net`, `!DB`, `!Infer`, `!Sensor`, `!Actuator`, `!Clock`, `!Entropy`, `!GPU`, `!QPU`, `!MMIO`, `!Unsafe`).
+* **Deterministic Effect Handlers (`handle ... with`):** Because every non-deterministic boundary is an algebraic effect, engineers can execute unmodified production code inside `handle mission_step() with FlightReplay(trace)` to reproduce field incidents bit-for-bit in milliseconds without mock frameworks.
+
+### 5.2 Taint Tracking (`Untrusted[T]`) & Epistemic Gating (`Claim[T]`)
+* **Taint Isolation:** External payloads enter as `Untrusted[Str]` or `Untrusted[Bytes]`. Interpolating `Untrusted[Str]` into a system prompt, SQL query, or command is a compile-time error.
+* **Epistemic Provenance (`Claim[T]`):** Probabilistic operations (`infer`, `perceive`, `simulate_batch`, quantum shot sampling) return `Claim[T]`, wrapping a candidate `T` with log-probability, calibration confidence, and provenance metadata.
+* **The Epistemic Gate Law:** `Claim[T]` **cannot** cross into `!Actuator`, `!DB`, `!Net`, or `@enclave` functions until unwrapped via `.verify(|candidate| predicate)` or `.verify_or(|candidate| predicate, fallback)`.
+
+### 5.3 Linear Resource Budgets (`~Budget`) & Guarded `@crystallize`
+* **Linear Types (`~`):** A type prefixed with `~` must be consumed exactly once or explicitly attenuated—never implicitly copied or silently dropped. `~Budget[Tokens, Time, Joules]` bounds AI inference spend and tail latency statically across loops and branches.
+* **Guarded Self-Distillation (`@crystallize`):** Functions marked `@crystallize` log verified `(input, output)` pairs to `apsisd`, which compiles a deterministic native fast-path hot-swapped via lock-free RCU—protected by a **`< 1 µs` conformal out-of-distribution (OOD) detector** and mandatory execution of the `.verify(...)` epistemic gate.
+
+```rust
+enum TriageRoute {
+    AutoResolve { ticket_kind: u8 in 1..=12, confidence: f32 in 0.0..=1.0 },
+    HumanQueue  { priority: u8 in 1..=5 },
+}
+
+@crystallize(min_traces: 10_000, ood_fallback: Conformal(alpha: 0.01))
+fn classify_alert(
+    raw: Untrusted[Str],
+    inout budget: ~Budget[Tokens: 800, Time: 40_ms],
+) -> Result[TriageRoute, SecurityError] with !Infer {
+    clean := raw.sanitize_prompt_input()?
+
+    proposal: Claim[TriageRoute] = infer[TriageRoute](inout budget) {
+        system: "Classify telemetry alert into deterministic triage route.",
+        user: clean,
+    }
+
+    route := proposal.verify_or(
+        |r| match r {
+            TriageRoute.AutoResolve { confidence, .. } => confidence >= 0.96,
+            TriageRoute.HumanQueue  { priority }       => priority >= 1,
+        },
+        fallback: TriageRoute.HumanQueue { priority: 2 },
+    )
+
+    return Ok(route)
+}
+```
+
+---
+
+## 6. Native Tensors, Sub-Byte Quantization & Functional Autodiff
+
+Apsis replaces fragmented Python + PyTorch + ONNX + TensorRT pipelines with native tensor algebra and SRAM-resident kernel fusion in one source file:
+
+* **Symbolic Shape-Checked Tensors:** `Tensor[DType, [B, Seq, Heads, Dim]]` verifies dimension compatibility, broadcasting, `einsum` contractions, and reshape invariants at compile time via Tier-1 affine unification.
+* **First-Class Sub-Byte & Microscaling Scalars:** `f64`, `f32`, `bf16`, `f16`, `fp8_e4m3`, `fp8_e5m2`, `mxfp4`, `i4`, and `i2` are native scalar types.
+* **Stateless Functional Autodiff (`grad` & `value_and_grad`):** Because Apsis uses MVS rather than hidden mutable `.grad` fields, differentiation is a pure higher-order compiler transform (`value_and_grad(loss_fn)(weights, batch)`). There is **never a forgotten `.zero_grad()` bug**, and ApsisIR fuses forward ops, activations, and reverse-mode adjoints into single GPU/NPU kernels.
+* **SPMD Collective Scaling (`@shard`):** Annotates tensor axes across device meshes (`@shard(mesh: [tp: 8, dp: 64])`), automatically scheduling overlapped RDMA/all-reduce collectives.
+
+---
+
+## 7. Spatial Reference Frames, Multimodal Perception & World Models
+
+* **Chain-Canceling Reference Frames (`space` & `Pose[From -> To]`):** Coordinate frames (`space World`, `space Body`, `space Camera`) parameterize points, vectors, twists, and rigid-body transforms. Multiplying `T_body_world: Pose[Body -> World, m]` by `T_cam_body: Pose[Camera -> Body, m]` statically reduces to `Pose[Camera -> World, m]`; reversed multiplication is an immediate compile-time frame error.
+* **Unified Compute & Graphics Shaders (`@shader`):** Compiles directly to SPIR-V, Metal, PTX, or WebGPU WGSL with shared host-device struct layouts.
+* **Zero-Copy Sensor Streams (`@perceive`):** Binds MIPI/CSI camera frames and LiDAR rings directly into DMA-backed `Unified` arenas as time-stamped `Claim[Frame]` values.
+* **Counterfactual Rollouts (`simulate_batch`) & Physical `invariant`:** Evaluates parallel candidate control trajectories against analytical physics or learned world models (`std.world`), rejecting any rollout state that violates a type's physical `invariant` block before actuation.
+* **Causal Flight Recorder (`Timeline[T]`):** Lock-free ring buffer recording effect inputs and epistemic witnesses for deterministic `apsis replay` post-mortems.
+
+---
+
+## 8. Reversible & Quantum Computing via Orthogonal Core Primitives
+
+Apsis models hybrid classical-quantum programs *directly* from its core linear types (`~`), reversible transform (`adjoint`), and epistemic `Claim[T]` types:
+
+* **Compile-Time No-Cloning (`~Qubit`):** Duplicating an unmeasured qubit (`q2 := q1`) or dropping it without measurement/uncomputation is rejected by the standard linearity pass.
+* **First-Class `adjoint` & `with_ancilla`:** Pure unitary functions are invertible via `adjoint(f)`. Scratch qubits in `with_ancilla(|inout anc| ...)` automatically synthesize and run `adjoint` uncomputation on scope exit.
+* **Hybrid Classical-Quantum Differentiation:** `value_and_grad` differentiates across classical `Tensor` layers and parameterized `@quantum` circuits via OpenQASM 3 / QIR hardware lowering or GPU tensor-network simulation.
+
+---
+
+## 9. Zero-Cost Domain Extensibility ("Infinite Domains")
+
+1. **Sandboxed Compile-Time Literals (`@literal`):** Domain libraries register typed literals (`dna"ACGT..."`, `sql"SELECT ..."`, `regex"..."`, `smiles"..."`) executed in a deterministic bytecode sandbox at compile time, emitting packed static bytes into `.rodata`.
+2. **Sub-Byte Representations (`BitPack` & `@soa`):** Custom bit-packed encodings + Struct-of-Arrays layout transforms auto-vectorize cleanly across SIMD and GPU lanes.
+3. **Verified Algebraic IR Rewrite Rules (`@rewrite`):** Domain libraries declare pattern-fusion rules proven sound by the SMT engine, fusing multi-step domain pipelines into single compute kernels.
+
+---
+
+## 10. Verified C/Assembly Interop, Lifting & Auditable Synthesis
+
+* **Zero-Clang Native C Header Ingestion (`@import_c`):** Built-in C11 preprocessor and declaration parser maps C headers directly into Apsis signatures with zero dependency on `libclang`.
+* **Verified Binary & Legacy Lifting (`apsis lift`):** Lifts legacy C or `x86_64`/`aarch64`/`riscv64` machine code into SSA ApsisIR and readable `.apsis` code, proving bit-vector equivalence across all inputs.
+* **Auditable Synthesis & Counterexample Repair (`@synthesize` / `apsis repair`):** Materializes readable `.apsis` implementations verified against `requires`/`ensures` contracts—never silently mutating source code behind the developer's back during compilation.
+
+---
+
+## 11. Modular Standard Library Ecosystem (`std.*`)
+
+| Module | Domain | Key Capabilities |
+| :--- | :--- | :--- |
+| **`std.core` / `std.os`** | Systems & Kernels | Freestanding primitives, `Arena`/`Pool` allocators, atomics, `@layout` MMIO, `@isr`, RTOS scheduler |
+| **`std.sync`** | Concurrency | Structured `task.scope`, zero-copy `take` `Chan[T]`, lock-free `RingBuf` |
+| **`std.units` / `std.space`** | Physics & Geometry | SI units, rigid-body `Pose[A -> B]`, twists/wrenches, quaternions, camera intrinsics |
+| **`std.nn` / `std.optim`** | Machine Learning | Shape-checked `Linear`, `FlashAttention`, `RMSNorm`, `MoE`, functional `AdamW`, `@shard`, `mxfp4`/`i4` |
+| **`std.world`** | Embodied Robotics | Differentiable contact physics, world-model `simulate_batch`, `Timeline` flight recorder |
+| **`std.ui`** | Spatial & 2D/3D UI | Zero-GC scene graph, GPU SDF text, `@shader` 120+ Hz rendering |
+| **`std.db` / `std.arrow`** | Data & Graph Systems | Schema-checked `sql"..."`, zero-copy Arrow columnar tensors, GPU graph analytics |
+| **`std.bio` / `std.chem`** | Life Sciences | 2-bit packed `dna"..."`, SIMD alignment, FM-index, molecular graph tensors |
+| **`std.crypto` / `std.dist`** | Security & Consensus | Constant-time `@enclave` post-quantum crypto, verified ZKP gadgets, deterministic Raft |
+| **`std.fin`** | Quantitative Finance | Exact decimal/currency `unit` algebra, functional `grad` PDEs, kernel-bypass wire codecs |
+| **`std.quantum`** | Quantum Computing | Linear `~Qubit` gates, automatic `with_ancilla` `adjoint`, OpenQASM 3 / QIR & GPU sim |
+
+---
+
+## 12. Self-Hosting & Zero-LLVM Toolchain Sovereignty
+
+Apsis is explicitly designed so that its entire compiler (`apsisc`), multi-level optimizer (`ApsisIR`), CPU/GPU instruction emitters, Mach-O/ELF/PE linker, and SMT solver (`apsis-smt`) are **written in Apsis itself with zero external C++ or LLVM dependencies**:
+
+* `@layout` bitfields declaratively encode `x86_64`, `aarch64`, `riscv64`, `wasm32`, `SPIR-V`, and `PTX` binary instruction formats without external assemblers.
+* `@soa` + region `Arena`s store Sea-of-Nodes / flat SSA tables in contiguous `u32` arrays (`< 16 bytes` per IR op), compiling 10x–20x faster than pointer-chasing C++ LLVM/MLIR passes.
+* `@rewrite` rules verified by `apsis-smt` express instruction selection, auto-vectorization, and tensor kernel fusion safely inside pure `.apsis` code.

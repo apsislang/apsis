@@ -1,0 +1,26 @@
+// 01_uart_mmio.apsis — Bare-metal MMIO driver with bit-exact @layout & @envelope
+@profile(freestanding)
+
+unit us
+unit B
+
+distinct type PhysAddr = usize
+
+@layout(bits: 32, endian: Little, align: 4)
+type UartControlReg = {
+    enable:   u1  @ 0..1,
+    baud_div: u16 @ 1..17,
+    parity:   u2  @ 17..19,
+    reserved: u13 @ 19..32 = 0,
+}
+
+@envelope(wcet: 5_us, max_heap: 0_B)
+fn init_console(uart_base: PhysAddr, baud_div: u16) with !MMIO, !Unsafe {
+    ctrl := UartControlReg {
+        enable: 1,
+        baud_div: baud_div,
+        parity: 0,
+        reserved: 0,
+    }
+    mmio.write_volatile(uart_base, ctrl)
+}

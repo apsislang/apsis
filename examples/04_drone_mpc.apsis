@@ -1,0 +1,47 @@
+// 04_drone_mpc.apsis — SI units, chain-canceling Pose[A -> B] & world-model rollouts
+unit m
+unit s
+unit V
+unit W
+unit ms
+unit B
+
+space World
+space Body
+space Camera
+
+type DroneState = {
+    pose:    Pose[Body -> World, m],
+    vel:     Vec3[World, m / s],
+    battery: f32[V],
+}
+invariant {
+    self.battery >= 14.0_V
+}
+
+fn obstacle_in_world(
+    t_body_world: Pose[Body -> World, m],
+    t_cam_body:   Pose[Camera -> Body, m],
+    pt_cam:       Point3[Camera, m],
+) -> Point3[World, m] {
+    // Chain-cancels: Pose[Body -> World] * Pose[Camera -> Body] => Pose[Camera -> World]
+    t_cam_world: Pose[Camera -> World, m] = t_body_world * t_cam_body
+    return t_cam_world * pt_cam
+}
+
+fn compute_braking_vel(dist: f32[m], dt: f32[s]) -> f32[m / s] {
+    // Dimensional algebra: f32[m] / f32[s] => f32[m / s]
+    return dist / dt
+}
+
+@envelope(wcet: 4_ms, max_heap: 0_B, watts: 10.0_W)
+fn select_safe_rotor_cmd(
+    state: DroneState,
+    candidates: Array[RotorCmd, 16],
+    inout budget: ~Budget[Time: 3_ms],
+) -> RotorCmd with !GPU, !Actuator {
+    best_claim: Claim[RotorCmd] = simulate_best(state, candidates, inout budget)
+    safe_cmd := best_claim.verify_or(|cmd| is_rotor_within_limits(cmd), emergency_hover())
+    actuate_rotors(safe_cmd)
+    return safe_cmd
+}

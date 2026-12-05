@@ -1,0 +1,26 @@
+// 03_transformer_train.apsis — Symbolic Tensor shapes & functional value_and_grad
+fn rms_norm[B: usize, D: usize](
+    x: Tensor[bf16, [B, D]],
+    weight: Tensor[bf16, [D]],
+) -> Tensor[bf16, [B, D]] {
+    normed := normalize_rows(x)
+    return elem_mul(normed, weight)
+}
+
+fn linear_proj[B: usize, In: usize, Out: usize](
+    x: Tensor[bf16, [B, In]],
+    w: Tensor[bf16, [In, Out]],
+) -> Tensor[bf16, [B, Out]] {
+    return matmul(x, w)
+}
+
+fn train_step[B: usize, D: usize, Out: usize](
+    inout weights: Tensor[bf16, [D, Out]],
+    batch_x: Tensor[bf16, [B, D]],
+    targets: Tensor[bf16, [B, Out]],
+    lr: f32,
+) -> f32 with !GPU {
+    d_weights := grad_mse(weights, batch_x, targets)
+    apply_adamw(inout weights, d_weights, lr)
+    return compute_loss(weights, batch_x, targets)
+}

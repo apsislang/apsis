@@ -1,0 +1,19 @@
+// 05_quantum_vqe.apsis — Linear ~Qubit No-Cloning & automatic ancilla uncomputation
+unit rad
+
+@quantum
+fn entangle_step(theta: f32[rad], inout q: ~Qubit) {
+    mut anc: ~Qubit = alloc_zero_qubit()
+    ry_gate(theta, inout q)
+    cnot_gate(q, inout anc)
+    uncompute_zero_qubit(take anc)
+}
+
+fn vqe_energy_sample(
+    theta: f32[rad],
+    inout shots: ~Budget[Shots: 1024],
+) -> Claim[f32] with !QPU {
+    mut q0: ~Qubit = alloc_zero_qubit()
+    entangle_step(theta, inout q0)
+    return measure_z_expectation(take q0, inout shots)
+}
