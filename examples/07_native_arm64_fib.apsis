@@ -1,0 +1,16 @@
+// 07_native_arm64_fib.apsis — Compiles directly to a Zero-LLVM native macOS/Linux
+// ARM64 executable (`apsis build examples/07_native_arm64_fib.apsis -o /tmp/apsis_fib`)
+// or WebAssembly module (`--target wasm32`)!
+
+fn fib(n: i64) -> i64 {
+    if n <= 1 {
+        return n
+    } else {
+        return fib(n - 1) + fib(n - 2)
+    }
+}
+
+fn main() -> i64 {
+    // Returns 55 as native OS exit code (`echo $?` -> 55)
+    return fib(10)
+}

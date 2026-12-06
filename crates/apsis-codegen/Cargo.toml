@@ -1,0 +1,15 @@
+[package]
+name = "apsis-codegen"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Zero-LLVM native machine code and executable emitters (aarch64 Mach-O, ELF64, Wasm32)"
+
+[lib]
+path = "src/lib.rs"
+
+[dependencies]
+apsis-ir = { path = "../apsis-ir" }
+
+[dev-dependencies]
+apsis-core = { path = "../apsis-core" }

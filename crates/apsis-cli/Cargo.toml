@@ -11,3 +11,5 @@ path = "src/main.rs"
 
 [dependencies]
 apsis-core = { path = "../apsis-core" }
+apsis-ir = { path = "../apsis-ir" }
+apsis-codegen = { path = "../apsis-codegen" }

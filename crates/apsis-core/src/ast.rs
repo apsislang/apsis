@@ -20,6 +20,17 @@ pub struct Attribute {
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum Item {
+    ImportDecl {
+        path: Vec<String>,
+        members: Vec<String>,
+        span: Span,
+    },
+    ConstDecl {
+        name: String,
+        ty: TypeExpr,
+        value: Expr,
+        span: Span,
+    },
     UnitDecl {
         name: String,
         span: Span,
@@ -45,13 +56,27 @@ pub enum Item {
         variants: Vec<EnumVariant>,
         span: Span,
     },
+    TraitDecl {
+        attrs: Vec<Attribute>,
+        name: String,
+        generics: Vec<String>,
+        methods: Vec<FnDecl>,
+        span: Span,
+    },
+    ImplDecl {
+        generics: Vec<String>,
+        trait_name: Option<String>,
+        target_ty: TypeExpr,
+        methods: Vec<FnDecl>,
+        span: Span,
+    },
     FnDecl(FnDecl),
 }
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum TypeDefBody {
     Struct(Vec<FieldDecl>),
-    Alias(TypeExpr),
+    Alias(Box<TypeExpr>),
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -103,6 +128,7 @@ pub struct FnDecl {
 #[derive(Debug, Clone, PartialEq)]
 pub struct TypeExpr {
     pub is_linear: bool,
+    pub is_dyn: bool,
     pub name: String,
     pub args: Vec<TypeArg>,
     pub refinement: Option<Box<(Expr, Expr)>>,
@@ -111,12 +137,41 @@ pub struct TypeExpr {
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum TypeArg {
-    Type(TypeExpr),
+    Type(Box<TypeExpr>),
     Unit(UnitMap),
     FrameTransform { from: String, to: String },
     Shape(Vec<String>),
     KeyValue { key: String, value: Box<TypeArg> },
     ConstInt(i64),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AssignOp {
+    Assign,
+    AddAssign,
+    SubAssign,
+    MulAssign,
+    DivAssign,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct MatchArm {
+    pub pattern: Pattern,
+    pub body: Vec<Stmt>,
+    pub span: Span,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum Pattern {
+    Wildcard(Span),
+    Ident(String, Span),
+    IntLit(i64, Span),
+    Variant {
+        path: Vec<String>,
+        bindings: Vec<String>,
+        has_rest: bool,
+        span: Span,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -126,6 +181,29 @@ pub enum Stmt {
         name: String,
         ty: Option<Box<TypeExpr>>,
         init: Box<Expr>,
+        span: Span,
+    },
+    Assign {
+        target: String,
+        op: AssignOp,
+        value: Box<Expr>,
+        span: Span,
+    },
+    If {
+        cond: Box<Expr>,
+        then_body: Vec<Stmt>,
+        else_body: Vec<Stmt>,
+        span: Span,
+    },
+    While {
+        cond: Box<Expr>,
+        decreases: Option<Box<Expr>>,
+        body: Vec<Stmt>,
+        span: Span,
+    },
+    Match {
+        scrutinee: Box<Expr>,
+        arms: Vec<MatchArm>,
         span: Span,
     },
     Return {
@@ -159,6 +237,7 @@ pub enum BinOp {
     Sub,
     Mul,
     Div,
+    Rem,
     Eq,
     NotEq,
     Lt,
@@ -191,6 +270,10 @@ pub enum Expr {
         value: bool,
         span: Span,
     },
+    ArrayLit {
+        elements: Vec<Expr>,
+        span: Span,
+    },
     Path {
         segments: Vec<String>,
         span: Span,
@@ -202,6 +285,7 @@ pub enum Expr {
     },
     Call {
         callee: Box<Expr>,
+        type_args: Vec<TypeArg>,
         args: Vec<CallArg>,
         span: Span,
     },
@@ -216,11 +300,20 @@ pub enum Expr {
         field: String,
         span: Span,
     },
+    Index {
+        receiver: Box<Expr>,
+        index: Box<Expr>,
+        span: Span,
+    },
     Try {
         inner: Box<Expr>,
         span: Span,
     },
     UnaryNeg {
+        inner: Box<Expr>,
+        span: Span,
+    },
+    UnaryNot {
         inner: Box<Expr>,
         span: Span,
     },
@@ -235,6 +328,17 @@ pub enum Expr {
         body: Box<Expr>,
         span: Span,
     },
+    IfExpr {
+        cond: Box<Expr>,
+        then_expr: Box<Expr>,
+        else_expr: Box<Expr>,
+        span: Span,
+    },
+    Handle {
+        expr: Box<Expr>,
+        handler: Box<Expr>,
+        span: Span,
+    },
 }
 
 impl Expr {
@@ -244,15 +348,20 @@ impl Expr {
             | Expr::FloatLit { span, .. }
             | Expr::StringLit { span, .. }
             | Expr::BoolLit { span, .. }
+            | Expr::ArrayLit { span, .. }
             | Expr::Path { span, .. }
             | Expr::StructInit { span, .. }
             | Expr::Call { span, .. }
             | Expr::MethodCall { span, .. }
             | Expr::FieldAccess { span, .. }
+            | Expr::Index { span, .. }
             | Expr::Try { span, .. }
             | Expr::UnaryNeg { span, .. }
+            | Expr::UnaryNot { span, .. }
             | Expr::Binary { span, .. }
-            | Expr::Closure { span, .. } => *span,
+            | Expr::Closure { span, .. }
+            | Expr::IfExpr { span, .. }
+            | Expr::Handle { span, .. } => *span,
         }
     }
 }

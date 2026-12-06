@@ -3,6 +3,7 @@ pub mod checker;
 pub mod diag;
 pub mod lexer;
 pub mod parser;
+pub mod smt;
 
 use ast::Module;
 use checker::{CheckSummary, Checker};
@@ -148,6 +149,64 @@ mod tests {
     }
 
     #[test]
+    fn enforces_wcet_envelopes_and_finds_contract_counterexamples() {
+        let valid_contract = r#"
+            unit m
+            unit s
+            fn safe_descent_rate(alt: f32[m] in 0.0_m..=120000.0_m) -> f32[m / s]
+                requires alt > 10.0_m
+                ensures |rate| rate <= 0.0_mps && rate >= -50.0_mps
+            {
+                target := -(alt * 0.15 / 1.0_s)
+                return clamp(target, -50.0_m / 1.0_s, 0.0_m / 1.0_s)
+            }
+        "#;
+        assert!(check_source(valid_contract).is_ok());
+
+        // Falsifiable postcondition: forgets `clamp`, so alt = 1000 violates `rate >= -50`!
+        let broken_contract = r#"
+            fn broken_descent(alt: f32 in 0.0..=1000.0) -> f32
+                requires alt > 10.0
+                ensures |rate| rate >= -50.0
+            {
+                return -(alt * 0.15)
+            }
+        "#;
+        let errs = check_source(broken_contract).unwrap_err();
+        assert!(errs.iter().any(|e| e.kind == "E0501"), "got: {errs:?}");
+
+        // Recursive `@envelope(wcet)` function is statically rejected (`E0410`)
+        let rec_wcet = r#"
+            unit us
+            @envelope(wcet: 10_us)
+            fn ping(n: i64) -> i64 {
+                if n <= 0 {
+                    return 0
+                } else {
+                    return ping(n - 1)
+                }
+            }
+        "#;
+        let errs2 = check_source(rec_wcet).unwrap_err();
+        assert!(errs2.iter().any(|e| e.kind == "E0410"), "got: {errs2:?}");
+
+        // Unbounded `while` without `decreases` in `@envelope(wcet)` is rejected (`E0412`)
+        let unbounded_while = r#"
+            unit us
+            @envelope(wcet: 10_us)
+            fn spin(n: i64) -> i64 {
+                mut i := n
+                while i > 0 {
+                    i -= 1
+                }
+                return i
+            }
+        "#;
+        let errs3 = check_source(unbounded_while).unwrap_err();
+        assert!(errs3.iter().any(|e| e.kind == "E0412"), "got: {errs3:?}");
+    }
+
+    #[test]
     fn verifies_all_golden_examples() {
         for file in [
             "../../examples/01_uart_mmio.apsis",
@@ -155,9 +214,16 @@ mod tests {
             "../../examples/03_transformer_train.apsis",
             "../../examples/04_drone_mpc.apsis",
             "../../examples/05_quantum_vqe.apsis",
+            "../../examples/06_autodiff_flight_demo.apsis",
+            "../../examples/07_native_arm64_fib.apsis",
         ] {
-            let src = std::fs::read_to_string(file).unwrap();
-            assert!(check_source(&src).is_ok(), "failed checking {file}");
+            let src = std::fs::read_to_string(
+                std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(file),
+            )
+            .expect("missing example file");
+            if let Err(diags) = check_source(&src) {
+                panic!("failed verifying {file}: {diags:?}");
+            }
         }
     }
 }

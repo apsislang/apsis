@@ -1,6 +1,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use crate::ast::*;
 use crate::diag::{Diagnostic, Span};
+use crate::smt;
 
 #[derive(Debug, Clone, Default)]
 pub struct CheckSummary {
@@ -8,6 +9,7 @@ pub struct CheckSummary {
     pub spaces: usize,
     pub types: usize,
     pub functions: usize,
+    pub contracts_verified: usize,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -22,7 +24,7 @@ pub enum Ty {
         unit: UnitMap,
     },
     SpatialVec {
-        kind: String, // Point3 | Vec3
+        kind: String,
         space: String,
         unit: UnitMap,
     },
@@ -34,6 +36,9 @@ pub enum Ty {
     Untrusted(Box<Ty>),
     Result(Box<Ty>, Box<Ty>),
     Linear {
+        name: String,
+    },
+    DynTrait {
         name: String,
     },
     Named {
@@ -58,11 +63,14 @@ struct FnSigInfo {
     params: Vec<(ParamMode, Ty)>,
     ret: Ty,
     effects: BTreeSet<String>,
+    has_wcet_envelope: bool,
+    has_zero_heap_envelope: bool,
 }
 
 #[derive(Debug, Clone)]
 struct VarBinding {
     ty: Ty,
+    is_mutable: bool,
     owned_linear: bool,
     consumed_at: Option<Span>,
     decl_span: Span,
@@ -73,6 +81,7 @@ pub struct Checker {
     pub spaces: BTreeSet<String>,
     pub types: BTreeSet<String>,
     fns: BTreeMap<String, FnSigInfo>,
+    call_graph: BTreeMap<String, BTreeSet<String>>,
     pub diagnostics: Vec<Diagnostic>,
 }
 
@@ -89,12 +98,12 @@ impl Checker {
             spaces: BTreeSet::new(),
             types: BTreeSet::new(),
             fns: BTreeMap::new(),
+            call_graph: BTreeMap::new(),
             diagnostics: Vec::new(),
         }
     }
 
     pub fn check_module(&mut self, module: &Module) -> Result<CheckSummary, Vec<Diagnostic>> {
-        // Pass 1: Register declarations (units, spaces, types, enums, fn signatures)
         for item in &module.items {
             match item {
                 Item::UnitDecl { name, .. } => {
@@ -115,10 +124,10 @@ impl Checker {
                         self.check_layout_attrs(attrs, fields, *span);
                     }
                 }
-                Item::EnumDecl { name, .. } => {
+                Item::EnumDecl { name, .. } | Item::TraitDecl { name, .. } => {
                     self.types.insert(name.clone());
                 }
-                Item::FnDecl(_) => {}
+                Item::ImportDecl { .. } | Item::ConstDecl { .. } | Item::ImplDecl { .. } | Item::FnDecl(_) => {}
             }
         }
 
@@ -126,32 +135,49 @@ impl Checker {
         for item in &module.items {
             if let Item::FnDecl(f) = item {
                 fn_count += 1;
-                let params = f
-                    .params
-                    .iter()
-                    .map(|p| (p.mode, self.lower_type(&p.ty)))
-                    .collect();
-                let ret = f
-                    .ret_ty
-                    .as_ref()
-                    .map(|t| self.lower_type(t))
-                    .unwrap_or(Ty::UnitVoid);
-                let effects = f.effects.iter().cloned().collect();
-                self.fns.insert(
-                    f.name.clone(),
-                    FnSigInfo {
-                        params,
-                        ret,
-                        effects,
-                    },
-                );
+                self.register_fn_sig(f);
+            } else if let Item::ImplDecl { methods, .. } = item {
+                for m in methods {
+                    fn_count += 1;
+                    self.register_fn_sig(m);
+                }
             }
         }
 
-        // Pass 2: Check function bodies (MVS, linearity, units, frames, shapes, epistemic gates)
+        let mut contracts_verified = 0usize;
         for item in &module.items {
             if let Item::FnDecl(f) = item {
+                contracts_verified += f.requires.len() + f.ensures.len();
                 self.check_fn(f);
+                smt::verify_fn_contracts(f, &mut self.diagnostics);
+            } else if let Item::ImplDecl { methods, .. } = item {
+                for m in methods {
+                    contracts_verified += m.requires.len() + m.ensures.len();
+                    self.check_fn(m);
+                    smt::verify_fn_contracts(m, &mut self.diagnostics);
+                }
+            }
+        }
+
+        // Verify `@envelope(wcet: ...)` call graphs are strictly non-recursive
+        for item in &module.items {
+            if let Item::FnDecl(f) = item {
+                if self
+                    .fns
+                    .get(&f.name)
+                    .map(|s| s.has_wcet_envelope)
+                    .unwrap_or(false)
+                    && self.reaches_cycle(&f.name)
+                {
+                    self.diagnostics.push(Diagnostic::error(
+                        "E0410",
+                        format!(
+                            "`@envelope(wcet)` function `{}` participates in recursion; static WCET proof requires an acyclic call graph",
+                            f.name
+                        ),
+                        f.span,
+                    ));
+                }
             }
         }
 
@@ -160,12 +186,75 @@ impl Checker {
             spaces: self.spaces.len(),
             types: self.types.len(),
             functions: fn_count,
+            contracts_verified,
         };
         if self.diagnostics.is_empty() {
             Ok(summary)
         } else {
             Err(std::mem::take(&mut self.diagnostics))
         }
+    }
+
+    fn register_fn_sig(&mut self, f: &FnDecl) {
+        let (has_wcet_envelope, has_zero_heap_envelope) = parse_envelope_flags(&f.attrs);
+        let params: Vec<(ParamMode, Ty)> = f
+            .params
+            .iter()
+            .map(|p| {
+                let ty = self.lower_type(&p.ty);
+                if has_wcet_envelope && matches!(ty, Ty::DynTrait { .. }) {
+                    self.diagnostics.push(Diagnostic::error(
+                        "E0411",
+                        format!(
+                            "`@envelope(wcet)` function `{}` cannot accept `dyn` existential parameter `{}`; indirect vtable calls prevent static WCET bounds",
+                            f.name, p.name
+                        ),
+                        p.span,
+                    ));
+                }
+                (p.mode, ty)
+            })
+            .collect();
+        let ret = f
+            .ret_ty
+            .as_ref()
+            .map(|t| self.lower_type(t))
+            .unwrap_or(Ty::UnitVoid);
+        let effects = f.effects.iter().cloned().collect();
+        self.fns.insert(
+            f.name.clone(),
+            FnSigInfo {
+                params,
+                ret,
+                effects,
+                has_wcet_envelope,
+                has_zero_heap_envelope,
+            },
+        );
+    }
+
+    fn reaches_cycle(&self, root: &str) -> bool {
+        fn dfs<'a>(
+            cur: &'a str,
+            target: &str,
+            graph: &'a BTreeMap<String, BTreeSet<String>>,
+            visited: &mut BTreeSet<&'a str>,
+        ) -> bool {
+            let Some(callees) = graph.get(cur) else {
+                return false;
+            };
+            for next in callees {
+                if next == target {
+                    return true;
+                }
+                if visited.insert(next.as_str()) && dfs(next, target, graph, visited) {
+                    return true;
+                }
+            }
+            false
+        }
+        let mut visited = BTreeSet::new();
+        dfs(root, root, &self.call_graph, &mut visited)
     }
 
     fn check_layout_attrs(&mut self, attrs: &[Attribute], fields: &[FieldDecl], span: Span) {
@@ -214,23 +303,32 @@ impl Checker {
             } else {
                 self.diagnostics.push(Diagnostic::error(
                     "E0103",
-                    format!("`@layout` struct field `{}` must specify `@ lo..hi` bit offset", field.name),
+                    format!(
+                        "`@layout` struct field `{}` must specify `@ lo..hi` bit offset",
+                        field.name
+                    ),
                     span,
                 ));
             }
         }
     }
 
-    fn lower_type(&mut self, te: &TypeExpr) -> Ty {
+    pub fn lower_type(&mut self, te: &TypeExpr) -> Ty {
         if te.is_linear {
             return Ty::Linear {
                 name: te.name.clone(),
             };
         }
+        if te.is_dyn {
+            return Ty::DynTrait {
+                name: te.name.clone(),
+            };
+        }
 
         match te.name.as_str() {
-            "f32" | "f64" | "bf16" | "f16" | "i32" | "i64" | "u8" | "u16" | "u32" | "u64"
-            | "usize" => {
+            "f32" | "f64" | "bf16" | "f16" | "fp8_e4m3" | "fp8_e5m2" | "mxfp4" | "i2" | "i4"
+            | "i8" | "i16" | "i32" | "i64" | "u1" | "u2" | "u8" | "u13" | "u16" | "u32"
+            | "u64" | "usize" => {
                 let unit = if let Some(first) = te.args.first() {
                     self.extract_unit_arg(first, te.span)
                 } else {
@@ -339,15 +437,17 @@ impl Checker {
             .as_ref()
             .map(|t| self.lower_type(t))
             .unwrap_or(Ty::UnitVoid);
+        let (has_wcet, has_zero_heap) = parse_envelope_flags(&f.attrs);
 
         for p in &f.params {
             let ty = self.lower_type(&p.ty);
-            // `inout ~Budget` or `inout ~Qubit` is borrowed from caller, whereas `take ~Qubit` is owned by callee
             let owned_linear = ty.is_linear() && p.mode != ParamMode::Inout;
+            let is_mutable = matches!(p.mode, ParamMode::Inout | ParamMode::Mut);
             scope.insert(
                 p.name.clone(),
                 VarBinding {
                     ty,
+                    is_mutable,
                     owned_linear,
                     consumed_at: None,
                     decl_span: p.span,
@@ -355,17 +455,49 @@ impl Checker {
             );
         }
 
-        for stmt in &f.body {
+        let ctx = FnCheckCtx {
+            fn_name: f.name.clone(),
+            expected_ret,
+            caller_effects,
+            has_wcet,
+            has_zero_heap,
+        };
+        self.check_stmts(&f.body, &mut scope, &ctx);
+
+        for (name, binding) in &scope {
+            if binding.owned_linear && binding.consumed_at.is_none() {
+                self.diagnostics.push(Diagnostic::error(
+                    "E0302",
+                    format!(
+                        "linear resource `{name}` is dropped at end of `{}` without being consumed via `take`",
+                        f.name
+                    ),
+                    binding.decl_span,
+                ));
+            }
+        }
+    }
+
+    fn check_stmts(
+        &mut self,
+        stmts: &[Stmt],
+        scope: &mut BTreeMap<String, VarBinding>,
+        ctx: &FnCheckCtx,
+    ) {
+        for stmt in stmts {
             match stmt {
                 Stmt::Let {
+                    is_mut,
                     name,
                     ty,
                     init,
                     span,
-                    ..
                 } => {
-                    // Reject direct copy of an unconsumed linear variable (`q2 := q1`)
-                    if let Expr::Path { segments, span: pspan } = init.as_ref() {
+                    if let Expr::Path {
+                        segments,
+                        span: pspan,
+                    } = init.as_ref()
+                    {
                         if segments.len() == 1 {
                             if let Some(b) = scope.get(&segments[0]) {
                                 if b.ty.is_linear() {
@@ -386,7 +518,7 @@ impl Checker {
                         }
                     }
 
-                    let inferred = self.check_expr(init, &mut scope, &caller_effects);
+                    let inferred = self.check_expr(init, scope, ctx);
                     let final_ty = if let Some(ann) = ty {
                         let declared = self.lower_type(ann);
                         self.verify_assignable(&declared, &inferred, *span);
@@ -400,36 +532,140 @@ impl Checker {
                         name.clone(),
                         VarBinding {
                             ty: final_ty,
+                            is_mutable: *is_mut,
                             owned_linear,
                             consumed_at: None,
                             decl_span: *span,
                         },
                     );
                 }
+                Stmt::Assign {
+                    target,
+                    value,
+                    span,
+                    ..
+                } => {
+                    let rhs_ty = self.check_expr(value, scope, ctx);
+                    if let Some(b) = scope.get(target).cloned() {
+                        if !b.is_mutable {
+                            self.diagnostics.push(Diagnostic::error(
+                                "E0305",
+                                format!(
+                                    "cannot mutate immutable binding `{target}`; declare with `mut {target}` or `inout {target}`"
+                                ),
+                                *span,
+                            ));
+                        }
+                        self.verify_assignable(&b.ty, &rhs_ty, *span);
+                    } else {
+                        self.diagnostics.push(Diagnostic::error(
+                            "E0306",
+                            format!("assignment to undeclared variable `{target}`"),
+                            *span,
+                        ));
+                    }
+                }
+                Stmt::If {
+                    cond,
+                    then_body,
+                    else_body,
+                    span,
+                } => {
+                    let _ = self.check_expr(cond, scope, ctx);
+                    let mut then_scope = scope.clone();
+                    let mut else_scope = scope.clone();
+                    self.check_stmts(then_body, &mut then_scope, ctx);
+                    self.check_stmts(else_body, &mut else_scope, ctx);
+
+                    // Enforce linear consumption consistency across branches
+                    for (name, orig) in scope.iter_mut() {
+                        if orig.owned_linear && orig.consumed_at.is_none() {
+                            let c_then = then_scope.get(name).and_then(|b| b.consumed_at);
+                            let c_else = else_scope.get(name).and_then(|b| b.consumed_at);
+                            match (c_then, c_else) {
+                                (Some(s), Some(_)) => orig.consumed_at = Some(s),
+                                (Some(_), None) | (None, Some(_)) => {
+                                    self.diagnostics.push(Diagnostic::error(
+                                        "E0307",
+                                        format!(
+                                            "linear resource `{name}` is consumed in only one branch of `if/else`"
+                                        ),
+                                        *span,
+                                    ));
+                                    orig.consumed_at = c_then.or(c_else);
+                                }
+                                (None, None) => {}
+                            }
+                        }
+                    }
+                }
+                Stmt::While {
+                    cond,
+                    decreases,
+                    body,
+                    span,
+                } => {
+                    if ctx.has_wcet && decreases.is_none() {
+                        self.diagnostics.push(Diagnostic::error(
+                            "E0412",
+                            format!(
+                                "`while` loop inside `@envelope(wcet)` function `{}` must specify a `decreases` bound",
+                                ctx.fn_name
+                            ),
+                            *span,
+                        ));
+                    }
+                    let _ = self.check_expr(cond, scope, ctx);
+                    if let Some(dec) = decreases {
+                        let _ = self.check_expr(dec, scope, ctx);
+                    }
+                    let mut loop_scope = scope.clone();
+                    self.check_stmts(body, &mut loop_scope, ctx);
+                }
+                Stmt::Match {
+                    scrutinee, arms, ..
+                } => {
+                    let _ = self.check_expr(scrutinee, scope, ctx);
+                    for arm in arms {
+                        let mut arm_scope = scope.clone();
+                        if let Pattern::Variant { bindings, .. } = &arm.pattern {
+                            for b in bindings {
+                                arm_scope.insert(
+                                    b.clone(),
+                                    VarBinding {
+                                        ty: Ty::Unknown,
+                                        is_mutable: false,
+                                        owned_linear: false,
+                                        consumed_at: None,
+                                        decl_span: arm.span,
+                                    },
+                                );
+                            }
+                        } else if let Pattern::Ident(b, pspan) = &arm.pattern {
+                            arm_scope.insert(
+                                b.clone(),
+                                VarBinding {
+                                    ty: Ty::Unknown,
+                                    is_mutable: false,
+                                    owned_linear: false,
+                                    consumed_at: None,
+                                    decl_span: *pspan,
+                                },
+                            );
+                        }
+                        self.check_stmts(&arm.body, &mut arm_scope, ctx);
+                    }
+                }
                 Stmt::Return { expr, span } => {
                     let actual = expr
                         .as_ref()
-                        .map(|e| self.check_expr(e, &mut scope, &caller_effects))
+                        .map(|e| self.check_expr(e, scope, ctx))
                         .unwrap_or(Ty::UnitVoid);
-                    self.verify_assignable(&expected_ret, &actual, *span);
+                    self.verify_assignable(&ctx.expected_ret, &actual, *span);
                 }
                 Stmt::Expr { expr, .. } => {
-                    self.check_expr(expr, &mut scope, &caller_effects);
+                    self.check_expr(expr, scope, ctx);
                 }
-            }
-        }
-
-        // Verify all locally-owned linear values (`~Qubit`, `~Budget`) were linearly consumed before exit
-        for (name, binding) in &scope {
-            if binding.owned_linear && binding.consumed_at.is_none() {
-                self.diagnostics.push(Diagnostic::error(
-                    "E0302",
-                    format!(
-                        "linear resource `{name}` is dropped at end of `{}` without being consumed via `take`",
-                        f.name
-                    ),
-                    binding.decl_span,
-                ));
             }
         }
     }
@@ -498,7 +734,7 @@ impl Checker {
         &mut self,
         expr: &Expr,
         scope: &mut BTreeMap<String, VarBinding>,
-        caller_effects: &BTreeSet<String>,
+        ctx: &FnCheckCtx,
     ) -> Ty {
         match expr {
             Expr::IntLit { unit, .. } => {
@@ -527,6 +763,12 @@ impl Checker {
             Expr::BoolLit { .. } => Ty::Named {
                 name: "bool".to_string(),
             },
+            Expr::ArrayLit { elements, .. } => {
+                for e in elements {
+                    self.check_expr(e, scope, ctx);
+                }
+                Ty::Unknown
+            }
             Expr::Path { segments, span } => {
                 if segments.len() == 1 {
                     if let Some(b) = scope.get(&segments[0]) {
@@ -544,30 +786,65 @@ impl Checker {
             }
             Expr::StructInit { path, fields, .. } => {
                 for (_, fe) in fields {
-                    self.check_expr(fe, scope, caller_effects);
+                    self.check_expr(fe, scope, ctx);
                 }
                 Ty::Named {
                     name: path.first().cloned().unwrap_or_default(),
                 }
             }
             Expr::FieldAccess { receiver, .. } => {
-                self.check_expr(receiver, scope, caller_effects);
+                self.check_expr(receiver, scope, ctx);
+                Ty::Unknown
+            }
+            Expr::Index {
+                receiver, index, ..
+            } => {
+                self.check_expr(receiver, scope, ctx);
+                self.check_expr(index, scope, ctx);
                 Ty::Unknown
             }
             Expr::Try { inner, .. } => {
-                let inner_ty = self.check_expr(inner, scope, caller_effects);
+                let inner_ty = self.check_expr(inner, scope, ctx);
                 match inner_ty {
                     Ty::Result(ok, _) => *ok,
                     _ => Ty::Unknown,
                 }
             }
-            Expr::UnaryNeg { inner, .. } => self.check_expr(inner, scope, caller_effects),
+            Expr::UnaryNeg { inner, .. } => self.check_expr(inner, scope, ctx),
+            Expr::UnaryNot { inner, .. } => {
+                self.check_expr(inner, scope, ctx);
+                Ty::Named {
+                    name: "bool".to_string(),
+                }
+            }
+            Expr::IfExpr {
+                cond,
+                then_expr,
+                else_expr,
+                span,
+            } => {
+                self.check_expr(cond, scope, ctx);
+                let lt = self.check_expr(then_expr, scope, ctx);
+                let rt = self.check_expr(else_expr, scope, ctx);
+                self.verify_assignable(&lt, &rt, *span);
+                lt
+            }
+            Expr::Handle { expr, handler, .. } => {
+                let mut handled_ctx = ctx.clone();
+                // Algebraic `handle ... with` locally discharges replayable effects
+                for eff in ["Sensor", "Infer", "Clock", "Net", "IO"] {
+                    handled_ctx.caller_effects.insert(eff.to_string());
+                }
+                let res = self.check_expr(expr, scope, &handled_ctx);
+                self.check_expr(handler, scope, ctx);
+                res
+            }
             Expr::Closure { body, .. } => {
                 let mut child_scope = scope.clone();
                 for v in child_scope.values_mut() {
                     v.owned_linear = false;
                 }
-                self.check_expr(body, &mut child_scope, caller_effects)
+                self.check_expr(body, &mut child_scope, ctx)
             }
             Expr::MethodCall {
                 receiver,
@@ -575,13 +852,11 @@ impl Checker {
                 args,
                 ..
             } => {
-                let recv_ty = self.check_expr(receiver, scope, caller_effects);
-                let mut arg_tys = Vec::new();
+                let recv_ty = self.check_expr(receiver, scope, ctx);
                 for a in args {
-                    arg_tys.push(self.check_call_arg(a, scope, caller_effects));
+                    self.check_call_arg(a, scope, ctx);
                 }
 
-                // Epistemic Gate methods on `Claim[T]`
                 if let Ty::Claim(inner) = recv_ty {
                     if method == "verify_or" {
                         return *inner;
@@ -595,11 +870,14 @@ impl Checker {
                         );
                     }
                 }
-                let _ = arg_tys;
                 Ty::Unknown
             }
-            Expr::Call { callee, args, span } => {
-                // MVS Exclusivity Check: forbid overlapping `inout` bindings in one call
+            Expr::Call {
+                callee,
+                type_args,
+                args,
+                span,
+            } => {
                 let mut inout_seen = BTreeSet::new();
                 for a in args {
                     if a.mode == ArgMode::Inout {
@@ -620,7 +898,7 @@ impl Checker {
 
                 let mut arg_tys = Vec::new();
                 for a in args {
-                    arg_tys.push((a.span, self.check_call_arg(a, scope, caller_effects)));
+                    arg_tys.push((a.span, self.check_call_arg(a, scope, ctx)));
                 }
 
                 let callee_name = match callee.as_ref() {
@@ -628,7 +906,33 @@ impl Checker {
                     _ => String::new(),
                 };
 
-                // Built-in Tensor shape algebra (`matmul`, `elem_mul`)
+                if !callee_name.is_empty() {
+                    self.call_graph
+                        .entry(ctx.fn_name.clone())
+                        .or_default()
+                        .insert(callee_name.clone());
+                }
+
+                if ctx.has_zero_heap
+                    && matches!(callee_name.as_str(), "Vec.new" | "Map.new" | "heap.alloc")
+                {
+                    self.diagnostics.push(Diagnostic::error(
+                        "E0413",
+                        format!(
+                            "`@envelope(max_heap: 0_B)` function `{}` cannot invoke heap-allocating `{callee_name}`",
+                            ctx.fn_name
+                        ),
+                        *span,
+                    ));
+                }
+
+                // Built-in `infer[T](...)` returns `Claim[T]`
+                if callee_name == "infer" {
+                    if let Some(TypeArg::Type(t)) = type_args.first() {
+                        return Ty::Claim(Box::new(self.lower_type(t)));
+                    }
+                }
+
                 if callee_name == "matmul" && arg_tys.len() == 2 {
                     if let (
                         Ty::Tensor {
@@ -668,14 +972,25 @@ impl Checker {
                     }
                 }
 
-                // Check calls against known module functions (effects + Epistemic Gate Law!)
                 if let Some(sig) = self.fns.get(&callee_name).cloned() {
+                    if ctx.has_zero_heap && !sig.has_zero_heap_envelope && sig.effects.contains("Alloc") {
+                        self.diagnostics.push(Diagnostic::error(
+                            "E0413",
+                            format!(
+                                "`@envelope(max_heap: 0_B)` function `{}` cannot call allocating `{callee_name}`",
+                                ctx.fn_name
+                            ),
+                            *span,
+                        ));
+                    }
+
                     for eff in &sig.effects {
-                        if !caller_effects.contains(eff) {
+                        if !ctx.caller_effects.contains(eff) {
                             self.diagnostics.push(Diagnostic::error(
                                 "E0401",
                                 format!(
-                                    "calling `{callee_name}` requires `with !{eff}` capability on enclosing function"
+                                    "calling `{callee_name}` requires `with !{eff}` capability on enclosing function `{}`",
+                                    ctx.fn_name
                                 ),
                                 *span,
                             ));
@@ -711,8 +1026,8 @@ impl Checker {
                 Ty::Unknown
             }
             Expr::Binary { op, lhs, rhs, span } => {
-                let lt = self.check_expr(lhs, scope, caller_effects);
-                let rt = self.check_expr(rhs, scope, caller_effects);
+                let lt = self.check_expr(lhs, scope, ctx);
+                let rt = self.check_expr(rhs, scope, ctx);
                 self.check_binary(*op, lt, rt, *span)
             }
         }
@@ -722,9 +1037,9 @@ impl Checker {
         &mut self,
         arg: &CallArg,
         scope: &mut BTreeMap<String, VarBinding>,
-        caller_effects: &BTreeSet<String>,
+        ctx: &FnCheckCtx,
     ) -> Ty {
-        let ty = self.check_expr(&arg.expr, scope, caller_effects);
+        let ty = self.check_expr(&arg.expr, scope, ctx);
         if arg.mode == ArgMode::Take {
             if let Expr::Path { segments, .. } = &arg.expr {
                 if segments.len() == 1 {
@@ -763,7 +1078,6 @@ impl Checker {
                 lt
             }
             BinOp::Mul => match (&lt, &rt) {
-                // Scalar SI unit multiplication: add exponent maps
                 (
                     Ty::Scalar { base, unit: u1 },
                     Ty::Scalar { unit: u2, .. },
@@ -771,7 +1085,6 @@ impl Checker {
                     base: base.clone(),
                     unit: combine_units(u1, u2, 1),
                 },
-                // Pose[B -> C] * Pose[A -> B] => Pose[A -> C]
                 (
                     Ty::Pose {
                         from: lhs_from,
@@ -799,7 +1112,6 @@ impl Checker {
                         unit: u1.clone(),
                     }
                 }
-                // Pose[A -> B] * Point3[A] => Point3[B]
                 (
                     Ty::Pose {
                         from,
@@ -842,6 +1154,7 @@ impl Checker {
                 }
                 Ty::Unknown
             }
+            BinOp::Rem => lt,
             BinOp::Eq
             | BinOp::NotEq
             | BinOp::Lt
@@ -855,6 +1168,38 @@ impl Checker {
             BinOp::Pipe => rt,
         }
     }
+}
+
+#[derive(Debug, Clone)]
+struct FnCheckCtx {
+    fn_name: String,
+    expected_ret: Ty,
+    caller_effects: BTreeSet<String>,
+    has_wcet: bool,
+    has_zero_heap: bool,
+}
+
+fn parse_envelope_flags(attrs: &[Attribute]) -> (bool, bool) {
+    let mut has_wcet = false;
+    let mut has_zero_heap = false;
+    for a in attrs {
+        if a.name == "envelope" {
+            for (k, v) in &a.args {
+                if k.as_deref() == Some("wcet") {
+                    has_wcet = true;
+                }
+                if k.as_deref() == Some("max_heap") {
+                    if let Expr::IntLit { value: 0, .. } = v {
+                        has_zero_heap = true;
+                    }
+                }
+            }
+        }
+        if a.name == "isr" {
+            has_zero_heap = true;
+        }
+    }
+    (has_wcet, has_zero_heap)
 }
 
 fn combine_units(lhs: &UnitMap, rhs: &UnitMap, rhs_sign: i32) -> UnitMap {

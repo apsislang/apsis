@@ -2,6 +2,8 @@
 resolver = "2"
 members = [
     "crates/apsis-core",
+    "crates/apsis-ir",
+    "crates/apsis-codegen",
     "crates/apsis-cli",
 ]
 

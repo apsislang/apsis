@@ -1,0 +1,768 @@
+//! Dense 16-byte flat index-based `ApsisIR` (zero-C++ successor to MLIR).
+
+use std::collections::BTreeMap;
+use apsis_core::ast::*;
+
+pub type ValueId = u32;
+pub type BlockId = u32;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u16)]
+pub enum IrType {
+    Void = 0,
+    I64 = 1,
+    F64 = 2,
+    Bool = 3,
+    Str = 4,
+    Claim = 5,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u16)]
+pub enum OpCode {
+    Nop = 0,
+    Param = 1,
+    ConstInt = 2,
+    ConstFloat = 3,
+    ConstBool = 4,
+    ConstStr = 5,
+    Move = 6,
+    Neg = 7,
+    Not = 8,
+    Add = 9,
+    Sub = 10,
+    Mul = 11,
+    Div = 12,
+    Rem = 13,
+    Eq = 14,
+    NotEq = 15,
+    Lt = 16,
+    LtEq = 17,
+    Gt = 18,
+    GtEq = 19,
+    And = 20,
+    Or = 21,
+    ClaimWrap = 22,
+    VerifyOr = 23,
+    Call = 24,
+    EffectCall = 25,
+    Jump = 26,
+    BranchIf = 27,
+    Ret = 28,
+    RetVoid = 29,
+}
+
+/// Packed 16-byte IR instruction record (`size_of::<IrOp>() == 16`).
+/// A 100,000-instruction module occupies 1.6 MB inside L2 CPU cache.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(C)]
+pub struct IrOp {
+    pub opcode: OpCode,
+    pub ty: IrType,
+    pub flags: u32,
+    pub a: u32,
+    pub b: u32,
+}
+
+const _: () = assert!(std::mem::size_of::<IrOp>() == 16);
+
+#[derive(Debug, Clone)]
+pub struct CallExtra {
+    pub callee: String,
+    pub args: Vec<ValueId>,
+    pub inout_slots: Vec<(usize, u32)>, // (arg_idx, local_slot)
+}
+
+#[derive(Debug, Clone)]
+pub struct BranchExtra {
+    pub cond: ValueId,
+    pub then_bb: BlockId,
+    pub else_bb: BlockId,
+}
+
+#[derive(Debug, Clone)]
+pub struct VerifyExtra {
+    pub claim: ValueId,
+    pub pred_fn: Option<String>,
+    pub min_threshold: Option<f64>,
+    pub fallback: ValueId,
+}
+
+#[derive(Debug, Clone)]
+pub struct IrBlock {
+    pub id: BlockId,
+    pub name: String,
+    pub insts: Vec<ValueId>,
+}
+
+#[derive(Debug, Clone)]
+pub struct IrFunction {
+    pub name: String,
+    pub params: Vec<(String, IrType, bool)>, // (name, ty, is_inout)
+    pub ret_ty: IrType,
+    pub ops: Vec<IrOp>,
+    pub blocks: Vec<IrBlock>,
+    pub int_pool: Vec<i64>,
+    pub float_pool: Vec<f64>,
+    pub str_pool: Vec<String>,
+    pub calls: Vec<CallExtra>,
+    pub branches: Vec<BranchExtra>,
+    pub verifies: Vec<VerifyExtra>,
+    pub num_locals: u32,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct IrModule {
+    pub functions: Vec<IrFunction>,
+}
+
+impl IrModule {
+    pub fn find_fn(&self, name: &str) -> Option<&IrFunction> {
+        self.functions.iter().find(|f| f.name == name)
+    }
+
+    pub fn dump(&self) -> String {
+        let mut out = String::new();
+        for f in &self.functions {
+            let params = f
+                .params
+                .iter()
+                .enumerate()
+                .map(|(i, (n, t, io))| {
+                    let prefix = if *io { "inout " } else { "" };
+                    format!("{prefix}%{i}:{n}: {:?}", t)
+                })
+                .collect::<Vec<_>>()
+                .join(", ");
+            out.push_str(&format!("fn @{}({}) -> {:?} {{\n", f.name, params, f.ret_ty));
+            for bb in &f.blocks {
+                out.push_str(&format!("  bb{} ({}):\n", bb.id, bb.name));
+                for &vid in &bb.insts {
+                    let op = f.ops[vid as usize];
+                    out.push_str(&format!("    %{:<3} = {}\n", vid, format_op(f, op)));
+                }
+            }
+            out.push_str("}\n\n");
+        }
+        out
+    }
+}
+
+fn format_op(f: &IrFunction, op: IrOp) -> String {
+    match op.opcode {
+        OpCode::Nop => "nop".to_string(),
+        OpCode::Param => format!("param #{} : {:?}", op.a, op.ty),
+        OpCode::ConstInt => format!("const.i64 {}", f.int_pool[op.a as usize]),
+        OpCode::ConstFloat => format!("const.f64 {:.6}", f.float_pool[op.a as usize]),
+        OpCode::ConstBool => format!("const.bool {}", op.a != 0),
+        OpCode::ConstStr => format!("const.str {:?}", f.str_pool[op.a as usize]),
+        OpCode::Move => format!("mov slot[{}] <- %{}", op.a, op.b),
+        OpCode::Neg => format!("neg.{:?} %{}", op.ty, op.a),
+        OpCode::Not => format!("not %{}", op.a),
+        OpCode::Add => format!("add.{:?} %{}, %{}", op.ty, op.a, op.b),
+        OpCode::Sub => format!("sub.{:?} %{}, %{}", op.ty, op.a, op.b),
+        OpCode::Mul => format!("mul.{:?} %{}, %{}", op.ty, op.a, op.b),
+        OpCode::Div => format!("div.{:?} %{}, %{}", op.ty, op.a, op.b),
+        OpCode::Rem => format!("rem.{:?} %{}, %{}", op.ty, op.a, op.b),
+        OpCode::Eq => format!("cmp.eq %{}, %{}", op.a, op.b),
+        OpCode::NotEq => format!("cmp.ne %{}, %{}", op.a, op.b),
+        OpCode::Lt => format!("cmp.lt %{}, %{}", op.a, op.b),
+        OpCode::LtEq => format!("cmp.le %{}, %{}", op.a, op.b),
+        OpCode::Gt => format!("cmp.gt %{}, %{}", op.a, op.b),
+        OpCode::GtEq => format!("cmp.ge %{}, %{}", op.a, op.b),
+        OpCode::And => format!("and %{}, %{}", op.a, op.b),
+        OpCode::Or => format!("or %{}, %{}", op.a, op.b),
+        OpCode::ClaimWrap => format!("epistemic.claim %{}", op.a),
+        OpCode::VerifyOr => {
+            let v = &f.verifies[op.a as usize];
+            format!("epistemic.verify_or %{}, fallback=%{}", v.claim, v.fallback)
+        }
+        OpCode::Call | OpCode::EffectCall => {
+            let c = &f.calls[op.a as usize];
+            let args = c
+                .args
+                .iter()
+                .map(|a| format!("%{a}"))
+                .collect::<Vec<_>>()
+                .join(", ");
+            let kind = if op.opcode == OpCode::EffectCall {
+                "effect.call"
+            } else {
+                "call"
+            };
+            format!("{kind} @{}({args}) : {:?}", c.callee, op.ty)
+        }
+        OpCode::Jump => format!("jmp bb{}", op.a),
+        OpCode::BranchIf => {
+            let b = &f.branches[op.a as usize];
+            format!("br_if %{}, bb{}, bb{}", b.cond, b.then_bb, b.else_bb)
+        }
+        OpCode::Ret => format!("ret %{}", op.a),
+        OpCode::RetVoid => "ret.void".to_string(),
+    }
+}
+
+pub fn lower_module(ast: &Module) -> IrModule {
+    let mut fn_ret_types = BTreeMap::new();
+    for item in &ast.items {
+        if let Item::FnDecl(f) = item {
+            let rty = f
+                .ret_ty
+                .as_ref()
+                .map(lower_ast_type)
+                .unwrap_or(IrType::Void);
+            fn_ret_types.insert(f.name.clone(), rty);
+        }
+    }
+
+    let mut functions = Vec::new();
+    for item in &ast.items {
+        if let Item::FnDecl(f) = item {
+            functions.push(lower_fn(f, &fn_ret_types));
+        }
+    }
+
+    // Collect any `grad_<target>` or `value_and_grad(<target>)` requests and synthesize IR adjoints
+    let requested_grads = collect_grad_requests(&functions);
+    for target in requested_grads {
+        if let Some(primal) = functions.iter().find(|f| f.name == target).cloned() {
+            let grad_fn_name = format!("grad_{target}");
+            if !functions.iter().any(|f| f.name == grad_fn_name) {
+                if let Some(grad_fn) = crate::autodiff::synthesize_grad_fn(&primal) {
+                    functions.push(grad_fn);
+                }
+            }
+        }
+    }
+
+    IrModule { functions }
+}
+
+fn collect_grad_requests(fns: &[IrFunction]) -> Vec<String> {
+    let mut out = Vec::new();
+    for f in fns {
+        for c in &f.calls {
+            if let Some(rest) = c.callee.strip_prefix("grad_") {
+                out.push(rest.to_string());
+            }
+        }
+    }
+    out
+}
+
+pub fn lower_ast_type(te: &TypeExpr) -> IrType {
+    match te.name.as_str() {
+        "f32" | "f64" | "bf16" | "f16" => IrType::F64,
+        "bool" => IrType::Bool,
+        "Str" => IrType::Str,
+        "Claim" => IrType::Claim,
+        _ => IrType::I64,
+    }
+}
+
+struct FnBuilder<'a> {
+    func: IrFunction,
+    cur_bb: BlockId,
+    locals: BTreeMap<String, (u32, IrType)>, // name -> (slot, ty)
+    slot_values: BTreeMap<u32, ValueId>,
+    fn_ret_types: &'a BTreeMap<String, IrType>,
+}
+
+impl<'a> FnBuilder<'a> {
+    fn emit(&mut self, opcode: OpCode, ty: IrType, flags: u32, a: u32, b: u32) -> ValueId {
+        let id = self.func.ops.len() as ValueId;
+        self.func.ops.push(IrOp {
+            opcode,
+            ty,
+            flags,
+            a,
+            b,
+        });
+        self.func.blocks[self.cur_bb as usize].insts.push(id);
+        id
+    }
+
+    fn new_block(&mut self, name: impl Into<String>) -> BlockId {
+        let id = self.func.blocks.len() as BlockId;
+        self.func.blocks.push(IrBlock {
+            id,
+            name: name.into(),
+            insts: Vec::new(),
+        });
+        id
+    }
+
+    fn is_terminated(&self, bb: BlockId) -> bool {
+        self.func.blocks[bb as usize]
+            .insts
+            .last()
+            .map(|&vid| {
+                matches!(
+                    self.func.ops[vid as usize].opcode,
+                    OpCode::Jump | OpCode::BranchIf | OpCode::Ret | OpCode::RetVoid
+                )
+            })
+            .unwrap_or(false)
+    }
+
+    fn alloc_slot(&mut self, name: &str, ty: IrType, init_val: ValueId) -> u32 {
+        let slot = self.func.num_locals;
+        self.func.num_locals += 1;
+        self.locals.insert(name.to_string(), (slot, ty));
+        self.emit(OpCode::Move, ty, 0, slot, init_val);
+        self.slot_values.insert(slot, init_val);
+        slot
+    }
+
+    fn read_var(&mut self, name: &str) -> (ValueId, IrType) {
+        if let Some(&(slot, ty)) = self.locals.get(name) {
+            if let Some(&v) = self.slot_values.get(&slot) {
+                return (v, ty);
+            }
+        }
+        let zero = self.const_int(0);
+        (zero, IrType::I64)
+    }
+
+    fn const_int(&mut self, v: i64) -> ValueId {
+        let idx = self.func.int_pool.len() as u32;
+        self.func.int_pool.push(v);
+        self.emit(OpCode::ConstInt, IrType::I64, 0, idx, 0)
+    }
+
+    fn const_float(&mut self, v: f64) -> ValueId {
+        let idx = self.func.float_pool.len() as u32;
+        self.func.float_pool.push(v);
+        self.emit(OpCode::ConstFloat, IrType::F64, 0, idx, 0)
+    }
+}
+
+fn lower_fn(f: &FnDecl, fn_ret_types: &BTreeMap<String, IrType>) -> IrFunction {
+    let ret_ty = f
+        .ret_ty
+        .as_ref()
+        .map(lower_ast_type)
+        .unwrap_or(IrType::Void);
+
+    let func = IrFunction {
+        name: f.name.clone(),
+        params: Vec::new(),
+        ret_ty,
+        ops: Vec::new(),
+        blocks: vec![IrBlock {
+            id: 0,
+            name: "entry".to_string(),
+            insts: Vec::new(),
+        }],
+        int_pool: Vec::new(),
+        float_pool: Vec::new(),
+        str_pool: Vec::new(),
+        calls: Vec::new(),
+        branches: Vec::new(),
+        verifies: Vec::new(),
+        num_locals: 0,
+    };
+
+    let mut b = FnBuilder {
+        func,
+        cur_bb: 0,
+        locals: BTreeMap::new(),
+        slot_values: BTreeMap::new(),
+        fn_ret_types,
+    };
+
+    for (idx, p) in f.params.iter().enumerate() {
+        let pty = lower_ast_type(&p.ty);
+        let is_inout = p.mode == ParamMode::Inout;
+        b.func.params.push((p.name.clone(), pty, is_inout));
+        let pv = b.emit(OpCode::Param, pty, 0, idx as u32, 0);
+        b.alloc_slot(&p.name, pty, pv);
+    }
+
+    lower_stmts(&mut b, &f.body);
+
+    if !b.is_terminated(b.cur_bb) {
+        if ret_ty == IrType::Void {
+            b.emit(OpCode::RetVoid, IrType::Void, 0, 0, 0);
+        } else {
+            let z = if ret_ty == IrType::F64 {
+                b.const_float(0.0)
+            } else {
+                b.const_int(0)
+            };
+            b.emit(OpCode::Ret, ret_ty, 0, z, 0);
+        }
+    }
+
+    b.func
+}
+
+fn lower_stmts(b: &mut FnBuilder<'_>, stmts: &[Stmt]) {
+    for stmt in stmts {
+        if b.is_terminated(b.cur_bb) {
+            break;
+        }
+        match stmt {
+            Stmt::Let { name, ty, init, .. } => {
+                let (val, inferred_ty) = lower_expr(b, init);
+                let final_ty = ty
+                    .as_ref()
+                    .map(|t| lower_ast_type(t))
+                    .unwrap_or(inferred_ty);
+                b.alloc_slot(name, final_ty, val);
+            }
+            Stmt::Assign {
+                target, op, value, ..
+            } => {
+                let (rhs, _) = lower_expr(b, value);
+                if let Some(&(slot, ty)) = b.locals.get(target) {
+                    let cur = b.slot_values.get(&slot).copied().unwrap_or(rhs);
+                    let next = match op {
+                        AssignOp::Assign => rhs,
+                        AssignOp::AddAssign => b.emit(OpCode::Add, ty, 0, cur, rhs),
+                        AssignOp::SubAssign => b.emit(OpCode::Sub, ty, 0, cur, rhs),
+                        AssignOp::MulAssign => b.emit(OpCode::Mul, ty, 0, cur, rhs),
+                        AssignOp::DivAssign => b.emit(OpCode::Div, ty, 0, cur, rhs),
+                    };
+                    b.emit(OpCode::Move, ty, 0, slot, next);
+                    b.slot_values.insert(slot, next);
+                }
+            }
+            Stmt::If {
+                cond,
+                then_body,
+                else_body,
+                ..
+            } => {
+                let (cval, _) = lower_expr(b, cond);
+                let then_bb = b.new_block("then");
+                let else_bb = b.new_block("else");
+                let merge_bb = b.new_block("merge");
+                let br_idx = b.func.branches.len() as u32;
+                b.func.branches.push(BranchExtra {
+                    cond: cval,
+                    then_bb,
+                    else_bb,
+                });
+                b.emit(OpCode::BranchIf, IrType::Void, 0, br_idx, 0);
+
+                let pre_slots = b.slot_values.clone();
+
+                b.cur_bb = then_bb;
+                lower_stmts(b, then_body);
+                if !b.is_terminated(b.cur_bb) {
+                    b.emit(OpCode::Jump, IrType::Void, 0, merge_bb, 0);
+                }
+
+                b.slot_values = pre_slots;
+                b.cur_bb = else_bb;
+                lower_stmts(b, else_body);
+                if !b.is_terminated(b.cur_bb) {
+                    b.emit(OpCode::Jump, IrType::Void, 0, merge_bb, 0);
+                }
+
+                b.cur_bb = merge_bb;
+                // Reload variables from slots across control-flow join
+                reload_slots(b);
+            }
+            Stmt::While { cond, body, .. } => {
+                let header_bb = b.new_block("while_hdr");
+                let body_bb = b.new_block("while_body");
+                let exit_bb = b.new_block("while_exit");
+
+                b.emit(OpCode::Jump, IrType::Void, 0, header_bb, 0);
+                b.cur_bb = header_bb;
+                reload_slots(b);
+                let (cval, _) = lower_expr(b, cond);
+                let br_idx = b.func.branches.len() as u32;
+                b.func.branches.push(BranchExtra {
+                    cond: cval,
+                    then_bb: body_bb,
+                    else_bb: exit_bb,
+                });
+                b.emit(OpCode::BranchIf, IrType::Void, 0, br_idx, 0);
+
+                b.cur_bb = body_bb;
+                lower_stmts(b, body);
+                if !b.is_terminated(b.cur_bb) {
+                    b.emit(OpCode::Jump, IrType::Void, 0, header_bb, 0);
+                }
+
+                b.cur_bb = exit_bb;
+                reload_slots(b);
+            }
+            Stmt::Match {
+                scrutinee, arms, ..
+            } => {
+                let _ = lower_expr(b, scrutinee);
+                if let Some(first) = arms.first() {
+                    lower_stmts(b, &first.body);
+                }
+            }
+            Stmt::Return { expr, .. } => {
+                if let Some(e) = expr {
+                    let (v, ty) = lower_expr(b, e);
+                    b.emit(OpCode::Ret, ty, 0, v, 0);
+                } else {
+                    b.emit(OpCode::RetVoid, IrType::Void, 0, 0, 0);
+                }
+            }
+            Stmt::Expr { expr, .. } => {
+                let _ = lower_expr(b, expr);
+            }
+        }
+    }
+}
+
+/// Emits identity slot reads (`flags = 1` on `OpCode::Move`) so loops & branches observe mutated locals.
+fn reload_slots(b: &mut FnBuilder<'_>) {
+    let entries: Vec<(u32, IrType)> = b.locals.values().copied().collect();
+    for (slot, ty) in entries {
+        let v = b.emit(OpCode::Move, ty, 1, slot, 0);
+        b.slot_values.insert(slot, v);
+    }
+}
+
+fn lower_expr(b: &mut FnBuilder<'_>, expr: &Expr) -> (ValueId, IrType) {
+    match expr {
+        Expr::IntLit { value, .. } => (b.const_int(*value), IrType::I64),
+        Expr::FloatLit { value, .. } => (b.const_float(*value), IrType::F64),
+        Expr::BoolLit { value, .. } => (
+            b.emit(OpCode::ConstBool, IrType::Bool, 0, u32::from(*value), 0),
+            IrType::Bool,
+        ),
+        Expr::StringLit { value, .. } => {
+            let idx = b.func.str_pool.len() as u32;
+            b.func.str_pool.push(value.clone());
+            (b.emit(OpCode::ConstStr, IrType::Str, 0, idx, 0), IrType::Str)
+        }
+        Expr::Path { segments, .. } => {
+            if segments.len() == 1 {
+                b.read_var(&segments[0])
+            } else {
+                (b.const_int(0), IrType::I64)
+            }
+        }
+        Expr::UnaryNeg { inner, .. } => {
+            let (v, ty) = lower_expr(b, inner);
+            (b.emit(OpCode::Neg, ty, 0, v, 0), ty)
+        }
+        Expr::UnaryNot { inner, .. } => {
+            let (v, _) = lower_expr(b, inner);
+            (b.emit(OpCode::Not, IrType::Bool, 0, v, 0), IrType::Bool)
+        }
+        Expr::Try { inner, .. } => lower_expr(b, inner),
+        Expr::IfExpr {
+            cond,
+            then_expr,
+            else_expr,
+            ..
+        } => {
+            let (cval, _) = lower_expr(b, cond);
+            let res_slot = b.func.num_locals;
+            b.func.num_locals += 1;
+            let then_bb = b.new_block("if_then");
+            let else_bb = b.new_block("if_else");
+            let merge_bb = b.new_block("if_merge");
+            let br_idx = b.func.branches.len() as u32;
+            b.func.branches.push(BranchExtra {
+                cond: cval,
+                then_bb,
+                else_bb,
+            });
+            b.emit(OpCode::BranchIf, IrType::Void, 0, br_idx, 0);
+
+            b.cur_bb = then_bb;
+            let (tv, tty) = lower_expr(b, then_expr);
+            b.emit(OpCode::Move, tty, 0, res_slot, tv);
+            b.emit(OpCode::Jump, IrType::Void, 0, merge_bb, 0);
+
+            b.cur_bb = else_bb;
+            let (ev, _) = lower_expr(b, else_expr);
+            b.emit(OpCode::Move, tty, 0, res_slot, ev);
+            b.emit(OpCode::Jump, IrType::Void, 0, merge_bb, 0);
+
+            b.cur_bb = merge_bb;
+            let out = b.emit(OpCode::Move, tty, 1, res_slot, 0);
+            (out, tty)
+        }
+        Expr::MethodCall {
+            receiver,
+            method,
+            args,
+            ..
+        } => {
+            let (recv_v, _) = lower_expr(b, receiver);
+            if method == "verify_or" && args.len() == 2 {
+                let mut pred_fn = None;
+                let mut min_threshold = None;
+                if let Expr::Closure { body, .. } = &args[0].expr {
+                    match body.as_ref() {
+                        Expr::Call { callee, .. } => {
+                            if let Expr::Path { segments, .. } = callee.as_ref() {
+                                pred_fn = Some(segments.join("."));
+                            }
+                        }
+                        Expr::Binary {
+                            op: BinOp::GtEq | BinOp::Gt,
+                            rhs,
+                            ..
+                        } => {
+                            if let Expr::FloatLit { value, .. } = rhs.as_ref() {
+                                min_threshold = Some(*value);
+                            } else if let Expr::IntLit { value, .. } = rhs.as_ref() {
+                                min_threshold = Some(*value as f64);
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                let (fb_v, fb_ty) = lower_expr(b, &args[1].expr);
+                let v_idx = b.func.verifies.len() as u32;
+                b.func.verifies.push(VerifyExtra {
+                    claim: recv_v,
+                    pred_fn,
+                    min_threshold,
+                    fallback: fb_v,
+                });
+                return (b.emit(OpCode::VerifyOr, fb_ty, 0, v_idx, 0), fb_ty);
+            }
+            (recv_v, IrType::I64)
+        }
+        Expr::Call { callee, args, .. } => {
+            let callee_name = match callee.as_ref() {
+                Expr::Path { segments, .. } => segments.join("."),
+                _ => String::new(),
+            };
+
+            if callee_name == "claim" && args.len() == 1 {
+                let (v, _) = lower_expr(b, &args[0].expr);
+                return (
+                    b.emit(OpCode::ClaimWrap, IrType::Claim, 0, v, 0),
+                    IrType::Claim,
+                );
+            }
+
+            let mut arg_vals = Vec::new();
+            let mut inout_slots = Vec::new();
+            for (idx, a) in args.iter().enumerate() {
+                if a.mode == ArgMode::Inout {
+                    if let Expr::Path { segments, .. } = &a.expr {
+                        if segments.len() == 1 {
+                            if let Some(&(slot, _)) = b.locals.get(&segments[0]) {
+                                inout_slots.push((idx, slot));
+                            }
+                        }
+                    }
+                }
+                let (av, _) = lower_expr(b, &a.expr);
+                arg_vals.push(av);
+            }
+
+            let is_effect = matches!(
+                callee_name.as_str(),
+                "print_i64"
+                    | "print_f64"
+                    | "print_str"
+                    | "sensor_read_f64"
+                    | "clock_now_us"
+                    | "infer_f64"
+                    | "actuate_f64"
+            );
+
+            let ret_ty = if callee_name.starts_with("grad_") || callee_name.ends_with("_f64") {
+                IrType::F64
+            } else if callee_name == "infer_f64" {
+                IrType::Claim
+            } else {
+                b.fn_ret_types
+                    .get(&callee_name)
+                    .copied()
+                    .unwrap_or(IrType::I64)
+            };
+
+            let c_idx = b.func.calls.len() as u32;
+            b.func.calls.push(CallExtra {
+                callee: callee_name,
+                args: arg_vals,
+                inout_slots: inout_slots.clone(),
+            });
+            let op = if is_effect {
+                OpCode::EffectCall
+            } else {
+                OpCode::Call
+            };
+            let res = b.emit(op, ret_ty, 0, c_idx, 0);
+
+            // Refresh `inout` locals after call
+            for (_, slot) in inout_slots {
+                let (_, sty) = b
+                    .locals
+                    .values()
+                    .find(|(s, _)| *s == slot)
+                    .copied()
+                    .unwrap_or((slot, IrType::I64));
+                let refreshed = b.emit(OpCode::Move, sty, 1, slot, 0);
+                b.slot_values.insert(slot, refreshed);
+            }
+
+            (res, ret_ty)
+        }
+        Expr::Binary { op, lhs, rhs, .. } => {
+            if *op == BinOp::Pipe {
+                let (lv, _) = lower_expr(b, lhs);
+                if let Expr::Call {
+                    callee,
+                    type_args,
+                    args,
+                    span,
+                } = rhs.as_ref()
+                {
+                    let mut piped_args = vec![CallArg {
+                        label: None,
+                        mode: ArgMode::Let,
+                        expr: (**lhs).clone(),
+                        span: *span,
+                    }];
+                    piped_args.extend(args.clone());
+                    let _ = lv;
+                    return lower_expr(
+                        b,
+                        &Expr::Call {
+                            callee: callee.clone(),
+                            type_args: type_args.clone(),
+                            args: piped_args,
+                            span: *span,
+                        },
+                    );
+                }
+            }
+            let (lv, lty) = lower_expr(b, lhs);
+            let (rv, rty) = lower_expr(b, rhs);
+            let num_ty = if lty == IrType::F64 || rty == IrType::F64 {
+                IrType::F64
+            } else {
+                IrType::I64
+            };
+            let (ir_op, out_ty) = match op {
+                BinOp::Add => (OpCode::Add, num_ty),
+                BinOp::Sub => (OpCode::Sub, num_ty),
+                BinOp::Mul => (OpCode::Mul, num_ty),
+                BinOp::Div => (OpCode::Div, num_ty),
+                BinOp::Rem => (OpCode::Rem, num_ty),
+                BinOp::Eq => (OpCode::Eq, IrType::Bool),
+                BinOp::NotEq => (OpCode::NotEq, IrType::Bool),
+                BinOp::Lt => (OpCode::Lt, IrType::Bool),
+                BinOp::LtEq => (OpCode::LtEq, IrType::Bool),
+                BinOp::Gt => (OpCode::Gt, IrType::Bool),
+                BinOp::GtEq => (OpCode::GtEq, IrType::Bool),
+                BinOp::And => (OpCode::And, IrType::Bool),
+                BinOp::Or => (OpCode::Or, IrType::Bool),
+                BinOp::Pipe => (OpCode::Add, num_ty),
+            };
+            (b.emit(ir_op, out_ty, 0, lv, rv), out_ty)
+        }
+        Expr::Handle { expr, .. } => lower_expr(b, expr),
+        _ => (b.const_int(0), IrType::I64),
+    }
+}

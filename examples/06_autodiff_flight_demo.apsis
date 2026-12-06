@@ -1,0 +1,37 @@
+// 06_autodiff_flight_demo.apsis — Runnable end-to-end flagship demo:
+// Combines @envelope(wcet, max_heap), requires/ensures contracts, IR-level
+// reverse-mode `grad_thrust_loss`, Claim[T] epistemic gating, and FlightReplay!
+
+unit us
+unit B
+
+fn thrust_loss(gain: f64, err: f64, target_accel: f64) -> f64 {
+    diff := gain * err - target_accel
+    return diff * diff
+}
+
+fn clamp_thrust(cmd: f64 in -100.0..=100.0) -> f64
+    requires cmd >= -100.0
+    ensures |out| out >= 0.0 && out <= 50.0
+{
+    return clamp(cmd, 0.0, 50.0)
+}
+
+@envelope(wcet: 200_us, max_heap: 0_B)
+fn main() -> f64 with !Clock, !Sensor, !Infer, !Actuator {
+    _t0 := clock_now_us()
+    imu_accel := sensor_read_f64(1.0)
+
+    // Functional IR-level reverse-mode autodiff: d/d(gain) [(gain * 2.0 - imu_accel)^2]
+    mut gain := 4.0
+    d_gain := grad_thrust_loss(gain, 2.0, imu_accel)
+    gain -= 0.05 * d_gain
+
+    // Probabilistic AI proposal returns `Claim[f64]` — blocked from `!Actuator` until verified!
+    ai_trim: Claim[f64] = infer_f64(gain * 5.0)
+    verified_trim := ai_trim.verify_or(|v| v >= 1.0, 2.5)
+
+    safe_cmd := clamp_thrust(verified_trim)
+    actuate_f64(safe_cmd)
+    return safe_cmd
+}

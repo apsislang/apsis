@@ -1,0 +1,12 @@
+[package]
+name = "apsis-ir"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Dense 16-byte SoA ApsisIR, IR-level reverse-mode autodiff, and deterministic replay VM"
+
+[lib]
+path = "src/lib.rs"
+
+[dependencies]
+apsis-core = { path = "../apsis-core" }

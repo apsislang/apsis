@@ -4,14 +4,17 @@ use crate::diag::{Diagnostic, Span};
 pub enum TokenKind {
     // Keywords
     Import,
+    Const,
     Unit,
     Space,
     Distinct,
     Linear,
+    Dyn,
     Type,
     Enum,
     Trait,
     Impl,
+    For,
     Fn,
     Mut,
     Inout,
@@ -21,11 +24,14 @@ pub enum TokenKind {
     Where,
     Requires,
     Ensures,
+    Decreases,
     Invariant,
     In,
     Match,
     If,
     Else,
+    While,
+    Handle,
     True,
     False,
 
@@ -54,6 +60,10 @@ pub enum TokenKind {
     PipeGt,    // |>
     AmpAmp,    // &&
     Eq,        // =
+    PlusEq,    // +=
+    MinusEq,   // -=
+    StarEq,    // *=
+    SlashEq,   // /=
     EqEq,      // ==
     NotEq,     // !=
     Lt,        // <
@@ -64,6 +74,7 @@ pub enum TokenKind {
     Minus,     // -
     Star,      // *
     Slash,     // /
+    Percent,   // %
     Caret,     // ^
 
     // Delimiters
@@ -93,7 +104,6 @@ pub fn tokenize(src: &str) -> Result<Vec<Token>, Diagnostic> {
     while i < bytes.len() {
         let ch = bytes[i] as char;
 
-        // Whitespace
         if ch.is_ascii_whitespace() {
             if ch == '\n' {
                 line += 1;
@@ -105,7 +115,6 @@ pub fn tokenize(src: &str) -> Result<Vec<Token>, Diagnostic> {
             continue;
         }
 
-        // Line comment //
         if ch == '/' && i + 1 < bytes.len() && bytes[i + 1] == b'/' {
             while i < bytes.len() && bytes[i] != b'\n' {
                 i += 1;
@@ -117,7 +126,6 @@ pub fn tokenize(src: &str) -> Result<Vec<Token>, Diagnostic> {
         let start = i;
         let start_col = col;
 
-        // Identifiers, keywords, or custom literals (e.g., dna"ACGT")
         if ch.is_ascii_alphabetic() || ch == '_' {
             while i < bytes.len() && ((bytes[i] as char).is_ascii_alphanumeric() || bytes[i] == b'_')
             {
@@ -126,7 +134,6 @@ pub fn tokenize(src: &str) -> Result<Vec<Token>, Diagnostic> {
             }
             let word = &src[start..i];
 
-            // Check custom string literal: prefix"..."
             if i < bytes.len() && bytes[i] == b'"' {
                 i += 1;
                 col += 1;
@@ -162,14 +169,17 @@ pub fn tokenize(src: &str) -> Result<Vec<Token>, Diagnostic> {
 
             let kind = match word {
                 "import" => TokenKind::Import,
+                "const" => TokenKind::Const,
                 "unit" => TokenKind::Unit,
                 "space" => TokenKind::Space,
                 "distinct" => TokenKind::Distinct,
                 "linear" => TokenKind::Linear,
+                "dyn" => TokenKind::Dyn,
                 "type" => TokenKind::Type,
                 "enum" => TokenKind::Enum,
                 "trait" => TokenKind::Trait,
                 "impl" => TokenKind::Impl,
+                "for" => TokenKind::For,
                 "fn" => TokenKind::Fn,
                 "mut" => TokenKind::Mut,
                 "inout" => TokenKind::Inout,
@@ -179,11 +189,14 @@ pub fn tokenize(src: &str) -> Result<Vec<Token>, Diagnostic> {
                 "where" => TokenKind::Where,
                 "requires" => TokenKind::Requires,
                 "ensures" => TokenKind::Ensures,
+                "decreases" => TokenKind::Decreases,
                 "invariant" => TokenKind::Invariant,
                 "in" => TokenKind::In,
                 "match" => TokenKind::Match,
                 "if" => TokenKind::If,
                 "else" => TokenKind::Else,
+                "while" => TokenKind::While,
+                "handle" => TokenKind::Handle,
                 "true" => TokenKind::True,
                 "false" => TokenKind::False,
                 _ => TokenKind::Ident(word.to_string()),
@@ -195,7 +208,6 @@ pub fn tokenize(src: &str) -> Result<Vec<Token>, Diagnostic> {
             continue;
         }
 
-        // Numeric literals (with `_` digit separators and optional `_unit` suffix like `10.0_W`, `5_us`)
         if ch.is_ascii_digit() {
             let mut is_float = false;
             while i < bytes.len() {
@@ -217,9 +229,24 @@ pub fn tokenize(src: &str) -> Result<Vec<Token>, Diagnostic> {
                     break;
                 }
             }
+            // Scientific notation exponent e.g. `1.0e-6`
+            if i < bytes.len() && matches!(bytes[i], b'e' | b'E') {
+                let mut j = i + 1;
+                if j < bytes.len() && matches!(bytes[j], b'+' | b'-') {
+                    j += 1;
+                }
+                if j < bytes.len() && (bytes[j] as char).is_ascii_digit() {
+                    is_float = true;
+                    while j < bytes.len() && (bytes[j] as char).is_ascii_digit() {
+                        j += 1;
+                    }
+                    col += j - i;
+                    i = j;
+                }
+            }
+
             let num_str: String = src[start..i].chars().filter(|&c| c != '_').collect();
 
-            // Check optional `_unit` suffix (e.g., `_m`, `_ms`, `_W`, `_V`, `_B`)
             let mut unit_suffix = None;
             if i + 1 < bytes.len()
                 && bytes[i] == b'_'
@@ -259,17 +286,29 @@ pub fn tokenize(src: &str) -> Result<Vec<Token>, Diagnostic> {
             continue;
         }
 
-        // Standard string literal "..."
         if ch == '"' {
             i += 1;
             col += 1;
-            let s_start = i;
+            let mut value = String::new();
             while i < bytes.len() && bytes[i] != b'"' {
-                if bytes[i] == b'\n' {
-                    line += 1;
-                    col = 1;
-                } else {
+                if bytes[i] == b'\\' && i + 1 < bytes.len() {
+                    i += 1;
                     col += 1;
+                    match bytes[i] as char {
+                        'n' => value.push('\n'),
+                        't' => value.push('\t'),
+                        '"' => value.push('"'),
+                        '\\' => value.push('\\'),
+                        other => value.push(other),
+                    }
+                } else {
+                    if bytes[i] == b'\n' {
+                        line += 1;
+                        col = 1;
+                    } else {
+                        col += 1;
+                    }
+                    value.push(bytes[i] as char);
                 }
                 i += 1;
             }
@@ -280,7 +319,6 @@ pub fn tokenize(src: &str) -> Result<Vec<Token>, Diagnostic> {
                     Span::new(start, i, line, start_col),
                 ));
             }
-            let value = src[s_start..i].to_string();
             i += 1;
             col += 1;
             tokens.push(Token {
@@ -293,7 +331,6 @@ pub fn tokenize(src: &str) -> Result<Vec<Token>, Diagnostic> {
             continue;
         }
 
-        // Multi-character operators first
         let next = if i + 1 < bytes.len() {
             Some(bytes[i + 1] as char)
         } else {
@@ -315,6 +352,10 @@ pub fn tokenize(src: &str) -> Result<Vec<Token>, Diagnostic> {
             ('!', Some('='), _) => (TokenKind::NotEq, 2),
             ('<', Some('='), _) => (TokenKind::LtEq, 2),
             ('>', Some('='), _) => (TokenKind::GtEq, 2),
+            ('+', Some('='), _) => (TokenKind::PlusEq, 2),
+            ('-', Some('='), _) => (TokenKind::MinusEq, 2),
+            ('*', Some('='), _) => (TokenKind::StarEq, 2),
+            ('/', Some('='), _) => (TokenKind::SlashEq, 2),
             ('|', Some('>'), _) => (TokenKind::PipeGt, 2),
             ('|', Some('|'), _) => (TokenKind::PipePipe, 2),
             ('&', Some('&'), _) => (TokenKind::AmpAmp, 2),
@@ -334,6 +375,7 @@ pub fn tokenize(src: &str) -> Result<Vec<Token>, Diagnostic> {
             ('-', _, _) => (TokenKind::Minus, 1),
             ('*', _, _) => (TokenKind::Star, 1),
             ('/', _, _) => (TokenKind::Slash, 1),
+            ('%', _, _) => (TokenKind::Percent, 1),
             ('^', _, _) => (TokenKind::Caret, 1),
             ('(', _, _) => (TokenKind::LParen, 1),
             (')', _, _) => (TokenKind::RParen, 1),

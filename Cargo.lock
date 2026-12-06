@@ -6,9 +6,26 @@ version = 4
 name = "apsis-cli"
 version = "0.1.0"
 dependencies = [
+ "apsis-codegen",
  "apsis-core",
+ "apsis-ir",
+]
+
+[[package]]
+name = "apsis-codegen"
+version = "0.1.0"
+dependencies = [
+ "apsis-core",
+ "apsis-ir",
 ]
 
 [[package]]
 name = "apsis-core"
 version = "0.1.0"
+
+[[package]]
+name = "apsis-ir"
+version = "0.1.0"
+dependencies = [
+ "apsis-core",
+]
