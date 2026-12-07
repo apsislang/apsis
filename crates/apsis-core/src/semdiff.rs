@@ -1,0 +1,637 @@
+//! Semantic AST hashing, structural diff (`apsis diff`), and content-addressed
+//! proof snapshots (`apsis snap`).
+//!
+//! Unlike text-based `git diff`, semantic hashing strips source spans, comments,
+//! and whitespace so formatting-only edits produce identical hashes, while changes
+//! to `!Effect` rows, `requires`/`ensures` contracts, `@layout` bitfields, or
+//! function signatures are flagged explicitly as interface/safety changes.
+
+use std::collections::BTreeMap;
+
+use crate::ast::*;
+use crate::lockfile::hash_source;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ItemFingerprint {
+    pub kind: String,
+    pub name: String,
+    pub sig_hash: String,
+    pub full_hash: String,
+    pub summary: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DiffEntry {
+    Added(ItemFingerprint),
+    Removed(ItemFingerprint),
+    BodyChanged {
+        kind: String,
+        name: String,
+        old_hash: String,
+        new_hash: String,
+    },
+    InterfaceChanged {
+        kind: String,
+        name: String,
+        old_summary: String,
+        new_summary: String,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ModuleSnapshot {
+    pub root_hash: String,
+    pub items: BTreeMap<String, ItemFingerprint>,
+}
+
+/// Computes span-free semantic fingerprints for all declarations in a module.
+pub fn fingerprint_module(module: &Module) -> ModuleSnapshot {
+    let mut items = BTreeMap::new();
+    for item in &module.items {
+        if let Some(fp) = fingerprint_item(item) {
+            let key = format!("{}:{}", fp.kind, fp.name);
+            items.insert(key, fp);
+        }
+    }
+    let mut root_buf = String::new();
+    for (k, fp) in &items {
+        root_buf.push_str(k);
+        root_buf.push('=');
+        root_buf.push_str(&fp.full_hash);
+        root_buf.push('\n');
+    }
+    ModuleSnapshot {
+        root_hash: hash_source(&root_buf),
+        items,
+    }
+}
+
+/// Computes a semantic diff between two parsed modules.
+pub fn diff_modules(old: &Module, new: &Module) -> Vec<DiffEntry> {
+    let a = fingerprint_module(old);
+    let b = fingerprint_module(new);
+    diff_snapshots(&a, &b)
+}
+
+pub fn diff_snapshots(a: &ModuleSnapshot, b: &ModuleSnapshot) -> Vec<DiffEntry> {
+    let mut out = Vec::new();
+    for (key, old_fp) in &a.items {
+        match b.items.get(key) {
+            None => out.push(DiffEntry::Removed(old_fp.clone())),
+            Some(new_fp) => {
+                if old_fp.sig_hash != new_fp.sig_hash {
+                    out.push(DiffEntry::InterfaceChanged {
+                        kind: old_fp.kind.clone(),
+                        name: old_fp.name.clone(),
+                        old_summary: old_fp.summary.clone(),
+                        new_summary: new_fp.summary.clone(),
+                    });
+                } else if old_fp.full_hash != new_fp.full_hash {
+                    out.push(DiffEntry::BodyChanged {
+                        kind: old_fp.kind.clone(),
+                        name: old_fp.name.clone(),
+                        old_hash: old_fp.full_hash.clone(),
+                        new_hash: new_fp.full_hash.clone(),
+                    });
+                }
+            }
+        }
+    }
+    for (key, new_fp) in &b.items {
+        if !a.items.contains_key(key) {
+            out.push(DiffEntry::Added(new_fp.clone()));
+        }
+    }
+    out
+}
+
+pub fn serialize_snapshot(snap: &ModuleSnapshot) -> String {
+    let mut out = String::from("# apsis.snap — Content-Addressed Semantic Proof Snapshot\n");
+    out.push_str(&format!("root = \"{}\"\n\n", snap.root_hash));
+    for fp in snap.items.values() {
+        out.push_str(&format!(
+            "{}\t{}\t{}\t{}\t{}\n",
+            fp.kind, fp.name, fp.sig_hash, fp.full_hash, fp.summary
+        ));
+    }
+    out
+}
+
+pub fn parse_snapshot(text: &str) -> ModuleSnapshot {
+    let mut root_hash = String::new();
+    let mut items = BTreeMap::new();
+    for line in text.lines() {
+        let line = line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        if let Some(r) = line.strip_prefix("root = ") {
+            root_hash = r.trim_matches('"').to_string();
+            continue;
+        }
+        let parts: Vec<&str> = line.splitn(5, '\t').collect();
+        if parts.len() == 5 {
+            let fp = ItemFingerprint {
+                kind: parts[0].to_string(),
+                name: parts[1].to_string(),
+                sig_hash: parts[2].to_string(),
+                full_hash: parts[3].to_string(),
+                summary: parts[4].to_string(),
+            };
+            items.insert(format!("{}:{}", fp.kind, fp.name), fp);
+        }
+    }
+    ModuleSnapshot { root_hash, items }
+}
+
+fn fingerprint_item(item: &Item) -> Option<ItemFingerprint> {
+    match item {
+        Item::UnitDecl { name, .. } => {
+            let s = format!("unit {name}");
+            let h = hash_source(&s);
+            Some(ItemFingerprint {
+                kind: "unit".into(),
+                name: name.clone(),
+                sig_hash: h.clone(),
+                full_hash: h,
+                summary: s,
+            })
+        }
+        Item::SpaceDecl { name, .. } => {
+            let s = format!("space {name}");
+            let h = hash_source(&s);
+            Some(ItemFingerprint {
+                kind: "space".into(),
+                name: name.clone(),
+                sig_hash: h.clone(),
+                full_hash: h,
+                summary: s,
+            })
+        }
+        Item::TypeDecl {
+            attrs,
+            is_distinct,
+            name,
+            body,
+            ..
+        } => {
+            let mut s = String::new();
+            fmt_attrs(attrs, &mut s);
+            if *is_distinct {
+                s.push_str("distinct ");
+            }
+            s.push_str(&format!("type {name} = "));
+            match body {
+                TypeDefBody::Alias(t) => fmt_type(t, &mut s),
+                TypeDefBody::Struct(fields) => {
+                    s.push('{');
+                    for f in fields {
+                        s.push_str(&f.name);
+                        s.push(':');
+                        fmt_type(&f.ty, &mut s);
+                        if let Some((lo, hi)) = f.bit_range {
+                            s.push_str(&format!("@{lo}..{hi}"));
+                        }
+                        if let Some(d) = &f.default {
+                            s.push('=');
+                            fmt_expr(d, &mut s);
+                        }
+                        s.push(';');
+                    }
+                    s.push('}');
+                }
+            }
+            let h = hash_source(&s);
+            Some(ItemFingerprint {
+                kind: "type".into(),
+                name: name.clone(),
+                sig_hash: h.clone(),
+                full_hash: h,
+                summary: s,
+            })
+        }
+        Item::EnumDecl { name, variants, .. } => {
+            let mut s = format!("enum {name} {{");
+            for v in variants {
+                s.push_str(&v.name);
+                s.push('(');
+                for f in &v.fields {
+                    s.push_str(&f.name);
+                    s.push(':');
+                    fmt_type(&f.ty, &mut s);
+                    s.push(',');
+                }
+                s.push_str(");");
+            }
+            s.push('}');
+            let h = hash_source(&s);
+            Some(ItemFingerprint {
+                kind: "enum".into(),
+                name: name.clone(),
+                sig_hash: h.clone(),
+                full_hash: h,
+                summary: s,
+            })
+        }
+        Item::FnDecl(f) => {
+            let mut sig = String::new();
+            fmt_attrs(&f.attrs, &mut sig);
+            sig.push_str(&format!("fn {}(", f.name));
+            for (i, p) in f.params.iter().enumerate() {
+                if i > 0 {
+                    sig.push_str(", ");
+                }
+                match p.mode {
+                    ParamMode::Let => {}
+                    ParamMode::Inout => sig.push_str("inout "),
+                    ParamMode::Take => sig.push_str("take "),
+                    ParamMode::Mut => sig.push_str("mut "),
+                }
+                sig.push_str(&p.name);
+                sig.push_str(": ");
+                fmt_type(&p.ty, &mut sig);
+            }
+            sig.push(')');
+            if let Some(rt) = &f.ret_ty {
+                sig.push_str(" -> ");
+                fmt_type(rt, &mut sig);
+            }
+            if !f.effects.is_empty() {
+                sig.push_str(" with ");
+                for (i, e) in f.effects.iter().enumerate() {
+                    if i > 0 {
+                        sig.push_str(", ");
+                    }
+                    sig.push('!');
+                    sig.push_str(e);
+                }
+            }
+            for req in &f.requires {
+                sig.push_str(" requires ");
+                fmt_expr(req, &mut sig);
+            }
+            for ens in &f.ensures {
+                sig.push_str(" ensures ");
+                fmt_expr(ens, &mut sig);
+            }
+
+            let mut full = sig.clone();
+            full.push_str(" {");
+            for st in &f.body {
+                fmt_stmt(st, &mut full);
+            }
+            full.push('}');
+
+            Some(ItemFingerprint {
+                kind: "fn".into(),
+                name: f.name.clone(),
+                sig_hash: hash_source(&sig),
+                full_hash: hash_source(&full),
+                summary: sig,
+            })
+        }
+        Item::ConstDecl { name, ty, value, .. } => {
+            let mut s = format!("const {name}: ");
+            fmt_type(ty, &mut s);
+            s.push_str(" = ");
+            fmt_expr(value, &mut s);
+            let h = hash_source(&s);
+            Some(ItemFingerprint {
+                kind: "const".into(),
+                name: name.clone(),
+                sig_hash: h.clone(),
+                full_hash: h,
+                summary: s,
+            })
+        }
+        Item::TraitDecl { name, .. } => {
+            let s = format!("trait {name}");
+            let h = hash_source(&s);
+            Some(ItemFingerprint {
+                kind: "trait".into(),
+                name: name.clone(),
+                sig_hash: h.clone(),
+                full_hash: h,
+                summary: s,
+            })
+        }
+        Item::ImportDecl { .. } | Item::ImplDecl { .. } => None,
+    }
+}
+
+fn fmt_attrs(attrs: &[Attribute], out: &mut String) {
+    for a in attrs {
+        out.push('@');
+        out.push_str(&a.name);
+        if !a.args.is_empty() {
+            out.push('(');
+            for (k, v) in &a.args {
+                if let Some(kn) = k {
+                    out.push_str(kn);
+                    out.push(':');
+                }
+                fmt_expr(v, out);
+                out.push(',');
+            }
+            out.push(')');
+        }
+        out.push(' ');
+    }
+}
+
+fn fmt_type(t: &TypeExpr, out: &mut String) {
+    if t.is_linear {
+        out.push('~');
+    }
+    if t.is_dyn {
+        out.push_str("dyn ");
+    }
+    out.push_str(&t.name);
+    if !t.args.is_empty() {
+        out.push('[');
+        for (i, a) in t.args.iter().enumerate() {
+            if i > 0 {
+                out.push(',');
+            }
+            fmt_type_arg(a, out);
+        }
+        out.push(']');
+    }
+}
+
+fn fmt_type_arg(a: &TypeArg, out: &mut String) {
+    match a {
+        TypeArg::Type(inner) => fmt_type(inner, out),
+        TypeArg::FrameTransform { from, to } => {
+            out.push_str(from);
+            out.push_str("->");
+            out.push_str(to);
+        }
+        TypeArg::Shape(dims) => {
+            out.push('[');
+            out.push_str(&dims.join(","));
+            out.push(']');
+        }
+        TypeArg::Unit(u) => {
+            for (k, exp) in u {
+                out.push_str(&format!("{k}^{exp}*"));
+            }
+        }
+        TypeArg::KeyValue { key, value } => {
+            out.push_str(key);
+            out.push(':');
+            fmt_type_arg(value, out);
+        }
+        TypeArg::ConstInt(n) => out.push_str(&n.to_string()),
+    }
+}
+
+fn fmt_stmt(st: &Stmt, out: &mut String) {
+    match st {
+        Stmt::Let {
+            is_mut,
+            name,
+            ty,
+            init,
+            ..
+        } => {
+            if *is_mut {
+                out.push_str("mut ");
+            }
+            out.push_str(name);
+            if let Some(t) = ty {
+                out.push(':');
+                fmt_type(t, out);
+            }
+            out.push('=');
+            fmt_expr(init, out);
+            out.push(';');
+        }
+        Stmt::Assign {
+            target, op, value, ..
+        } => {
+            out.push_str(&format!("{target}{op:?}"));
+            fmt_expr(value, out);
+            out.push(';');
+        }
+        Stmt::Expr { expr, .. } => {
+            fmt_expr(expr, out);
+            out.push(';');
+        }
+        Stmt::Return { expr, .. } => {
+            out.push_str("ret ");
+            if let Some(e) = expr {
+                fmt_expr(e, out);
+            }
+            out.push(';');
+        }
+        Stmt::If {
+            cond,
+            then_body,
+            else_body,
+            ..
+        } => {
+            out.push_str("if(");
+            fmt_expr(cond, out);
+            out.push_str("){");
+            for s in then_body {
+                fmt_stmt(s, out);
+            }
+            out.push_str("}else{");
+            for s in else_body {
+                fmt_stmt(s, out);
+            }
+            out.push('}');
+        }
+        Stmt::While {
+            cond,
+            decreases,
+            body,
+            ..
+        } => {
+            out.push_str("while(");
+            fmt_expr(cond, out);
+            if let Some(d) = decreases {
+                out.push_str(" dec ");
+                fmt_expr(d, out);
+            }
+            out.push_str("){");
+            for s in body {
+                fmt_stmt(s, out);
+            }
+            out.push('}');
+        }
+        Stmt::Match {
+            scrutinee, arms, ..
+        } => {
+            out.push_str("match(");
+            fmt_expr(scrutinee, out);
+            out.push_str("){");
+            for a in arms {
+                out.push_str(&format!("{:?}=>", a.pattern));
+                for s in &a.body {
+                    fmt_stmt(s, out);
+                }
+            }
+            out.push('}');
+        }
+    }
+}
+
+fn fmt_expr(e: &Expr, out: &mut String) {
+    match e {
+        Expr::IntLit { value, unit, .. } => {
+            out.push_str(&value.to_string());
+            if let Some(u) = unit {
+                out.push('_');
+                out.push_str(u);
+            }
+        }
+        Expr::FloatLit { value, unit, .. } => {
+            out.push_str(&format!("{:016x}", value.to_bits()));
+            if let Some(u) = unit {
+                out.push('_');
+                out.push_str(u);
+            }
+        }
+        Expr::StringLit { prefix, value, .. } => {
+            if let Some(p) = prefix {
+                out.push_str(p);
+            }
+            out.push('"');
+            out.push_str(value);
+            out.push('"');
+        }
+        Expr::BoolLit { value, .. } => out.push_str(if *value { "true" } else { "false" }),
+        Expr::ArrayLit { elements, .. } => {
+            out.push('[');
+            for el in elements {
+                fmt_expr(el, out);
+                out.push(',');
+            }
+            out.push(']');
+        }
+        Expr::Path { segments, .. } => out.push_str(&segments.join(".")),
+        Expr::StructInit { path, fields, .. } => {
+            out.push_str(&path.join("."));
+            out.push('{');
+            for (k, v) in fields {
+                out.push_str(k);
+                out.push(':');
+                fmt_expr(v, out);
+                out.push(',');
+            }
+            out.push('}');
+        }
+        Expr::FieldAccess {
+            receiver, field, ..
+        } => {
+            fmt_expr(receiver, out);
+            out.push('.');
+            out.push_str(field);
+        }
+        Expr::Index {
+            receiver, index, ..
+        } => {
+            fmt_expr(receiver, out);
+            out.push('[');
+            fmt_expr(index, out);
+            out.push(']');
+        }
+        Expr::UnaryNeg { inner, .. } => {
+            out.push_str("(-");
+            fmt_expr(inner, out);
+            out.push(')');
+        }
+        Expr::UnaryNot { inner, .. } => {
+            out.push_str("(!");
+            fmt_expr(inner, out);
+            out.push(')');
+        }
+        Expr::Try { inner, .. } => {
+            fmt_expr(inner, out);
+            out.push('?');
+        }
+        Expr::Binary { op, lhs, rhs, .. } => {
+            out.push('(');
+            fmt_expr(lhs, out);
+            out.push_str(&format!(" {op:?} "));
+            fmt_expr(rhs, out);
+            out.push(')');
+        }
+        Expr::Call { callee, args, .. } => {
+            fmt_expr(callee, out);
+            out.push('(');
+            for a in args {
+                out.push_str(&format!("{:?}:", a.mode));
+                fmt_expr(&a.expr, out);
+                out.push(',');
+            }
+            out.push(')');
+        }
+        Expr::MethodCall {
+            receiver,
+            method,
+            args,
+            ..
+        } => {
+            fmt_expr(receiver, out);
+            out.push('.');
+            out.push_str(method);
+            out.push('(');
+            for a in args {
+                out.push_str(&format!("{:?}:", a.mode));
+                fmt_expr(&a.expr, out);
+                out.push(',');
+            }
+            out.push(')');
+        }
+        Expr::Closure { params, body, .. } => {
+            out.push('|');
+            out.push_str(&params.join(","));
+            out.push('|');
+            fmt_expr(body, out);
+        }
+        Expr::IfExpr {
+            cond,
+            then_expr,
+            else_expr,
+            ..
+        } => {
+            out.push_str("if(");
+            fmt_expr(cond, out);
+            out.push_str("){");
+            fmt_expr(then_expr, out);
+            out.push_str("}else{");
+            fmt_expr(else_expr, out);
+            out.push('}');
+        }
+        Expr::Handle {
+            expr,
+            arms,
+            handler,
+            ..
+        } => {
+            out.push_str("handle(");
+            fmt_expr(expr, out);
+            out.push_str(")with{");
+            for arm in arms {
+                out.push('!');
+                out.push_str(&arm.effect);
+                if let Some(op) = &arm.op {
+                    out.push('.');
+                    out.push_str(op);
+                }
+                out.push('(');
+                out.push_str(&arm.params.join(","));
+                out.push_str(")=>");
+                fmt_expr(&arm.body, out);
+                out.push(',');
+            }
+            if let Some(h) = handler {
+                fmt_expr(h, out);
+            }
+            out.push('}');
+        }
+    }
+}

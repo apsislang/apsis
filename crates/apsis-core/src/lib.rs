@@ -8,6 +8,7 @@ pub mod literals;
 pub mod loader;
 pub mod lockfile;
 pub mod parser;
+pub mod semdiff;
 pub mod smt;
 
 use std::collections::BTreeSet;
@@ -488,6 +489,72 @@ mod tests {
         "#;
         let errs3 = check_source(leaked_chan).unwrap_err();
         assert!(errs3.iter().any(|e| e.kind == "E0302"), "got: {errs3:?}");
+    }
+
+    #[test]
+    fn semantic_diff_ignores_formatting_and_flags_effect_or_contract_changes() {
+        let v1 = r#"
+            // Original version
+            fn control(x: f64) -> f64 requires x >= 0.0 {
+                return x * 2.0
+            }
+            fn helper(a: i64) -> i64 {
+                return a + 1
+            }
+        "#;
+        // Pure whitespace & comment change -> zero semantic diff!
+        let v1_reformatted = r#"
+            fn control(x: f64) -> f64
+                requires x >= 0.0
+            {
+                // Added comment & newlines
+                return x * 2.0
+            }
+
+            fn helper(a: i64) -> i64 { return a + 1 }
+        "#;
+        let m1 = parse_source(v1).unwrap();
+        let m1_fmt = parse_source(v1_reformatted).unwrap();
+        assert!(semdiff::diff_modules(&m1, &m1_fmt).is_empty());
+
+        let snap1 = semdiff::fingerprint_module(&m1);
+        let serialized = semdiff::serialize_snapshot(&snap1);
+        let reparsed = semdiff::parse_snapshot(&serialized);
+        assert_eq!(snap1, reparsed);
+
+        // Now change `control`'s effect row (`with !Actuator`), `helper`'s body, and add `extra`:
+        let v2 = r#"
+            fn control(x: f64) -> f64 with !Actuator requires x >= 0.0 {
+                return x * 2.0
+            }
+            fn helper(a: i64) -> i64 {
+                return a + 2
+            }
+            fn extra() -> i64 { return 7 }
+        "#;
+        let m2 = parse_source(v2).unwrap();
+        let diff = semdiff::diff_modules(&m1, &m2);
+        assert!(
+            diff.iter().any(|d| matches!(
+                d,
+                semdiff::DiffEntry::InterfaceChanged { name, .. } if name == "control"
+            )),
+            "expected InterfaceChanged on `control`, got: {diff:?}"
+        );
+        assert!(
+            diff.iter().any(|d| matches!(
+                d,
+                semdiff::DiffEntry::BodyChanged { name, .. } if name == "helper"
+            )),
+            "expected BodyChanged on `helper`, got: {diff:?}"
+        );
+        assert!(
+            diff.iter().any(|d| matches!(
+                d,
+                semdiff::DiffEntry::Added(fp) if fp.name == "extra"
+            )),
+            "expected Added `extra`, got: {diff:?}"
+        );
     }
 
     #[test]

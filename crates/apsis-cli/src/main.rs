@@ -10,7 +10,7 @@ use std::time::Instant;
 use apsis_codegen::{emit_target_binary, Target};
 use apsis_core::{
     c_import::import_c_header, check_file, fmt::format_source, lexer, lockfile::Lockfile,
-    parse_source,
+    parse_source, semdiff,
 };
 use apsis_ir::{lower_module, Timeline, Val, Vm};
 
@@ -45,6 +45,9 @@ fn print_usage() {
          \x20 apsis replay <trace.apsislog> <file.apsis>                Deterministically replay recorded effects bit-for-bit\n\
          \x20 apsis build <file.apsis> [-o <out>] [--target <target>]   Emit Zero-LLVM binary (`macos-arm64`, `linux-arm64`, `linux-x86_64`, `linux-riscv64`, `freestanding-arm64`, `freestanding-riscv64`, `wasm32`, `ptx`, `metal`, `spirv`, `qasm3`)\n\
          \x20 apsis bindgen <header.h> [-o <out.apsis>]                 Import C11 header declarations without Clang (`@import_c`)\n\
+         \x20 apsis diff <old.apsis> <new.apsis>                        Semantic AST/contract/effect diff (ignores whitespace & comments)\n\
+         \x20 apsis snap <file.apsis> [-o <out.apsissnap>]              Emit content-addressed semantic proof snapshot\n\
+         \x20 apsis snap verify <file.apsissnap> <file.apsis>           Verify semantic equivalence against a proof snapshot\n\
          \x20 apsis lsp                                                 Start stdio JSON-RPC 2.0 Language Server (`apsis-lsp`)\n\
          \x20 apsis playground [-o <dir>]                               Generate self-contained Wasm playground (`index.html` + `apsis.wasm`)\n\
          \x20 apsis ir <file.apsis>                                     Dump 16-byte packed SoA ApsisIR SSA & synthesized `@grad_*`\n\
@@ -69,6 +72,8 @@ fn main() -> ExitCode {
         "replay" => cmd_replay(&args[1..]),
         "build" => cmd_build(&args[1..]),
         "bindgen" => cmd_bindgen(&args[1..]),
+        "diff" => cmd_diff(&args[1..]),
+        "snap" => cmd_snap(&args[1..]),
         "lsp" => match lsp::run_stdio_lsp() {
             Ok(()) => ExitCode::SUCCESS,
             Err(e) => {
@@ -707,6 +712,157 @@ fn cmd_ast(args: &[String]) -> ExitCode {
             ExitCode::FAILURE
         }
     }
+}
+
+fn cmd_diff(args: &[String]) -> ExitCode {
+    if args.len() < 2 {
+        eprintln!("usage: apsis diff <old.apsis> <new.apsis>");
+        return ExitCode::FAILURE;
+    }
+    let (p1, p2) = (&args[0], &args[1]);
+    let Ok(s1) = fs::read_to_string(p1) else {
+        eprintln!("error: cannot read `{p1}`");
+        return ExitCode::FAILURE;
+    };
+    let Ok(s2) = fs::read_to_string(p2) else {
+        eprintln!("error: cannot read `{p2}`");
+        return ExitCode::FAILURE;
+    };
+    let m1 = match parse_source(&s1) {
+        Ok(m) => m,
+        Err(d) => {
+            eprint!("{}", d.render(p1, &s1));
+            return ExitCode::FAILURE;
+        }
+    };
+    let m2 = match parse_source(&s2) {
+        Ok(m) => m,
+        Err(d) => {
+            eprint!("{}", d.render(p2, &s2));
+            return ExitCode::FAILURE;
+        }
+    };
+    let diffs = semdiff::diff_modules(&m1, &m2);
+    if diffs.is_empty() {
+        println!("✓ No semantic changes between `{p1}` and `{p2}` (AST, effects & contracts identical).");
+        return ExitCode::SUCCESS;
+    }
+    for d in &diffs {
+        match d {
+            semdiff::DiffEntry::Added(fp) => {
+                println!("  + {} {}  [{}]", fp.kind, fp.name, &fp.full_hash[..12]);
+            }
+            semdiff::DiffEntry::Removed(fp) => {
+                println!("  - {} {}  [{}]", fp.kind, fp.name, &fp.full_hash[..12]);
+            }
+            semdiff::DiffEntry::BodyChanged {
+                kind,
+                name,
+                old_hash,
+                new_hash,
+            } => {
+                println!(
+                    "  ~ {kind} {name}  (body changed: {} -> {}; signature/effects/contracts unchanged)",
+                    &old_hash[..12],
+                    &new_hash[..12]
+                );
+            }
+            semdiff::DiffEntry::InterfaceChanged {
+                kind,
+                name,
+                old_summary,
+                new_summary,
+            } => {
+                println!("  ! {kind} {name}  (INTERFACE/EFFECTS/CONTRACTS CHANGED)");
+                println!("      old: {old_summary}");
+                println!("      new: {new_summary}");
+            }
+        }
+    }
+    ExitCode::SUCCESS
+}
+
+fn cmd_snap(args: &[String]) -> ExitCode {
+    if args.first().map(String::as_str) == Some("verify") {
+        if args.len() < 3 {
+            eprintln!("usage: apsis snap verify <file.apsissnap> <file.apsis>");
+            return ExitCode::FAILURE;
+        }
+        let Ok(snap_txt) = fs::read_to_string(&args[1]) else {
+            eprintln!("error: cannot read snapshot `{}`", args[1]);
+            return ExitCode::FAILURE;
+        };
+        let expected = semdiff::parse_snapshot(&snap_txt);
+        let (_, m, _) = match check_file(Path::new(&args[2])) {
+            Ok(ok) => ok,
+            Err(diags) => {
+                let src = fs::read_to_string(&args[2]).unwrap_or_default();
+                for d in diags {
+                    eprint!("{}", d.render(&args[2], &src));
+                }
+                return ExitCode::FAILURE;
+            }
+        };
+        let actual = semdiff::fingerprint_module(&m);
+        let diffs = semdiff::diff_snapshots(&expected, &actual);
+        if diffs.is_empty() && expected.root_hash == actual.root_hash {
+            println!(
+                "✓ Snapshot verified: `{}` matches root `{}` ({} item(s)).",
+                args[2],
+                &actual.root_hash[..16],
+                actual.items.len()
+            );
+            return ExitCode::SUCCESS;
+        }
+        eprintln!(
+            "✗ Snapshot drift detected (`{}` != `{}`): {} semantic difference(s).",
+            &expected.root_hash[..expected.root_hash.len().min(16)],
+            &actual.root_hash[..16],
+            diffs.len()
+        );
+        return ExitCode::FAILURE;
+    }
+
+    let Some(path) = args.first() else {
+        eprintln!("usage: apsis snap <file.apsis> [-o <out.apsissnap>]");
+        return ExitCode::FAILURE;
+    };
+    let mut out_path: Option<&str> = None;
+    let mut i = 1;
+    while i < args.len() {
+        if args[i] == "-o" && i + 1 < args.len() {
+            out_path = Some(&args[i + 1]);
+            i += 2;
+        } else {
+            i += 1;
+        }
+    }
+    let (_, ast, _) = match check_file(Path::new(path)) {
+        Ok(ok) => ok,
+        Err(diags) => {
+            let src = fs::read_to_string(path).unwrap_or_default();
+            for d in diags {
+                eprint!("{}", d.render(path, &src));
+            }
+            return ExitCode::FAILURE;
+        }
+    };
+    let snap = semdiff::fingerprint_module(&ast);
+    let rendered = semdiff::serialize_snapshot(&snap);
+    if let Some(op) = out_path {
+        if let Err(e) = fs::write(op, &rendered) {
+            eprintln!("error: cannot write `{op}`: {e}");
+            return ExitCode::FAILURE;
+        }
+        println!(
+            "✓ Wrote verified semantic proof snapshot -> `{op}` (root {}, {} item(s))",
+            &snap.root_hash[..16],
+            snap.items.len()
+        );
+    } else {
+        print!("{rendered}");
+    }
+    ExitCode::SUCCESS
 }
 
 fn cmd_tokens(args: &[String]) -> ExitCode {
