@@ -189,6 +189,9 @@ impl<'a> Vm<'a> {
     }
 
     pub fn call_fn(&mut self, name: &str, mut args: Vec<Val>) -> Result<(Val, Vec<Val>), String> {
+        if let Some(e) = self.module.lowering_errors.first() {
+            return Err(format!("cannot execute module: {e}"));
+        }
         let Some(func) = self.module.find_fn(name) else {
             return Err(format!("undefined function `@{name}`"));
         };
@@ -330,13 +333,13 @@ impl<'a> Vm<'a> {
                     OpCode::Eq => eval_cmp(
                         &regs[op.a as usize],
                         &regs[op.b as usize],
-                        |a, b| (a - b).abs() < 1e-12,
+                        |a, b| a == b,
                         |a, b| a == b,
                     ),
                     OpCode::NotEq => eval_cmp(
                         &regs[op.a as usize],
                         &regs[op.b as usize],
-                        |a, b| (a - b).abs() >= 1e-12,
+                        |a, b| a != b,
                         |a, b| a != b,
                     ),
                     OpCode::Lt => eval_cmp(
@@ -376,14 +379,8 @@ impl<'a> Vm<'a> {
                             Val::Claim(inner) => (**inner).clone(),
                             other => other.clone(),
                         };
-                        let passes = if let Some(ref pfn) = v.pred_fn {
-                            let (ok, _) = self.call_fn(pfn, vec![candidate.clone()])?;
-                            ok.as_bool()
-                        } else if let Some(thresh) = v.min_threshold {
-                            candidate.as_f64() >= thresh
-                        } else {
-                            true
-                        };
+                        let (ok, _) = self.call_fn(&v.pred_fn, vec![candidate.clone()])?;
+                        let passes = ok.as_bool();
                         if passes {
                             candidate
                         } else {
@@ -750,6 +747,8 @@ impl<'a> Vm<'a> {
                 }
                 Ok(Some(Val::Claim(Box::new(Val::Float(best_thrust)))))
             }
+            "f64_to_i64" if args.len() == 1 => Ok(Some(Val::Int(args[0].as_f64() as i64))),
+            "i64_to_f64" if args.len() == 1 => Ok(Some(Val::Float(args[0].as_i64() as f64))),
             _ => Ok(None),
         }
     }

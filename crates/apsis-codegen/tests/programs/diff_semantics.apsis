@@ -1,0 +1,32 @@
+// Cross-target differential test: float compare semantics (negatives, NaN) and
+// `verify_or` epistemic gating with lifted closures, strict `>`, and named predicates.
+fn is_small(v: f64) -> bool {
+    return v < 100.0
+}
+
+fn main() -> i64 with !IO {
+    a := -2.0
+    b := -1.0
+    if a < b { print_i64(1) } else { print_i64(0) }
+    if a > b { print_i64(1) } else { print_i64(0) }
+    if a <= -2.0 { print_i64(1) } else { print_i64(0) }
+    zero := 0.0
+    nan := zero / zero
+    if nan == nan { print_i64(1) } else { print_i64(0) }
+    if nan != nan { print_i64(1) } else { print_i64(0) }
+    if nan < 1.0 { print_i64(1) } else { print_i64(0) }
+    if nan >= 1.0 { print_i64(1) } else { print_i64(0) }
+
+    c1: Claim[f64] = claim(250.0)
+    r1 := c1.verify_or(|v| v > 10.0 && v < 200.0, 7.0)
+    print_i64(f64_to_i64(r1))
+    c2: Claim[f64] = claim(150.0)
+    r2 := c2.verify_or(|v| v > 10.0 && v < 200.0, 7.0)
+    print_i64(f64_to_i64(r2))
+    r3 := c2.verify_or(is_small, 3.0)
+    print_i64(f64_to_i64(r3))
+    c4: Claim[f64] = claim(10.0)
+    r4 := c4.verify_or(|v| v > 10.0, 99.0)
+    print_i64(f64_to_i64(r4))
+    return 0
+}

@@ -78,6 +78,9 @@ impl Target {
 }
 
 pub fn emit_target_binary(module: &IrModule, target: Target) -> Result<Vec<u8>, String> {
+    if let Some(e) = module.lowering_errors.first() {
+        return Err(e.clone());
+    }
     match target {
         Target::MacosArm64 => macho::emit_macos_arm64_macho(module),
         Target::LinuxArm64 => elf::emit_linux_arm64_elf(module),
@@ -141,19 +144,33 @@ mod tests {
         assert_eq!(compile_and_emulate_rv64(neg).unwrap(), -9_876_543_210);
     }
 
+    fn find_node() -> Option<std::path::PathBuf> {
+        if std::process::Command::new("node")
+            .arg("--version")
+            .output()
+            .is_ok_and(|o| o.status.success())
+        {
+            return Some(std::path::PathBuf::from("node"));
+        }
+        if let Ok(home) = std::env::var("HOME") {
+            let fnm = std::path::PathBuf::from(home).join(".local/share/fnm/aliases/default/bin/node");
+            if fnm.exists() {
+                return Some(fnm);
+            }
+        }
+        None
+    }
+
     /// Executes emitted `.wasm` in Node's V8 engine when `node` is available (skips otherwise).
     fn run_wasm_in_node(wasm: &[u8], js_body: &str) -> Option<String> {
-        let probe = std::process::Command::new("node").arg("--version").output().ok()?;
-        if !probe.status.success() {
-            return None;
-        }
+        let node = find_node()?;
         let path = std::env::temp_dir().join(format!("apsis_wasm_test_{}.wasm", std::process::id()));
         std::fs::write(&path, wasm).ok()?;
         let script = format!(
             "const fs=require('fs');WebAssembly.instantiate(fs.readFileSync({:?}),{{}}).then(({{instance}})=>{{const e=instance.exports;{js_body}}}).catch(err=>{{console.log('ERR:'+err.message);}});",
             path.to_string_lossy()
         );
-        let out = std::process::Command::new("node").arg("-e").arg(script).output().ok()?;
+        let out = std::process::Command::new(node).arg("-e").arg(script).output().ok()?;
         let _ = std::fs::remove_file(&path);
         Some(String::from_utf8_lossy(&out.stdout).trim().to_string())
     }
@@ -177,6 +194,10 @@ mod tests {
             fn fib(n: i64) -> i64 {
                 if n <= 1 { return n } else { return fib(n - 1) + fib(n - 2) }
             }
+            fn gated(x: f64) -> f64 {
+                c: Claim[f64] = claim(x)
+                return c.verify_or(|v| v > 10.0 && v < 200.0, 7.0)
+            }
             fn main() -> f64 {
                 return grad_sq_loss(3.0, 4.0, 10.0)
             }
@@ -185,20 +206,175 @@ mod tests {
         let ir = lower_module(&ast);
         let wasm = emit_target_binary(&ir, Target::Wasm32).expect("wasm emit");
 
-        let js = "console.log([e.sq_loss(3,4,10), e.grad_sq_loss(3,4,10), e.sum_odd_squares(9n), e.fib(20n), e.main()].join(','));";
+        let js = "console.log([e.sq_loss(3,4,10), e.grad_sq_loss(3,4,10), e.sum_odd_squares(9n), e.fib(20n), e.gated(150), e.gated(250), e.main()].join(','));";
         match run_wasm_in_node(&wasm, js) {
-            None => eprintln!("skipping Wasm execution test: `node` not on PATH"),
+            None => eprintln!("skipping Wasm execution test: `node` not available"),
             Some(out) => {
-                // 1+9+25+49+81 = 165 ; fib(20) = 6765 ; dL/dw = 2*(12-10)*4 = 16
-                assert_eq!(out, "4,16,165,6765,16", "V8 execution mismatch");
+                // 1+9+25+49+81 = 165 ; fib(20) = 6765 ; dL/dw = 2*(12-10)*4 = 16 ; gated(150)=150, gated(250)=7
+                assert_eq!(out, "4,16,165,6765,150,7,16", "V8 execution mismatch");
             }
         }
     }
 
-    /// Syntax-checks emitted Metal source with clang++ (C++ front end + Metal keyword shim).
-    /// Skips when clang++ is unavailable. Catches undefined values, call ordering & type errors.
     #[test]
-    fn metal_output_passes_clang_syntax_check_with_calls_into_autodiff() {
+    fn executes_verify_or_closure_lifting_on_riscv64_emulator() {
+        let src = r#"
+            fn main() -> i64 {
+                c1: Claim[i64] = claim(250)
+                r1 := c1.verify_or(|v| v > 10 && v < 200, 7)
+                c2: Claim[i64] = claim(150)
+                r2 := c2.verify_or(|v| v > 10 && v < 200, 7)
+                return r1 * 1000 + r2
+            }
+        "#;
+        assert_eq!(compile_and_emulate_rv64(src).unwrap(), 7150);
+    }
+
+    #[test]
+    fn rejects_capturing_verify_or_closure_explicitly() {
+        let src = r#"
+            fn main() -> i64 {
+                limit := 100
+                c: Claim[i64] = claim(50)
+                return c.verify_or(|v| v < limit, 0)
+            }
+        "#;
+        let (ast, _) = check_source(src).expect("check ok");
+        let ir = lower_module(&ast);
+        let err = emit_target_binary(&ir, Target::Wasm32).unwrap_err();
+        assert!(err.contains("capture"), "expected capture error, got: {err}");
+    }
+
+    fn workspace_root() -> std::path::PathBuf {
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .unwrap()
+            .parent()
+            .unwrap()
+            .to_path_buf()
+    }
+
+    fn validate_metal_source(msl: &str, tag: &str) {
+        let msl_path = std::env::temp_dir().join(format!("apsis_{tag}_{}.metal", std::process::id()));
+        let air_path = std::env::temp_dir().join(format!("apsis_{tag}_{}.air", std::process::id()));
+        std::fs::write(&msl_path, msl).unwrap();
+
+        // Prefer real Apple `metal` compiler via Xcode when available.
+        let xcode_dev = std::path::Path::new("/Applications/Xcode.app/Contents/Developer");
+        let metal_res = if xcode_dev.exists() {
+            std::process::Command::new("xcrun")
+                .env("DEVELOPER_DIR", xcode_dev)
+                .args(["-sdk", "macosx", "metal", "-c"])
+                .arg(&msl_path)
+                .arg("-o")
+                .arg(&air_path)
+                .output()
+                .ok()
+        } else {
+            None
+        };
+        let _ = std::fs::remove_file(&msl_path);
+        let _ = std::fs::remove_file(&air_path);
+
+        if let Some(o) = metal_res {
+            assert!(
+                o.status.success(),
+                "Apple metal compiler rejected generated MSL:\n{}\n---\n{msl}",
+                String::from_utf8_lossy(&o.stderr)
+            );
+            return;
+        }
+
+        // Fallback: clang++ syntax check with minimal Metal shim.
+        let shim = "#define kernel\n#define device\ntypedef unsigned int uint;\nnamespace metal {}\n";
+        let body = msl.replace("#include <metal_stdlib>", "");
+        let cpp_path = std::env::temp_dir().join(format!("apsis_{tag}_{}.cpp", std::process::id()));
+        std::fs::write(&cpp_path, format!("{shim}{body}")).unwrap();
+        let out = std::process::Command::new("clang++")
+            .args(["-fsyntax-only", "-std=c++17", "-Wno-unknown-attributes", "-Werror"])
+            .arg(&cpp_path)
+            .output();
+        let _ = std::fs::remove_file(&cpp_path);
+        if let Ok(o) = out {
+            assert!(
+                o.status.success(),
+                "generated Metal failed clang++ syntax check:\n{}\n---\n{msl}",
+                String::from_utf8_lossy(&o.stderr)
+            );
+        }
+    }
+
+    fn validate_spirv_bytes(spv: &[u8], tag: &str) {
+        let local = workspace_root().join("target/vendor/build/tools/spirv-val");
+        let bin = if local.exists() {
+            Some(local)
+        } else if std::process::Command::new("spirv-val")
+            .arg("--version")
+            .output()
+            .is_ok_and(|o| o.status.success())
+        {
+            Some(std::path::PathBuf::from("spirv-val"))
+        } else {
+            None
+        };
+        let Some(spirv_val) = bin else {
+            return;
+        };
+        let path = std::env::temp_dir().join(format!("apsis_{tag}_{}.spv", std::process::id()));
+        std::fs::write(&path, spv).unwrap();
+        let out = std::process::Command::new(spirv_val)
+            .args(["--target-env", "spv1.6"])
+            .arg(&path)
+            .output()
+            .expect("run spirv-val");
+        let _ = std::fs::remove_file(&path);
+        assert!(
+            out.status.success(),
+            "spirv-val rejected generated SPIR-V:\n{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+
+    fn validate_ptx_source(ptx: &str, tag: &str) {
+        let root = workspace_root();
+        let local_ptxas = root.join("target/vendor/cuda/nvidia/cuda_nvcc/bin/ptxas");
+        if !local_ptxas.exists() {
+            return;
+        }
+        let colima_ok = std::process::Command::new("colima")
+            .args(["ssh", "--", "true"])
+            .output()
+            .is_ok_and(|o| o.status.success());
+        if !colima_ok {
+            return;
+        }
+        let dir = root.join("target/lnx");
+        let _ = std::fs::create_dir_all(&dir);
+        let ptx_path = dir.join(format!("test_{tag}_{}.ptx", std::process::id()));
+        let cubin_path = dir.join(format!("test_{tag}_{}.cubin", std::process::id()));
+        std::fs::write(&ptx_path, ptx).unwrap();
+        let out = std::process::Command::new("colima")
+            .args(["ssh", "--"])
+            .arg(&local_ptxas)
+            .args(["-arch=sm_90"])
+            .arg(&ptx_path)
+            .arg("-o")
+            .arg(&cubin_path)
+            .output()
+            .expect("run ptxas via colima");
+        let _ = std::fs::remove_file(&ptx_path);
+        let _ = std::fs::remove_file(&cubin_path);
+        assert!(
+            out.status.success(),
+            "ptxas rejected generated PTX:\n{}\n---\n{ptx}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+
+    /// Validates straight-line + autodiff GPU kernels with real Apple `metal`,
+    /// Khronos `spirv-val`, and NVIDIA `ptxas` (when available).
+    #[test]
+    fn gpu_straight_line_autodiff_validates_with_vendor_tools() {
         let src = r#"
             fn energy_term(k: f64, disp: f64, rest: f64) -> f64 {
                 stretch := disp - rest
@@ -213,51 +389,127 @@ mod tests {
         "#;
         let (ast, _) = check_source(src).expect("check ok");
         let ir = lower_module(&ast);
-        let msl = gpu::emit_apple_metal(&ir).expect("metal emit");
 
-        // Callees must be defined before the kernel uses them.
+        let msl = gpu::emit_apple_metal(&ir).expect("metal emit");
         let k_pos = msl.find("kernel void spring_force_kernel").unwrap();
         assert!(msl.find("grad_energy_term(").unwrap() < k_pos);
         assert!(msl.find("inline float scale(").unwrap() < k_pos);
+        validate_metal_source(&msl, "straight");
 
-        let shim = "#define kernel\n#define device\ntypedef unsigned int uint;\nnamespace metal {}\n";
-        let body = msl.replace("#include <metal_stdlib>", "");
-        let path = std::env::temp_dir().join(format!("apsis_msl_{}.cpp", std::process::id()));
-        std::fs::write(&path, format!("{shim}{body}")).unwrap();
-        let out = std::process::Command::new("clang++")
-            .args(["-fsyntax-only", "-std=c++17", "-Wno-unknown-attributes", "-Werror"])
-            .arg(&path)
-            .output();
-        let _ = std::fs::remove_file(&path);
-        match out {
-            Err(_) => eprintln!("skipping Metal syntax check: clang++ not available"),
-            Ok(o) => assert!(
-                o.status.success(),
-                "generated Metal failed syntax check:\n{}\n---\n{msl}",
-                String::from_utf8_lossy(&o.stderr)
-            ),
-        }
-
-        // The same module must also lower to PTX and SPIR-V without errors.
         let ptx = gpu::emit_nvidia_ptx(&ir).expect("ptx emit");
         assert!(ptx.contains("call.uni"), "PTX must contain real calls: {ptx}");
-        assert!(ptx.find(".func (.param .f64 scale_ret) scale(").unwrap() < ptx.find(".visible .entry").unwrap());
+        assert!(
+            ptx.find(".func (.param .f64 scale_ret) scale(").unwrap()
+                < ptx.find(".visible .entry").unwrap()
+        );
+        validate_ptx_source(&ptx, "straight");
+
         let spv = gpu::emit_vulkan_spirv(&ir).expect("spirv emit");
         assert_eq!(spv.len() % 4, 0);
+        validate_spirv_bytes(&spv, "straight");
+    }
+
+    /// Validates control-flow (if/else, while loop, comparisons, verify_or) GPU kernels
+    /// with real Apple `metal`, Khronos `spirv-val`, and NVIDIA `ptxas`.
+    #[test]
+    fn gpu_control_flow_and_loops_validate_with_vendor_tools() {
+        let src = include_str!("../tests/programs/gpu_control_flow.apsis");
+        let (ast, _) = check_source(src).expect("check ok");
+        let ir = lower_module(&ast);
+
+        let msl = gpu::emit_apple_metal(&ir).expect("metal emit");
+        assert!(msl.contains("switch (_bb)"), "expected structured switch loop in Metal");
+        validate_metal_source(&msl, "cf");
+
+        let ptx = gpu::emit_nvidia_ptx(&ir).expect("ptx emit");
+        assert!(ptx.contains("@%p0 bra $BB_"), "expected conditional branch in PTX");
+        validate_ptx_source(&ptx, "cf");
+
+        let spv = gpu::emit_vulkan_spirv(&ir).expect("spirv emit");
+        assert_eq!(spv.len() % 4, 0);
+        validate_spirv_bytes(&spv, "cf");
     }
 
     #[test]
-    fn gpu_backends_reject_unsupported_control_flow_clearly() {
+    fn gpu_backends_reject_recursion_clearly() {
         let src = r#"
             @shader
-            fn branchy(x: f64) -> f64 {
-                if x > 0.0 { return x } else { return 0.0 - x }
+            fn rec(n: i64) -> i64 {
+                if n <= 1 { return n } else { return rec(n - 1) }
             }
         "#;
         let (ast, _) = check_source(src).expect("check ok");
         let ir = lower_module(&ast);
         let err = gpu::emit_apple_metal(&ir).unwrap_err();
-        assert!(err.contains("control flow"), "got: {err}");
+        assert!(err.contains("recursion"), "got: {err}");
+    }
+
+    #[test]
+    fn differential_semantics_match_across_vm_and_native_targets() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let src = include_str!("../tests/programs/diff_semantics.apsis");
+        let (ast, _) = check_source(src).expect("check ok");
+        let ir = lower_module(&ast);
+        let expected = "1\n0\n1\n0\n1\n0\n0\n7\n150\n3\n99\n";
+
+        // 1. VM
+        let mut vm = apsis_ir::Vm::new(&ir, apsis_ir::Timeline::new_live());
+        let (ret, _) = vm.call_fn("main", vec![]).expect("vm run");
+        assert_eq!(ret, apsis_ir::Val::Int(0));
+        assert_eq!(
+            vm.timeline.stdout_log.join("\n") + "\n",
+            expected,
+            "VM differential mismatch"
+        );
+
+        // 2. macOS arm64 native execution (on Apple Silicon)
+        #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+        {
+            let macho = emit_target_binary(&ir, Target::MacosArm64).expect("macho emit");
+            let bin = std::env::temp_dir().join(format!("apsis_diff_mac_{}", std::process::id()));
+            std::fs::write(&bin, &macho).unwrap();
+            std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+            let out = std::process::Command::new(&bin).output().expect("run macos-arm64");
+            let _ = std::fs::remove_file(&bin);
+            assert_eq!(out.status.code(), Some(0));
+            assert_eq!(
+                String::from_utf8_lossy(&out.stdout),
+                expected,
+                "macos-arm64 differential mismatch"
+            );
+        }
+
+        // 3. Linux arm64 + Linux x86_64 via Colima VM (when running)
+        let colima_ok = std::process::Command::new("colima")
+            .args(["ssh", "--", "true"])
+            .output()
+            .is_ok_and(|o| o.status.success());
+        if colima_ok {
+            let dir = workspace_root().join("target/lnx");
+            let _ = std::fs::create_dir_all(&dir);
+            for (name, target) in [
+                ("linux_arm64", Target::LinuxArm64),
+                ("linux_x86_64", Target::LinuxX86_64),
+            ] {
+                let elf = emit_target_binary(&ir, target).expect("elf emit");
+                let bin = dir.join(format!("diff_{name}_{}", std::process::id()));
+                std::fs::write(&bin, &elf).unwrap();
+                std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+                let out = std::process::Command::new("colima")
+                    .args(["ssh", "--"])
+                    .arg(&bin)
+                    .output()
+                    .expect("run linux elf via colima");
+                let _ = std::fs::remove_file(&bin);
+                assert_eq!(out.status.code(), Some(0), "{name} non-zero exit");
+                assert_eq!(
+                    String::from_utf8_lossy(&out.stdout),
+                    expected,
+                    "{name} differential mismatch"
+                );
+            }
+        }
     }
 
     #[test]

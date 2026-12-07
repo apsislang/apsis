@@ -1,6 +1,6 @@
 //! Dense 16-byte flat index-based `ApsisIR` (zero-C++ successor to MLIR).
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use apsis_core::ast::*;
 
 pub type ValueId = u32;
@@ -89,8 +89,8 @@ pub struct BranchExtra {
 #[derive(Debug, Clone)]
 pub struct VerifyExtra {
     pub claim: ValueId,
-    pub pred_fn: Option<String>,
-    pub min_threshold: Option<f64>,
+    /// Predicate function (user fn or lifted closure `__verify_pred_*`) returning bool.
+    pub pred_fn: String,
     pub fallback: ValueId,
 }
 
@@ -131,6 +131,8 @@ pub struct IrFunction {
 #[derive(Debug, Clone, Default)]
 pub struct IrModule {
     pub functions: Vec<IrFunction>,
+    /// Lowering problems that make the module unsound to execute or compile.
+    pub lowering_errors: Vec<String>,
 }
 
 impl IrModule {
@@ -199,7 +201,7 @@ fn format_op(f: &IrFunction, op: IrOp) -> String {
         OpCode::ClaimWrap => format!("epistemic.claim %{}", op.a),
         OpCode::VerifyOr => {
             let v = &f.verifies[op.a as usize];
-            format!("epistemic.verify_or %{}, fallback=%{}", v.claim, v.fallback)
+            format!("epistemic.verify_or %{} via @{}, fallback=%{}", v.claim, v.pred_fn, v.fallback)
         }
         OpCode::Call | OpCode::EffectCall => {
             let c = &f.calls[op.a as usize];
@@ -273,10 +275,21 @@ pub fn lower_module(ast: &Module) -> IrModule {
     }
 
     let mut functions = Vec::new();
-    for item in &ast.items {
-        if let Item::FnDecl(f) = item {
-            functions.push(lower_fn(f, &fn_ret_types, &unit_variants));
+    let mut lowering_errors = Vec::new();
+    let mut pending: Vec<FnDecl> = ast
+        .items
+        .iter()
+        .filter_map(|it| if let Item::FnDecl(f) = it { Some(f.clone()) } else { None })
+        .collect();
+    let mut lift_counter = 0usize;
+    while let Some(f) = (!pending.is_empty()).then(|| pending.remove(0)) {
+        let (func, lifted, errs) = lower_fn(&f, &fn_ret_types, &unit_variants, &mut lift_counter);
+        functions.push(func);
+        for lf in &lifted {
+            fn_ret_types.insert(lf.name.clone(), IrType::Bool);
         }
+        pending.extend(lifted);
+        lowering_errors.extend(errs);
     }
 
     let requested_grads = collect_grad_requests(&functions);
@@ -291,9 +304,82 @@ pub fn lower_module(ast: &Module) -> IrModule {
         }
     }
 
-    let mut ir_mod = IrModule { functions };
+    let mut ir_mod = IrModule {
+        functions,
+        lowering_errors,
+    };
     crate::opt::optimize_module(&mut ir_mod);
     ir_mod
+}
+
+/// Collects free (captured) variable names in a closure body.
+fn collect_free_vars(
+    e: &Expr,
+    bound: &BTreeSet<String>,
+    fns: &BTreeMap<String, IrType>,
+    out: &mut BTreeSet<String>,
+) {
+    let rec = |x: &Expr, out: &mut BTreeSet<String>| collect_free_vars(x, bound, fns, out);
+    match e {
+        Expr::Path { segments, .. } => {
+            let first = &segments[0];
+            let is_type_path = first.chars().next().is_some_and(|c| c.is_ascii_uppercase());
+            if !bound.contains(first) && !fns.contains_key(first) && !is_type_path {
+                out.insert(first.clone());
+            }
+        }
+        Expr::Binary { lhs, rhs, .. } => {
+            rec(lhs, out);
+            rec(rhs, out);
+        }
+        Expr::UnaryNeg { inner, .. } | Expr::UnaryNot { inner, .. } | Expr::Try { inner, .. } => {
+            rec(inner, out)
+        }
+        Expr::Call { callee, args, .. } => {
+            if !matches!(callee.as_ref(), Expr::Path { segments, .. } if segments.len() == 1) {
+                rec(callee, out);
+            }
+            for a in args {
+                rec(&a.expr, out);
+            }
+        }
+        Expr::MethodCall { receiver, args, .. } => {
+            rec(receiver, out);
+            for a in args {
+                rec(&a.expr, out);
+            }
+        }
+        Expr::FieldAccess { receiver, .. } => rec(receiver, out),
+        Expr::Index { receiver, index, .. } => {
+            rec(receiver, out);
+            rec(index, out);
+        }
+        Expr::IfExpr { cond, then_expr, else_expr, .. } => {
+            rec(cond, out);
+            rec(then_expr, out);
+            rec(else_expr, out);
+        }
+        Expr::ArrayLit { elements, .. } => {
+            for el in elements {
+                rec(el, out);
+            }
+        }
+        Expr::StructInit { fields, .. } => {
+            for (_, fe) in fields {
+                rec(fe, out);
+            }
+        }
+        Expr::Closure { params, body, .. } => {
+            let mut inner = bound.clone();
+            inner.extend(params.iter().cloned());
+            collect_free_vars(body, &inner, fns, out);
+        }
+        Expr::Handle { expr, handler, .. } => {
+            rec(expr, out);
+            rec(handler, out);
+        }
+        Expr::IntLit { .. } | Expr::FloatLit { .. } | Expr::StringLit { .. } | Expr::BoolLit { .. } => {}
+    }
 }
 
 fn collect_grad_requests(fns: &[IrFunction]) -> Vec<String> {
@@ -309,6 +395,12 @@ fn collect_grad_requests(fns: &[IrFunction]) -> Vec<String> {
 }
 
 pub fn lower_ast_type(te: &TypeExpr) -> IrType {
+    // `Claim[T]` / `Untrusted[T]` are static trust markers: same runtime representation as `T`.
+    if matches!(te.name.as_str(), "Claim" | "Untrusted") {
+        if let Some(TypeArg::Type(inner)) = te.args.first() {
+            return lower_ast_type(inner);
+        }
+    }
     match te.name.as_str() {
         "f32" | "f64" | "bf16" | "f16" => IrType::F64,
         "bool" => IrType::Bool,
@@ -328,6 +420,9 @@ struct FnBuilder<'a> {
     slot_values: BTreeMap<u32, ValueId>,
     fn_ret_types: &'a BTreeMap<String, IrType>,
     unit_variants: &'a [String],
+    lifted: Vec<FnDecl>,
+    errors: Vec<String>,
+    lift_counter: &'a mut usize,
 }
 
 impl<'a> FnBuilder<'a> {
@@ -439,7 +534,8 @@ fn lower_fn(
     f: &FnDecl,
     fn_ret_types: &BTreeMap<String, IrType>,
     unit_variants: &[String],
-) -> IrFunction {
+    lift_counter: &mut usize,
+) -> (IrFunction, Vec<FnDecl>, Vec<String>) {
     let ret_ty = f
         .ret_ty
         .as_ref()
@@ -478,6 +574,9 @@ fn lower_fn(
         slot_values: BTreeMap::new(),
         fn_ret_types,
         unit_variants,
+        lifted: Vec::new(),
+        errors: Vec::new(),
+        lift_counter,
     };
 
     for (idx, p) in f.params.iter().enumerate() {
@@ -503,7 +602,7 @@ fn lower_fn(
         }
     }
 
-    b.func
+    (b.func, b.lifted, b.errors)
 }
 
 fn lower_stmts(b: &mut FnBuilder<'_>, stmts: &[Stmt]) {
@@ -877,35 +976,93 @@ fn lower_expr(b: &mut FnBuilder<'_>, expr: &Expr) -> (ValueId, IrType) {
         } => {
             let (recv_v, _) = lower_expr(b, receiver);
             if method == "verify_or" && args.len() == 2 {
-                let mut pred_fn = None;
-                let mut min_threshold = None;
-                if let Expr::Closure { body, .. } = &args[0].expr {
-                    match body.as_ref() {
-                        Expr::Call { callee, .. } => {
-                            if let Expr::Path { segments, .. } = callee.as_ref() {
-                                pred_fn = Some(segments.join("."));
-                            }
-                        }
-                        Expr::Binary {
-                            op: BinOp::GtEq | BinOp::Gt,
-                            rhs,
-                            ..
-                        } => {
-                            if let Expr::FloatLit { value, .. } = rhs.as_ref() {
-                                min_threshold = Some(*value);
-                            } else if let Expr::IntLit { value, .. } = rhs.as_ref() {
-                                min_threshold = Some(*value as f64);
-                            }
-                        }
-                        _ => {}
-                    }
-                }
                 let (fb_v, fb_ty) = lower_expr(b, &args[1].expr);
+                let pred_fn = match &args[0].expr {
+                    // Named predicate function: `c.verify_or(is_safe, fb)`
+                    Expr::Path { segments, .. } if segments.len() == 1 => Some(segments[0].clone()),
+                    // Direct call on the parameter: `|v| is_safe(v)`
+                    Expr::Closure { params, body, .. }
+                        if params.len() == 1
+                            && matches!(body.as_ref(), Expr::Call { callee, args: cargs, .. }
+                                if matches!(callee.as_ref(), Expr::Path { segments, .. } if segments.len() == 1)
+                                && cargs.len() == 1
+                                && matches!(&cargs[0].expr, Expr::Path { segments, .. } if segments.len() == 1 && segments[0] == params[0])) =>
+                    {
+                        if let Expr::Call { callee, .. } = body.as_ref() {
+                            if let Expr::Path { segments, .. } = callee.as_ref() {
+                                Some(segments[0].clone())
+                            } else {
+                                None
+                            }
+                        } else {
+                            None
+                        }
+                    }
+                    // General closure: lift into a synthesized predicate fn (no captures allowed).
+                    Expr::Closure { params, body, span } if params.len() == 1 => {
+                        let mut free = BTreeSet::new();
+                        let bound: BTreeSet<String> = params.iter().cloned().collect();
+                        collect_free_vars(body, &bound, b.fn_ret_types, &mut free);
+                        if !free.is_empty() {
+                            b.errors.push(format!(
+                                "`verify_or` predicate in `{}` captures outer variable(s) {:?}; captured predicates are not supported yet",
+                                b.func.name, free
+                            ));
+                            None
+                        } else {
+                            *b.lift_counter += 1;
+                            let name = format!("__verify_pred_{}_{}", b.func.name, *b.lift_counter);
+                            let pty_name = match fb_ty {
+                                IrType::F64 => "f64",
+                                IrType::Bool => "bool",
+                                _ => "i64",
+                            };
+                            let mk_ty = |n: &str| TypeExpr {
+                                is_linear: false,
+                                is_dyn: false,
+                                name: n.to_string(),
+                                args: Vec::new(),
+                                refinement: None,
+                                span: *span,
+                            };
+                            b.lifted.push(FnDecl {
+                                attrs: Vec::new(),
+                                name: name.clone(),
+                                generics: Vec::new(),
+                                params: vec![Param {
+                                    mode: ParamMode::Let,
+                                    name: params[0].clone(),
+                                    ty: mk_ty(pty_name),
+                                    span: *span,
+                                }],
+                                ret_ty: Some(mk_ty("bool")),
+                                effects: Vec::new(),
+                                requires: Vec::new(),
+                                ensures: Vec::new(),
+                                body: vec![Stmt::Return {
+                                    expr: Some(body.clone()),
+                                    span: *span,
+                                }],
+                                span: *span,
+                            });
+                            Some(name)
+                        }
+                    }
+                    _ => {
+                        b.errors.push(format!(
+                            "`verify_or` in `{}` needs a one-argument predicate (closure or function name)",
+                            b.func.name
+                        ));
+                        None
+                    }
+                };
+                let Some(pred_fn) = pred_fn else {
+                    return (fb_v, fb_ty);
+                };
                 let v_idx = b.func.verifies.len() as u32;
                 b.func.verifies.push(VerifyExtra {
                     claim: recv_v,
                     pred_fn,
-                    min_threshold,
                     fallback: fb_v,
                 });
                 return (b.emit(OpCode::VerifyOr, fb_ty, 0, v_idx, 0), fb_ty);
@@ -923,11 +1080,8 @@ fn lower_expr(b: &mut FnBuilder<'_>, expr: &Expr) -> (ValueId, IrType) {
             }
 
             if callee_name == "claim" && args.len() == 1 {
-                let (v, _) = lower_expr(b, &args[0].expr);
-                return (
-                    b.emit(OpCode::ClaimWrap, IrType::Claim, 0, v, 0),
-                    IrType::Claim,
-                );
+                let (v, vty) = lower_expr(b, &args[0].expr);
+                return (b.emit(OpCode::ClaimWrap, vty, 0, v, 0), vty);
             }
 
             let mut arg_vals = Vec::new();

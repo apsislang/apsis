@@ -3,7 +3,7 @@
 //! Zero LLVM, zero `riscv64-unknown-elf-ld` — encodes 32-bit RV64IM words directly.
 
 use std::collections::BTreeMap;
-use apsis_ir::{BlockId, IrFunction, IrModule, OpCode, ValueId};
+use apsis_ir::{BlockId, IrFunction, IrModule, IrType, OpCode, ValueId};
 
 struct RvCallPatch {
     inst_idx: usize,
@@ -101,6 +101,9 @@ fn compile_rv64_words(module: &IrModule) -> Result<(Vec<u32>, BTreeMap<String, u
     let mut call_patches = Vec::new();
 
     for f in &module.functions {
+        if f.is_shader {
+            continue;
+        }
         fn_words.insert(f.name.clone(), words.len());
         compile_fn_rv64(f, &mut words, &mut call_patches)?;
     }
@@ -150,6 +153,17 @@ fn compile_fn_rv64(
         bb_starts.insert(bb.id, words.len());
         for &vid in &bb.insts {
             let op = f.ops[vid as usize];
+            let touches_f64 = op.ty == IrType::F64
+                || (matches!(
+                    op.opcode,
+                    OpCode::Lt | OpCode::LtEq | OpCode::Gt | OpCode::GtEq | OpCode::Eq | OpCode::NotEq
+                ) && (f.ops[op.a as usize].ty == IrType::F64 || f.ops[op.b as usize].ty == IrType::F64));
+            if touches_f64 {
+                return Err(format!(
+                    "riscv64 backend does not support f64 yet (RV64D not implemented) in `{}`",
+                    f.name
+                ));
+            }
             match op.opcode {
                 OpCode::Nop | OpCode::Param => {}
                 OpCode::ConstInt => {
@@ -212,8 +226,40 @@ fn compile_fn_rv64(
                             words.push(enc_r(0x20, 6, 5, 0, 5, 0x33));
                             words.push(enc_r(0x00, 5, 0, 3, 5, 0x33)); // sltu t0, x0, t0 (snez)
                         }
-                        _ => {}
+                        _ => unreachable!(),
                     }
+                    words.push(enc_sd(5, 2, val_off(vid)));
+                }
+                OpCode::Not => {
+                    words.push(enc_ld(5, 2, val_off(op.a)));
+                    words.push(0x0012_B293); // seqz t0, t0
+                    words.push(enc_sd(5, 2, val_off(vid)));
+                }
+                OpCode::And | OpCode::Or => {
+                    words.push(enc_ld(5, 2, val_off(op.a)));
+                    words.push(enc_ld(6, 2, val_off(op.b)));
+                    let f3 = if op.opcode == OpCode::And { 7 } else { 6 };
+                    words.push(enc_r(0x00, 6, 5, f3, 5, 0x33));
+                    words.push(enc_sd(5, 2, val_off(vid)));
+                }
+                OpCode::ClaimWrap => {
+                    words.push(enc_ld(5, 2, val_off(op.a)));
+                    words.push(enc_sd(5, 2, val_off(vid)));
+                }
+                OpCode::VerifyOr => {
+                    // result = pred(candidate) ? candidate : fallback
+                    let v = &f.verifies[op.a as usize];
+                    words.push(enc_ld(10, 2, val_off(v.claim)));
+                    let idx = words.len();
+                    words.push(0x0000_00EF);
+                    call_patches.push(RvCallPatch {
+                        inst_idx: idx,
+                        target_fn: v.pred_fn.clone(),
+                    });
+                    words.push(enc_ld(6, 2, val_off(v.fallback)));
+                    words.push(enc_ld(5, 2, val_off(v.claim)));
+                    words.push(0x0005_1463); // bne a0, x0, +8
+                    words.push(enc_addi(5, 6, 0)); // mv t0, t1
                     words.push(enc_sd(5, 2, val_off(vid)));
                 }
                 OpCode::Call => {
@@ -264,7 +310,12 @@ fn compile_fn_rv64(
                     words.push(enc_addi(10, 0, 0));
                     emit_rv64_epilogue(words, frame_bytes);
                 }
-                _ => {}
+                other => {
+                    return Err(format!(
+                        "riscv64 backend does not support `{other:?}` yet (in `{}`)",
+                        f.name
+                    ))
+                }
             }
         }
     }

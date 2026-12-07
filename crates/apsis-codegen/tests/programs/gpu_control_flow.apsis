@@ -1,0 +1,33 @@
+// GPU control-flow kernel exercising if/else, while loops, comparisons,
+// boolean logic, helper calls, and verify_or across Metal, PTX, and SPIR-V.
+
+fn clamp_pos(x: f64) -> f64 {
+    if x < 0.0 {
+        return 0.0
+    }
+    if x > 100.0 {
+        return 100.0
+    }
+    return x
+}
+
+@shader
+fn iterate_energy(x: f64, steps: i64) -> f64 {
+    mut acc := clamp_pos(x)
+    mut i := 0
+    while i < steps && acc < 50.0 {
+        if i % 2 == 0 {
+            acc = acc + 1.5
+        } else {
+            acc = acc + 0.5
+        }
+        i = i + 1
+    }
+    c: Claim[f64] = claim(acc)
+    safe := c.verify_or(|v| v >= 0.0 && v <= 100.0, 0.0)
+    return safe
+}
+
+fn main() -> i64 {
+    return 0
+}

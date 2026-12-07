@@ -237,7 +237,12 @@ fn compile_fn_arm64(
                             OpCode::Sub => words.push(0x1E6A_3929),
                             OpCode::Mul => words.push(0x1E6A_0929),
                             OpCode::Div => words.push(0x1E6A_1929),
-                            _ => {}
+                            _ => {
+                                return Err(format!(
+                                    "`%` on f64 is not supported in native ARM64 codegen (in `{}`)",
+                                    f.name
+                                ))
+                            }
                         }
                         words.push(0x9E66_0129); // fmov x9, d9
                     } else {
@@ -257,13 +262,32 @@ fn compile_fn_arm64(
                 }
                 OpCode::Eq | OpCode::NotEq | OpCode::Lt | OpCode::LtEq | OpCode::Gt | OpCode::GtEq
                 | OpCode::And | OpCode::Or => {
-                    words.push(enc_ldr_x(9, val_off(op.a)));
-                    words.push(enc_ldr_x(10, val_off(op.b)));
+                    emit_ldr_fp(words, 9, val_off(op.a));
+                    emit_ldr_fp(words, 10, val_off(op.b));
+                    let is_f64 = f.ops[op.a as usize].ty == IrType::F64
+                        || f.ops[op.b as usize].ty == IrType::F64;
                     match op.opcode {
                         OpCode::And => words.push(0x8A0A_0129),
                         OpCode::Or => words.push(0xAA0A_0129),
+                        _ if is_f64 => {
+                            words.push(0x9E67_0129); // fmov d9, x9
+                            words.push(0x9E67_014A); // fmov d10, x10
+                            words.push(0x1E6A_2120); // fcmp d9, d10
+                            // `cset` encodes the *inverted* condition. Float conditions chosen so
+                            // ordered compares are false on NaN (MI/LS/GT/GE/EQ) and `!=` is true.
+                            let inv_cond: u32 = match op.opcode {
+                                OpCode::Eq => 0x1,    // EQ -> NE
+                                OpCode::NotEq => 0x0, // NE -> EQ
+                                OpCode::Lt => 0x5,    // MI -> PL
+                                OpCode::LtEq => 0x8,  // LS -> HI
+                                OpCode::Gt => 0xD,    // GT -> LE
+                                OpCode::GtEq => 0xB,  // GE -> LT
+                                _ => unreachable!(),
+                            };
+                            words.push(0x9A9F_07E9 | (inv_cond << 12));
+                        }
                         _ => {
-                            words.push(0xEB0A_013F);
+                            words.push(0xEB0A_013F); // cmp x9, x10
                             let inv_cond: u32 = match op.opcode {
                                 OpCode::Eq => 0x1,
                                 OpCode::NotEq => 0x0,
@@ -271,21 +295,32 @@ fn compile_fn_arm64(
                                 OpCode::GtEq => 0xB,
                                 OpCode::Gt => 0xD,
                                 OpCode::LtEq => 0xC,
-                                _ => 0x1,
+                                _ => unreachable!(),
                             };
                             words.push(0x9A9F_07E9 | (inv_cond << 12));
                         }
                     }
-                    words.push(enc_str_x(9, val_off(vid)));
+                    emit_str_fp(words, 9, val_off(vid));
                 }
                 OpCode::ClaimWrap => {
-                    words.push(enc_ldr_x(9, val_off(op.a)));
-                    words.push(enc_str_x(9, val_off(vid)));
+                    emit_ldr_fp(words, 9, val_off(op.a));
+                    emit_str_fp(words, 9, val_off(vid));
                 }
                 OpCode::VerifyOr => {
+                    // Epistemic gate: result = pred(candidate) ? candidate : fallback
                     let v = &f.verifies[op.a as usize];
-                    words.push(enc_ldr_x(9, val_off(v.claim)));
-                    words.push(enc_str_x(9, val_off(vid)));
+                    emit_ldr_fp(words, 0, val_off(v.claim));
+                    let call_idx = words.len();
+                    words.push(0x9400_0000);
+                    call_patches.push(CallPatch {
+                        inst_idx: call_idx,
+                        target_fn: v.pred_fn.clone(),
+                    });
+                    emit_ldr_fp(words, 10, val_off(v.fallback));
+                    emit_ldr_fp(words, 9, val_off(v.claim));
+                    words.push(0xF100_001F); // cmp x0, #0
+                    words.push(0x9A8A_1129); // csel x9, x9, x10, ne
+                    emit_str_fp(words, 9, val_off(vid));
                 }
                 OpCode::Call | OpCode::EffectCall => {
                     let c = &f.calls[op.a as usize];
@@ -362,9 +397,11 @@ fn compile_fn_arm64(
                     emit_mov_imm64(words, 0, 0);
                     emit_epilogue_any(words, frame_bytes as u64);
                 }
-                _ => {
-                    emit_mov_imm64(words, 9, 0);
-                    emit_str_fp(words, 9, val_off(vid));
+                other => {
+                    return Err(format!(
+                        "native ARM64 codegen does not support `{other:?}` yet (in `{}`)",
+                        f.name
+                    ));
                 }
             }
         }

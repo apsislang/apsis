@@ -81,6 +81,8 @@ impl Rv64Emu {
                         (0x20, 0) => a.wrapping_sub(b),
                         (0x00, 2) => u64::from(sa < sb),
                         (0x00, 3) => u64::from(a < b),
+                        (0x00, 6) => a | b,
+                        (0x00, 7) => a & b,
                         (0x01, 0) => sa.wrapping_mul(sb) as u64,
                         (0x01, 4) => {
                             if sb == 0 { u64::MAX } else { sa.wrapping_div(sb) as u64 }
@@ -105,13 +107,14 @@ impl Rv64Emu {
                     let imm = ((imm << 20) >> 20) as i64;
                     self.sd(self.x[rs1].wrapping_add(imm as u64), self.x[rs2])?;
                 }
-                0x63 if funct3 == 0 => {
+                0x63 if funct3 == 0 || funct3 == 1 => {
                     let imm = (((inst >> 31) & 1) << 12)
                         | (((inst >> 7) & 1) << 11)
                         | (((inst >> 25) & 0x3F) << 5)
                         | (((inst >> 8) & 0xF) << 1);
                     let imm = (((imm as i32) << 19) >> 19) as i64;
-                    if self.x[rs1] == self.x[rs2] {
+                    let eq = self.x[rs1] == self.x[rs2];
+                    if (funct3 == 0 && eq) || (funct3 == 1 && !eq) {
                         next = self.pc.wrapping_add(imm as u64);
                     }
                 }

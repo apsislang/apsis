@@ -94,22 +94,22 @@ specification is still design, not implementation.
 
 | Target | Verified by | Notes |
 | :--- | :--- | :--- |
-| `macos-arm64` | **Native execution** in tests | Int + IEEE-754 `f64`, calls, branches, loops, stack arrays, `stdout` via `_write`. Self-signed Mach-O. |
-| `freestanding-riscv64` | **Executed in an in-repo RV64IM emulator** | Recursion, loops, mul/div/rem, 64-bit immediates. |
-| `wasm32` | **Executed in V8 (Node)** in tests (skipped if `node` absent) | Loops, branches, recursion, `f64`, autodiff output. |
-| `metal` | **clang++ syntax check** in tests (skipped if absent) | Straight-line kernels + calls; `f64` lowered to `float`. Not compiled by Apple's `metal` toolchain yet. |
-| `linux-arm64` | Shares ARM64 codegen with `macos-arm64`; ELF wrapper **not executed** | |
+| `macos-arm64` | **Native execution** in tests | Int + IEEE-754 `f64` (including NaN-safe compares), calls, branches, loops, stack arrays, `verify_or` closure lifting, `stdout` via `_write`. Self-signed Mach-O. |
+| `linux-arm64` | **Executed in Linux VM (Colima)** in differential tests | Shares ARM64 codegen with `macos-arm64`; Linux ELF64 `SYS_write`/`SYS_exit` verified identically against VM and `macos-arm64`. |
+| `linux-x86_64` | **Executed via QEMU in Linux VM (Colima)** in differential tests | Int + SSE2 IEEE-754 `f64` (NaN-safe `ucomisd`), `f64_to_i64`, stack arrays, `verify_or` closure lifting, Linux `SYS_write`/`SYS_exit`. |
+| `freestanding-riscv64` | **Executed in an in-repo RV64IM emulator** | Recursion, loops, mul/div/rem, 64-bit immediates, `verify_or` closure lifting (integer-only; `f64` rejected explicitly). |
+| `wasm32` | **Executed in V8 (Node)** in tests (skipped if `node` absent) | Loops, branches, recursion, `f64`, autodiff output, `verify_or` closure lifting. |
+| `metal` | **Compiled with Apple `metal` compiler** (`xcrun -sdk macosx metal`, `clang++` fallback) | Straight-line & multi-block control-flow kernels (`if/else`, `while`, calls, `verify_or`) lowered to structured `while`/`switch`; `f64` lowered to `float`. |
+| `ptx` | **Assembled with NVIDIA `ptxas -arch=sm_90`** (when available) | Straight-line & multi-block control-flow kernels (`$BB_` branches, loops, `call.uni`, `verify_or`). |
+| `spirv` | **Validated with Khronos `spirv-val --target-env spv1.6`** (when available) | Straight-line & multi-block control-flow (`OpLoopMerge` + `OpSwitch` structured CFG) emitted as a `Linkage` library module; no `GLCompute` entry point yet. |
 | `linux-riscv64` | Shares RV64 codegen with emulator-tested path; ELF wrapper **not executed** | |
-| `linux-x86_64` | Header checks only — **not executed** | Integer subset; no float support yet. |
 | `freestanding-arm64` | Header checks only — **not executed** | |
-| `ptx` | Structural tests only — **not validated with `ptxas`** | Straight-line kernels with real `call.uni` device calls. |
-| `spirv` | Structural tests only — **not validated with `spirv-val`** | Emitted as a `Linkage` library module; no compute entry point yet. |
 | `qasm3` | Text output only | |
 
 ### Not implemented yet
 
 - **Self-hosting.** `examples/10` and `examples/11` are ordinary Apsis programs that compute ARM64 instruction words; they are *not* a compiler written in Apsis. Stage 1/2 in [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) remain plans.
-- Structured concurrency, arenas/`Place`, `@layout` codegen, `Untrusted` sanitizers, GPU control flow, real effect handlers (`handle ... with`), and most of `std.*`.
+- Structured concurrency, arenas/`Place`, `@layout` codegen, `Untrusted` sanitizers, capturing closures in `verify_or`, `GLCompute` SPIR-V buffer bindings, real effect handlers (`handle ... with`), and most of `std.*`.
 
 ---
 

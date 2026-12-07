@@ -6,6 +6,11 @@ use apsis_ir::{IrFunction, IrModule, IrType, OpCode, ValueId};
 
 pub fn emit_wasm_module(module: &IrModule) -> Result<Vec<u8>, String> {
     let mut fn_indices = BTreeMap::new();
+    let ret_types: BTreeMap<String, IrType> =
+        module.functions.iter().map(|f| (f.name.clone(), f.ret_ty)).collect();
+    if let Some(e) = module.lowering_errors.first() {
+        return Err(e.clone());
+    }
     for (idx, f) in module.functions.iter().enumerate() {
         fn_indices.insert(f.name.clone(), idx as u32);
     }
@@ -53,7 +58,7 @@ pub fn emit_wasm_module(module: &IrModule) -> Result<Vec<u8>, String> {
     let mut code_sec = Vec::new();
     push_leb_u32(&mut code_sec, module.functions.len() as u32);
     for f in &module.functions {
-        let body = emit_wasm_fn_body(f, &fn_indices)?;
+        let body = emit_wasm_fn_body(f, &fn_indices, &ret_types)?;
         push_leb_u32(&mut code_sec, body.len() as u32);
         code_sec.extend_from_slice(&body);
     }
@@ -69,7 +74,12 @@ fn wasm_valtype(ty: IrType) -> u8 {
     }
 }
 
-fn emit_wasm_fn_body(f: &IrFunction, fn_indices: &BTreeMap<String, u32>) -> Result<Vec<u8>, String> {
+fn emit_wasm_fn_body(
+    f: &IrFunction,
+    fn_indices: &BTreeMap<String, u32>,
+    ret_types: &BTreeMap<String, IrType>,
+) -> Result<Vec<u8>, String> {
+    let callee_returns_value = |name: &str| ret_types.get(name).is_some_and(|t| *t != IrType::Void);
     // Map each SSA `ValueId` and mutable `slot` to a Wasm local index after parameters
     let base_slots = f.params.len() as u32;
     let base_regs = base_slots + f.num_locals;
@@ -196,7 +206,12 @@ fn emit_wasm_fn_body(f: &IrFunction, fn_indices: &BTreeMap<String, u32>) -> Resu
                         (_, OpCode::Mul) => 0x7E,
                         (_, OpCode::Div) => 0x7F,
                         (_, OpCode::Rem) => 0x81,
-                        _ => unreachable!(),
+                        _ => {
+                            return Err(format!(
+                                "`%` on f64 is not supported on wasm32 (in `{}`)",
+                                f.name
+                            ))
+                        }
                     };
                     body.push(wop);
                     body.push(0x21);
@@ -230,18 +245,72 @@ fn emit_wasm_fn_body(f: &IrFunction, fn_indices: &BTreeMap<String, u32>) -> Resu
                 }
                 OpCode::Call => {
                     let c = &f.calls[op.a as usize];
-                    if let Some(&fidx) = fn_indices.get(&c.callee) {
-                        for &a in &c.args {
-                            body.push(0x20);
-                            push_leb_u32(&mut body, reg_local(a));
-                        }
-                        body.push(0x10); // call
-                        push_leb_u32(&mut body, fidx);
-                        if op.ty != IrType::Void {
-                            body.push(0x21);
-                            push_leb_u32(&mut body, dst);
-                        }
+                    if c.callee == "f64_to_i64" && c.args.len() == 1 {
+                        body.push(0x20);
+                        push_leb_u32(&mut body, reg_local(c.args[0]));
+                        body.push(0xB0); // i64.trunc_f64_s
+                        body.push(0x21);
+                        push_leb_u32(&mut body, dst);
+                        continue;
                     }
+                    let Some(&fidx) = fn_indices.get(&c.callee) else {
+                        return Err(format!(
+                            "wasm32 backend cannot call `{}` from `{}` (no host imports yet)",
+                            c.callee, f.name
+                        ));
+                    };
+                    for &a in &c.args {
+                        body.push(0x20);
+                        push_leb_u32(&mut body, reg_local(a));
+                    }
+                    body.push(0x10); // call
+                    push_leb_u32(&mut body, fidx);
+                    if callee_returns_value(c.callee.as_str()) {
+                        body.push(0x21);
+                        push_leb_u32(&mut body, dst);
+                    }
+                }
+                OpCode::ClaimWrap => {
+                    body.push(0x20);
+                    push_leb_u32(&mut body, reg_local(op.a));
+                    body.push(0x21);
+                    push_leb_u32(&mut body, dst);
+                }
+                OpCode::VerifyOr => {
+                    // select(candidate, fallback, pred(candidate) != 0)
+                    let v = &f.verifies[op.a as usize];
+                    let Some(&pidx) = fn_indices.get(&v.pred_fn) else {
+                        return Err(format!("unknown verify predicate `{}`", v.pred_fn));
+                    };
+                    body.push(0x20);
+                    push_leb_u32(&mut body, reg_local(v.claim));
+                    body.push(0x20);
+                    push_leb_u32(&mut body, reg_local(v.fallback));
+                    body.push(0x20);
+                    push_leb_u32(&mut body, reg_local(v.claim));
+                    body.push(0x10);
+                    push_leb_u32(&mut body, pidx);
+                    body.push(0xA7); // i32.wrap_i64
+                    body.push(0x1B); // select
+                    body.push(0x21);
+                    push_leb_u32(&mut body, dst);
+                }
+                OpCode::Not => {
+                    body.push(0x20);
+                    push_leb_u32(&mut body, reg_local(op.a));
+                    body.push(0x50); // i64.eqz
+                    body.push(0xAD); // i64.extend_i32_u
+                    body.push(0x21);
+                    push_leb_u32(&mut body, dst);
+                }
+                OpCode::And | OpCode::Or => {
+                    body.push(0x20);
+                    push_leb_u32(&mut body, reg_local(op.a));
+                    body.push(0x20);
+                    push_leb_u32(&mut body, reg_local(op.b));
+                    body.push(if op.opcode == OpCode::And { 0x83 } else { 0x84 });
+                    body.push(0x21);
+                    push_leb_u32(&mut body, dst);
                 }
                 OpCode::Jump => {
                     body.push(0x41);
@@ -274,7 +343,12 @@ fn emit_wasm_fn_body(f: &IrFunction, fn_indices: &BTreeMap<String, u32>) -> Resu
                 OpCode::RetVoid => {
                     body.push(0x0F);
                 }
-                _ => {}
+                other => {
+                    return Err(format!(
+                        "wasm32 backend does not support `{other:?}` yet (in `{}`)",
+                        f.name
+                    ))
+                }
             }
         }
 
