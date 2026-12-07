@@ -970,6 +970,42 @@ mod tests {
     }
 
     #[test]
+    fn executes_rv64d_fp64_autodiff_nan_and_sovereign_runtime() {
+        // 1. Reverse-mode autodiff `grad_sq_loss(3.0, 4.0, 10.0)` (= 16.0) + `sqrt_f64(81.0)` (= 9.0)
+        //    + IEEE-754 NaN comparisons + `i64_to_f64` on RV64IMFD!
+        let fp_src = r#"
+            import std.math.{sqrt_f64}
+
+            fn sq_loss(w: f64, x: f64, target: f64) -> f64 {
+                err := w * x - target
+                return err * err
+            }
+
+            fn main() -> i64 {
+                g := grad_sq_loss(3.0, 4.0, 10.0)
+                s := sqrt_f64(81.0)
+                z := 0.0
+                nan := z / z
+                n_eq := if nan == nan { 1 } else { 0 }
+                n_ne := if nan != nan { 1 } else { 0 }
+                n_lt := if nan < 1.0 { 1 } else { 0 }
+                b := i64_to_f64(5) * 2.0
+                // g=16, s=9, b=10 => 35 ; n_eq=0, n_ne=1, n_lt=0 => 35010
+                return f64_to_i64(g + s + b) * 1000 + n_eq * 100 + n_ne * 10 + n_lt
+            }
+        "#;
+        assert_eq!(compile_and_emulate_rv64(fp_src).unwrap(), 35_010);
+
+        // 2. Full `12_sovereign_runtime.apsis` (`@layout` + `Untrusted` + `handle ... with` +
+        //    `~Arena` + `~Budget` + `f64` sensor) executed on RV64IMFD!
+        let sov_src = include_str!("../../../examples/12_sovereign_runtime.apsis").replace(
+            "fn main() -> i64 with !IO {\n    r := run_cycle(untrusted(400))\n    print_i64(r)\n    return 0\n}",
+            "fn main() -> i64 {\n    return run_cycle(untrusted(400))\n}",
+        );
+        assert_eq!(compile_and_emulate_rv64(&sov_src).unwrap(), 425_060);
+    }
+
+    #[test]
     fn sha256_matches_nist_vector() {
         let digest = sha256::sha256(b"abc");
         let hex: String = digest.iter().map(|b| format!("{b:02x}")).collect();

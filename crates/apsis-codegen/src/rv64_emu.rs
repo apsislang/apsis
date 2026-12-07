@@ -1,4 +1,4 @@
-//! Test-only RV64IM interpreter used to *execute* (not just inspect) the
+//! Test-only RV64IMFD interpreter used to *execute* (not just inspect) the
 //! `freestanding-riscv64` firmware images emitted by `riscv64.rs`.
 //!
 //! Supports exactly the instruction subset our backend emits; any other
@@ -6,6 +6,7 @@
 
 pub struct Rv64Emu {
     pub x: [u64; 32],
+    pub f: [f64; 32],
     pub pc: u64,
     pub mem: Vec<u8>,
 }
@@ -16,7 +17,12 @@ impl Rv64Emu {
         mem[..image.len()].copy_from_slice(image);
         let mut x = [0u64; 32];
         x[2] = (mem_size as u64) - 16; // sp at top of RAM, 16-byte aligned
-        Self { x, pc: 0, mem }
+        Self {
+            x,
+            f: [0.0; 32],
+            pc: 0,
+            mem,
+        }
     }
 
     fn ld(&self, addr: u64) -> Result<u64, String> {
@@ -137,6 +143,49 @@ impl Rv64Emu {
                         self.x[rd] = next;
                     }
                     next = target;
+                }
+                0x53 => {
+                    // RV64D double-precision IEEE-754 floating-point instructions
+                    match (funct7, rs2, funct3) {
+                        (0x79, 0, 0) => self.f[rd] = f64::from_bits(self.x[rs1]), // fmv.d.x
+                        (0x71, 0, 0) => {
+                            if rd != 0 {
+                                self.x[rd] = self.f[rs1].to_bits();
+                            }
+                        } // fmv.x.d
+                        (0x01, _, _) => self.f[rd] = self.f[rs1] + self.f[rs2], // fadd.d
+                        (0x05, _, _) => self.f[rd] = self.f[rs1] - self.f[rs2], // fsub.d
+                        (0x09, _, _) => self.f[rd] = self.f[rs1] * self.f[rs2], // fmul.d
+                        (0x0D, _, _) => self.f[rd] = self.f[rs1] / self.f[rs2], // fdiv.d
+                        (0x11, _, 1) => self.f[rd] = -self.f[rs1],              // fsgnjn.d
+                        (0x51, _, 2) => {
+                            if rd != 0 {
+                                self.x[rd] = u64::from(self.f[rs1] == self.f[rs2]);
+                            }
+                        } // feq.d
+                        (0x51, _, 1) => {
+                            if rd != 0 {
+                                self.x[rd] = u64::from(self.f[rs1] < self.f[rs2]);
+                            }
+                        } // flt.d
+                        (0x51, _, 0) => {
+                            if rd != 0 {
+                                self.x[rd] = u64::from(self.f[rs1] <= self.f[rs2]);
+                            }
+                        } // fle.d
+                        (0x61, 2, _) => {
+                            if rd != 0 {
+                                self.x[rd] = (self.f[rs1] as i64) as u64;
+                            }
+                        } // fcvt.l.d
+                        (0x69, 2, _) => self.f[rd] = (self.x[rs1] as i64) as f64, // fcvt.d.l
+                        _ => {
+                            return Err(format!(
+                                "unsupported RV64D f7={funct7:#x} rs2={rs2} f3={funct3} @ {:#x}",
+                                self.pc
+                            ))
+                        }
+                    }
                 }
                 0x73 if inst == 0x0010_0073 => return Ok(self.x[10] as i64), // ebreak
                 _ => return Err(format!("unsupported instruction {inst:#010x} @ {:#x}", self.pc)),

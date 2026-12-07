@@ -173,22 +173,16 @@ fn compile_fn_rv64(
         bb_starts.insert(bb.id, words.len());
         for &vid in &bb.insts {
             let op = f.ops[vid as usize];
-            let touches_f64 = op.ty == IrType::F64
-                || (matches!(
-                    op.opcode,
-                    OpCode::Lt | OpCode::LtEq | OpCode::Gt | OpCode::GtEq | OpCode::Eq | OpCode::NotEq
-                ) && (f.ops[op.a as usize].ty == IrType::F64 || f.ops[op.b as usize].ty == IrType::F64));
-            if touches_f64 {
-                return Err(format!(
-                    "riscv64 backend does not support f64 yet (RV64D not implemented) in `{}`",
-                    f.name
-                ));
-            }
             match op.opcode {
                 OpCode::Nop | OpCode::Param => {}
                 OpCode::ConstInt => {
                     let imm = f.int_pool[op.a as usize];
                     emit_li_rv64(words, 5, imm);
+                    words.push(enc_sd(5, 2, val_off(vid)));
+                }
+                OpCode::ConstFloat => {
+                    let bits = f.float_pool[op.a as usize].to_bits() as i64;
+                    emit_li_rv64(words, 5, bits);
                     words.push(enc_sd(5, 2, val_off(vid)));
                 }
                 OpCode::ConstBool => {
@@ -207,46 +201,90 @@ fn compile_fn_rv64(
                 }
                 OpCode::Neg => {
                     words.push(enc_ld(5, 2, val_off(op.a)));
-                    words.push(enc_r(0x20, 5, 0, 0, 5, 0x33)); // sub t0, x0, t0
+                    if op.ty == IrType::F64 {
+                        words.push(enc_r(0x79, 0, 5, 0, 0, 0x53)); // fmv.d.x f0, t0
+                        words.push(enc_r(0x11, 0, 0, 1, 0, 0x53)); // fsgnjn.d f0, f0, f0
+                        words.push(enc_r(0x71, 0, 0, 0, 5, 0x53)); // fmv.x.d t0, f0
+                    } else {
+                        words.push(enc_r(0x20, 5, 0, 0, 5, 0x33)); // sub t0, x0, t0
+                    }
                     words.push(enc_sd(5, 2, val_off(vid)));
                 }
                 OpCode::Add | OpCode::Sub | OpCode::Mul | OpCode::Div | OpCode::Rem => {
                     words.push(enc_ld(5, 2, val_off(op.a)));
                     words.push(enc_ld(6, 2, val_off(op.b)));
-                    let inst = match op.opcode {
-                        OpCode::Add => enc_r(0x00, 6, 5, 0, 5, 0x33), // add t0, t0, t1
-                        OpCode::Sub => enc_r(0x20, 6, 5, 0, 5, 0x33), // sub t0, t0, t1
-                        OpCode::Mul => enc_r(0x01, 6, 5, 0, 5, 0x33), // mul t0, t0, t1 (RV64M)
-                        OpCode::Div => enc_r(0x01, 6, 5, 4, 5, 0x33), // div t0, t0, t1 (RV64M)
-                        OpCode::Rem => enc_r(0x01, 6, 5, 6, 5, 0x33), // rem t0, t0, t1 (RV64M)
-                        _ => unreachable!(),
-                    };
-                    words.push(inst);
+                    if op.ty == IrType::F64 {
+                        let f7 = match op.opcode {
+                            OpCode::Add => 0x01,
+                            OpCode::Sub => 0x05,
+                            OpCode::Mul => 0x09,
+                            OpCode::Div => 0x0D,
+                            _ => {
+                                return Err(format!(
+                                    "`%` on f64 is not supported in RISC-V codegen (in `{}`)",
+                                    f.name
+                                ))
+                            }
+                        };
+                        words.push(enc_r(0x79, 0, 5, 0, 0, 0x53)); // fmv.d.x f0, t0
+                        words.push(enc_r(0x79, 0, 6, 0, 1, 0x53)); // fmv.d.x f1, t1
+                        words.push(enc_r(f7, 1, 0, 7, 0, 0x53)); // fop.d f0, f0, f1
+                        words.push(enc_r(0x71, 0, 0, 0, 5, 0x53)); // fmv.x.d t0, f0
+                    } else {
+                        let inst = match op.opcode {
+                            OpCode::Add => enc_r(0x00, 6, 5, 0, 5, 0x33), // add t0, t0, t1
+                            OpCode::Sub => enc_r(0x20, 6, 5, 0, 5, 0x33), // sub t0, t0, t1
+                            OpCode::Mul => enc_r(0x01, 6, 5, 0, 5, 0x33), // mul t0, t0, t1 (RV64M)
+                            OpCode::Div => enc_r(0x01, 6, 5, 4, 5, 0x33), // div t0, t0, t1 (RV64M)
+                            OpCode::Rem => enc_r(0x01, 6, 5, 6, 5, 0x33), // rem t0, t0, t1 (RV64M)
+                            _ => unreachable!(),
+                        };
+                        words.push(inst);
+                    }
                     words.push(enc_sd(5, 2, val_off(vid)));
                 }
                 OpCode::Lt | OpCode::LtEq | OpCode::Gt | OpCode::GtEq | OpCode::Eq | OpCode::NotEq => {
                     words.push(enc_ld(5, 2, val_off(op.a)));
                     words.push(enc_ld(6, 2, val_off(op.b)));
-                    match op.opcode {
-                        OpCode::Lt => words.push(enc_r(0x00, 6, 5, 2, 5, 0x33)), // slt t0, t0, t1
-                        OpCode::Gt => words.push(enc_r(0x00, 5, 6, 2, 5, 0x33)), // slt t0, t1, t0
-                        OpCode::LtEq => {
-                            words.push(enc_r(0x00, 5, 6, 2, 5, 0x33)); // t1 < t0
-                            words.push(enc_xori(5, 5, 1));
+                    if f.ops[op.a as usize].ty == IrType::F64
+                        || f.ops[op.b as usize].ty == IrType::F64
+                    {
+                        words.push(enc_r(0x79, 0, 5, 0, 0, 0x53)); // fmv.d.x f0, t0
+                        words.push(enc_r(0x79, 0, 6, 0, 1, 0x53)); // fmv.d.x f1, t1
+                        match op.opcode {
+                            OpCode::Eq => words.push(enc_r(0x51, 1, 0, 2, 5, 0x53)), // feq.d t0, f0, f1
+                            OpCode::NotEq => {
+                                words.push(enc_r(0x51, 1, 0, 2, 5, 0x53)); // feq.d
+                                words.push(enc_xori(5, 5, 1)); // !(a == b), true for NaN
+                            }
+                            OpCode::Lt => words.push(enc_r(0x51, 1, 0, 1, 5, 0x53)), // flt.d t0, f0, f1
+                            OpCode::LtEq => words.push(enc_r(0x51, 1, 0, 0, 5, 0x53)), // fle.d t0, f0, f1
+                            OpCode::Gt => words.push(enc_r(0x51, 0, 1, 1, 5, 0x53)), // flt.d t0, f1, f0
+                            OpCode::GtEq => words.push(enc_r(0x51, 0, 1, 0, 5, 0x53)), // fle.d t0, f1, f0
+                            _ => unreachable!(),
                         }
-                        OpCode::GtEq => {
-                            words.push(enc_r(0x00, 6, 5, 2, 5, 0x33)); // t0 < t1
-                            words.push(enc_xori(5, 5, 1));
+                    } else {
+                        match op.opcode {
+                            OpCode::Lt => words.push(enc_r(0x00, 6, 5, 2, 5, 0x33)), // slt t0, t0, t1
+                            OpCode::Gt => words.push(enc_r(0x00, 5, 6, 2, 5, 0x33)), // slt t0, t1, t0
+                            OpCode::LtEq => {
+                                words.push(enc_r(0x00, 5, 6, 2, 5, 0x33)); // t1 < t0
+                                words.push(enc_xori(5, 5, 1));
+                            }
+                            OpCode::GtEq => {
+                                words.push(enc_r(0x00, 6, 5, 2, 5, 0x33)); // t0 < t1
+                                words.push(enc_xori(5, 5, 1));
+                            }
+                            OpCode::Eq => {
+                                words.push(enc_r(0x20, 6, 5, 0, 5, 0x33)); // sub t0, t0, t1
+                                words.push(0x0012_B293); // sltiu t0, t0, 1 (seqz)
+                            }
+                            OpCode::NotEq => {
+                                words.push(enc_r(0x20, 6, 5, 0, 5, 0x33));
+                                words.push(enc_r(0x00, 5, 0, 3, 5, 0x33)); // sltu t0, x0, t0 (snez)
+                            }
+                            _ => unreachable!(),
                         }
-                        OpCode::Eq => {
-                            words.push(enc_r(0x20, 6, 5, 0, 5, 0x33)); // sub t0, t0, t1
-                            words.push(0x0012_B293); // sltiu t0, t0, 1 (seqz)
-                        }
-                        OpCode::NotEq => {
-                            words.push(enc_r(0x20, 6, 5, 0, 5, 0x33));
-                            words.push(enc_r(0x00, 5, 0, 3, 5, 0x33)); // sltu t0, x0, t0 (snez)
-                        }
-                        _ => unreachable!(),
                     }
                     words.push(enc_sd(5, 2, val_off(vid)));
                 }
@@ -380,6 +418,18 @@ fn compile_fn_rv64(
                             words.push(enc_sd(28, 2, val_off(vid)));
                         }
                         "budget_close" if c.args.len() == 1 => {}
+                        "f64_to_i64" if c.args.len() == 1 => {
+                            words.push(enc_ld(5, 2, val_off(c.args[0])));
+                            words.push(enc_r(0x79, 0, 5, 0, 0, 0x53)); // fmv.d.x f0, t0
+                            words.push(enc_r(0x61, 2, 0, 1, 5, 0x53)); // fcvt.l.d t0, f0, rtz
+                            words.push(enc_sd(5, 2, val_off(vid)));
+                        }
+                        "i64_to_f64" if c.args.len() == 1 => {
+                            words.push(enc_ld(5, 2, val_off(c.args[0])));
+                            words.push(enc_r(0x69, 2, 5, 0, 0, 0x53)); // fcvt.d.l f0, t0
+                            words.push(enc_r(0x71, 0, 0, 0, 5, 0x53)); // fmv.x.d t0, f0
+                            words.push(enc_sd(5, 2, val_off(vid)));
+                        }
                         _ => {
                             for (i, &avid) in c.args.iter().take(8).enumerate() {
                                 words.push(enc_ld((10 + i) as u8, 2, val_off(avid)));
