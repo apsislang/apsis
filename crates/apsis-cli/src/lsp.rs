@@ -5,7 +5,7 @@
 
 use std::collections::BTreeMap;
 use std::io::{self, BufRead, Write};
-use apsis_core::check_source;
+use apsis_core::{ast::*, check_source, fmt::format_source, parse_source};
 
 pub fn run_stdio_lsp() -> io::Result<()> {
     let stdin = io::stdin();
@@ -36,7 +36,7 @@ pub fn handle_lsp_message(
         "initialize" => {
             let id = req_id.unwrap_or_else(|| "1".to_string());
             let body = format!(
-                "{{\"jsonrpc\":\"2.0\",\"id\":{id},\"result\":{{\"capabilities\":{{\"textDocumentSync\":1,\"hoverProvider\":true}},\"serverInfo\":{{\"name\":\"apsis-lsp\",\"version\":\"0.1.0\"}}}}}}"
+                "{{\"jsonrpc\":\"2.0\",\"id\":{id},\"result\":{{\"capabilities\":{{\"textDocumentSync\":1,\"hoverProvider\":true,\"definitionProvider\":true,\"documentSymbolProvider\":true,\"documentFormattingProvider\":true,\"completionProvider\":{{\"triggerCharacters\":[\".\",\"!\",\"@\"]}}}},\"serverInfo\":{{\"name\":\"apsis-lsp\",\"version\":\"0.1.0\"}}}}}}"
             );
             write_lsp_frame(out, &body)?;
         }
@@ -57,13 +57,24 @@ pub fn handle_lsp_message(
         "textDocument/hover" => {
             let id = req_id.unwrap_or_else(|| "null".to_string());
             let uri = extract_json_str(msg, "uri").unwrap_or_default();
+            let line = extract_json_usize(msg, "line");
+            let ch = extract_json_usize(msg, "character");
             let md = if let Some(src) = docs.get(&uri) {
-                match check_source(src) {
-                    Ok((_, s)) => format!(
-                        "**Apsis Verified Module** — {} types, {} fns, {} SI units, {} spaces, {} contracts",
-                        s.types, s.functions, s.units, s.spaces, s.contracts_verified
-                    ),
-                    Err(diags) => format!("**Apsis Diagnostics:** {} active issue(s)", diags.len()),
+                let sym_hover = match (line, ch) {
+                    (Some(l), Some(c)) => word_at_position(src, l, c)
+                        .and_then(|w| describe_symbol_in_source(src, &w)),
+                    _ => None,
+                };
+                if let Some(detail) = sym_hover {
+                    detail
+                } else {
+                    match check_source(src) {
+                        Ok((_, s)) => format!(
+                            "**Apsis Verified Module** — {} types, {} fns, {} SI units, {} spaces, {} contracts",
+                            s.types, s.functions, s.units, s.spaces, s.contracts_verified
+                        ),
+                        Err(diags) => format!("**Apsis Diagnostics:** {} active issue(s)", diags.len()),
+                    }
                 }
             } else {
                 "**Apsis Language Server** (`https://apsislang.org`)".to_string()
@@ -72,6 +83,114 @@ pub fn handle_lsp_message(
                 "{{\"jsonrpc\":\"2.0\",\"id\":{id},\"result\":{{\"contents\":{{\"kind\":\"markdown\",\"value\":\"{}\"}}}}}}",
                 escape_json(&md)
             );
+            write_lsp_frame(out, &body)?;
+        }
+        "textDocument/documentSymbol" => {
+            let id = req_id.unwrap_or_else(|| "null".to_string());
+            let uri = extract_json_str(msg, "uri").unwrap_or_default();
+            let symbols = docs
+                .get(&uri)
+                .map(|src| collect_document_symbols(src))
+                .unwrap_or_default();
+            let items = symbols
+                .iter()
+                .map(|s| {
+                    let ln = s.line.saturating_sub(1);
+                    let col = s.col.saturating_sub(1);
+                    let end_col = col + s.name.len().max(1);
+                    format!(
+                        "{{\"name\":\"{}\",\"kind\":{},\"range\":{{\"start\":{{\"line\":{ln},\"character\":{col}}},\"end\":{{\"line\":{ln},\"character\":{end_col}}}}},\"selectionRange\":{{\"start\":{{\"line\":{ln},\"character\":{col}}},\"end\":{{\"line\":{ln},\"character\":{end_col}}}}}}}",
+                        escape_json(&s.name),
+                        s.kind
+                    )
+                })
+                .collect::<Vec<_>>()
+                .join(",");
+            let body = format!("{{\"jsonrpc\":\"2.0\",\"id\":{id},\"result\":[{items}]}}");
+            write_lsp_frame(out, &body)?;
+        }
+        "textDocument/definition" => {
+            let id = req_id.unwrap_or_else(|| "null".to_string());
+            let uri = extract_json_str(msg, "uri").unwrap_or_default();
+            let line = extract_json_usize(msg, "line").unwrap_or(0);
+            let ch = extract_json_usize(msg, "character").unwrap_or(0);
+            let result = docs
+                .get(&uri)
+                .and_then(|src| {
+                    let word = word_at_position(src, line, ch)?;
+                    let sym = collect_document_symbols(src)
+                        .into_iter()
+                        .find(|s| s.name == word)?;
+                    let ln = sym.line.saturating_sub(1);
+                    let col = sym.col.saturating_sub(1);
+                    let end_col = col + sym.name.len().max(1);
+                    Some(format!(
+                        "{{\"uri\":\"{}\",\"range\":{{\"start\":{{\"line\":{ln},\"character\":{col}}},\"end\":{{\"line\":{ln},\"character\":{end_col}}}}}}}",
+                        escape_json(&uri)
+                    ))
+                })
+                .unwrap_or_else(|| "null".to_string());
+            let body = format!("{{\"jsonrpc\":\"2.0\",\"id\":{id},\"result\":{result}}}");
+            write_lsp_frame(out, &body)?;
+        }
+        "textDocument/completion" => {
+            let id = req_id.unwrap_or_else(|| "null".to_string());
+            let uri = extract_json_str(msg, "uri").unwrap_or_default();
+            let mut entries: Vec<(String, u8, String)> = Vec::new();
+            if let Some(src) = docs.get(&uri) {
+                for sym in collect_document_symbols(src) {
+                    let comp_kind = match sym.kind {
+                        12 => 3, // Function
+                        5 => 22, // Struct
+                        10 => 13, // Enum
+                        11 => 8, // Interface
+                        _ => 21, // Constant
+                    };
+                    entries.push((sym.name, comp_kind, sym.detail));
+                }
+            }
+            for (kw, detail) in [
+                ("Secret", "Constant-time secret wrapper `Secret[T]`"),
+                ("Claim", "Epistemic verification wrapper `Claim[T]`"),
+                ("Untrusted", "Taint-tracked untrusted wrapper `Untrusted[T]`"),
+                ("Pose", "3D SE(3) rigid-body frame transform `Pose[From -> To]`"),
+                ("Tensor", "Shape-checked tensor `Tensor[dtype, [dims...]]`"),
+                ("std.crypto", "Constant-time branchless crypto primitives"),
+                ("std.math", "Pure floating-point & integer math helpers"),
+                ("std.bits", "Bit manipulation helpers"),
+                ("std.nn", "Neural activation & loss primitives"),
+                ("handle", "Algebraic effect handler `handle ... with { ... }`"),
+            ] {
+                entries.push((kw.to_string(), 14, detail.to_string()));
+            }
+            let items = entries
+                .iter()
+                .map(|(label, kind, detail)| {
+                    format!(
+                        "{{\"label\":\"{}\",\"kind\":{kind},\"detail\":\"{}\"}}",
+                        escape_json(label),
+                        escape_json(detail)
+                    )
+                })
+                .collect::<Vec<_>>()
+                .join(",");
+            let body = format!("{{\"jsonrpc\":\"2.0\",\"id\":{id},\"result\":[{items}]}}");
+            write_lsp_frame(out, &body)?;
+        }
+        "textDocument/formatting" => {
+            let id = req_id.unwrap_or_else(|| "null".to_string());
+            let uri = extract_json_str(msg, "uri").unwrap_or_default();
+            let result = if let Some(src) = docs.get(&uri) {
+                let formatted = format_source(src);
+                let end_line = src.lines().count();
+                format!(
+                    "[{{\"range\":{{\"start\":{{\"line\":0,\"character\":0}},\"end\":{{\"line\":{end_line},\"character\":0}}}},\"newText\":\"{}\"}}]",
+                    escape_json(&formatted)
+                )
+            } else {
+                "[]".to_string()
+            };
+            let body = format!("{{\"jsonrpc\":\"2.0\",\"id\":{id},\"result\":{result}}}");
             write_lsp_frame(out, &body)?;
         }
         _ => {}
@@ -198,6 +317,146 @@ fn extract_json_raw_id(json: &str) -> Option<String> {
     Some(rest[..end].to_string())
 }
 
+fn extract_json_usize(json: &str, key: &str) -> Option<usize> {
+    let pat = format!("\"{key}\"");
+    let mut search_from = 0;
+    while let Some(rel) = json[search_from..].find(&pat) {
+        let after_key = search_from + rel + pat.len();
+        let rest = json[after_key..].trim_start();
+        if let Some(after_colon) = rest.strip_prefix(':') {
+            let val_part = after_colon.trim_start();
+            let digits: String = val_part.chars().take_while(|c| c.is_ascii_digit()).collect();
+            if let Ok(n) = digits.parse::<usize>() {
+                return Some(n);
+            }
+        }
+        search_from = after_key;
+    }
+    None
+}
+
+fn word_at_position(src: &str, line: usize, character: usize) -> Option<String> {
+    let ln = src.lines().nth(line)?;
+    let bytes = ln.as_bytes();
+    if bytes.is_empty() {
+        return None;
+    }
+    let idx = character.min(bytes.len().saturating_sub(1));
+    let is_ident = |b: u8| b.is_ascii_alphanumeric() || b == b'_';
+    if !is_ident(bytes[idx]) {
+        return None;
+    }
+    let mut start = idx;
+    while start > 0 && is_ident(bytes[start - 1]) {
+        start -= 1;
+    }
+    let mut end = idx;
+    while end < bytes.len() && is_ident(bytes[end]) {
+        end += 1;
+    }
+    Some(ln[start..end].to_string())
+}
+
+struct LspSymbol {
+    name: String,
+    kind: u8,
+    line: usize,
+    col: usize,
+    detail: String,
+}
+
+fn collect_document_symbols(src: &str) -> Vec<LspSymbol> {
+    let Ok(module) = parse_source(src) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for item in &module.items {
+        match item {
+            Item::FnDecl(f) => {
+                let effs = if f.effects.is_empty() {
+                    String::new()
+                } else {
+                    format!(
+                        " with {}",
+                        f.effects
+                            .iter()
+                            .map(|e| format!("!{e}"))
+                            .collect::<Vec<_>>()
+                            .join(" + ")
+                    )
+                };
+                let contracts = if f.requires.is_empty() && f.ensures.is_empty() {
+                    String::new()
+                } else {
+                    format!(
+                        " ({} requires, {} ensures)",
+                        f.requires.len(),
+                        f.ensures.len()
+                    )
+                };
+                out.push(LspSymbol {
+                    name: f.name.clone(),
+                    kind: 12,
+                    line: f.span.line,
+                    col: f.span.col,
+                    detail: format!("fn {}(...){effs}{contracts}", f.name),
+                });
+            }
+            Item::TypeDecl { name, span, .. } => out.push(LspSymbol {
+                name: name.clone(),
+                kind: 5,
+                line: span.line,
+                col: span.col,
+                detail: format!("type {name}"),
+            }),
+            Item::EnumDecl { name, span, .. } => out.push(LspSymbol {
+                name: name.clone(),
+                kind: 10,
+                line: span.line,
+                col: span.col,
+                detail: format!("enum {name}"),
+            }),
+            Item::TraitDecl { name, span, .. } => out.push(LspSymbol {
+                name: name.clone(),
+                kind: 11,
+                line: span.line,
+                col: span.col,
+                detail: format!("trait {name}"),
+            }),
+            Item::UnitDecl { name, span } => out.push(LspSymbol {
+                name: name.clone(),
+                kind: 14,
+                line: span.line,
+                col: span.col,
+                detail: format!("unit {name}"),
+            }),
+            Item::SpaceDecl { name, span } => out.push(LspSymbol {
+                name: name.clone(),
+                kind: 14,
+                line: span.line,
+                col: span.col,
+                detail: format!("space {name}"),
+            }),
+            Item::ConstDecl { name, span, .. } => out.push(LspSymbol {
+                name: name.clone(),
+                kind: 14,
+                line: span.line,
+                col: span.col,
+                detail: format!("const {name}"),
+            }),
+            Item::ImportDecl { .. } | Item::ImplDecl { .. } => {}
+        }
+    }
+    out
+}
+
+fn describe_symbol_in_source(src: &str, name: &str) -> Option<String> {
+    let sym = collect_document_symbols(src)
+        .into_iter()
+        .find(|s| s.name == name)?;
+    Some(format!("```apsis\n{}\n```", sym.detail))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -210,5 +469,72 @@ mod tests {
         handle_lsp_message(msg, &mut docs, &mut out).unwrap();
         let resp = String::from_utf8(out).unwrap();
         assert!(resp.contains("publishDiagnostics") && resp.contains("E0205"), "got: {resp}");
+    }
+
+    #[test]
+    fn lsp_supports_symbols_definition_hover_completion_and_formatting() {
+        let mut docs = BTreeMap::new();
+        let src = "unit m\nfn compute_thrust(x: i64) -> i64 with !Actuator requires x >= 0 {\nreturn x * 2\n}\nfn main() -> i64 with !Actuator {\nreturn compute_thrust(5)\n}\n";
+        let open_msg = format!(
+            "{{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/didOpen\",\"params\":{{\"textDocument\":{{\"uri\":\"file:///app.apsis\",\"text\":\"{}\"}}}}}}",
+            escape_json(src)
+        );
+        let mut out = Vec::new();
+        handle_lsp_message(&open_msg, &mut docs, &mut out).unwrap();
+
+        // 1. documentSymbol
+        out.clear();
+        handle_lsp_message(
+            r#"{"jsonrpc":"2.0","id":2,"method":"textDocument/documentSymbol","params":{"textDocument":{"uri":"file:///app.apsis"}}}"#,
+            &mut docs,
+            &mut out,
+        )
+        .unwrap();
+        let sym_resp = String::from_utf8(out.clone()).unwrap();
+        assert!(sym_resp.contains("compute_thrust") && sym_resp.contains("\"kind\":12"), "got: {sym_resp}");
+
+        // 2. definition (cursor on `compute_thrust` call on line 5, char 10)
+        out.clear();
+        handle_lsp_message(
+            r#"{"jsonrpc":"2.0","id":3,"method":"textDocument/definition","params":{"textDocument":{"uri":"file:///app.apsis"},"position":{"line":5,"character":10}}}"#,
+            &mut docs,
+            &mut out,
+        )
+        .unwrap();
+        let def_resp = String::from_utf8(out.clone()).unwrap();
+        assert!(def_resp.contains("\"line\":1"), "expected def on line 1, got: {def_resp}");
+
+        // 3. symbol-aware hover on `compute_thrust`
+        out.clear();
+        handle_lsp_message(
+            r#"{"jsonrpc":"2.0","id":4,"method":"textDocument/hover","params":{"textDocument":{"uri":"file:///app.apsis"},"position":{"line":5,"character":10}}}"#,
+            &mut docs,
+            &mut out,
+        )
+        .unwrap();
+        let hover_resp = String::from_utf8(out.clone()).unwrap();
+        assert!(hover_resp.contains("compute_thrust") && hover_resp.contains("!Actuator"), "got: {hover_resp}");
+
+        // 4. completion
+        out.clear();
+        handle_lsp_message(
+            r#"{"jsonrpc":"2.0","id":5,"method":"textDocument/completion","params":{"textDocument":{"uri":"file:///app.apsis"},"position":{"line":5,"character":2}}}"#,
+            &mut docs,
+            &mut out,
+        )
+        .unwrap();
+        let comp_resp = String::from_utf8(out.clone()).unwrap();
+        assert!(comp_resp.contains("compute_thrust") && comp_resp.contains("std.crypto"), "got: {comp_resp}");
+
+        // 5. formatting
+        out.clear();
+        handle_lsp_message(
+            r#"{"jsonrpc":"2.0","id":6,"method":"textDocument/formatting","params":{"textDocument":{"uri":"file:///app.apsis"}}}"#,
+            &mut docs,
+            &mut out,
+        )
+        .unwrap();
+        let fmt_resp = String::from_utf8(out).unwrap();
+        assert!(fmt_resp.contains("    return x * 2"), "expected indented formatting, got: {fmt_resp}");
     }
 }

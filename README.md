@@ -78,7 +78,7 @@ specification is still design, not implementation.
 | `@envelope(wcet, max_heap)` | 🟡 | Rejects recursion, `while` without `decreases`, `dyn` params and known heap calls. No cycle-accurate WCET. |
 | Contract checking (`requires`/`ensures`) | 🟡 | Bounded **sampling** counterexample search plus a small difference-logic prover. Not a full SMT solver; it can miss bugs. |
 | `@literal` (`dna`, `rna`, `sql`, `ip`, `hex`), `apsis bindgen`, `apsis.lock` | ✅ (basic) | Validation/packing is shallow (e.g. SQL checks keyword + balanced parens only). C importer handles `#define`, `typedef struct`, prototypes. |
-| `std.*` imports, `apsis test`, `apsis diff`, `apsis snap`, `apsis lsp` | ✅ (basic) | Embedded `std.units`, `std.space`, `std.math`, `std.bits`, `std.crypto` (constant-time `ct_select`/`ct_eq_mask`/`rotl64`/`rotr64`), `std.nn`, `std.arena`, `std.sync`, `std.quantum`; SHA-256 `apsis.lock` & Merkle-tree AST proof snapshots with `O(log N)` inclusion proofs (`apsis snap` / `apsis diff`); LSP publishes diagnostics + hover. |
+| `std.*` imports, `apsis test`, `apsis diff`, `apsis snap`, `apsis lsp` | ✅ | Embedded `std.units`, `std.space`, `std.math`, `std.bits`, `std.crypto` (constant-time `ct_select`/`ct_eq_mask`/`rotl64`/`rotr64`), `std.nn`, `std.arena`, `std.sync`, `std.quantum`; SHA-256 `apsis.lock` & Merkle-tree AST proof snapshots with `O(log N)` inclusion proofs (`apsis snap` / `apsis diff`); `apsis-lsp` provides diagnostics, symbol-aware hover, go-to-definition, document symbols, completions, and formatting. |
 
 ### Execution & runtime
 
