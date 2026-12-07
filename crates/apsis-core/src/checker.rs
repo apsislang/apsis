@@ -1125,6 +1125,38 @@ impl Checker {
                     "chan_send" | "chan_close" => {
                         return Ty::UnitVoid;
                     }
+                    // Linear token/latency conservation (`~Budget`)
+                    "budget_new" if arg_tys.len() == 1 => {
+                        return Ty::Linear {
+                            name: "Budget".to_string(),
+                        };
+                    }
+                    "budget_try_spend" if arg_tys.len() == 2 => {
+                        return Ty::Named {
+                            name: "bool".to_string(),
+                        };
+                    }
+                    "budget_remaining" if arg_tys.len() == 1 => {
+                        return Ty::Scalar {
+                            base: "i64".to_string(),
+                            unit: BTreeMap::new(),
+                        };
+                    }
+                    "budget_spend" | "budget_close" => {
+                        return Ty::UnitVoid;
+                    }
+                    "i64_to_f64" if arg_tys.len() == 1 => {
+                        return Ty::Scalar {
+                            base: "f64".to_string(),
+                            unit: BTreeMap::new(),
+                        };
+                    }
+                    "f64_to_i64" if arg_tys.len() == 1 => {
+                        return Ty::Scalar {
+                            base: "i64".to_string(),
+                            unit: BTreeMap::new(),
+                        };
+                    }
                     _ => {}
                 }
 

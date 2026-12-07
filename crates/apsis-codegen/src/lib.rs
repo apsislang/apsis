@@ -876,6 +876,100 @@ mod tests {
     }
 
     #[test]
+    fn executes_sovereign_runtime_example_and_budget_across_all_targets() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let src = include_str!("../../../examples/12_sovereign_runtime.apsis");
+        let (ast, _) = check_source(src).expect("12_sovereign_runtime check ok");
+        let ir = lower_module(&ast);
+        let expected = "425060\n";
+
+        // 1. VM
+        let mut vm = apsis_ir::Vm::new(&ir, apsis_ir::Timeline::new_live());
+        let (ret, _) = vm.call_fn("main", vec![]).expect("vm run");
+        assert_eq!(ret, apsis_ir::Val::Int(0));
+        assert_eq!(vm.timeline.stdout_log.join("\n") + "\n", expected);
+
+        // 2. macOS ARM64 native
+        #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+        {
+            let macho = emit_target_binary(&ir, Target::MacosArm64).expect("macho emit");
+            let bin = std::env::temp_dir().join(format!("apsis_sov_mac_{}", std::process::id()));
+            std::fs::write(&bin, &macho).unwrap();
+            std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+            let out = std::process::Command::new(&bin).output().expect("run macos-arm64");
+            let _ = std::fs::remove_file(&bin);
+            assert_eq!(out.status.code(), Some(0));
+            assert_eq!(String::from_utf8_lossy(&out.stdout), expected);
+        }
+
+        // 3. Linux ARM64 + Linux x86_64 via Colima
+        let colima_ok = std::process::Command::new("colima")
+            .args(["ssh", "--", "true"])
+            .output()
+            .is_ok_and(|o| o.status.success());
+        if colima_ok {
+            let dir = workspace_root().join("target/lnx");
+            let _ = std::fs::create_dir_all(&dir);
+            for (name, target) in [
+                ("linux_arm64", Target::LinuxArm64),
+                ("linux_x86_64", Target::LinuxX86_64),
+            ] {
+                let elf = emit_target_binary(&ir, target).expect("elf emit");
+                let bin = dir.join(format!("sov_{name}_{}", std::process::id()));
+                std::fs::write(&bin, &elf).unwrap();
+                std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+                let out = std::process::Command::new("colima")
+                    .args(["ssh", "--"])
+                    .arg(&bin)
+                    .output()
+                    .expect("run linux elf via colima");
+                let _ = std::fs::remove_file(&bin);
+                assert_eq!(out.status.code(), Some(0), "{name} non-zero exit");
+                assert_eq!(String::from_utf8_lossy(&out.stdout), expected);
+            }
+        }
+
+        // 4. WebAssembly (V8) with `i64_to_f64` + `~Budget` + `~Arena`
+        let wasm_src = r#"
+            fn main() -> i64 {
+                b := budget_new(100)
+                ok1 := budget_try_spend(inout b, 35)
+                ok2 := budget_try_spend(inout b, 80)
+                rem := budget_remaining(b)
+                budget_close(take b)
+                scaled := i64_to_f64(rem) * 2.0
+                if ok1 && !ok2 {
+                    return f64_to_i64(scaled)
+                }
+                return 0
+            }
+        "#;
+        let (wast, _) = check_source(wasm_src).expect("wasm budget check ok");
+        let wir = lower_module(&wast);
+        let wasm = emit_target_binary(&wir, Target::Wasm32).expect("wasm emit");
+        if let Some(out) = run_wasm_in_node(&wasm, "console.log(e.main().toString());") {
+            assert_eq!(out, "130", "Wasm V8 budget + i64_to_f64 mismatch");
+        }
+
+        // 5. RISC-V RV64IM emulator (`~Budget`)
+        let rv_src = r#"
+            fn main() -> i64 {
+                b := budget_new(100)
+                ok1 := budget_try_spend(inout b, 35)
+                ok2 := budget_try_spend(inout b, 80)
+                rem := budget_remaining(b)
+                budget_close(take b)
+                if ok1 && !ok2 {
+                    return rem
+                }
+                return 0
+            }
+        "#;
+        assert_eq!(compile_and_emulate_rv64(rv_src).unwrap(), 65);
+    }
+
+    #[test]
     fn sha256_matches_nist_vector() {
         let digest = sha256::sha256(b"abc");
         let hex: String = digest.iter().map(|b| format!("{b:02x}")).collect();

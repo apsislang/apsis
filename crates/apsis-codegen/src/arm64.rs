@@ -141,6 +141,8 @@ fn compile_fn_arm64(
                 }
                 let cap = f.int_pool[cap_op.a as usize].max(0) as usize;
                 extra_arena_qwords += 2 + cap;
+            } else if c.callee == "budget_new" && c.args.len() == 1 {
+                extra_arena_qwords += 1;
             }
         }
     }
@@ -408,6 +410,35 @@ fn compile_fn_arm64(
                         words.push(0xF900_013F); // str xzr, [x9, #0]
                     } else if c.callee == "arena_free" && c.args.len() == 1 {
                         // Stack-backed region reclaimed deterministically on frame exit.
+                    } else if c.callee == "budget_new" && c.args.len() == 1 {
+                        emit_mov_imm64(words, 9, u64::from(cur_arena_byte_off));
+                        words.push(0x8B09_03A9); // add x9, x29, x9
+                        emit_ldr_fp(words, 10, val_off(c.args[0]));
+                        words.push(0xF900_012A); // str x10, [x9, #0]
+                        emit_str_fp(words, 9, val_off(vid));
+                        cur_arena_byte_off += 8;
+                    } else if c.callee == "budget_remaining" && c.args.len() == 1 {
+                        emit_ldr_fp(words, 9, val_off(c.args[0]));
+                        words.push(0xF940_0129); // ldr x9, [x9, #0]
+                        emit_str_fp(words, 9, val_off(vid));
+                    } else if c.callee == "budget_try_spend" && c.args.len() == 2 {
+                        // x9 = ptr, x10 = cost, x11 = rem
+                        emit_ldr_fp(words, 9, val_off(c.args[0]));
+                        emit_ldr_fp(words, 10, val_off(c.args[1]));
+                        words.push(0xF940_012B); // ldr x11, [x9, #0]
+                        words.push(0xEB0B_015F); // cmp x10, x11 (cost vs rem)
+                        words.push(0x9A9F_C7EC); // cset x12, le (inv(le)=gt=0xC)
+                        words.push(0xCB0A_016D); // sub x13, x11, x10
+                        words.push(0x9A8B_D1AD); // csel x13, x13, x11, le (cond=le=0xD)
+                        words.push(0xF900_012D); // str x13, [x9, #0]
+                        emit_str_fp(words, 12, val_off(vid));
+                    } else if c.callee == "budget_close" && c.args.len() == 1 {
+                        // Stack-backed budget cell reclaimed on frame exit.
+                    } else if c.callee == "i64_to_f64" && c.args.len() == 1 {
+                        emit_ldr_fp(words, 9, val_off(c.args[0]));
+                        words.push(0x9E62_0129); // scvtf d9, x9
+                        words.push(0x9E66_0129); // fmov x9, d9
+                        emit_str_fp(words, 9, val_off(vid));
                     } else if c.callee == "f64_to_i64" && c.args.len() == 1 {
                         words.push(enc_ldr_x(9, val_off(c.args[0])));
                         words.push(0x9E67_0129); // fmov d9, x9

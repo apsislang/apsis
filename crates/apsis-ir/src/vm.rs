@@ -189,6 +189,7 @@ pub struct Vm<'a> {
     pub qsim: QuantumSimulator,
     handler_stack: Vec<Vec<ActiveHandlerArm>>,
     arenas: Vec<Option<RegionArena>>,
+    budgets: Vec<Option<i64>>,
     tasks: Vec<Option<thread::JoinHandle<Result<Val, String>>>>,
     channels: SharedChannels,
     step_counter: u64,
@@ -213,6 +214,7 @@ impl<'a> Vm<'a> {
             qsim: QuantumSimulator::new(),
             handler_stack: Vec::new(),
             arenas: Vec::new(),
+            budgets: Vec::new(),
             tasks: Vec::new(),
             channels,
             step_counter: 0,
@@ -1079,6 +1081,64 @@ impl<'a> Vm<'a> {
                     .ok_or_else(|| format!("invalid Chan handle {id}"))?;
                 if slot.is_none() {
                     return Err(format!("double close of Chan {id}"));
+                }
+                *slot = None;
+                Ok(Some(Val::Void))
+            }
+            "budget_new" if args.len() == 1 => {
+                let limit = args[0].as_i64().max(0);
+                let id = self.budgets.len() as i64;
+                self.budgets.push(Some(limit));
+                Ok(Some(Val::Int(id)))
+            }
+            "budget_spend" if args.len() == 2 => {
+                let id = args[0].as_i64() as usize;
+                let cost = args[1].as_i64().max(0);
+                let rem = self
+                    .budgets
+                    .get_mut(id)
+                    .and_then(|s| s.as_mut())
+                    .ok_or_else(|| format!("use of closed or invalid Budget handle {id}"))?;
+                if cost > *rem {
+                    return Err(format!(
+                        "Budget conservation violation: cannot spend {cost} with only {rem} remaining"
+                    ));
+                }
+                *rem -= cost;
+                Ok(Some(Val::Void))
+            }
+            "budget_try_spend" if args.len() == 2 => {
+                let id = args[0].as_i64() as usize;
+                let cost = args[1].as_i64().max(0);
+                let rem = self
+                    .budgets
+                    .get_mut(id)
+                    .and_then(|s| s.as_mut())
+                    .ok_or_else(|| format!("use of closed or invalid Budget handle {id}"))?;
+                if cost <= *rem {
+                    *rem -= cost;
+                    Ok(Some(Val::Bool(true)))
+                } else {
+                    Ok(Some(Val::Bool(false)))
+                }
+            }
+            "budget_remaining" if args.len() == 1 => {
+                let id = args[0].as_i64() as usize;
+                let rem = self
+                    .budgets
+                    .get(id)
+                    .and_then(|s| s.as_ref())
+                    .ok_or_else(|| format!("use of closed or invalid Budget handle {id}"))?;
+                Ok(Some(Val::Int(*rem)))
+            }
+            "budget_close" if args.len() == 1 => {
+                let id = args[0].as_i64() as usize;
+                let slot = self
+                    .budgets
+                    .get_mut(id)
+                    .ok_or_else(|| format!("invalid Budget handle {id}"))?;
+                if slot.is_none() {
+                    return Err(format!("double close of Budget handle {id}"));
                 }
                 *slot = None;
                 Ok(Some(Val::Void))

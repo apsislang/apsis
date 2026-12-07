@@ -28,7 +28,7 @@ Apsis binds both extremes under one conserved mathematical type system—and com
 Built in 100% pure Rust (`std` only—**zero external crates, zero LLVM, zero `ld`, zero `clang`, zero `nvcc`**):
 
 ```bash
-# 1. Verify all 11 golden .apsis examples + run `@test` suite (~2 ms)
+# 1. Verify all 12 golden .apsis examples + run `@test` suite (~2 ms)
 cargo run -p apsis-cli -- check examples --lock
 cargo run -p apsis-cli -- test examples
 
@@ -119,7 +119,7 @@ specification is still design, not implementation.
 - **[docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)** — Sovereign Compiler Architecture, `ApsisIR`, & 3-Stage Zero-LLVM Self-Hosting Plan
 - **[docs/GRAMMAR.ebnf](docs/GRAMMAR.ebnf)** — Formal LL(k) Surface Grammar
 - **[docs/PITCH.md](docs/PITCH.md)** — Overview & Launch Narrative
-- **[examples/](examples/)** — Canonical & runnable `.apsis` programs (`01` through `10`)
+- **[examples/](examples/)** — Canonical & runnable `.apsis` programs (`01` through `12`)
 - **[crates/apsis-core/](crates/apsis-core/)** — Lexer, parser, formatter, `@literal`, C11 `bindgen`, `apsis.lock`, Tier-1 & `apsis-smt`
 - **[crates/apsis-ir/](crates/apsis-ir/)** — 16-byte SoA `ApsisIR`, optimizer, autodiff, `@crystallize`, quantum sim & replay VM
 - **[crates/apsis-codegen/](crates/apsis-codegen/)** — Zero-LLVM `aarch64` (int+FP64+stdout), `x86_64`, Mach-O, ELF64, Wasm32, PTX, Metal, SPIR-V & OpenQASM 3

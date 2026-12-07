@@ -1,0 +1,66 @@
+// 12_sovereign_runtime.apsis — End-to-end showcase of Apsis's 4 pillars:
+//   1. Bit-exact @layout(bits: 32) MMIO register packing/unpacking
+//   2. Untrusted[T] taint propagation + .sanitize(...) with captures
+//   3. Algebraic effect handlers (`handle ... with { ... }`) statically specialized
+//   4. Linear zero-heap `~Arena` + linear `~Budget` conservation
+// Compiles natively to macOS ARM64, Linux ARM64, Linux x86_64, Wasm32, and VM!
+
+import std.math.{clamp_i64}
+
+@layout(bits: 32, endian: Little, align: 4)
+type MotorCmdReg = {
+    enable: u1  @ 0..1,
+    pwm:    u15 @ 1..16,
+    mode:   u4  @ 16..20,
+    pad:    u12 @ 20..32 = 0,
+}
+
+fn read_pwm_sensor(seed: f64) -> f64 with !Sensor {
+    return sensor_read_f64(seed)
+}
+
+fn run_cycle(raw_pwm: Untrusted[i64]) -> i64 {
+    max_pwm := 1000
+    safe_pwm := (raw_pwm + 0).sanitize(|v| v >= 0 && v <= max_pwm, 250)
+
+    // Discharge `!Sensor` purely via statically specialized algebraic handler
+    offset := 5.0
+    measured := handle read_pwm_sensor(10.0) with {
+        !Sensor(s) => s * 2.0 + offset
+    }
+
+    // Zero-heap deterministic region Arena + linear Budget conservation
+    a := arena_new(4)
+    b := budget_new(100)
+    ok1 := budget_try_spend(inout b, 40)
+    ok2 := budget_try_spend(inout b, 80)
+
+    cmd := MotorCmdReg {
+        enable: if ok1 && !ok2 { 1 } else { 0 },
+        pwm: clamp_i64(safe_pwm + f64_to_i64(measured), 0, 1000),
+        mode: 3,
+    }
+    _i := arena_push(inout a, cmd.pwm)
+    _j := arena_push(inout a, budget_remaining(b))
+    out := arena_get(a, 0) * 1000 + arena_get(a, 1)
+
+    budget_close(take b)
+    arena_free(take a)
+    return out
+}
+
+@test
+fn test_sovereign_runtime_pillars() -> i64 {
+    // safe_pwm = 400, measured = 25 -> cmd.pwm = 425, remaining budget = 60 => 425060
+    r := run_cycle(untrusted(400))
+    if r == 425060 {
+        return 0
+    }
+    return 1
+}
+
+fn main() -> i64 with !IO {
+    r := run_cycle(untrusted(400))
+    print_i64(r)
+    return 0
+}

@@ -139,6 +139,8 @@ fn compile_fn_rv64(
                 }
                 let cap = f.int_pool[cap_op.a as usize].max(0) as usize;
                 extra_arena_qwords += 2 + cap;
+            } else if c.callee == "budget_new" && c.args.len() == 1 {
+                extra_arena_qwords += 1;
             }
         }
     }
@@ -352,6 +354,32 @@ fn compile_fn_rv64(
                             words.push(enc_sd(0, 5, 0));
                         }
                         "arena_free" if c.args.len() == 1 => {}
+                        "budget_new" if c.args.len() == 1 => {
+                            words.push(enc_addi(5, 2, cur_arena_off)); // t0 = sp + off
+                            words.push(enc_ld(6, 2, val_off(c.args[0])));
+                            words.push(enc_sd(6, 5, 0));
+                            words.push(enc_sd(5, 2, val_off(vid)));
+                            cur_arena_off += 8;
+                        }
+                        "budget_remaining" if c.args.len() == 1 => {
+                            words.push(enc_ld(5, 2, val_off(c.args[0])));
+                            words.push(enc_ld(5, 5, 0));
+                            words.push(enc_sd(5, 2, val_off(vid)));
+                        }
+                        "budget_try_spend" if c.args.len() == 2 => {
+                            // t0=ptr, t1=cost, t2=rem, t3=(rem < cost)
+                            words.push(enc_ld(5, 2, val_off(c.args[0])));
+                            words.push(enc_ld(6, 2, val_off(c.args[1])));
+                            words.push(enc_ld(7, 5, 0));
+                            words.push(enc_r(0x00, 6, 7, 2, 28, 0x33)); // slt t3, t2, t1 (rem < cost)
+                            words.push(enc_xori(28, 28, 1)); // t3 = (cost <= rem)
+                            // if t3 == 0 skip update (+8 bytes = 2 insts)
+                            words.push(0x000E_0663); // beq t3, x0, +12
+                            words.push(enc_r(0x20, 6, 7, 0, 7, 0x33)); // sub t2, t2, t1
+                            words.push(enc_sd(7, 5, 0)); // sd t2, 0(t0)
+                            words.push(enc_sd(28, 2, val_off(vid)));
+                        }
+                        "budget_close" if c.args.len() == 1 => {}
                         _ => {
                             for (i, &avid) in c.args.iter().take(8).enumerate() {
                                 words.push(enc_ld((10 + i) as u8, 2, val_off(avid)));

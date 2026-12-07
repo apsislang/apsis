@@ -504,6 +504,7 @@ mod tests {
             "../../examples/09_bio_sql_domains.apsis",
             "../../examples/10_selfhost_compiler_seed.apsis",
             "../../examples/11_selfhost_bytecode_compiler.apsis",
+            "../../examples/12_sovereign_runtime.apsis",
         ] {
             let src = std::fs::read_to_string(
                 std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(file),

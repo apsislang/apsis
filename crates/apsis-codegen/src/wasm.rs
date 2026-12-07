@@ -389,6 +389,85 @@ fn emit_wasm_fn_body(
                         "arena_free" if c.args.len() == 1 => {
                             continue;
                         }
+                        "budget_new" if c.args.len() == 1 => {
+                            body.push(0x23);
+                            push_leb_u32(&mut body, 0); // global.get 0
+                            body.push(0x22);
+                            push_leb_u32(&mut body, arena_ptr_local);
+                            body.push(0x20);
+                            push_leb_u32(&mut body, reg_local(c.args[0]));
+                            body.extend_from_slice(&[0x37, 0x03, 0x00]); // i64.store offset=0
+                            body.push(0x20);
+                            push_leb_u32(&mut body, arena_ptr_local);
+                            body.push(0x41);
+                            push_leb_i64(&mut body, 8);
+                            body.push(0x6A);
+                            body.push(0x24);
+                            push_leb_u32(&mut body, 0);
+                            body.push(0x20);
+                            push_leb_u32(&mut body, arena_ptr_local);
+                            body.push(0xAD);
+                            body.push(0x21);
+                            push_leb_u32(&mut body, dst);
+                            continue;
+                        }
+                        "budget_remaining" if c.args.len() == 1 => {
+                            body.push(0x20);
+                            push_leb_u32(&mut body, reg_local(c.args[0]));
+                            body.push(0xA7);
+                            body.extend_from_slice(&[0x29, 0x03, 0x00]);
+                            body.push(0x21);
+                            push_leb_u32(&mut body, dst);
+                            continue;
+                        }
+                        "budget_try_spend" if c.args.len() == 2 => {
+                            // ptr = i32.wrap(b); rem = [ptr]; ok = (cost <= rem)
+                            body.push(0x20);
+                            push_leb_u32(&mut body, reg_local(c.args[0]));
+                            body.push(0xA7);
+                            body.push(0x22);
+                            push_leb_u32(&mut body, arena_ptr_local);
+                            body.extend_from_slice(&[0x29, 0x03, 0x00]); // rem
+                            body.push(0x21);
+                            push_leb_u32(&mut body, arena_idx_local);
+                            // if (cost <= rem) { [ptr] = rem - cost; dst = 1 } else { dst = 0 }
+                            body.push(0x20);
+                            push_leb_u32(&mut body, reg_local(c.args[1]));
+                            body.push(0x20);
+                            push_leb_u32(&mut body, arena_idx_local);
+                            body.push(0x57); // i64.le_s
+                            body.extend_from_slice(&[0x04, 0x40]); // if void
+                            body.push(0x20);
+                            push_leb_u32(&mut body, arena_ptr_local);
+                            body.push(0x20);
+                            push_leb_u32(&mut body, arena_idx_local);
+                            body.push(0x20);
+                            push_leb_u32(&mut body, reg_local(c.args[1]));
+                            body.push(0x7D); // i64.sub
+                            body.extend_from_slice(&[0x37, 0x03, 0x00]);
+                            body.push(0x42);
+                            push_leb_i64(&mut body, 1);
+                            body.push(0x21);
+                            push_leb_u32(&mut body, dst);
+                            body.push(0x05); // else
+                            body.push(0x42);
+                            push_leb_i64(&mut body, 0);
+                            body.push(0x21);
+                            push_leb_u32(&mut body, dst);
+                            body.push(0x0B); // end
+                            continue;
+                        }
+                        "budget_close" if c.args.len() == 1 => {
+                            continue;
+                        }
+                        "i64_to_f64" if c.args.len() == 1 => {
+                            body.push(0x20);
+                            push_leb_u32(&mut body, reg_local(c.args[0]));
+                            body.push(0xB9); // f64.convert_i64_s
+                            body.push(0x21);
+                            push_leb_u32(&mut body, dst);
+                            continue;
+                        }
                         _ => {}
                     }
                     if c.callee == "f64_to_i64" && c.args.len() == 1 {

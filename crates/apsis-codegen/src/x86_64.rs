@@ -163,6 +163,8 @@ fn compile_fn_x86_64(
                 }
                 let cap = f.int_pool[cap_op.a as usize].max(0) as usize;
                 arena_qwords += 2 + cap;
+            } else if c.callee == "budget_new" && c.args.len() == 1 {
+                arena_qwords += 1;
             }
         }
     }
@@ -425,6 +427,41 @@ fn compile_fn_x86_64(
                             code.extend_from_slice(&[0x48, 0xC7, 0x00, 0, 0, 0, 0]); // mov qword [rax], 0
                         }
                         "arena_free" if c.args.len() == 1 => {}
+                        "budget_new" if c.args.len() == 1 => {
+                            let base = -(((k0 + arena_cursor + 1) * 8) as i32);
+                            arena_cursor += 1;
+                            code.extend_from_slice(&[0x48, 0x8D, 0x85]); // lea rax, [rbp+disp32]
+                            code.extend_from_slice(&base.to_le_bytes());
+                            load_rcx(code, val_disp(c.args[0]));
+                            code.extend_from_slice(&[0x48, 0x89, 0x08]); // mov [rax], rcx
+                            store_rax(code, dst);
+                        }
+                        "budget_remaining" if c.args.len() == 1 => {
+                            load_rax(code, val_disp(c.args[0]));
+                            code.extend_from_slice(&[0x48, 0x8B, 0x00]); // mov rax, [rax]
+                            store_rax(code, dst);
+                        }
+                        "budget_try_spend" if c.args.len() == 2 => {
+                            // r8 = ptr, rcx = cost, rdx = rem
+                            load_rbp(code, 1, 0, val_disp(c.args[0])); // mov r8, ptr
+                            load_rcx(code, val_disp(c.args[1])); // mov rcx, cost
+                            code.extend_from_slice(&[0x49, 0x8B, 0x10]); // mov rdx, [r8]
+                            code.extend_from_slice(&[0x48, 0x89, 0xD0]); // mov rax, rdx
+                            code.extend_from_slice(&[0x48, 0x29, 0xC8]); // sub rax, rcx (rem - cost)
+                            code.extend_from_slice(&[0x48, 0x39, 0xD1]); // cmp rcx, rdx (cost vs rem)
+                            code.extend_from_slice(&[0x48, 0x0F, 0x4F, 0xC2]); // cmovg rax, rdx
+                            code.extend_from_slice(&[0x49, 0x89, 0x00]); // mov [r8], rax
+                            code.extend_from_slice(&[0x0F, 0x9E, 0xC0]); // setle al
+                            code.extend_from_slice(&[0x48, 0x0F, 0xB6, 0xC0]); // movzx rax, al
+                            store_rax(code, dst);
+                        }
+                        "budget_close" if c.args.len() == 1 => {}
+                        "i64_to_f64" if c.args.len() == 1 => {
+                            load_rax(code, val_disp(c.args[0]));
+                            code.extend_from_slice(&[0xF2, 0x48, 0x0F, 0x2A, 0xC0]); // cvtsi2sd xmm0, rax
+                            code.extend_from_slice(&[0x66, 0x48, 0x0F, 0x7E, 0xC0]); // movq rax, xmm0
+                            store_rax(code, dst);
+                        }
                         "f64_to_i64" if c.args.len() == 1 => {
                             load_rax(code, val_disp(c.args[0]));
                             movq_xmm0_rax(code);
