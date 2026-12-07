@@ -307,9 +307,18 @@ fn compile_fn_arm64(
                     emit_str_fp(words, 9, val_off(vid));
                 }
                 OpCode::VerifyOr => {
-                    // Epistemic gate: result = pred(candidate) ? candidate : fallback
+                    // Epistemic gate: result = pred(candidate, captures...) ? candidate : fallback
                     let v = &f.verifies[op.a as usize];
+                    if 1 + v.captures.len() > 8 {
+                        return Err(format!(
+                            "verify_or predicate `{}` has more than 7 captures (ARM64 backend limit)",
+                            v.pred_fn
+                        ));
+                    }
                     emit_ldr_fp(words, 0, val_off(v.claim));
+                    for (i, &cid) in v.captures.iter().enumerate() {
+                        emit_ldr_fp(words, (1 + i) as u8, val_off(cid));
+                    }
                     let call_idx = words.len();
                     words.push(0x9400_0000);
                     call_patches.push(CallPatch {

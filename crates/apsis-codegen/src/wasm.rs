@@ -277,7 +277,7 @@ fn emit_wasm_fn_body(
                     push_leb_u32(&mut body, dst);
                 }
                 OpCode::VerifyOr => {
-                    // select(candidate, fallback, pred(candidate) != 0)
+                    // select(candidate, fallback, pred(candidate, captures...) != 0)
                     let v = &f.verifies[op.a as usize];
                     let Some(&pidx) = fn_indices.get(&v.pred_fn) else {
                         return Err(format!("unknown verify predicate `{}`", v.pred_fn));
@@ -288,6 +288,10 @@ fn emit_wasm_fn_body(
                     push_leb_u32(&mut body, reg_local(v.fallback));
                     body.push(0x20);
                     push_leb_u32(&mut body, reg_local(v.claim));
+                    for &cid in &v.captures {
+                        body.push(0x20);
+                        push_leb_u32(&mut body, reg_local(cid));
+                    }
                     body.push(0x10);
                     push_leb_u32(&mut body, pidx);
                     body.push(0xA7); // i32.wrap_i64

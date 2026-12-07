@@ -312,7 +312,17 @@ fn compile_fn_x86_64(
                 }
                 OpCode::VerifyOr => {
                     let v = &f.verifies[op.a as usize];
+                    if 1 + v.captures.len() > 6 {
+                        return Err(format!(
+                            "verify_or predicate `{}` has more than 5 captures (x86_64 backend limit)",
+                            v.pred_fn
+                        ));
+                    }
                     load_rbp(code, 0, 7, val_disp(v.claim)); // mov rdi, claim
+                    for (i, &cid) in v.captures.iter().enumerate() {
+                        let (rr, rb) = arg_regs[1 + i];
+                        load_rbp(code, rr, rb, val_disp(cid));
+                    }
                     call_rel32(code, patches, PatchTarget::Func(v.pred_fn.clone()));
                     load_rcx(code, val_disp(v.fallback));
                     load_rbp(code, 0, 2, val_disp(v.claim)); // mov rdx, claim

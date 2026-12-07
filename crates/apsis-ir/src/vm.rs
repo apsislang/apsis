@@ -379,7 +379,12 @@ impl<'a> Vm<'a> {
                             Val::Claim(inner) => (**inner).clone(),
                             other => other.clone(),
                         };
-                        let (ok, _) = self.call_fn(&v.pred_fn, vec![candidate.clone()])?;
+                        let mut pred_args = Vec::with_capacity(1 + v.captures.len());
+                        pred_args.push(candidate.clone());
+                        for &cid in &v.captures {
+                            pred_args.push(regs[cid as usize].clone());
+                        }
+                        let (ok, _) = self.call_fn(&v.pred_fn, pred_args)?;
                         let passes = ok.as_bool();
                         if passes {
                             candidate

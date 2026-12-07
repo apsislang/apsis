@@ -247,9 +247,18 @@ fn compile_fn_rv64(
                     words.push(enc_sd(5, 2, val_off(vid)));
                 }
                 OpCode::VerifyOr => {
-                    // result = pred(candidate) ? candidate : fallback
+                    // result = pred(candidate, captures...) ? candidate : fallback
                     let v = &f.verifies[op.a as usize];
+                    if 1 + v.captures.len() > 8 {
+                        return Err(format!(
+                            "verify_or predicate `{}` has more than 7 captures (RISC-V backend limit)",
+                            v.pred_fn
+                        ));
+                    }
                     words.push(enc_ld(10, 2, val_off(v.claim)));
+                    for (i, &cid) in v.captures.iter().enumerate() {
+                        words.push(enc_ld((11 + i) as u8, 2, val_off(cid)));
+                    }
                     let idx = words.len();
                     words.push(0x0000_00EF);
                     call_patches.push(RvCallPatch {

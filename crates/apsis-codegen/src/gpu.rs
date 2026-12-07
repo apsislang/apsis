@@ -14,8 +14,10 @@
 //!     functions emit a structured `while (true) { switch (_bb) { ... } }` state
 //!     machine (Metal forbids `goto`).
 //!   * **PTX:** native basic-block labels (`$BB_k:`) with `setp` + `@%p0 bra`.
-//!   * **SPIR-V 1.6 (`Linkage`):** single-block functions emit straight-line SSA;
-//!     multi-block functions emit a structured `OpLoopMerge`/`OpSelectionMerge`/
+//!   * **SPIR-V 1.6:** `@shader` kernels emit runnable Vulkan 1.3 `GLCompute`
+//!     entry points (`LocalSize 64 1 1`, `GlobalInvocationId`, `StorageBuffer`
+//!     bindings in descriptor set 0); non-kernel modules emit `Linkage` libraries.
+//!     Multi-block functions emit a structured `OpLoopMerge`/`OpSelectionMerge`/
 //!     `OpSwitch` dispatch loop with `Function`-storage `OpVariable` slots,
 //!     satisfying SPIR-V `Shader` structured control-flow rules for arbitrary CFGs.
 
@@ -65,6 +67,7 @@ enum GKind {
     Select {
         pred_fn: String,
         claim: Operand,
+        captures: Vec<Operand>,
         fallback: Operand,
     },
 }
@@ -372,6 +375,11 @@ fn analyze_fn(f: &IrFunction, module_fns: &BTreeSet<String>) -> Result<GpuFn, St
                         ));
                     }
                     let claim = get(v.claim)?;
+                    let captures = v
+                        .captures
+                        .iter()
+                        .map(|&c| get(c))
+                        .collect::<Result<Vec<_>, _>>()?;
                     let fallback = get(v.fallback)?;
                     let ty = op_ty(&temp_tys, claim);
                     temp_tys.insert(vid, ty);
@@ -381,6 +389,7 @@ fn analyze_fn(f: &IrFunction, module_fns: &BTreeSet<String>) -> Result<GpuFn, St
                         kind: GKind::Select {
                             pred_fn: v.pred_fn.clone(),
                             claim,
+                            captures,
                             fallback,
                         },
                     });
@@ -631,10 +640,17 @@ fn msl_emit_inst(out: &mut String, indent: &str, inst: &GInst, predeclared: bool
         GKind::Select {
             pred_fn,
             claim,
+            captures,
             fallback,
         } => {
+            let mut call_args = Vec::with_capacity(1 + captures.len());
+            call_args.push(msl_operand(*claim));
+            for c in captures {
+                call_args.push(msl_operand(*c));
+            }
             out.push_str(&format!(
-                "{indent}{assign_lhs} = ({pred_fn}({0}) != 0L) ? {0} : {1};\n",
+                "{indent}{assign_lhs} = ({pred_fn}({}) != 0L) ? {} : {};\n",
+                call_args.join(", "),
                 msl_operand(*claim),
                 msl_operand(*fallback)
             ));
@@ -1022,16 +1038,35 @@ pub fn emit_nvidia_ptx(module: &IrModule) -> Result<String, String> {
                     GKind::Select {
                         pred_fn,
                         claim,
+                        captures,
                         fallback,
                     } => {
-                        let pt = param_tys[pred_fn.as_str()][0];
-                        let cv = ptx_operand(g, *claim, pt)?;
+                        let ptys = param_tys[pred_fn.as_str()];
+                        let cv = ptx_operand(g, *claim, ptys[0])?;
                         let fv = ptx_operand(g, *fallback, t)?;
                         out.push_str("    {\n");
+                        let mut arg_names = Vec::with_capacity(1 + captures.len());
                         out.push_str(&format!(
-                            "        .param .{0} _v{1}_a0;\n        st.param.{0} [_v{1}_a0], {cv};\n        .param .s64 _v{1}_r;\n        call.uni (_v{1}_r), {pred_fn}, (_v{1}_a0);\n        ld.param.s64 %c_tmp, [_v{1}_r];\n    }}\n",
-                            ptx_ty(pt),
+                            "        .param .{0} _v{1}_a0;\n        st.param.{0} [_v{1}_a0], {cv};\n",
+                            ptx_ty(ptys[0]),
                             inst.dst
+                        ));
+                        arg_names.push(format!("_v{}_a0", inst.dst));
+                        for (i, c) in captures.iter().enumerate() {
+                            let cpt = ptys[1 + i];
+                            let cap_v = ptx_operand(g, *c, cpt)?;
+                            out.push_str(&format!(
+                                "        .param .{0} _v{1}_a{2};\n        st.param.{0} [_v{1}_a{2}], {cap_v};\n",
+                                ptx_ty(cpt),
+                                inst.dst,
+                                1 + i
+                            ));
+                            arg_names.push(format!("_v{}_a{}", inst.dst, 1 + i));
+                        }
+                        out.push_str(&format!(
+                            "        .param .s64 _v{0}_r;\n        call.uni (_v{0}_r), {pred_fn}, ({1});\n        ld.param.s64 %c_tmp, [_v{0}_r];\n    }}\n",
+                            inst.dst,
+                            arg_names.join(", ")
                         ));
                         out.push_str(&format!(
                             "    setp.ne.s64 %p0, %c_tmp, 0;\n    selp.{ty} %v{}, {cv}, {fv}, %p0;\n",
@@ -1115,19 +1150,37 @@ fn spv_string(s: &str) -> Vec<u32> {
         .collect()
 }
 
-/// Emits a SPIR-V 1.6 `Linkage` library module exporting each GPU-eligible function.
+/// Emits a SPIR-V 1.6 module: Vulkan 1.3 `GLCompute` shader with `StorageBuffer`
+/// bindings when `@shader` kernels exist, or a `Linkage` library module otherwise.
 pub fn emit_vulkan_spirv(module: &IrModule) -> Result<Vec<u8>, String> {
     let fns = analyze_gpu_module(module)?;
+    let has_kernels = fns.iter().any(|g| g.is_kernel);
     let mut b = SpvBuilder { next_id: 1 };
 
     let t_void = b.id();
     let t_bool = b.id();
     let t_i32 = b.id();
+    let t_u32 = b.id();
     let t_i64 = b.id();
     let t_f64 = b.id();
     let t_ptr_i32 = b.id();
     let t_ptr_i64 = b.id();
     let t_ptr_f64 = b.id();
+
+    // Compute-shader types (only emitted when `has_kernels` is true).
+    let t_v3u32 = b.id();
+    let t_ptr_in_v3u32 = b.id();
+    let t_ptr_in_u32 = b.id();
+    let t_rta_i64 = b.id();
+    let t_rta_f64 = b.id();
+    let t_blk_i64 = b.id();
+    let t_blk_f64 = b.id();
+    let t_ptr_sb_blk_i64 = b.id();
+    let t_ptr_sb_blk_f64 = b.id();
+    let t_ptr_sb_i64 = b.id();
+    let t_ptr_sb_f64 = b.id();
+    let gl_gid_var = b.id();
+    let c_u32_0 = b.id();
 
     let ty_id = |t: IrType| match t {
         IrType::F64 => t_f64,
@@ -1135,6 +1188,20 @@ pub fn emit_vulkan_spirv(module: &IrModule) -> Result<Vec<u8>, String> {
         _ => t_i64,
     };
     let ptr_ty_id = |t: IrType| if t == IrType::F64 { t_ptr_f64 } else { t_ptr_i64 };
+    let sb_blk_ptr_id = |t: IrType| {
+        if t == IrType::F64 {
+            t_ptr_sb_blk_f64
+        } else {
+            t_ptr_sb_blk_i64
+        }
+    };
+    let sb_elem_ptr_id = |t: IrType| {
+        if t == IrType::F64 {
+            t_ptr_sb_f64
+        } else {
+            t_ptr_sb_i64
+        }
+    };
 
     let mut fn_ids: BTreeMap<String, u32> = BTreeMap::new();
     for g in &fns {
@@ -1201,9 +1268,17 @@ pub fn emit_vulkan_spirv(module: &IrModule) -> Result<Vec<u8>, String> {
                         }
                     }
                     GKind::Select {
-                        claim, fallback, ..
+                        pred_fn,
+                        claim,
+                        captures,
+                        fallback,
                     } => {
                         add_const64(&mut b, inst.ty, *claim);
+                        if let Some(cf) = fns.iter().find(|x| &x.name == pred_fn) {
+                            for (idx, c) in captures.iter().enumerate() {
+                                add_const64(&mut b, cf.param_tys[1 + idx], *c);
+                            }
+                        }
                         add_const64(&mut b, inst.ty, *fallback);
                     }
                 }
@@ -1466,6 +1541,7 @@ pub fn emit_vulkan_spirv(module: &IrModule) -> Result<Vec<u8>, String> {
                     GKind::Select {
                         pred_fn,
                         claim,
+                        captures,
                         fallback,
                     } => {
                         let callee_fn = fns
@@ -1475,7 +1551,17 @@ pub fn emit_vulkan_spirv(module: &IrModule) -> Result<Vec<u8>, String> {
                         let cv = emit_operand(b, words, *claim, callee_fn.param_tys[0], ssa_temps)?;
                         let fv = emit_operand(b, words, *fallback, inst.ty, ssa_temps)?;
                         let pred_res = b.id();
-                        spv_inst(words, 57, &[t_i64, pred_res, fn_ids[pred_fn], cv]);
+                        let mut call_ops = vec![t_i64, pred_res, fn_ids[pred_fn], cv];
+                        for (idx, c) in captures.iter().enumerate() {
+                            call_ops.push(emit_operand(
+                                b,
+                                words,
+                                *c,
+                                callee_fn.param_tys[1 + idx],
+                                ssa_temps,
+                            )?);
+                        }
+                        spv_inst(words, 57, &call_ops);
                         let cond_b = b.id();
                         spv_inst(words, 171, &[t_bool, cond_b, pred_res, c_i64_0]);
                         let rid = b.id();
@@ -1592,36 +1678,195 @@ pub fn emit_vulkan_spirv(module: &IrModule) -> Result<Vec<u8>, String> {
         spv_inst(&mut body_words, 56, &[]);
     }
 
+    // For `@shader` kernels, generate Vulkan 1.3 GLCompute entry-point wrappers
+    // backed by StorageBuffer bindings (DescriptorSet 0, Binding 0..N).
+    struct EntryPointInfo {
+        ep_id: u32,
+        name: String,
+        interface_vars: Vec<u32>,
+    }
+    struct SbGlobal {
+        var_id: u32,
+        ptr_ty: u32,
+        binding: u32,
+        readonly: bool,
+    }
+    let mut entry_points: Vec<EntryPointInfo> = Vec::new();
+    let mut sb_globals: Vec<SbGlobal> = Vec::new();
+
+    if has_kernels {
+        let ep_fn_ty = *fn_types
+            .entry((t_void, Vec::new()))
+            .or_insert_with(|| b.id());
+        let mut next_binding: u32 = 0;
+
+        for g in &fns {
+            if !g.is_kernel {
+                continue;
+            }
+            let ep_id = b.id();
+            let mut iface = vec![gl_gid_var];
+            let mut in_vars = Vec::new();
+            for &pt in &g.param_tys {
+                let vid = b.id();
+                sb_globals.push(SbGlobal {
+                    var_id: vid,
+                    ptr_ty: sb_blk_ptr_id(pt),
+                    binding: next_binding,
+                    readonly: true,
+                });
+                next_binding += 1;
+                iface.push(vid);
+                in_vars.push((vid, pt));
+            }
+            let out_var = if g.ret_ty != IrType::Void {
+                let vid = b.id();
+                sb_globals.push(SbGlobal {
+                    var_id: vid,
+                    ptr_ty: sb_blk_ptr_id(g.ret_ty),
+                    binding: next_binding,
+                    readonly: false,
+                });
+                next_binding += 1;
+                iface.push(vid);
+                Some(vid)
+            } else {
+                None
+            };
+
+            // Emit entry point wrapper function body:
+            //   tid = gl_GlobalInvocationID.x
+            //   args[i] = in_buf[i].data[tid]
+            //   res = fn_kernel(args...)
+            //   out_buf.data[tid] = res
+            spv_inst(&mut body_words, 54, &[t_void, ep_id, 0, ep_fn_ty]);
+            let lbl = b.id();
+            spv_inst(&mut body_words, 248, &[lbl]);
+            let gid_ptr = b.id();
+            spv_inst(&mut body_words, 65, &[t_ptr_in_u32, gid_ptr, gl_gid_var, c_u32_0]); // OpAccessChain
+            let tid = b.id();
+            spv_inst(&mut body_words, 61, &[t_u32, tid, gid_ptr]); // OpLoad
+
+            let mut call_ops = vec![ty_id(g.ret_ty), b.id(), fn_ids[&g.name]];
+            let call_res = call_ops[1];
+            for (var_id, pt) in in_vars {
+                let eptr = b.id();
+                spv_inst(
+                    &mut body_words,
+                    65,
+                    &[sb_elem_ptr_id(pt), eptr, var_id, c_u32_0, tid],
+                );
+                let val = b.id();
+                spv_inst(&mut body_words, 61, &[ty_id(pt), val, eptr]);
+                call_ops.push(val);
+            }
+            spv_inst(&mut body_words, 57, &call_ops); // OpFunctionCall
+
+            if let Some(ov) = out_var {
+                let optr = b.id();
+                spv_inst(
+                    &mut body_words,
+                    65,
+                    &[sb_elem_ptr_id(g.ret_ty), optr, ov, c_u32_0, tid],
+                );
+                spv_inst(&mut body_words, 62, &[optr, call_res]); // OpStore
+            }
+            spv_inst(&mut body_words, 253, &[]); // OpReturn
+            spv_inst(&mut body_words, 56, &[]); // OpFunctionEnd
+
+            entry_points.push(EntryPointInfo {
+                ep_id,
+                name: g.name.clone(),
+                interface_vars: iface,
+            });
+        }
+    }
+
     // Assemble in the logical layout mandated by the SPIR-V spec (section 2.4).
     let mut w: Vec<u32> = vec![0x0723_0203, 0x0001_0600, 0, 0, 0];
     spv_inst(&mut w, 17, &[1]); // Capability Shader
-    spv_inst(&mut w, 17, &[5]); // Capability Linkage
+    if !has_kernels {
+        spv_inst(&mut w, 17, &[5]); // Capability Linkage (library mode only)
+    }
     spv_inst(&mut w, 17, &[10]); // Capability Float64
     spv_inst(&mut w, 17, &[11]); // Capability Int64
     spv_inst(&mut w, 14, &[0, 1]); // MemoryModel Logical GLSL450
+
+    // Entry points & execution modes (Vulkan GLCompute mode).
+    for ep in &entry_points {
+        let mut ops = vec![5, ep.ep_id]; // ExecutionModel::GLCompute = 5
+        ops.extend(spv_string(&ep.name));
+        ops.extend(&ep.interface_vars);
+        spv_inst(&mut w, 15, &ops); // OpEntryPoint
+    }
+    for ep in &entry_points {
+        spv_inst(&mut w, 16, &[ep.ep_id, 17, 64, 1, 1]); // OpExecutionMode LocalSize 64 1 1
+    }
+
+    // Debug names.
     for g in &fns {
         let mut ops = vec![fn_ids[&g.name]];
         ops.extend(spv_string(&g.name));
         spv_inst(&mut w, 5, &ops); // OpName
     }
-    for g in &fns {
-        let mut ops = vec![fn_ids[&g.name], 41]; // Decorate LinkageAttributes
-        ops.extend(spv_string(&g.name));
-        ops.push(0); // Export
-        spv_inst(&mut w, 71, &ops);
+
+    // Annotations / Decorations.
+    if !has_kernels {
+        for g in &fns {
+            let mut ops = vec![fn_ids[&g.name], 41]; // Decorate LinkageAttributes
+            ops.extend(spv_string(&g.name));
+            ops.push(0); // Export
+            spv_inst(&mut w, 71, &ops);
+        }
+    } else {
+        spv_inst(&mut w, 71, &[gl_gid_var, 11, 28]); // BuiltIn GlobalInvocationId
+        spv_inst(&mut w, 71, &[t_rta_i64, 6, 8]); // ArrayStride 8
+        spv_inst(&mut w, 71, &[t_rta_f64, 6, 8]); // ArrayStride 8
+        spv_inst(&mut w, 71, &[t_blk_i64, 2]); // Block
+        spv_inst(&mut w, 71, &[t_blk_f64, 2]); // Block
+        spv_inst(&mut w, 72, &[t_blk_i64, 0, 35, 0]); // MemberDecorate Offset 0
+        spv_inst(&mut w, 72, &[t_blk_f64, 0, 35, 0]); // MemberDecorate Offset 0
+        for sb in &sb_globals {
+            spv_inst(&mut w, 71, &[sb.var_id, 34, 0]); // DescriptorSet 0
+            spv_inst(&mut w, 71, &[sb.var_id, 33, sb.binding]); // Binding N
+            if sb.readonly {
+                spv_inst(&mut w, 71, &[sb.var_id, 24]); // NonWritable
+            }
+        }
     }
+
+    // Types, Constants, Global Variables.
     spv_inst(&mut w, 19, &[t_void]);
     spv_inst(&mut w, 20, &[t_bool]);
     spv_inst(&mut w, 21, &[t_i32, 32, 1]);
+    if has_kernels {
+        spv_inst(&mut w, 21, &[t_u32, 32, 0]);
+    }
     spv_inst(&mut w, 21, &[t_i64, 64, 1]);
     spv_inst(&mut w, 22, &[t_f64, 64]);
     spv_inst(&mut w, 32, &[t_ptr_i32, 7, t_i32]);
     spv_inst(&mut w, 32, &[t_ptr_i64, 7, t_i64]);
     spv_inst(&mut w, 32, &[t_ptr_f64, 7, t_f64]);
+    if has_kernels {
+        spv_inst(&mut w, 23, &[t_v3u32, t_u32, 3]);
+        spv_inst(&mut w, 32, &[t_ptr_in_v3u32, 1, t_v3u32]);
+        spv_inst(&mut w, 32, &[t_ptr_in_u32, 1, t_u32]);
+        spv_inst(&mut w, 29, &[t_rta_i64, t_i64]);
+        spv_inst(&mut w, 29, &[t_rta_f64, t_f64]);
+        spv_inst(&mut w, 30, &[t_blk_i64, t_rta_i64]);
+        spv_inst(&mut w, 30, &[t_blk_f64, t_rta_f64]);
+        spv_inst(&mut w, 32, &[t_ptr_sb_blk_i64, 12, t_blk_i64]);
+        spv_inst(&mut w, 32, &[t_ptr_sb_blk_f64, 12, t_blk_f64]);
+        spv_inst(&mut w, 32, &[t_ptr_sb_i64, 12, t_i64]);
+        spv_inst(&mut w, 32, &[t_ptr_sb_f64, 12, t_f64]);
+    }
     for ((ret, params), id) in &fn_types {
         let mut ops = vec![*id, *ret];
         ops.extend(params);
         spv_inst(&mut w, 33, &ops);
+    }
+    if has_kernels {
+        spv_inst(&mut w, 43, &[t_u32, c_u32_0, 0]);
     }
     for (&val, &id) in &consts32 {
         spv_inst(&mut w, 43, &[t_i32, id, val]);
@@ -1632,6 +1877,12 @@ pub fn emit_vulkan_spirv(module: &IrModule) -> Result<Vec<u8>, String> {
             43,
             &[tid, id, (bits & 0xFFFF_FFFF) as u32, (bits >> 32) as u32],
         );
+    }
+    if has_kernels {
+        spv_inst(&mut w, 59, &[t_ptr_in_v3u32, gl_gid_var, 1]); // Input GlobalInvocationId
+        for sb in &sb_globals {
+            spv_inst(&mut w, 59, &[sb.ptr_ty, sb.var_id, 12]); // StorageBuffer
+        }
     }
     w.extend(body_words);
     w[3] = b.next_id; // bound

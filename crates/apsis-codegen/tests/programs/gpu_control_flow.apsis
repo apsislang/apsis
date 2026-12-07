@@ -23,8 +23,9 @@ fn iterate_energy(x: f64, steps: i64) -> f64 {
         }
         i = i + 1
     }
+    limit := 100.0
     c: Claim[f64] = claim(acc)
-    safe := c.verify_or(|v| v >= 0.0 && v <= 100.0, 0.0)
+    safe := c.verify_or(|v| v >= 0.0 && v <= limit, 0.0)
     return safe
 }
 

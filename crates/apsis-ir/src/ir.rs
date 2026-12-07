@@ -91,6 +91,8 @@ pub struct VerifyExtra {
     pub claim: ValueId,
     /// Predicate function (user fn or lifted closure `__verify_pred_*`) returning bool.
     pub pred_fn: String,
+    /// Captured outer variable values passed as trailing arguments to `pred_fn`.
+    pub captures: Vec<ValueId>,
     pub fallback: ValueId,
 }
 
@@ -977,6 +979,7 @@ fn lower_expr(b: &mut FnBuilder<'_>, expr: &Expr) -> (ValueId, IrType) {
             let (recv_v, _) = lower_expr(b, receiver);
             if method == "verify_or" && args.len() == 2 {
                 let (fb_v, fb_ty) = lower_expr(b, &args[1].expr);
+                let mut captures: Vec<ValueId> = Vec::new();
                 let pred_fn = match &args[0].expr {
                     // Named predicate function: `c.verify_or(is_safe, fb)`
                     Expr::Path { segments, .. } if segments.len() == 1 => Some(segments[0].clone()),
@@ -998,43 +1001,78 @@ fn lower_expr(b: &mut FnBuilder<'_>, expr: &Expr) -> (ValueId, IrType) {
                             None
                         }
                     }
-                    // General closure: lift into a synthesized predicate fn (no captures allowed).
+                    // General closure (with optional scalar captures): lift into `__verify_pred_*`.
                     Expr::Closure { params, body, span } if params.len() == 1 => {
                         let mut free = BTreeSet::new();
                         let bound: BTreeSet<String> = params.iter().cloned().collect();
                         collect_free_vars(body, &bound, b.fn_ret_types, &mut free);
-                        if !free.is_empty() {
+
+                        let mk_ty = |n: &str| TypeExpr {
+                            is_linear: false,
+                            is_dyn: false,
+                            name: n.to_string(),
+                            args: Vec::new(),
+                            refinement: None,
+                            span: *span,
+                        };
+                        let ty_name = |t: IrType| match t {
+                            IrType::F64 => Some("f64"),
+                            IrType::Bool => Some("bool"),
+                            IrType::I64 => Some("i64"),
+                            _ => None,
+                        };
+                        let Some(pty_name) = ty_name(fb_ty) else {
                             b.errors.push(format!(
-                                "`verify_or` predicate in `{}` captures outer variable(s) {:?}; captured predicates are not supported yet",
-                                b.func.name, free
+                                "`verify_or` predicate in `{}` has unsupported value type `{fb_ty:?}`",
+                                b.func.name
                             ));
+                            return (fb_v, fb_ty);
+                        };
+                        let mut fn_params = vec![Param {
+                            mode: ParamMode::Let,
+                            name: params[0].clone(),
+                            ty: mk_ty(pty_name),
+                            span: *span,
+                        }];
+
+                        let mut capture_err = false;
+                        for cap_name in free {
+                            let Some(&(slot, cap_ty)) = b.locals.get(&cap_name) else {
+                                b.errors.push(format!(
+                                    "`verify_or` predicate in `{}` references unknown outer identifier `{cap_name}`",
+                                    b.func.name
+                                ));
+                                capture_err = true;
+                                continue;
+                            };
+                            let Some(cap_ty_name) = ty_name(cap_ty) else {
+                                b.errors.push(format!(
+                                    "`verify_or` predicate in `{}` cannot capture non-scalar `{cap_name}: {cap_ty:?}`",
+                                    b.func.name
+                                ));
+                                capture_err = true;
+                                continue;
+                            };
+                            let cap_val = b.emit(OpCode::Move, cap_ty, 1, slot, 0);
+                            captures.push(cap_val);
+                            fn_params.push(Param {
+                                mode: ParamMode::Let,
+                                name: cap_name,
+                                ty: mk_ty(cap_ty_name),
+                                span: *span,
+                            });
+                        }
+
+                        if capture_err {
                             None
                         } else {
                             *b.lift_counter += 1;
                             let name = format!("__verify_pred_{}_{}", b.func.name, *b.lift_counter);
-                            let pty_name = match fb_ty {
-                                IrType::F64 => "f64",
-                                IrType::Bool => "bool",
-                                _ => "i64",
-                            };
-                            let mk_ty = |n: &str| TypeExpr {
-                                is_linear: false,
-                                is_dyn: false,
-                                name: n.to_string(),
-                                args: Vec::new(),
-                                refinement: None,
-                                span: *span,
-                            };
                             b.lifted.push(FnDecl {
                                 attrs: Vec::new(),
                                 name: name.clone(),
                                 generics: Vec::new(),
-                                params: vec![Param {
-                                    mode: ParamMode::Let,
-                                    name: params[0].clone(),
-                                    ty: mk_ty(pty_name),
-                                    span: *span,
-                                }],
+                                params: fn_params,
                                 ret_ty: Some(mk_ty("bool")),
                                 effects: Vec::new(),
                                 requires: Vec::new(),
@@ -1063,6 +1101,7 @@ fn lower_expr(b: &mut FnBuilder<'_>, expr: &Expr) -> (ValueId, IrType) {
                 b.func.verifies.push(VerifyExtra {
                     claim: recv_v,
                     pred_fn,
+                    captures,
                     fallback: fb_v,
                 });
                 return (b.emit(OpCode::VerifyOr, fb_ty, 0, v_idx, 0), fb_ty);

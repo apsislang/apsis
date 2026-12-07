@@ -28,5 +28,13 @@ fn main() -> i64 with !IO {
     c4: Claim[f64] = claim(10.0)
     r4 := c4.verify_or(|v| v > 10.0, 99.0)
     print_i64(f64_to_i64(r4))
+
+    // Capturing closures in verify_or (outer locals `lo` and `hi` captured by value)
+    lo := 100.0
+    hi := 160.0
+    r5 := c2.verify_or(|v| v > lo && v < hi, 5.0)
+    print_i64(f64_to_i64(r5))
+    r6 := c1.verify_or(|v| v > lo && v < hi, 5.0)
+    print_i64(f64_to_i64(r6))
     return 0
 }

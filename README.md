@@ -101,7 +101,7 @@ specification is still design, not implementation.
 | `wasm32` | **Executed in V8 (Node)** in tests (skipped if `node` absent) | Loops, branches, recursion, `f64`, autodiff output, `verify_or` closure lifting. |
 | `metal` | **Compiled with Apple `metal` compiler** (`xcrun -sdk macosx metal`, `clang++` fallback) | Straight-line & multi-block control-flow kernels (`if/else`, `while`, calls, `verify_or`) lowered to structured `while`/`switch`; `f64` lowered to `float`. |
 | `ptx` | **Assembled with NVIDIA `ptxas -arch=sm_90`** (when available) | Straight-line & multi-block control-flow kernels (`$BB_` branches, loops, `call.uni`, `verify_or`). |
-| `spirv` | **Validated with Khronos `spirv-val --target-env spv1.6`** (when available) | Straight-line & multi-block control-flow (`OpLoopMerge` + `OpSwitch` structured CFG) emitted as a `Linkage` library module; no `GLCompute` entry point yet. |
+| `spirv` | **Validated with Khronos `spirv-val --target-env vulkan1.3`** (when available) | `@shader` kernels emit runnable Vulkan 1.3 `GLCompute` entry points (`LocalSize 64 1 1`, `GlobalInvocationId`, `StorageBuffer` bindings in descriptor set 0) with structured `OpLoopMerge`/`OpSwitch` CFG; non-kernel modules emit `Linkage` libraries. |
 | `linux-riscv64` | Shares RV64 codegen with emulator-tested path; ELF wrapper **not executed** | |
 | `freestanding-arm64` | Header checks only — **not executed** | |
 | `qasm3` | Text output only | |
@@ -109,7 +109,7 @@ specification is still design, not implementation.
 ### Not implemented yet
 
 - **Self-hosting.** `examples/10` and `examples/11` are ordinary Apsis programs that compute ARM64 instruction words; they are *not* a compiler written in Apsis. Stage 1/2 in [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) remain plans.
-- Structured concurrency, arenas/`Place`, `@layout` codegen, `Untrusted` sanitizers, capturing closures in `verify_or`, `GLCompute` SPIR-V buffer bindings, real effect handlers (`handle ... with`), and most of `std.*`.
+- Structured concurrency, arenas/`Place`, `@layout` codegen, `Untrusted` sanitizers, real effect handlers (`handle ... with`), and most of `std.*`.
 
 ---
 

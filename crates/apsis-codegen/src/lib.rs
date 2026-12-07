@@ -194,9 +194,10 @@ mod tests {
             fn fib(n: i64) -> i64 {
                 if n <= 1 { return n } else { return fib(n - 1) + fib(n - 2) }
             }
-            fn gated(x: f64) -> f64 {
+            fn gated(x: f64, hi: f64) -> f64 {
+                lo := 10.0
                 c: Claim[f64] = claim(x)
-                return c.verify_or(|v| v > 10.0 && v < 200.0, 7.0)
+                return c.verify_or(|v| v > lo && v < hi, 7.0)
             }
             fn main() -> f64 {
                 return grad_sq_loss(3.0, 4.0, 10.0)
@@ -206,7 +207,7 @@ mod tests {
         let ir = lower_module(&ast);
         let wasm = emit_target_binary(&ir, Target::Wasm32).expect("wasm emit");
 
-        let js = "console.log([e.sq_loss(3,4,10), e.grad_sq_loss(3,4,10), e.sum_odd_squares(9n), e.fib(20n), e.gated(150), e.gated(250), e.main()].join(','));";
+        let js = "console.log([e.sq_loss(3,4,10), e.grad_sq_loss(3,4,10), e.sum_odd_squares(9n), e.fib(20n), e.gated(150,200), e.gated(250,200), e.main()].join(','));";
         match run_wasm_in_node(&wasm, js) {
             None => eprintln!("skipping Wasm execution test: `node` not available"),
             Some(out) => {
@@ -220,10 +221,12 @@ mod tests {
     fn executes_verify_or_closure_lifting_on_riscv64_emulator() {
         let src = r#"
             fn main() -> i64 {
+                lo := 10
+                hi := 200
                 c1: Claim[i64] = claim(250)
-                r1 := c1.verify_or(|v| v > 10 && v < 200, 7)
+                r1 := c1.verify_or(|v| v > lo && v < hi, 7)
                 c2: Claim[i64] = claim(150)
-                r2 := c2.verify_or(|v| v > 10 && v < 200, 7)
+                r2 := c2.verify_or(|v| v > lo && v < hi, 7)
                 return r1 * 1000 + r2
             }
         "#;
@@ -231,18 +234,20 @@ mod tests {
     }
 
     #[test]
-    fn rejects_capturing_verify_or_closure_explicitly() {
+    fn rejects_unknown_capture_in_verify_or_closure_explicitly() {
         let src = r#"
             fn main() -> i64 {
-                limit := 100
                 c: Claim[i64] = claim(50)
-                return c.verify_or(|v| v < limit, 0)
+                return c.verify_or(|v| v < nonexistent_var, 0)
             }
         "#;
         let (ast, _) = check_source(src).expect("check ok");
         let ir = lower_module(&ast);
         let err = emit_target_binary(&ir, Target::Wasm32).unwrap_err();
-        assert!(err.contains("capture"), "expected capture error, got: {err}");
+        assert!(
+            err.contains("unknown outer identifier"),
+            "expected unknown identifier error, got: {err}"
+        );
     }
 
     fn workspace_root() -> std::path::PathBuf {
@@ -323,7 +328,7 @@ mod tests {
         let path = std::env::temp_dir().join(format!("apsis_{tag}_{}.spv", std::process::id()));
         std::fs::write(&path, spv).unwrap();
         let out = std::process::Command::new(spirv_val)
-            .args(["--target-env", "spv1.6"])
+            .args(["--target-env", "vulkan1.3"])
             .arg(&path)
             .output()
             .expect("run spirv-val");
@@ -451,7 +456,7 @@ mod tests {
         let src = include_str!("../tests/programs/diff_semantics.apsis");
         let (ast, _) = check_source(src).expect("check ok");
         let ir = lower_module(&ast);
-        let expected = "1\n0\n1\n0\n1\n0\n0\n7\n150\n3\n99\n";
+        let expected = "1\n0\n1\n0\n1\n0\n0\n7\n150\n3\n99\n150\n5\n";
 
         // 1. VM
         let mut vm = apsis_ir::Vm::new(&ir, apsis_ir::Timeline::new_live());
