@@ -71,9 +71,9 @@ specification is still design, not implementation.
 | Subsystem | Status | What actually exists |
 | :--- | :---: | :--- |
 | Lexer, parser, `apsis fmt` | ✅ | Structs, enums, traits/impls, `if/else`, `while`, `match`, closures, pipes. Formatter is indentation-based. |
-| MVS `let`/`inout`/`take` & `~` linearity | ✅ (partial) | Rejects overlapping `inout` on the same name, use-after-`take`, `~T` copy/leak, branch-inconsistent consumption. Does not yet reason about projections (`a[i]` vs `a[j]`). |
+| MVS `let`/`inout`/`take` & `~` linearity | ✅ | Rejects overlapping `inout` (including prefix `p` vs `p.x`, identical fields, and dynamic index aliasing `a[i]` vs `a[j]` while allowing disjoint `p.x`/`p.y` and `a[0]`/`a[1]`), use-after-`take`, `~T` copy/leak, and branch-inconsistent consumption. |
 | SI units, `Pose[A -> B]` frames | ✅ | Abelian unit exponents and frame chain checks on scalars, `Pose`, `Point3`/`Vec3`. |
-| Tensor shapes | 🟡 | Only `matmul` / `elem_mul` shape rules today. |
+| Tensor shapes | ✅ (core) | Static shape & dtype checks across `matmul` (2D×2D, 2D×1D), `transpose`, `dot`, `elem_add`/`sub`/`mul`/`div`, `+`/`-`/`*` (including scalar scaling), `relu`/`softmax`/`gelu`/`silu`/`layer_norm`, `reduce_sum`/`mean`, and assignment/return verification. |
 | `Claim[T]` / `Untrusted[T]` / `Secret[T]` & `handle ... with` | ✅ | Blocks unverified values from `!Actuator`/`!DB`/`!Net`/`!MMIO` and trusted assignments; propagates `Untrusted[T]` and `Secret[T]`; enforces constant-time `Secret[T]` isolation (rejects secret branches, memory indexing, variable-time `/` `%`, and non-secret leaks without `.declassify()`); discharges `!Effect` rows in `handle ... with`. |
 | `@envelope(wcet, max_heap)` | 🟡 | Rejects recursion, `while` without `decreases`, `dyn` params and known heap calls. No cycle-accurate WCET. |
 | Contract checking (`requires`/`ensures`) | 🟡 | Bounded **sampling** counterexample search plus a small difference-logic prover. Not a full SMT solver; it can miss bugs. |

@@ -761,6 +761,25 @@ impl Checker {
                     span,
                 ));
             }
+            (
+                Ty::Tensor {
+                    dtype: d1,
+                    shape: s1,
+                },
+                Ty::Tensor {
+                    dtype: d2,
+                    shape: s2,
+                },
+            ) if d1 != d2 || s1 != s2 => {
+                self.diagnostics.push(Diagnostic::error(
+                    "E0211",
+                    format!(
+                        "tensor shape/dtype mismatch: expected `Tensor[{d1}, {:?}]`, found `Tensor[{d2}, {:?}]`",
+                        s1, s2
+                    ),
+                    span,
+                ));
+            }
             (exp, Ty::Untrusted(_)) if !matches!(exp, Ty::Untrusted(_)) => {
                 self.diagnostics.push(Diagnostic::error(
                     "E0403",
@@ -1051,19 +1070,23 @@ impl Checker {
                 args,
                 span,
             } => {
-                let mut inout_seen = BTreeSet::new();
+                let mut inout_places: Vec<PlacePath> = Vec::new();
                 for a in args {
                     if a.mode == ArgMode::Inout {
-                        if let Expr::Path { segments, .. } = &a.expr {
-                            if segments.len() == 1 && !inout_seen.insert(segments[0].clone()) {
+                        if let Some(place) = extract_place_path(&a.expr) {
+                            if let Some(prev) =
+                                inout_places.iter().find(|p| place_paths_may_overlap(p, &place))
+                            {
                                 self.diagnostics.push(Diagnostic::error(
                                     "E0304",
                                     format!(
-                                        "overlapping `inout` access to `{}` violates Mutable Value Semantics exclusivity",
-                                        segments[0]
+                                        "overlapping `inout` access to `{}` and `{}` violates Mutable Value Semantics exclusivity",
+                                        prev.display, place.display
                                     ),
                                     a.span,
                                 ));
+                            } else {
+                                inout_places.push(place);
                             }
                         }
                     }
@@ -1317,13 +1340,124 @@ impl Checker {
                                 shape: vec![s1[0].clone(), s2[1].clone()],
                             };
                         }
+                        if s1.len() == 2 && s2.len() == 1 {
+                            if dt1 != dt2 || s1[1] != s2[0] {
+                                self.diagnostics.push(Diagnostic::error(
+                                    "E0211",
+                                    format!(
+                                        "`matmul` shape/dtype mismatch: `Tensor[{dt1}, [{}, {}]]` vs `Tensor[{dt2}, [{}]]`",
+                                        s1[0], s1[1], s2[0]
+                                    ),
+                                    *span,
+                                ));
+                            }
+                            return Ty::Tensor {
+                                dtype: dt1.clone(),
+                                shape: vec![s1[0].clone()],
+                            };
+                        }
                     }
                 }
-                if callee_name == "elem_mul" && arg_tys.len() == 2 {
+                if matches!(
+                    callee_name.as_str(),
+                    "elem_mul" | "elem_add" | "elem_sub" | "elem_div"
+                ) && arg_tys.len() == 2
+                {
+                    if let (
+                        Ty::Tensor {
+                            dtype: dt1,
+                            shape: s1,
+                        },
+                        Ty::Tensor {
+                            dtype: dt2,
+                            shape: s2,
+                        },
+                    ) = (&arg_tys[0].1, &arg_tys[1].1)
+                    {
+                        if dt1 != dt2 || s1 != s2 {
+                            self.diagnostics.push(Diagnostic::error(
+                                "E0211",
+                                format!(
+                                    "`{callee_name}` shape/dtype mismatch: `Tensor[{dt1}, {:?}]` vs `Tensor[{dt2}, {:?}]`",
+                                    s1, s2
+                                ),
+                                *span,
+                            ));
+                        }
+                        return Ty::Tensor {
+                            dtype: dt1.clone(),
+                            shape: s1.clone(),
+                        };
+                    }
                     if let Ty::Tensor { dtype, shape } = &arg_tys[0].1 {
                         return Ty::Tensor {
                             dtype: dtype.clone(),
                             shape: shape.clone(),
+                        };
+                    }
+                }
+                if callee_name == "transpose" && arg_tys.len() == 1 {
+                    if let Ty::Tensor { dtype, shape } = &arg_tys[0].1 {
+                        if shape.len() == 2 {
+                            return Ty::Tensor {
+                                dtype: dtype.clone(),
+                                shape: vec![shape[1].clone(), shape[0].clone()],
+                            };
+                        }
+                        self.diagnostics.push(Diagnostic::error(
+                            "E0211",
+                            format!("`transpose` requires a rank-2 tensor, found shape {:?}", shape),
+                            *span,
+                        ));
+                    }
+                }
+                if callee_name == "dot" && arg_tys.len() == 2 {
+                    if let (
+                        Ty::Tensor {
+                            dtype: dt1,
+                            shape: s1,
+                        },
+                        Ty::Tensor {
+                            dtype: dt2,
+                            shape: s2,
+                        },
+                    ) = (&arg_tys[0].1, &arg_tys[1].1)
+                    {
+                        if dt1 != dt2 || s1.len() != 1 || s2.len() != 1 || s1[0] != s2[0] {
+                            self.diagnostics.push(Diagnostic::error(
+                                "E0211",
+                                format!(
+                                    "`dot` shape/dtype mismatch: `Tensor[{dt1}, {:?}]` vs `Tensor[{dt2}, {:?}]`",
+                                    s1, s2
+                                ),
+                                *span,
+                            ));
+                        }
+                        return Ty::Scalar {
+                            base: dt1.clone(),
+                            unit: BTreeMap::new(),
+                        };
+                    }
+                }
+                if matches!(
+                    callee_name.as_str(),
+                    "relu" | "softmax" | "gelu" | "silu" | "layer_norm"
+                ) && !arg_tys.is_empty()
+                {
+                    if let Ty::Tensor { dtype, shape } = &arg_tys[0].1 {
+                        return Ty::Tensor {
+                            dtype: dtype.clone(),
+                            shape: shape.clone(),
+                        };
+                    }
+                }
+                if matches!(callee_name.as_str(), "reduce_sum" | "reduce_mean")
+                    && arg_tys.len() == 1
+                {
+                    if let Ty::Tensor { dtype, .. } = &arg_tys[0].1 {
+                        return Ty::Scalar {
+                            base: dtype.clone(),
+                            unit: BTreeMap::new(),
                         };
                     }
                 }
@@ -1497,6 +1631,32 @@ impl Checker {
                         unit: u1.clone(),
                     };
                 }
+                if let (
+                    Ty::Tensor {
+                        dtype: dt1,
+                        shape: s1,
+                    },
+                    Ty::Tensor {
+                        dtype: dt2,
+                        shape: s2,
+                    },
+                ) = (&lt, &rt)
+                {
+                    if dt1 != dt2 || s1 != s2 {
+                        self.diagnostics.push(Diagnostic::error(
+                            "E0211",
+                            format!(
+                                "cannot add/subtract tensors with mismatched shape/dtype: `Tensor[{dt1}, {:?}]` vs `Tensor[{dt2}, {:?}]`",
+                                s1, s2
+                            ),
+                            span,
+                        ));
+                    }
+                    return Ty::Tensor {
+                        dtype: dt1.clone(),
+                        shape: s1.clone(),
+                    };
+                }
                 lt
             }
             BinOp::Mul => match (&lt, &rt) {
@@ -1561,6 +1721,36 @@ impl Checker {
                         unit: u1.clone(),
                     }
                 }
+                (
+                    Ty::Tensor {
+                        dtype: dt1,
+                        shape: s1,
+                    },
+                    Ty::Tensor {
+                        dtype: dt2,
+                        shape: s2,
+                    },
+                ) => {
+                    if dt1 != dt2 || s1 != s2 {
+                        self.diagnostics.push(Diagnostic::error(
+                            "E0211",
+                            format!(
+                                "cannot elementwise-multiply tensors with mismatched shape/dtype: `Tensor[{dt1}, {:?}]` vs `Tensor[{dt2}, {:?}]`",
+                                s1, s2
+                            ),
+                            span,
+                        ));
+                    }
+                    Ty::Tensor {
+                        dtype: dt1.clone(),
+                        shape: s1.clone(),
+                    }
+                }
+                (Ty::Tensor { dtype, shape }, Ty::Scalar { .. })
+                | (Ty::Scalar { .. }, Ty::Tensor { dtype, shape }) => Ty::Tensor {
+                    dtype: dtype.clone(),
+                    shape: shape.clone(),
+                },
                 _ => Ty::Unknown,
             },
             BinOp::Div => {
@@ -1634,4 +1824,76 @@ fn combine_units(lhs: &UnitMap, rhs: &UnitMap, rhs_sign: i32) -> UnitMap {
     }
     out.retain(|_, v| *v != 0);
     out
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum ProjSeg {
+    Field(String),
+    IndexConst(i64),
+    IndexDynamic,
+}
+
+#[derive(Debug, Clone)]
+struct PlacePath {
+    root: String,
+    segs: Vec<ProjSeg>,
+    display: String,
+}
+
+fn extract_place_path(expr: &Expr) -> Option<PlacePath> {
+    match expr {
+        Expr::Path { segments, .. } if !segments.is_empty() => {
+            let root = segments[0].clone();
+            let segs = segments[1..].iter().cloned().map(ProjSeg::Field).collect();
+            Some(PlacePath {
+                root,
+                segs,
+                display: segments.join("."),
+            })
+        }
+        Expr::FieldAccess {
+            receiver, field, ..
+        } => {
+            let mut base = extract_place_path(receiver)?;
+            base.segs.push(ProjSeg::Field(field.clone()));
+            base.display.push('.');
+            base.display.push_str(field);
+            Some(base)
+        }
+        Expr::Index {
+            receiver, index, ..
+        } => {
+            let mut base = extract_place_path(receiver)?;
+            match index.as_ref() {
+                Expr::IntLit { value, .. } => {
+                    base.segs.push(ProjSeg::IndexConst(*value));
+                    base.display.push_str(&format!("[{value}]"));
+                }
+                Expr::Path { segments, .. } => {
+                    base.segs.push(ProjSeg::IndexDynamic);
+                    base.display.push_str(&format!("[{}]", segments.join(".")));
+                }
+                _ => {
+                    base.segs.push(ProjSeg::IndexDynamic);
+                    base.display.push_str("[*]");
+                }
+            }
+            Some(base)
+        }
+        _ => None,
+    }
+}
+
+fn place_paths_may_overlap(a: &PlacePath, b: &PlacePath) -> bool {
+    if a.root != b.root {
+        return false;
+    }
+    for (sa, sb) in a.segs.iter().zip(b.segs.iter()) {
+        match (sa, sb) {
+            (ProjSeg::Field(f1), ProjSeg::Field(f2)) if f1 != f2 => return false,
+            (ProjSeg::IndexConst(i1), ProjSeg::IndexConst(i2)) if i1 != i2 => return false,
+            _ => {}
+        }
+    }
+    true
 }

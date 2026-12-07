@@ -689,6 +689,62 @@ mod tests {
     }
 
     #[test]
+    fn enforces_mvs_projection_exclusivity_and_expanded_tensor_algebra() {
+        // 1. Disjoint struct fields and disjoint constant array indices are allowed
+        let ok_proj = r#"
+            fn swap_i64(inout a: i64, inout b: i64) { return }
+            fn ok(inout p: Point, inout arr: i64) {
+                swap_i64(inout p.x, inout p.y)
+                swap_i64(inout arr[0], inout arr[1])
+            }
+        "#;
+        check_source(ok_proj).expect("disjoint projections should pass");
+
+        // 2. Prefix overlap (`p` and `p.x`) is rejected with E0304
+        let bad_prefix = r#"
+            fn f(inout a: Point, inout b: i64) { return }
+            fn bad(inout p: Point) {
+                f(inout p, inout p.x)
+            }
+        "#;
+        let errs1 = check_source(bad_prefix).unwrap_err();
+        assert!(errs1.iter().any(|e| e.kind == "E0304"), "got: {errs1:?}");
+
+        // 3. Dynamic array index aliasing (`arr[i]` and `arr[j]`) is rejected with E0304
+        let bad_dyn_idx = r#"
+            fn swap_i64(inout a: i64, inout b: i64) { return }
+            fn bad(inout arr: i64, i: i64, j: i64) {
+                swap_i64(inout arr[i], inout arr[j])
+            }
+        "#;
+        let errs2 = check_source(bad_dyn_idx).unwrap_err();
+        assert!(errs2.iter().any(|e| e.kind == "E0304"), "got: {errs2:?}");
+
+        // 4. Expanded Tensor algebra: transpose + matmul + elementwise + dot + activation
+        let ok_tensor = r#"
+            fn attention_proj(
+                q: Tensor[f32, [B, D]],
+                k: Tensor[f32, [B, D]],
+                bias: Tensor[f32, [B, B]]
+            ) -> Tensor[f32, [B, B]] {
+                scores := matmul(q, transpose(k))
+                shifted := relu(scores + bias)
+                return shifted * 0.5
+            }
+        "#;
+        check_source(ok_tensor).expect("valid tensor algebra should pass");
+
+        // 5. Mismatched tensor addition / elem_mul / return shape rejected with E0211
+        let bad_tensor = r#"
+            fn bad_add(a: Tensor[f32, [B, D]], b: Tensor[f32, [D, B]]) -> Tensor[f32, [B, D]] {
+                return a + b
+            }
+        "#;
+        let errs3 = check_source(bad_tensor).unwrap_err();
+        assert!(errs3.iter().any(|e| e.kind == "E0211"), "got: {errs3:?}");
+    }
+
+    #[test]
     fn verifies_all_golden_examples() {
         for file in [
             "../../examples/01_uart_mmio.apsis",
