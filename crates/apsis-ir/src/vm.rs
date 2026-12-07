@@ -3,6 +3,7 @@
 use std::collections::BTreeMap;
 use crate::crystallize::CrystallizeTable;
 use crate::ir::*;
+use crate::quantum::QuantumSimulator;
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum Val {
@@ -159,6 +160,7 @@ pub struct Vm<'a> {
     module: &'a IrModule,
     pub timeline: Timeline,
     pub crystal: CrystallizeTable,
+    pub qsim: QuantumSimulator,
     step_counter: u64,
 }
 
@@ -174,6 +176,7 @@ impl<'a> Vm<'a> {
             module,
             timeline,
             crystal,
+            qsim: QuantumSimulator::new(),
             step_counter: 0,
         }
     }
@@ -613,6 +616,46 @@ impl<'a> Vm<'a> {
                 self.timeline.stdout_log.push(line);
                 Ok(Some(Val::Void))
             }
+            // Quantum State-Vector Primitives (`std.quantum`)
+            "alloc_zero_qubit" => Ok(Some(Val::Int(self.qsim.alloc_zero_qubit()))),
+            "h_gate" if !args.is_empty() => {
+                self.qsim.apply_h(args[0].as_i64().max(0) as usize);
+                Ok(Some(Val::Void))
+            }
+            "x_gate" if !args.is_empty() => {
+                self.qsim.apply_x(args[0].as_i64().max(0) as usize);
+                Ok(Some(Val::Void))
+            }
+            "ry_gate" if args.len() == 2 => {
+                self.qsim
+                    .apply_ry(args[0].as_f64(), args[1].as_i64().max(0) as usize);
+                Ok(Some(Val::Void))
+            }
+            "rz_gate" if args.len() == 2 => {
+                self.qsim
+                    .apply_rz(args[0].as_f64(), args[1].as_i64().max(0) as usize);
+                Ok(Some(Val::Void))
+            }
+            "cnot_gate" if args.len() == 2 => {
+                self.qsim.apply_cnot(
+                    args[0].as_i64().max(0) as usize,
+                    args[1].as_i64().max(0) as usize,
+                );
+                Ok(Some(Val::Void))
+            }
+            "uncompute_zero_qubit" if !args.is_empty() => {
+                self.qsim
+                    .uncompute_zero_qubit(args[0].as_i64().max(0) as usize)?;
+                Ok(Some(Val::Void))
+            }
+            "measure_z_expectation" if !args.is_empty() => {
+                let exp_z = self
+                    .qsim
+                    .measure_z_expectation(args[0].as_i64().max(0) as usize);
+                Ok(Some(Val::Claim(Box::new(Val::Float(exp_z)))))
+            }
+            "alloc_budget" => Ok(Some(Val::Int(1024))),
+            "consume_budget" => Ok(Some(Val::Void)),
             _ => Ok(None),
         }
     }

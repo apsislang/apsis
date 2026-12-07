@@ -1,15 +1,24 @@
 //! Self-contained `macOS arm64` (`aarch64-apple-darwin`) Mach-O executable emitter + ad-hoc signer.
-//! Zero LLVM, zero `ld`, zero `codesign` subprocess — writes a directly runnable Apple Silicon binary.
+//! Binds `_write` from `libSystem.B.dylib` via `LC_DYLD_CHAINED_FIXUPS` (`__DATA_CONST,__got`)
+//! so `print_str` and `print_i64` write directly to `stdout` with zero LLVM, `ld`, or `codesign`.
 
 use apsis_ir::IrModule;
-use crate::arm64::compile_module_arm64;
+use crate::arm64::{compile_module_arm64, Arm64Abi};
 use crate::sha256::sha256;
 
 const PAGE_SIZE_ARM64: usize = 0x4000; // 16 KB VM page alignment on Apple Silicon
 const TEXT_OFFSET: usize = 0x800;      // Machine code offset inside `__TEXT`
+const DATA_CONST_OFF: usize = 0x4000;  // `__DATA_CONST` segment file/VM offset from `__TEXT`
+const LINKEDIT_OFF: usize = 0x8000;    // `__LINKEDIT` segment file/VM offset from `__TEXT`
 
 pub fn emit_macos_arm64_macho(module: &IrModule) -> Result<Vec<u8>, String> {
-    let compiled = compile_module_arm64(module)?;
+    let compiled = compile_module_arm64(
+        module,
+        Arm64Abi::Macos {
+            text_offset: TEXT_OFFSET,
+            got_vaddr_off: DATA_CONST_OFF,
+        },
+    )?;
     let Some(&main_off) = compiled.fn_offsets.get("main") else {
         return Err("module has no `main` function for executable entrypoint".to_string());
     };
@@ -17,48 +26,45 @@ pub fn emit_macos_arm64_macho(module: &IrModule) -> Result<Vec<u8>, String> {
         return Err("Stage-0 single-page `__TEXT` capacity exceeded".to_string());
     }
 
-    // `__LINKEDIT` layout starting at file offset 0x4000:
-    //   +0x00..0x20: dyld_chained_fixups_header (28 bytes padded to 32)
-    //   +0x20..0x28: empty exports trie (8 bytes)
-    //   +0x28..0x30: string table ("\0\0" padded to 8 bytes)
-    //   +0x30..    : LC_CODE_SIGNATURE SuperBlob (16-byte aligned)
-    let linkedit_off: usize = PAGE_SIZE_ARM64;
-    let fixups_off = linkedit_off;
-    let fixups_size = 32usize;
+    // `__LINKEDIT` layout starting at file offset 0x8000:
+    //   +0x00..0x60: dyld_chained_fixups (96 bytes — binds `__DATA_CONST,__got[0]` -> `_write`)
+    //   +0x60..0x68: empty exports trie (8 bytes)
+    //   +0x68..0x70: string table ("\0\0" padded to 8 bytes)
+    //   +0x70..    : LC_CODE_SIGNATURE SuperBlob (16-byte aligned)
+    let fixups_off = LINKEDIT_OFF;
+    let fixups_size = 96usize;
     let trie_off = fixups_off + fixups_size;
     let trie_size = 0usize;
     let strtab_off = trie_off + 8;
     let strtab_size = 8usize;
     let codesig_off = (strtab_off + strtab_size + 15) & !15;
 
-    // Pre-compute CodeSignature size for `codesig_off` bytes (= 4 x 4KB pages for 16KB + 48B)
     let ident = b"apsis.out\0";
-    let n_code_slots = codesig_off.div_ceil(4096); // 4096B hash pages
-    let cd_header_len = 88usize; // version 0x20400 CodeDirectory header
+    let n_code_slots = codesig_off.div_ceil(4096);
+    let cd_header_len = 88usize;
     let hashes_off_in_cd = (cd_header_len + ident.len() + 7) & !7;
     let cd_len = hashes_off_in_cd + n_code_slots * 32;
-    let superblob_len = 12 + 8 + cd_len; // SuperBlob hdr (12) + 1 BlobIndex (8) + CodeDirectory
+    let superblob_len = 12 + 8 + cd_len;
 
-    let linkedit_filesz = (codesig_off + superblob_len) - linkedit_off;
+    let linkedit_filesz = (codesig_off + superblob_len) - LINKEDIT_OFF;
     let linkedit_vmsz = linkedit_filesz.div_ceil(PAGE_SIZE_ARM64) * PAGE_SIZE_ARM64;
 
-    // Build all load commands first so we know exact `sizeofcmds`
     let mut cmds = Vec::new();
     let mut ncmds = 0u32;
 
-    // 1. LC_SEGMENT_64 __PAGEZERO (72 bytes)
+    // 1. LC_SEGMENT_64 __PAGEZERO
     push_segment_64(&mut cmds, b"__PAGEZERO", 0, 0x1_0000_0000, 0, 0, 0, 0, &[]);
     ncmds += 1;
 
-    // 2. LC_SEGMENT_64 __TEXT + section `__text` (72 + 80 = 152 bytes)
+    // 2. LC_SEGMENT_64 __TEXT + `__text`
     let text_sec = Section64 {
         sectname: *b"__text\0\0\0\0\0\0\0\0\0\0",
         segname: *b"__TEXT\0\0\0\0\0\0\0\0\0\0",
         addr: 0x1_0000_0000 + (TEXT_OFFSET as u64),
         size: compiled.code.len() as u64,
         offset: TEXT_OFFSET as u32,
-        align: 2, // 2^2 = 4-byte ARM64 alignment
-        flags: 0x8000_0400, // S_ATTR_PURE_INSTRUCTIONS | S_ATTR_SOME_INSTRUCTIONS
+        align: 2,
+        flags: 0x8000_0400,
     };
     push_segment_64(
         &mut cmds,
@@ -67,75 +73,98 @@ pub fn emit_macos_arm64_macho(module: &IrModule) -> Result<Vec<u8>, String> {
         PAGE_SIZE_ARM64 as u64,
         0,
         PAGE_SIZE_ARM64 as u64,
-        5, // VM_PROT_READ | VM_PROT_EXECUTE
+        5,
         5,
         &[text_sec],
     );
     ncmds += 1;
 
-    // 3. LC_SEGMENT_64 __LINKEDIT (72 bytes)
+    // 3. LC_SEGMENT_64 __DATA_CONST + `__got` (holds 8-byte `_write` pointer fixed up by `dyld`)
+    let got_sec = Section64 {
+        sectname: *b"__got\0\0\0\0\0\0\0\0\0\0\0",
+        segname: *b"__DATA_CONST\0\0\0\0",
+        addr: 0x1_0000_0000 + (DATA_CONST_OFF as u64),
+        size: 8,
+        offset: DATA_CONST_OFF as u32,
+        align: 3, // 8-byte aligned
+        flags: 0x06, // S_NON_LAZY_SYMBOL_POINTERS
+    };
+    push_segment_64(
+        &mut cmds,
+        b"__DATA_CONST",
+        0x1_0000_0000 + (DATA_CONST_OFF as u64),
+        PAGE_SIZE_ARM64 as u64,
+        DATA_CONST_OFF as u64,
+        PAGE_SIZE_ARM64 as u64,
+        3, // VM_PROT_READ | VM_PROT_WRITE
+        3,
+        &[got_sec],
+    );
+    ncmds += 1;
+
+    // 4. LC_SEGMENT_64 __LINKEDIT
     push_segment_64(
         &mut cmds,
         b"__LINKEDIT",
-        0x1_0000_0000 + (PAGE_SIZE_ARM64 as u64),
+        0x1_0000_0000 + (LINKEDIT_OFF as u64),
         linkedit_vmsz as u64,
-        linkedit_off as u64,
+        LINKEDIT_OFF as u64,
         linkedit_filesz as u64,
-        1, // VM_PROT_READ
+        1,
         1,
         &[],
     );
     ncmds += 1;
 
-    // 4. LC_DYLD_CHAINED_FIXUPS (0x80000034, 16 bytes)
+    // 5. LC_DYLD_CHAINED_FIXUPS
     push_linkedit_data_cmd(&mut cmds, 0x8000_0034, fixups_off as u32, fixups_size as u32);
     ncmds += 1;
 
-    // 5. LC_DYLD_EXPORTS_TRIE (0x80000033, 16 bytes)
+    // 6. LC_DYLD_EXPORTS_TRIE
     push_linkedit_data_cmd(&mut cmds, 0x8000_0033, trie_off as u32, trie_size as u32);
     ncmds += 1;
 
-    // 6. LC_SYMTAB (0x02, 24 bytes)
+    // 7. LC_SYMTAB
     cmds.extend_from_slice(&0x02u32.to_le_bytes());
     cmds.extend_from_slice(&24u32.to_le_bytes());
-    cmds.extend_from_slice(&0u32.to_le_bytes()); // symoff
-    cmds.extend_from_slice(&0u32.to_le_bytes()); // nsyms
+    cmds.extend_from_slice(&0u32.to_le_bytes());
+    cmds.extend_from_slice(&0u32.to_le_bytes());
     cmds.extend_from_slice(&(strtab_off as u32).to_le_bytes());
     cmds.extend_from_slice(&(strtab_size as u32).to_le_bytes());
     ncmds += 1;
 
-    // 7. LC_DYSYMTAB (0x0B, 80 bytes)
+    // 8. LC_DYSYMTAB
     cmds.extend_from_slice(&0x0Bu32.to_le_bytes());
     cmds.extend_from_slice(&80u32.to_le_bytes());
     cmds.extend_from_slice(&[0u8; 72]);
     ncmds += 1;
 
-    // 8. LC_LOAD_DYLINKER (0x0E, "/usr/lib/dyld\0")
+    // 9. LC_LOAD_DYLINKER
     push_str_cmd(&mut cmds, 0x0E, 12, b"/usr/lib/dyld\0", &[]);
     ncmds += 1;
 
-    // 9. LC_BUILD_VERSION (0x32, 24 bytes — macOS 14.0 arm64)
+    // 10. LC_BUILD_VERSION
     cmds.extend_from_slice(&0x32u32.to_le_bytes());
     cmds.extend_from_slice(&24u32.to_le_bytes());
-    cmds.extend_from_slice(&1u32.to_le_bytes()); // PLATFORM_MACOS
-    cmds.extend_from_slice(&0x000E_0000u32.to_le_bytes()); // minos 14.0
-    cmds.extend_from_slice(&0x000E_0000u32.to_le_bytes()); // sdk 14.0
-    cmds.extend_from_slice(&0u32.to_le_bytes()); // ntools = 0
+    cmds.extend_from_slice(&1u32.to_le_bytes());
+    cmds.extend_from_slice(&0x000E_0000u32.to_le_bytes());
+    cmds.extend_from_slice(&0x000E_0000u32.to_le_bytes());
+    cmds.extend_from_slice(&0u32.to_le_bytes());
     ncmds += 1;
 
-    // 10. LC_MAIN (0x80000028, 24 bytes)
+    // 11. LC_MAIN
     let entry_off = (TEXT_OFFSET + main_off) as u64;
     cmds.extend_from_slice(&0x8000_0028u32.to_le_bytes());
     cmds.extend_from_slice(&24u32.to_le_bytes());
     cmds.extend_from_slice(&entry_off.to_le_bytes());
-    cmds.extend_from_slice(&0u64.to_le_bytes()); // default stacksize
+    cmds.extend_from_slice(&0u64.to_le_bytes());
     ncmds += 1;
 
-    // 11. LC_LOAD_DYLIB (0x0C, "/usr/lib/libSystem.B.dylib\0")
+    // 12. LC_LOAD_DYLIB (`libSystem.B.dylib`, ordinal = 1)
     let mut dylib_extra = Vec::new();
-    dylib_extra.extend_from_slice(&2u32.to_le_bytes()); // timestamp
-    dylib_extra.extend_from_slice(&0x0548_0000u32.to_le_bytes()); // current_version
-    dylib_extra.extend_from_slice(&0x0001_0000u32.to_le_bytes()); // compatibility_version
+    dylib_extra.extend_from_slice(&2u32.to_le_bytes());
+    dylib_extra.extend_from_slice(&0x0548_0000u32.to_le_bytes());
+    dylib_extra.extend_from_slice(&0x0001_0000u32.to_le_bytes());
     push_str_cmd(
         &mut cmds,
         0x0C,
@@ -145,84 +174,96 @@ pub fn emit_macos_arm64_macho(module: &IrModule) -> Result<Vec<u8>, String> {
     );
     ncmds += 1;
 
-    // 11b. LC_UUID (0x1B, 24 bytes)
+    // 13. LC_UUID
     cmds.extend_from_slice(&0x1Bu32.to_le_bytes());
     cmds.extend_from_slice(&24u32.to_le_bytes());
     cmds.extend_from_slice(b"APSIS-SOVEREIGN!");
     ncmds += 1;
 
-    // 12. LC_CODE_SIGNATURE (0x1D, 16 bytes)
+    // 14. LC_CODE_SIGNATURE
     push_linkedit_data_cmd(&mut cmds, 0x1D, codesig_off as u32, superblob_len as u32);
     ncmds += 1;
 
-    // Assemble full image up to `codesig_off`
     let mut bin = vec![0u8; codesig_off + superblob_len];
 
-    // Mach-O 64-bit Header (32 bytes)
-    bin[0..4].copy_from_slice(&0xFEED_FACFu32.to_le_bytes()); // MH_MAGIC_64
-    bin[4..8].copy_from_slice(&0x0100_000Cu32.to_le_bytes()); // CPU_TYPE_ARM64
-    bin[8..12].copy_from_slice(&0x0000_0000u32.to_le_bytes()); // CPU_SUBTYPE_ARM64_ALL
-    bin[12..16].copy_from_slice(&2u32.to_le_bytes()); // MH_EXECUTE
+    // Mach-O Header
+    bin[0..4].copy_from_slice(&0xFEED_FACFu32.to_le_bytes());
+    bin[4..8].copy_from_slice(&0x0100_000Cu32.to_le_bytes());
+    bin[8..12].copy_from_slice(&0x0000_0000u32.to_le_bytes());
+    bin[12..16].copy_from_slice(&2u32.to_le_bytes());
     bin[16..20].copy_from_slice(&ncmds.to_le_bytes());
     bin[20..24].copy_from_slice(&(cmds.len() as u32).to_le_bytes());
-    // MH_NOUNDEFS (0x1) | MH_DYLDLINK (0x4) | MH_TWOLEVEL (0x80) | MH_PIE (0x200000)
     bin[24..28].copy_from_slice(&0x0020_0085u32.to_le_bytes());
-    bin[28..32].copy_from_slice(&0u32.to_le_bytes()); // reserved
 
     bin[32..32 + cmds.len()].copy_from_slice(&cmds);
     bin[TEXT_OFFSET..TEXT_OFFSET + compiled.code.len()].copy_from_slice(&compiled.code);
 
-    // Valid `dyld_chained_fixups_header` (28B) + `dyld_chained_starts_in_image { seg_count: 0 }` (4B):
-    //   +0: fixups_version = 0
-    //   +4: starts_offset  = 28 (points to `seg_count = 0` at +28)
-    //   +8: imports_offset = 32
-    //  +12: symbols_offset = 32
-    //  +16: imports_count  = 0
-    //  +20: imports_format = 1 (DYLD_CHAINED_IMPORT)
-    //  +24: symbols_format = 0
-    //  +28: seg_count      = 0
-    bin[fixups_off + 4..fixups_off + 8].copy_from_slice(&28u32.to_le_bytes());
-    bin[fixups_off + 8..fixups_off + 12].copy_from_slice(&32u32.to_le_bytes());
-    bin[fixups_off + 12..fixups_off + 16].copy_from_slice(&32u32.to_le_bytes());
-    bin[fixups_off + 20..fixups_off + 24].copy_from_slice(&1u32.to_le_bytes());
+    // `__DATA_CONST,__got[0]`: `dyld_chained_ptr_64_bind` (bit 63 = 1, ordinal = 0, next = 0)
+    bin[DATA_CONST_OFF..DATA_CONST_OFF + 8].copy_from_slice(&0x8000_0000_0000_0000u64.to_le_bytes());
 
-    // Build ad-hoc SHA-256 `CS_SuperBlob` (Big-Endian per Apple CodeSigning ABI!)
+    // Populate `dyld_chained_fixups` at `fixups_off`:
+    //   +0..28  : dyld_chained_fixups_header
+    //   +32..56 : dyld_chained_starts_in_image (seg_count = 4, seg[2] = 24 -> +56)
+    //   +56..80 : dyld_chained_starts_in_segment (DYLD_CHAINED_PTR_64_OFFSET = 6, seg_off = 0x4000, page_start[0] = 0)
+    //   +80..84 : dyld_chained_import (lib_ordinal = 1, name_offset = 1 -> "_write")
+    //   +84..92 : "\0_write\0"
+    let fx = &mut bin[fixups_off..fixups_off + fixups_size];
+    fx[0..4].copy_from_slice(&0u32.to_le_bytes());   // fixups_version = 0
+    fx[4..8].copy_from_slice(&32u32.to_le_bytes());  // starts_offset = 32
+    fx[8..12].copy_from_slice(&80u32.to_le_bytes()); // imports_offset = 80
+    fx[12..16].copy_from_slice(&84u32.to_le_bytes());// symbols_offset = 84
+    fx[16..20].copy_from_slice(&1u32.to_le_bytes()); // imports_count = 1
+    fx[20..24].copy_from_slice(&1u32.to_le_bytes()); // imports_format = DYLD_CHAINED_IMPORT
+    fx[24..28].copy_from_slice(&0u32.to_le_bytes()); // symbols_format = 0
+
+    // starts_in_image at +32
+    fx[32..36].copy_from_slice(&4u32.to_le_bytes());  // seg_count = 4
+    fx[36..40].copy_from_slice(&0u32.to_le_bytes());  // seg 0 (__PAGEZERO)
+    fx[40..44].copy_from_slice(&0u32.to_le_bytes());  // seg 1 (__TEXT)
+    fx[44..48].copy_from_slice(&24u32.to_le_bytes()); // seg 2 (__DATA_CONST -> 32 + 24 = 56)
+    fx[48..52].copy_from_slice(&0u32.to_le_bytes());  // seg 3 (__LINKEDIT)
+
+    // starts_in_segment at +56 (24 bytes)
+    fx[56..60].copy_from_slice(&24u32.to_le_bytes()); // size = 24
+    fx[60..62].copy_from_slice(&(PAGE_SIZE_ARM64 as u16).to_le_bytes()); // page_size = 0x4000
+    fx[62..64].copy_from_slice(&6u16.to_le_bytes());  // pointer_format = DYLD_CHAINED_PTR_64_OFFSET (6)
+    fx[64..72].copy_from_slice(&(DATA_CONST_OFF as u64).to_le_bytes()); // segment_offset = 0x4000
+    fx[72..76].copy_from_slice(&0u32.to_le_bytes());  // max_valid_pointer = 0
+    fx[76..78].copy_from_slice(&1u16.to_le_bytes());  // page_count = 1
+    fx[78..80].copy_from_slice(&0u16.to_le_bytes());  // page_start[0] = 0
+
+    // import[0] at +80: lib_ordinal=1 (bits 0..8), weak=0 (bit 8), name_offset=1 (bits 9..32)
+    let imp0: u32 = 1 | (1 << 9);
+    fx[80..84].copy_from_slice(&imp0.to_le_bytes());
+    fx[84..92].copy_from_slice(b"\0_write\0");
+
+    // Ad-hoc SHA-256 CodeSignature SuperBlob
     let mut sig = vec![0u8; superblob_len];
-    // SuperBlob header
-    sig[0..4].copy_from_slice(&0xFADE_0CC0u32.to_be_bytes()); // CSMAGIC_EMBEDDED_SIGNATURE
+    sig[0..4].copy_from_slice(&0xFADE_0CC0u32.to_be_bytes());
     sig[4..8].copy_from_slice(&(superblob_len as u32).to_be_bytes());
-    sig[8..12].copy_from_slice(&1u32.to_be_bytes()); // count = 1
-    // BlobIndex[0]: CSSLOT_CODEDIRECTORY (type=0, offset=20)
+    sig[8..12].copy_from_slice(&1u32.to_be_bytes());
     sig[12..16].copy_from_slice(&0u32.to_be_bytes());
     sig[16..20].copy_from_slice(&20u32.to_be_bytes());
 
-    // CodeDirectory at sig[20..]
     let cd = &mut sig[20..];
-    cd[0..4].copy_from_slice(&0xFADE_0C02u32.to_be_bytes()); // CSMAGIC_CODEDIRECTORY
+    cd[0..4].copy_from_slice(&0xFADE_0C02u32.to_be_bytes());
     cd[4..8].copy_from_slice(&(cd_len as u32).to_be_bytes());
-    cd[8..12].copy_from_slice(&0x0002_0400u32.to_be_bytes()); // version 2.4 (execSeg support)
-    cd[12..16].copy_from_slice(&0x0002_0002u32.to_be_bytes()); // CS_ADHOC | CS_LINKER_SIGNED
-    cd[16..20].copy_from_slice(&(hashes_off_in_cd as u32).to_be_bytes()); // hashOffset
-    cd[20..24].copy_from_slice(&(cd_header_len as u32).to_be_bytes()); // identOffset
-    cd[24..28].copy_from_slice(&0u32.to_be_bytes()); // nSpecialSlots
-    cd[28..32].copy_from_slice(&(n_code_slots as u32).to_be_bytes()); // nCodeSlots
-    cd[32..36].copy_from_slice(&(codesig_off as u32).to_be_bytes()); // codeLimit
-    cd[36] = 32; // hashSize = 32 (SHA-256)
-    cd[37] = 2;  // hashType = CS_HASHTYPE_SHA256
-    cd[38] = 0;  // platform
-    cd[39] = 12; // pageSize = log2(4096) = 12
-    cd[40..44].copy_from_slice(&0u32.to_be_bytes()); // spare2
-    cd[44..48].copy_from_slice(&0u32.to_be_bytes()); // scatterOffset
-    cd[48..52].copy_from_slice(&0u32.to_be_bytes()); // teamOffset
-    cd[52..56].copy_from_slice(&0u32.to_be_bytes()); // spare3
-    cd[56..64].copy_from_slice(&0u64.to_be_bytes()); // codeLimit64
-    cd[64..72].copy_from_slice(&0u64.to_be_bytes()); // execSegBase (__TEXT fileoff = 0)
-    cd[72..80].copy_from_slice(&(PAGE_SIZE_ARM64 as u64).to_be_bytes()); // execSegLimit
-    cd[80..88].copy_from_slice(&1u64.to_be_bytes()); // execSegFlags = CS_EXECSEG_MAIN_BINARY
-
+    cd[8..12].copy_from_slice(&0x0002_0400u32.to_be_bytes());
+    cd[12..16].copy_from_slice(&0x0002_0002u32.to_be_bytes());
+    cd[16..20].copy_from_slice(&(hashes_off_in_cd as u32).to_be_bytes());
+    cd[20..24].copy_from_slice(&(cd_header_len as u32).to_be_bytes());
+    cd[24..28].copy_from_slice(&0u32.to_be_bytes());
+    cd[28..32].copy_from_slice(&(n_code_slots as u32).to_be_bytes());
+    cd[32..36].copy_from_slice(&(codesig_off as u32).to_be_bytes());
+    cd[36] = 32;
+    cd[37] = 2;
+    cd[38] = 0;
+    cd[39] = 12;
+    cd[64..72].copy_from_slice(&0u64.to_be_bytes());
+    cd[72..80].copy_from_slice(&(PAGE_SIZE_ARM64 as u64).to_be_bytes());
+    cd[80..88].copy_from_slice(&1u64.to_be_bytes());
     cd[cd_header_len..cd_header_len + ident.len()].copy_from_slice(ident);
 
-    // Compute SHA-256 over every 4096-byte page up to `codesig_off`
     for slot in 0..n_code_slots {
         let p_start = slot * 4096;
         let p_end = ((slot + 1) * 4096).min(codesig_off);
@@ -258,7 +299,7 @@ fn push_segment_64(
     sections: &[Section64],
 ) {
     let cmdsize = 72 + (sections.len() as u32) * 80;
-    out.extend_from_slice(&0x19u32.to_le_bytes()); // LC_SEGMENT_64
+    out.extend_from_slice(&0x19u32.to_le_bytes());
     out.extend_from_slice(&cmdsize.to_le_bytes());
     let mut segname = [0u8; 16];
     segname[..name.len()].copy_from_slice(name);
@@ -270,7 +311,7 @@ fn push_segment_64(
     out.extend_from_slice(&maxprot.to_le_bytes());
     out.extend_from_slice(&initprot.to_le_bytes());
     out.extend_from_slice(&(sections.len() as u32).to_le_bytes());
-    out.extend_from_slice(&0u32.to_le_bytes()); // flags
+    out.extend_from_slice(&0u32.to_le_bytes());
 
     for s in sections {
         out.extend_from_slice(&s.sectname);
@@ -279,12 +320,12 @@ fn push_segment_64(
         out.extend_from_slice(&s.size.to_le_bytes());
         out.extend_from_slice(&s.offset.to_le_bytes());
         out.extend_from_slice(&s.align.to_le_bytes());
-        out.extend_from_slice(&0u32.to_le_bytes()); // reloff
-        out.extend_from_slice(&0u32.to_le_bytes()); // nreloc
+        out.extend_from_slice(&0u32.to_le_bytes());
+        out.extend_from_slice(&0u32.to_le_bytes());
         out.extend_from_slice(&s.flags.to_le_bytes());
-        out.extend_from_slice(&0u32.to_le_bytes()); // reserved1
-        out.extend_from_slice(&0u32.to_le_bytes()); // reserved2
-        out.extend_from_slice(&0u32.to_le_bytes()); // reserved3
+        out.extend_from_slice(&0u32.to_le_bytes());
+        out.extend_from_slice(&0u32.to_le_bytes());
+        out.extend_from_slice(&0u32.to_le_bytes());
     }
 }
 

@@ -8,7 +8,10 @@ use std::process::ExitCode;
 use std::time::Instant;
 
 use apsis_codegen::{emit_target_binary, Target};
-use apsis_core::{check_source, fmt::format_source, lexer, lockfile::Lockfile, parse_source};
+use apsis_core::{
+    c_import::import_c_header, check_source, fmt::format_source, lexer, lockfile::Lockfile,
+    parse_source,
+};
 use apsis_ir::{lower_module, Timeline, Vm};
 
 fn collect_apsis_files(path: &Path, out: &mut Vec<PathBuf>) -> std::io::Result<()> {
@@ -38,7 +41,8 @@ fn print_usage() {
          \x20 apsis fmt [file | dir]... [--check]                       Format .apsis source files deterministically\n\
          \x20 apsis run <file.apsis> [--record <trace.apsislog>]        Compile to ApsisIR (with autodiff & @crystallize) and run `main`\n\
          \x20 apsis replay <trace.apsislog> <file.apsis>                Deterministically replay recorded effects bit-for-bit\n\
-         \x20 apsis build <file.apsis> [-o <out>] [--target <target>]   Emit Zero-LLVM binary (`macos-arm64`, `linux-arm64`, `linux-x86_64`, `wasm32`, `ptx`, `metal`, `spirv`)\n\
+         \x20 apsis build <file.apsis> [-o <out>] [--target <target>]   Emit Zero-LLVM binary (`macos-arm64`, `linux-arm64`, `linux-x86_64`, `wasm32`, `ptx`, `metal`, `spirv`, `qasm3`)\n\
+         \x20 apsis bindgen <header.h> [-o <out.apsis>]                 Import C11 header declarations without Clang (`@import_c`)\n\
          \x20 apsis lsp                                                 Start stdio JSON-RPC 2.0 Language Server (`apsis-lsp`)\n\
          \x20 apsis playground [-o <dir>]                               Generate self-contained Wasm playground (`index.html` + `apsis.wasm`)\n\
          \x20 apsis ir <file.apsis>                                     Dump 16-byte packed SoA ApsisIR SSA & synthesized `@grad_*`\n\
@@ -60,6 +64,7 @@ fn main() -> ExitCode {
         "run" => cmd_run(&args[1..]),
         "replay" => cmd_replay(&args[1..]),
         "build" => cmd_build(&args[1..]),
+        "bindgen" => cmd_bindgen(&args[1..]),
         "lsp" => match lsp::run_stdio_lsp() {
             Ok(()) => ExitCode::SUCCESS,
             Err(e) => {
@@ -395,7 +400,7 @@ fn cmd_build(args: &[String]) -> ExitCode {
                 };
                 let Some(parsed) = Target::parse(tname) else {
                     eprintln!(
-                        "error: unknown target `{tname}` (supported: `macos-arm64`, `linux-arm64`, `linux-x86_64`, `wasm32`, `ptx`, `metal`, `spirv`)"
+                        "error: unknown target `{tname}` (supported: `macos-arm64`, `linux-arm64`, `linux-x86_64`, `wasm32`, `ptx`, `metal`, `spirv`, `qasm3`)"
                     );
                     return ExitCode::FAILURE;
                 };
@@ -468,6 +473,50 @@ fn cmd_build(args: &[String]) -> ExitCode {
         ms
     );
     ExitCode::SUCCESS
+}
+
+fn cmd_bindgen(args: &[String]) -> ExitCode {
+    let Some(hdr_path) = args.first() else {
+        print_usage();
+        return ExitCode::FAILURE;
+    };
+    let mut out_path: Option<PathBuf> = None;
+    if args.get(1).map(String::as_str) == Some("-o") {
+        out_path = args.get(2).map(PathBuf::from);
+    }
+
+    let c_src = match fs::read_to_string(hdr_path) {
+        Ok(s) => s,
+        Err(e) => {
+            eprintln!("error: cannot read C header `{hdr_path}`: {e}");
+            return ExitCode::FAILURE;
+        }
+    };
+
+    match import_c_header(&c_src) {
+        Ok(imported) => {
+            if let Some(out) = out_path {
+                if let Err(e) = fs::write(&out, &imported.rendered_apsis) {
+                    eprintln!("error: cannot write `{}`: {e}", out.display());
+                    return ExitCode::FAILURE;
+                }
+                println!(
+                    "\x1b[1;32m✓ Imported C11 header\x1b[0m ({} consts, {} structs, {} fns) -> `{}`",
+                    imported.constants.len(),
+                    imported.structs.len(),
+                    imported.functions.len(),
+                    out.display()
+                );
+            } else {
+                print!("{}", imported.rendered_apsis);
+            }
+            ExitCode::SUCCESS
+        }
+        Err(e) => {
+            eprintln!("bindgen error: {e}");
+            ExitCode::FAILURE
+        }
+    }
 }
 
 fn cmd_playground(args: &[String]) -> ExitCode {

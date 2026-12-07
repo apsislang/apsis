@@ -1,0 +1,41 @@
+// 10_selfhost_compiler_seed.apsis — Stage-1 Self-Hosting Sovereign Seed written in Apsis!
+//
+// Encodes 32-bit ARMv8-A (`aarch64`) machine instruction words and checks SI unit
+// Abelian-group exponent cancellation directly in `.apsis` — compiling via `apsis build`
+// into a Zero-LLVM native Apple Silicon executable that prints its own verification output!
+
+fn encode_arm64_add_reg(rd: i64, rn: i64, rm: i64) -> i64
+    requires rd >= 0 && rd < 32 && rn >= 0 && rn < 32 && rm >= 0 && rm < 32
+{
+    // ARM64 64-bit `ADD Xd, Xn, Xm`: 0x8B00_0000 | (rm << 16) | (rn << 5) | rd
+    return 2332033024 + (rm * 65536) + (rn * 32) + rd
+}
+
+fn encode_arm64_sub_reg(rd: i64, rn: i64, rm: i64) -> i64
+    requires rd >= 0 && rd < 32 && rn >= 0 && rn < 32 && rm >= 0 && rm < 32
+{
+    // ARM64 64-bit `SUB Xd, Xn, Xm`: 0xCB00_0000 | (rm << 16) | (rn << 5) | rd
+    return 3405774848 + (rm * 65536) + (rn * 32) + rd
+}
+
+fn check_unit_div_exponent(lhs_exp: i64, rhs_exp: i64) -> i64 {
+    return lhs_exp - rhs_exp
+}
+
+fn main() -> i64 with !IO {
+    print_str("Apsis Stage-1 Self-Hosted Seed: ARM64 Encoder + Unit Solver")
+
+    // Encode `add x9, x9, x10` => 0x8B0A0129 = 2332688681
+    add_word := encode_arm64_add_reg(9, 9, 10)
+    print_i64(add_word)
+
+    // Encode `sub x9, x9, x10` => 0xCB0A0129 = 3406430505
+    sub_word := encode_arm64_sub_reg(9, 9, 10)
+    print_i64(sub_word)
+
+    // Verify `m^1 / m^1` cancels to exponent `0` (dimensionless)
+    canceled := check_unit_div_exponent(1, 1)
+    print_i64(canceled)
+
+    return canceled
+}

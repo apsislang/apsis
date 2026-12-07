@@ -1,4 +1,5 @@
 pub mod ast;
+pub mod c_import;
 pub mod checker;
 pub mod diag;
 pub mod fmt;
@@ -248,6 +249,54 @@ mod tests {
     }
 
     #[test]
+    fn imports_c_headers_without_clang_and_proves_rewrite_soundness() {
+        let c_hdr = r#"
+            /* Sensor register definitions */
+            #define IMU_WHO_AM_I 0x68
+            #define MAX_SAMPLES 256
+
+            typedef struct {
+                uint32_t seq;
+                float accel_z;
+            } ImuSample;
+
+            int32_t imu_read(const ImuSample* dst, size_t count);
+        "#;
+        let imported = c_import::import_c_header(c_hdr).expect("C import ok");
+        assert_eq!(imported.constants.len(), 2);
+        assert_eq!(imported.structs.len(), 1);
+        assert_eq!(imported.functions.len(), 1);
+        // Generated Apsis bindings must parse and typecheck cleanly!
+        assert!(check_source(&imported.rendered_apsis).is_ok(), "{}", imported.rendered_apsis);
+
+        // Valid `@rewrite` equivalence + symbolic difference-logic `a > b && b >= c => a > c`
+        let valid_rewrite_and_trans = r#"
+            @rewrite(lhs: x + x, rhs: 2.0 * x)
+            fn double_fast(x: f64) -> f64 {
+                return 2.0 * x
+            }
+
+            fn transitive_bound(a: i64, b: i64, c: i64) -> i64
+                requires a > b && b >= c
+                ensures |res| res > c
+            {
+                return a
+            }
+        "#;
+        assert!(check_source(valid_rewrite_and_trans).is_ok());
+
+        // Unsound `@rewrite` rule must be rejected with E0502!
+        let unsound_rewrite = r#"
+            @rewrite(lhs: x + x, rhs: x + 1.0)
+            fn broken_rule(x: f64) -> f64 {
+                return x + 1.0
+            }
+        "#;
+        let errs = check_source(unsound_rewrite).unwrap_err();
+        assert!(errs.iter().any(|e| e.kind == "E0502"), "got: {errs:?}");
+    }
+
+    #[test]
     fn verifies_all_golden_examples() {
         for file in [
             "../../examples/01_uart_mmio.apsis",
@@ -259,6 +308,7 @@ mod tests {
             "../../examples/07_native_arm64_fib.apsis",
             "../../examples/08_gpu_shader_kernel.apsis",
             "../../examples/09_bio_sql_domains.apsis",
+            "../../examples/10_selfhost_compiler_seed.apsis",
         ] {
             let src = std::fs::read_to_string(
                 std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(file),

@@ -2,6 +2,7 @@ pub mod arm64;
 pub mod elf;
 pub mod gpu;
 pub mod macho;
+pub mod qasm;
 pub mod sha256;
 pub mod wasm;
 pub mod x86_64;
@@ -17,6 +18,7 @@ pub enum Target {
     NvidiaPtx,
     AppleMetal,
     VulkanSpirv,
+    OpenQasm3,
 }
 
 impl Target {
@@ -29,6 +31,7 @@ impl Target {
             "ptx" | "cuda" | "nvidia-ptx" => Some(Self::NvidiaPtx),
             "metal" | "msl" | "apple-metal" => Some(Self::AppleMetal),
             "spirv" | "spv" | "vulkan-spirv" => Some(Self::VulkanSpirv),
+            "qasm3" | "qasm" | "openqasm" => Some(Self::OpenQasm3),
             _ => None,
         }
     }
@@ -52,6 +55,7 @@ impl Target {
             Self::NvidiaPtx => "ptx",
             Self::AppleMetal => "metal",
             Self::VulkanSpirv => "spv",
+            Self::OpenQasm3 => "qasm",
         }
     }
 
@@ -72,6 +76,7 @@ pub fn emit_target_binary(module: &IrModule, target: Target) -> Result<Vec<u8>, 
         Target::NvidiaPtx => Ok(gpu::emit_nvidia_ptx(module).into_bytes()),
         Target::AppleMetal => Ok(gpu::emit_apple_metal(module).into_bytes()),
         Target::VulkanSpirv => Ok(gpu::emit_vulkan_spirv(module)),
+        Target::OpenQasm3 => Ok(qasm::emit_openqasm3(module).into_bytes()),
     }
 }
 
@@ -170,5 +175,44 @@ mod tests {
             Some(71),
             "native ARM64 FP64 autodiff + fib binary exit status mismatch!"
         );
+    }
+
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    #[test]
+    fn executes_zero_llvm_native_arm64_stdout_print_str_and_print_i64() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let src = r#"
+            fn fib(n: i64) -> i64 {
+                if n <= 1 {
+                    return n
+                } else {
+                    return fib(n - 1) + fib(n - 2)
+                }
+            }
+            fn main() -> i64 with !IO {
+                print_str("Apsis Zero-LLVM Silicon Ready")
+                print_i64(fib(20))
+                print_i64(-42)
+                return 0
+            }
+        "#;
+        let (ast, _) = check_source(src).expect("check ok");
+        let ir = lower_module(&ast);
+        let macho = emit_target_binary(&ir, Target::MacosArm64).expect("macho emit ok");
+
+        let bin_path = std::env::temp_dir().join("apsis_zero_llvm_stdout_test");
+        std::fs::write(&bin_path, &macho).expect("write binary");
+        std::fs::set_permissions(&bin_path, std::fs::Permissions::from_mode(0o755))
+            .expect("chmod +x");
+
+        let out = std::process::Command::new(&bin_path)
+            .output()
+            .expect("spawn native arm64 stdout binary");
+        let _ = std::fs::remove_file(&bin_path);
+
+        assert_eq!(out.status.code(), Some(0));
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        assert_eq!(stdout, "Apsis Zero-LLVM Silicon Ready\n6765\n-42\n");
     }
 }

@@ -2,10 +2,10 @@
 //! Zero `ld` / `lld` dependency — directly emits a runnable static Linux ARM64 binary.
 
 use apsis_ir::IrModule;
-use crate::arm64::compile_module_arm64;
+use crate::arm64::{compile_module_arm64, Arm64Abi};
 
 pub fn emit_linux_arm64_elf(module: &IrModule) -> Result<Vec<u8>, String> {
-    let compiled = compile_module_arm64(module)?;
+    let compiled = compile_module_arm64(module, Arm64Abi::Linux)?;
     let Some(&main_off) = compiled.fn_offsets.get("main") else {
         return Err("module has no `main` function for executable entrypoint".to_string());
     };

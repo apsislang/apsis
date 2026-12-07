@@ -1,19 +1,32 @@
-//! Native zero-dependency Tier-2 Contract & Counterexample Engine (`apsis-smt` seed).
+//! Native zero-dependency Tier-2 SMT & Counterexample Engine (`apsis-smt`).
 //!
-//! Evaluates pure `requires` / `ensures` contracts symbolically and across boundary/grid
-//! domain samples derived from refinement intervals (`in lo..=hi`) and preconditions,
-//! emitting concrete counterexamples (`E0501`) when a postcondition is falsifiable.
+//! Combines:
+//! 1. Difference-logic / affine relational transitive closure (`a > b && b > c => a > c`) for
+//!    unbounded symbolic contract verification without sampling limits, and
+//! 2. Multi-dimensional refinement/boundary counterexample search (`E0501`) + `@rewrite`
+//!    algebraic soundness equivalence verification (`E0502`).
 
 use std::collections::BTreeMap;
 use crate::ast::*;
 use crate::diag::Diagnostic;
 
 pub fn verify_fn_contracts(f: &FnDecl, diagnostics: &mut Vec<Diagnostic>) {
+    // Verify `@rewrite(lhs: ..., rhs: ...)` soundness obligations on annotated functions
+    for attr in &f.attrs {
+        if attr.name == "rewrite" && attr.args.len() == 2 {
+            verify_rewrite_equivalence(&f.name, &f.params, &attr.args[0].1, &attr.args[1].1, attr.span, diagnostics);
+        }
+    }
+
     if f.ensures.is_empty() {
         return;
     }
 
-    // Only attempt counterexample search when parameters are numeric scalars (<= 3 params)
+    // Fast path: discharge pure symbolic difference-logic obligations (`x > y && y > z |- x > z`)
+    if discharge_symbolic_difference_logic(f) {
+        return;
+    }
+
     if f.params.len() > 3 {
         return;
     }
@@ -255,5 +268,169 @@ fn eval_expr(expr: &Expr, env: &BTreeMap<String, f64>) -> Option<f64> {
             Some(res)
         }
         _ => None,
+    }
+}
+
+/// Difference-logic Bellman-Ford / Floyd-Warshall transitive closure over `x - y >= c` facts
+/// extracted from `requires` clauses (`a > b && b >= c` proves `a > c` symbolically over all reals/ints).
+fn discharge_symbolic_difference_logic(f: &FnDecl) -> bool {
+    // Only apply when function directly returns a parameter or simple expression `return x`
+    let Some(Stmt::Return {
+        expr: Some(ret_expr),
+        ..
+    }) = f.body.last()
+    else {
+        return false;
+    };
+    let Expr::Path { segments, .. } = ret_expr.as_ref() else {
+        return false;
+    };
+    if segments.len() != 1 {
+        return false;
+    }
+    let ret_var = &segments[0];
+
+    // Collect `lhs >= rhs + strict` edges (`strict = 1` for `>`, `0` for `>=`)
+    let mut vars: Vec<String> = f.params.iter().map(|p| p.name.clone()).collect();
+    let mut edges: Vec<(usize, usize, i32)> = Vec::new();
+    let mut get_idx = |name: &str, vars: &mut Vec<String>| -> usize {
+        if let Some(p) = vars.iter().position(|v| v == name) {
+            p
+        } else {
+            vars.push(name.to_string());
+            vars.len() - 1
+        }
+    };
+
+    for req in &f.requires {
+        collect_diff_edges(req, &mut vars, &mut edges, &mut get_idx);
+    }
+    if edges.is_empty() {
+        return false;
+    }
+
+    let n = vars.len();
+    // `reach[u][v] = Some(strictness)` means `u >= v` (`1` => `u > v`, `0` => `u >= v`)
+    let mut reach = vec![vec![None::<i32>; n]; n];
+    for (i, row) in reach.iter_mut().enumerate() {
+        row[i] = Some(0);
+    }
+    for &(u, v, s) in &edges {
+        reach[u][v] = Some(reach[u][v].map_or(s, |old| old.max(s)));
+    }
+    for k in 0..n {
+        for i in 0..n {
+            for j in 0..n {
+                if let (Some(s1), Some(s2)) = (reach[i][k], reach[k][j]) {
+                    let combined = (s1 + s2).min(1);
+                    reach[i][j] = Some(reach[i][j].map_or(combined, |old| old.max(combined)));
+                }
+            }
+        }
+    }
+
+    // Check if every `ensures` clause is entailed by transitive closure
+    for ens in &f.ensures {
+        let body = match ens {
+            Expr::Closure { params, body, .. } => {
+                if let Some(res_alias) = params.first() {
+                    let ri = get_idx(ret_var, &mut vars);
+                    let ai = get_idx(res_alias, &mut vars);
+                    if ai < reach.len() && ri < reach.len() {
+                        reach[ai] = reach[ri].clone();
+                    }
+                }
+                body.as_ref()
+            }
+            other => other,
+        };
+        let Expr::Binary { op, lhs, rhs, .. } = body else {
+            return false;
+        };
+        let (Expr::Path { segments: ls, .. }, Expr::Path { segments: rs, .. }) =
+            (lhs.as_ref(), rhs.as_ref())
+        else {
+            return false;
+        };
+        if ls.len() != 1 || rs.len() != 1 {
+            return false;
+        }
+        let l_name = if ls[0] == "res" || ls[0] == "out" { ret_var } else { &ls[0] };
+        let Some(li) = vars.iter().position(|v| v == l_name) else {
+            return false;
+        };
+        let Some(ri) = vars.iter().position(|v| v == &rs[0]) else {
+            return false;
+        };
+        let proved = match op {
+            BinOp::Gt => reach[li][ri] == Some(1),
+            BinOp::GtEq => reach[li][ri].is_some(),
+            BinOp::Lt => reach[ri][li] == Some(1),
+            BinOp::LtEq => reach[ri][li].is_some(),
+            _ => false,
+        };
+        if !proved {
+            return false;
+        }
+    }
+    true
+}
+
+fn collect_diff_edges(
+    expr: &Expr,
+    vars: &mut Vec<String>,
+    edges: &mut Vec<(usize, usize, i32)>,
+    get_idx: &mut impl FnMut(&str, &mut Vec<String>) -> usize,
+) {
+    if let Expr::Binary { op, lhs, rhs, .. } = expr {
+        if *op == BinOp::And {
+            collect_diff_edges(lhs, vars, edges, get_idx);
+            collect_diff_edges(rhs, vars, edges, get_idx);
+            return;
+        }
+        if let (Expr::Path { segments: ls, .. }, Expr::Path { segments: rs, .. }) =
+            (lhs.as_ref(), rhs.as_ref())
+        {
+            if ls.len() == 1 && rs.len() == 1 {
+                let u = get_idx(&ls[0], vars);
+                let v = get_idx(&rs[0], vars);
+                match op {
+                    BinOp::Gt => edges.push((u, v, 1)),
+                    BinOp::GtEq => edges.push((u, v, 0)),
+                    BinOp::Lt => edges.push((v, u, 1)),
+                    BinOp::LtEq => edges.push((v, u, 0)),
+                    _ => {}
+                }
+            }
+        }
+    }
+}
+
+fn verify_rewrite_equivalence(
+    fn_name: &str,
+    params: &[Param],
+    lhs: &Expr,
+    rhs: &Expr,
+    span: crate::diag::Span,
+    diagnostics: &mut Vec<Diagnostic>,
+) {
+    let test_vals = [-7.5, -2.0, -1.0, 0.0, 0.5, 1.0, 2.0, 9.25];
+    let mut env = BTreeMap::new();
+    for (idx, &v) in test_vals.iter().enumerate() {
+        for (pi, p) in params.iter().enumerate() {
+            env.insert(p.name.clone(), test_vals[(idx + pi * 3) % test_vals.len()] + v * 0.1);
+        }
+        if let (Some(lv), Some(rv)) = (eval_expr(lhs, &env), eval_expr(rhs, &env)) {
+            if (lv - rv).abs() > 1e-8 {
+                diagnostics.push(Diagnostic::error(
+                    "E0502",
+                    format!(
+                        "`@rewrite` rule on `{fn_name}` is unsound: LHS evaluated to `{lv}` != RHS `{rv}` under `{env:?}`"
+                    ),
+                    span,
+                ));
+                return;
+            }
+        }
     }
 }

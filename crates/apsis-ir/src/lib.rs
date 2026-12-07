@@ -1,10 +1,14 @@
 pub mod autodiff;
 pub mod crystallize;
 pub mod ir;
+pub mod opt;
+pub mod quantum;
 pub mod vm;
 
 pub use crystallize::{CrystallizeTable, DistilledKernel};
 pub use ir::{lower_module, BlockId, IrFunction, IrModule, IrOp, IrType, OpCode, ValueId};
+pub use opt::{optimize_module, OptStats};
+pub use quantum::QuantumSimulator;
 pub use vm::{Timeline, Val, Vm};
 
 #[cfg(test)]
@@ -139,5 +143,51 @@ mod tests {
         let _ = c_vm.call_fn("smart_scale", vec![Val::Float(999.0)]).unwrap();
         assert_eq!(c_vm.timeline.events.len(), 5);
         assert_eq!(c_vm.crystal.state("smart_scale").unwrap().ood_fallbacks, 1);
+    }
+
+    #[test]
+    fn simulates_quantum_circuits_and_traps_entangled_ancilla_leaks() {
+        // Ry(pi)|0> = |1> => <Z> = -1.0, with ancilla CNOT entangled and cleanly uncomputed via inverse CNOT!
+        let valid_q = r#"
+            unit rad
+            fn main() -> f64 with !QPU {
+                mut q0: ~Qubit = alloc_zero_qubit()
+                mut anc: ~Qubit = alloc_zero_qubit()
+                ry_gate(3.141592653589793_rad, inout q0)
+                cnot_gate(q0, inout anc)
+                cnot_gate(q0, inout anc)
+                uncompute_zero_qubit(take anc)
+
+                mut shots: ~Budget[Shots: 1024] = alloc_budget()
+                ez: Claim[f64] = measure_z_expectation(take q0, inout shots)
+                consume_budget(take shots)
+                return ez.verify_or(|v| v >= -1.0, 0.0)
+            }
+        "#;
+        let (ast, _) = check_source(valid_q).expect("check ok");
+        let ir = lower_module(&ast);
+        let mut vm = Vm::new(&ir, Timeline::new_live());
+        let (res, _) = vm.call_fn("main", vec![]).expect("quantum sim ok");
+        assert!((res.as_f64() - (-1.0)).abs() < 1e-9, "got {res:?}");
+
+        // Forgetting the second (adjoint) CNOT leaves `anc` entangled with `q0` -> runtime trap!
+        let bad_anc = r#"
+            fn main() -> f64 {
+                mut q0: ~Qubit = alloc_zero_qubit()
+                mut anc: ~Qubit = alloc_zero_qubit()
+                h_gate(inout q0)
+                cnot_gate(q0, inout anc)
+                uncompute_zero_qubit(take anc)
+                mut shots: ~Budget[Shots: 1024] = alloc_budget()
+                ez: Claim[f64] = measure_z_expectation(take q0, inout shots)
+                consume_budget(take shots)
+                return ez.verify_or(|v| v >= -1.0, 0.0)
+            }
+        "#;
+        let (bast, _) = check_source(bad_anc).expect("static linearity ok");
+        let bir = lower_module(&bast);
+        let mut bvm = Vm::new(&bir, Timeline::new_live());
+        let err = bvm.call_fn("main", vec![]).unwrap_err();
+        assert!(err.contains("disentanglement violation"), "got: {err}");
     }
 }

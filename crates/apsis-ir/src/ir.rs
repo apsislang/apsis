@@ -288,7 +288,9 @@ pub fn lower_module(ast: &Module) -> IrModule {
         }
     }
 
-    IrModule { functions }
+    let mut ir_mod = IrModule { functions };
+    crate::opt::optimize_module(&mut ir_mod);
+    ir_mod
 }
 
 fn collect_grad_requests(fns: &[IrFunction]) -> Vec<String> {
@@ -907,7 +909,7 @@ fn lower_expr(b: &mut FnBuilder<'_>, expr: &Expr) -> (ValueId, IrType) {
             let ret_ty = match callee_name.as_str() {
                 "tensor_2d" | "matmul" | "elem_mul" | "grad_mse" => IrType::Tensor,
                 "mse_loss" | "tensor_sum" => IrType::F64,
-                "infer_f64" => IrType::Claim,
+                "infer_f64" | "measure_z_expectation" => IrType::Claim,
                 _ if callee_name.starts_with("grad_") || callee_name.ends_with("_f64") => {
                     IrType::F64
                 }
