@@ -4,6 +4,12 @@ fn is_small(v: f64) -> bool {
     return v < 100.0
 }
 
+fn clamp_port(p: i64) -> i64 {
+    if p < 1024 { return 1024 }
+    if p > 65535 { return 65535 }
+    return p
+}
+
 fn main() -> i64 with !IO {
     a := -2.0
     b := -1.0
@@ -36,5 +42,16 @@ fn main() -> i64 with !IO {
     print_i64(f64_to_i64(r5))
     r6 := c1.verify_or(|v| v > lo && v < hi, 5.0)
     print_i64(f64_to_i64(r6))
+
+    // Untrusted[T] taint propagation + `.sanitize` (with capture) + `.sanitize_with`
+    max_port := 9000
+    raw1 := untrusted(8080)
+    raw2 := untrusted(99999)
+    p1 := (raw1 + 0).sanitize(|v| v >= 1024 && v <= max_port, 3000)
+    p2 := raw2.sanitize(|v| v >= 1024 && v <= max_port, 3000)
+    p3 := raw2.sanitize_with(clamp_port)
+    print_i64(p1)
+    print_i64(p2)
+    print_i64(p3)
     return 0
 }

@@ -363,6 +363,58 @@ mod tests {
     }
 
     #[test]
+    fn enforces_untrusted_taint_propagation_and_sanitizers() {
+        // 1. Taint propagates through arithmetic: `0 + raw` is still `Untrusted[i64]` and
+        //    cannot be passed to `!DB` or assigned to a trusted `i64`!
+        let laundered = r#"
+            fn db_query(id: i64) -> i64 with !DB { return id }
+            fn handle_req(raw: Untrusted[i64]) -> i64 with !DB {
+                sneaky := 0 + raw
+                return db_query(sneaky)
+            }
+        "#;
+        let errs = check_source(laundered).unwrap_err();
+        assert!(errs.iter().any(|e| e.kind == "E0403"), "got: {errs:?}");
+
+        // 2. Direct assignment of `Untrusted[i64]` to trusted `i64` is rejected.
+        let bad_assign = r#"
+            fn leak(raw: Untrusted[i64]) -> i64 {
+                clean: i64 = raw
+                return clean
+            }
+        "#;
+        let errs2 = check_source(bad_assign).unwrap_err();
+        assert!(errs2.iter().any(|e| e.kind == "E0403"), "got: {errs2:?}");
+
+        // 3. Impure sanitizer passed to `.sanitize_with` is rejected with E0404.
+        let impure_san = r#"
+            fn bad_san(v: i64) -> i64 with !IO { return v }
+            fn f(raw: Untrusted[i64]) -> i64 {
+                return raw.sanitize_with(bad_san)
+            }
+        "#;
+        let errs3 = check_source(impure_san).unwrap_err();
+        assert!(errs3.iter().any(|e| e.kind == "E0404"), "got: {errs3:?}");
+
+        // 4. `.sanitize(...)` and pure `.sanitize_with(...)` safely unwrap taint for `!DB`.
+        let valid = r#"
+            fn clamp_port(p: i64) -> i64 {
+                if p < 1024 { return 1024 }
+                if p > 65535 { return 65535 }
+                return p
+            }
+            fn db_query(id: i64) -> i64 with !DB { return id }
+            fn handle_req(raw: Untrusted[i64], raw_port: Untrusted[i64]) -> i64 with !DB {
+                max_id := 1000
+                safe_id := (raw + 1).sanitize(|v| v > 0 && v <= max_id, 1)
+                safe_port := raw_port.sanitize_with(clamp_port)
+                return db_query(safe_id) + safe_port
+            }
+        "#;
+        assert!(check_source(valid).is_ok());
+    }
+
+    #[test]
     fn verifies_all_golden_examples() {
         for file in [
             "../../examples/01_uart_mmio.apsis",

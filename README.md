@@ -74,7 +74,7 @@ specification is still design, not implementation.
 | MVS `let`/`inout`/`take` & `~` linearity | ✅ (partial) | Rejects overlapping `inout` on the same name, use-after-`take`, `~T` copy/leak, branch-inconsistent consumption. Does not yet reason about projections (`a[i]` vs `a[j]`). |
 | SI units, `Pose[A -> B]` frames | ✅ | Abelian unit exponents and frame chain checks on scalars, `Pose`, `Point3`/`Vec3`. |
 | Tensor shapes | 🟡 | Only `matmul` / `elem_mul` shape rules today. |
-| `Claim[T]` / `Untrusted[T]` gate, `!Effect` rows & `handle ... with` | ✅ | Blocks unverified values flowing into `!Actuator`/`!DB`/`!Net`/`!MMIO` calls; effect rows checked at call sites and locally discharged by `handle ... with { !Effect.op(...) => ... }`. |
+| `Claim[T]` / `Untrusted[T]` gate, taint & `handle ... with` | ✅ | Blocks unverified values from `!Actuator`/`!DB`/`!Net`/`!MMIO` and trusted assignments; propagates `Untrusted[T]` through arithmetic; unwraps via `.verify_or`, `.sanitize`, or pure `.sanitize_with`; discharges `!Effect` rows in `handle ... with`. |
 | `@envelope(wcet, max_heap)` | 🟡 | Rejects recursion, `while` without `decreases`, `dyn` params and known heap calls. No cycle-accurate WCET. |
 | Contract checking (`requires`/`ensures`) | 🟡 | Bounded **sampling** counterexample search plus a small difference-logic prover. Not a full SMT solver; it can miss bugs. |
 | `@literal` (`dna`, `rna`, `sql`, `ip`, `hex`), `apsis bindgen`, `apsis.lock` | ✅ (basic) | Validation/packing is shallow (e.g. SQL checks keyword + balanced parens only). C importer handles `#define`, `typedef struct`, prototypes. |
@@ -109,7 +109,7 @@ specification is still design, not implementation.
 ### Not implemented yet
 
 - **Self-hosting.** `examples/10` and `examples/11` are ordinary Apsis programs that compute ARM64 instruction words; they are *not* a compiler written in Apsis. Stage 1/2 in [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) remain plans.
-- Structured concurrency, arenas/`Place`, `@layout` codegen, `Untrusted` sanitizers, and most of `std.*`.
+- Structured concurrency, arenas/`Place`, `@layout` codegen, and most of `std.*`.
 
 ---
 

@@ -456,7 +456,7 @@ mod tests {
         let src = include_str!("../tests/programs/diff_semantics.apsis");
         let (ast, _) = check_source(src).expect("check ok");
         let ir = lower_module(&ast);
-        let expected = "1\n0\n1\n0\n1\n0\n0\n7\n150\n3\n99\n150\n5\n";
+        let expected = "1\n0\n1\n0\n1\n0\n0\n7\n150\n3\n99\n150\n5\n8080\n3000\n65535\n";
 
         // 1. VM
         let mut vm = apsis_ir::Vm::new(&ir, apsis_ir::Timeline::new_live());

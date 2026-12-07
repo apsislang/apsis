@@ -1226,8 +1226,8 @@ fn lower_expr(b: &mut FnBuilder<'_>, expr: &Expr) -> (ValueId, IrType) {
             args,
             ..
         } => {
-            let (recv_v, _) = lower_expr(b, receiver);
-            if method == "verify_or" && args.len() == 2 {
+            let (recv_v, recv_ty) = lower_expr(b, receiver);
+            if matches!(method.as_str(), "verify_or" | "sanitize") && args.len() == 2 {
                 let (fb_v, fb_ty) = lower_expr(b, &args[1].expr);
                 let mut captures: Vec<ValueId> = Vec::new();
                 let pred_fn = match &args[0].expr {
@@ -1356,6 +1356,25 @@ fn lower_expr(b: &mut FnBuilder<'_>, expr: &Expr) -> (ValueId, IrType) {
                 });
                 return (b.emit(OpCode::VerifyOr, fb_ty, 0, v_idx, 0), fb_ty);
             }
+            if method == "sanitize_with" && args.len() == 1 {
+                if let Expr::Path { segments, .. } = &args[0].expr {
+                    if segments.len() == 1 {
+                        let callee = segments[0].clone();
+                        let ret_ty = b.fn_ret_types.get(&callee).copied().unwrap_or(recv_ty);
+                        let cidx = b.func.calls.len() as u32;
+                        b.func.calls.push(CallExtra {
+                            callee,
+                            args: vec![recv_v],
+                            inout_slots: Vec::new(),
+                        });
+                        return (b.emit(OpCode::Call, ret_ty, 0, cidx, 0), ret_ty);
+                    }
+                }
+                b.errors.push(format!(
+                    "`sanitize_with` in `{}` requires a named pure sanitizer function",
+                    b.func.name
+                ));
+            }
             (recv_v, IrType::I64)
         }
         Expr::Call { callee, args, .. } => {
@@ -1371,6 +1390,9 @@ fn lower_expr(b: &mut FnBuilder<'_>, expr: &Expr) -> (ValueId, IrType) {
             if callee_name == "claim" && args.len() == 1 {
                 let (v, vty) = lower_expr(b, &args[0].expr);
                 return (b.emit(OpCode::ClaimWrap, vty, 0, v, 0), vty);
+            }
+            if callee_name == "untrusted" && args.len() == 1 {
+                return lower_expr(b, &args[0].expr);
             }
 
             let mut arg_vals = Vec::new();

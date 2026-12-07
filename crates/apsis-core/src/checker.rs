@@ -726,6 +726,13 @@ impl Checker {
                     span,
                 ));
             }
+            (exp, Ty::Untrusted(_)) if !matches!(exp, Ty::Untrusted(_)) => {
+                self.diagnostics.push(Diagnostic::error(
+                    "E0403",
+                    "Taint Isolation violation: cannot assign `Untrusted` value to trusted type without `.sanitize(...)` or `.sanitize_with(...)`".to_string(),
+                    span,
+                ));
+            }
             _ => {}
         }
     }
@@ -941,6 +948,30 @@ impl Checker {
                             }),
                         );
                     }
+                } else if let Ty::Untrusted(inner) = recv_ty {
+                    if matches!(method.as_str(), "sanitize" | "verify_or") {
+                        return *inner;
+                    }
+                    if method == "sanitize_with" && args.len() == 1 {
+                        if let Expr::Path { segments, .. } = &args[0].expr {
+                            if segments.len() == 1 {
+                                if let Some(sig) = self.fns.get(&segments[0]) {
+                                    if !sig.effects.is_empty() {
+                                        self.diagnostics.push(Diagnostic::error(
+                                            "E0404",
+                                            format!(
+                                                "sanitizer `{}` must be pure (found effects {:?})",
+                                                segments[0], sig.effects
+                                            ),
+                                            args[0].span,
+                                        ));
+                                    }
+                                    return sig.ret.clone();
+                                }
+                            }
+                        }
+                        return *inner;
+                    }
                 }
                 Ty::Unknown
             }
@@ -1003,6 +1034,13 @@ impl Checker {
                     if let Some(TypeArg::Type(t)) = type_args.first() {
                         return Ty::Claim(Box::new(self.lower_type(t)));
                     }
+                }
+                // Built-in `claim(x)` -> `Claim[T]` and `untrusted(x)` -> `Untrusted[T]`
+                if callee_name == "claim" && arg_tys.len() == 1 {
+                    return Ty::Claim(Box::new(arg_tys[0].1.clone()));
+                }
+                if callee_name == "untrusted" && arg_tys.len() == 1 {
+                    return Ty::Untrusted(Box::new(arg_tys[0].1.clone()));
                 }
 
                 if callee_name == "matmul" && arg_tys.len() == 2 {
@@ -1125,6 +1163,29 @@ impl Checker {
     }
 
     fn check_binary(&mut self, op: BinOp, lt: Ty, rt: Ty, span: Span) -> Ty {
+        let tainted = matches!(lt, Ty::Untrusted(_)) || matches!(rt, Ty::Untrusted(_));
+        let lt_u = match lt {
+            Ty::Untrusted(inner) => *inner,
+            other => other,
+        };
+        let rt_u = match rt {
+            Ty::Untrusted(inner) => *inner,
+            other => other,
+        };
+        let res = self.check_binary_inner(op, lt_u, rt_u, span);
+        if tainted
+            && matches!(
+                op,
+                BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Div | BinOp::Rem
+            )
+        {
+            Ty::Untrusted(Box::new(res))
+        } else {
+            res
+        }
+    }
+
+    fn check_binary_inner(&mut self, op: BinOp, lt: Ty, rt: Ty, span: Span) -> Ty {
         match op {
             BinOp::Add | BinOp::Sub => {
                 if let (
