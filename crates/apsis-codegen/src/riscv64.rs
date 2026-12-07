@@ -129,7 +129,9 @@ fn compile_fn_rv64(
     for op in &f.ops {
         if matches!(op.opcode, OpCode::Call | OpCode::EffectCall) {
             let c = &f.calls[op.a as usize];
-            if c.callee == "arena_new" && c.args.len() == 1 {
+            if matches!(c.callee.as_str(), "arena_new" | "place_sram" | "place_dram")
+                && c.args.len() == 1
+            {
                 let cap_op = f.ops[c.args[0] as usize];
                 if cap_op.opcode != OpCode::ConstInt {
                     return Err(format!(
@@ -344,7 +346,7 @@ fn compile_fn_rv64(
                 OpCode::Call | OpCode::EffectCall => {
                     let c = &f.calls[op.a as usize];
                     match c.callee.as_str() {
-                        "arena_new" if c.args.len() == 1 => {
+                        "arena_new" | "place_sram" | "place_dram" if c.args.len() == 1 => {
                             let cap_op = f.ops[c.args[0] as usize];
                             let cap = f.int_pool[cap_op.a as usize].max(0) as usize;
                             words.push(enc_addi(5, 2, cur_arena_off)); // t0 = sp + off
@@ -354,7 +356,7 @@ fn compile_fn_rv64(
                             words.push(enc_sd(5, 2, val_off(vid)));
                             cur_arena_off += ((2 + cap) * 8) as i32;
                         }
-                        "arena_push" if c.args.len() == 2 => {
+                        "arena_push" | "place_push" if c.args.len() == 2 => {
                             words.push(enc_ld(5, 2, val_off(c.args[0]))); // t0 = ptr
                             words.push(enc_ld(6, 2, val_off(c.args[1]))); // t1 = val
                             words.push(enc_ld(7, 5, 0)); // t2 = idx = len
@@ -366,7 +368,7 @@ fn compile_fn_rv64(
                             words.push(enc_sd(28, 5, 0)); // len = idx + 1
                             words.push(enc_sd(7, 2, val_off(vid))); // ret idx
                         }
-                        "arena_get" if c.args.len() == 2 => {
+                        "arena_get" | "place_get" if c.args.len() == 2 => {
                             words.push(enc_ld(5, 2, val_off(c.args[0])));
                             words.push(enc_ld(6, 2, val_off(c.args[1])));
                             words.push(enc_addi(7, 0, 3));
@@ -375,7 +377,7 @@ fn compile_fn_rv64(
                             words.push(enc_ld(5, 5, 16));
                             words.push(enc_sd(5, 2, val_off(vid)));
                         }
-                        "arena_set" if c.args.len() == 3 => {
+                        "arena_set" | "place_set" if c.args.len() == 3 => {
                             words.push(enc_ld(5, 2, val_off(c.args[0])));
                             words.push(enc_ld(6, 2, val_off(c.args[1])));
                             words.push(enc_addi(7, 0, 3));
@@ -384,21 +386,43 @@ fn compile_fn_rv64(
                             words.push(enc_ld(7, 2, val_off(c.args[2])));
                             words.push(enc_sd(7, 5, 16));
                         }
-                        "arena_len" if c.args.len() == 1 => {
+                        "arena_len" | "place_len" if c.args.len() == 1 => {
                             words.push(enc_ld(5, 2, val_off(c.args[0])));
                             words.push(enc_ld(5, 5, 0));
                             words.push(enc_sd(5, 2, val_off(vid)));
                         }
-                        "arena_cap" if c.args.len() == 1 => {
+                        "arena_cap" | "place_cap" if c.args.len() == 1 => {
                             words.push(enc_ld(5, 2, val_off(c.args[0])));
                             words.push(enc_ld(5, 5, 8));
                             words.push(enc_sd(5, 2, val_off(vid)));
                         }
-                        "arena_reset" if c.args.len() == 1 => {
+                        "arena_reset" | "place_reset" if c.args.len() == 1 => {
                             words.push(enc_ld(5, 2, val_off(c.args[0])));
                             words.push(enc_sd(0, 5, 0));
                         }
-                        "arena_free" if c.args.len() == 1 => {}
+                        "place_dma_copy" if c.args.len() == 2 => {
+                            words.push(enc_ld(5, 2, val_off(c.args[0]))); // t0 = dst
+                            words.push(enc_ld(6, 2, val_off(c.args[1]))); // t1 = src
+                            words.push(enc_ld(7, 6, 0)); // t2 = src.len
+                            words.push(enc_ld(28, 5, 8)); // t3 = dst.cap
+                            words.push(enc_r(0x00, 7, 28, 2, 29, 0x33)); // slt t4, t3, t2
+                            words.push(0x000E_8463); // beq t4, x0, +8
+                            words.push(enc_addi(7, 28, 0)); // t2 = dst.cap
+                            words.push(enc_sd(7, 5, 0)); // dst.len = count
+                            words.push(enc_sd(7, 2, val_off(vid))); // ret count
+                            words.push(enc_addi(28, 0, 0)); // t3 = i = 0
+                            words.push(enc_addi(5, 5, 16)); // dst_data
+                            words.push(enc_addi(6, 6, 16)); // src_data
+                            // loop:
+                            words.push(0x007E_0E63); // beq t3, t2, +28 (7 insts)
+                            words.push(enc_ld(29, 6, 0));
+                            words.push(enc_sd(29, 5, 0));
+                            words.push(enc_addi(5, 5, 8));
+                            words.push(enc_addi(6, 6, 8));
+                            words.push(enc_addi(28, 28, 1));
+                            words.push(enc_jal(0, -24));
+                        }
+                        "arena_free" | "place_free" if c.args.len() == 1 => {}
                         "budget_new" if c.args.len() == 1 => {
                             words.push(enc_addi(5, 2, cur_arena_off)); // t0 = sp + off
                             words.push(enc_ld(6, 2, val_off(c.args[0])));

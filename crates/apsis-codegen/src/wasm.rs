@@ -258,7 +258,7 @@ fn emit_wasm_fn_body(
                 OpCode::Call | OpCode::EffectCall => {
                     let c = &f.calls[op.a as usize];
                     match c.callee.as_str() {
-                        "arena_new" if c.args.len() == 1 => {
+                        "arena_new" | "place_sram" | "place_dram" if c.args.len() == 1 => {
                             body.push(0x23);
                             push_leb_u32(&mut body, 0); // global.get 0
                             body.push(0x22);
@@ -292,7 +292,7 @@ fn emit_wasm_fn_body(
                             push_leb_u32(&mut body, dst);
                             continue;
                         }
-                        "arena_push" if c.args.len() == 2 => {
+                        "arena_push" | "place_push" if c.args.len() == 2 => {
                             body.push(0x20);
                             push_leb_u32(&mut body, reg_local(c.args[0]));
                             body.push(0xA7);
@@ -327,7 +327,7 @@ fn emit_wasm_fn_body(
                             push_leb_u32(&mut body, dst);
                             continue;
                         }
-                        "arena_get" if c.args.len() == 2 => {
+                        "arena_get" | "place_get" if c.args.len() == 2 => {
                             body.push(0x20);
                             push_leb_u32(&mut body, reg_local(c.args[0]));
                             body.push(0xA7);
@@ -343,7 +343,7 @@ fn emit_wasm_fn_body(
                             push_leb_u32(&mut body, dst);
                             continue;
                         }
-                        "arena_set" if c.args.len() == 3 => {
+                        "arena_set" | "place_set" if c.args.len() == 3 => {
                             body.push(0x20);
                             push_leb_u32(&mut body, reg_local(c.args[0]));
                             body.push(0xA7);
@@ -359,7 +359,7 @@ fn emit_wasm_fn_body(
                             body.extend_from_slice(&[0x37, 0x03, 0x10]);
                             continue;
                         }
-                        "arena_len" if c.args.len() == 1 => {
+                        "arena_len" | "place_len" if c.args.len() == 1 => {
                             body.push(0x20);
                             push_leb_u32(&mut body, reg_local(c.args[0]));
                             body.push(0xA7);
@@ -368,7 +368,7 @@ fn emit_wasm_fn_body(
                             push_leb_u32(&mut body, dst);
                             continue;
                         }
-                        "arena_cap" if c.args.len() == 1 => {
+                        "arena_cap" | "place_cap" if c.args.len() == 1 => {
                             body.push(0x20);
                             push_leb_u32(&mut body, reg_local(c.args[0]));
                             body.push(0xA7);
@@ -377,7 +377,7 @@ fn emit_wasm_fn_body(
                             push_leb_u32(&mut body, dst);
                             continue;
                         }
-                        "arena_reset" if c.args.len() == 1 => {
+                        "arena_reset" | "place_reset" if c.args.len() == 1 => {
                             body.push(0x20);
                             push_leb_u32(&mut body, reg_local(c.args[0]));
                             body.push(0xA7);
@@ -386,7 +386,62 @@ fn emit_wasm_fn_body(
                             body.extend_from_slice(&[0x37, 0x03, 0x00]);
                             continue;
                         }
-                        "arena_free" if c.args.len() == 1 => {
+                        "place_dma_copy" if c.args.len() == 2 => {
+                            // count = min(src.len, dst.cap)
+                            body.push(0x20);
+                            push_leb_u32(&mut body, reg_local(c.args[1]));
+                            body.push(0xA7);
+                            body.extend_from_slice(&[0x29, 0x03, 0x00]); // src.len
+                            body.push(0x20);
+                            push_leb_u32(&mut body, reg_local(c.args[0]));
+                            body.push(0xA7);
+                            body.extend_from_slice(&[0x29, 0x03, 0x08]); // dst.cap
+                            body.push(0x20);
+                            push_leb_u32(&mut body, reg_local(c.args[1]));
+                            body.push(0xA7);
+                            body.extend_from_slice(&[0x29, 0x03, 0x00]); // src.len
+                            body.push(0x20);
+                            push_leb_u32(&mut body, reg_local(c.args[0]));
+                            body.push(0xA7);
+                            body.extend_from_slice(&[0x29, 0x03, 0x08]); // dst.cap
+                            body.push(0x58); // i64.le_u
+                            body.push(0x1B); // select -> count
+                            body.push(0x21);
+                            push_leb_u32(&mut body, arena_idx_local);
+                            // dst.len = count
+                            body.push(0x20);
+                            push_leb_u32(&mut body, reg_local(c.args[0]));
+                            body.push(0xA7);
+                            body.push(0x20);
+                            push_leb_u32(&mut body, arena_idx_local);
+                            body.extend_from_slice(&[0x37, 0x03, 0x00]);
+                            // memory.copy (dst+16, src+16, count*8)
+                            body.push(0x20);
+                            push_leb_u32(&mut body, reg_local(c.args[0]));
+                            body.push(0xA7);
+                            body.push(0x41);
+                            push_leb_i64(&mut body, 16);
+                            body.push(0x6A);
+                            body.push(0x20);
+                            push_leb_u32(&mut body, reg_local(c.args[1]));
+                            body.push(0xA7);
+                            body.push(0x41);
+                            push_leb_i64(&mut body, 16);
+                            body.push(0x6A);
+                            body.push(0x20);
+                            push_leb_u32(&mut body, arena_idx_local);
+                            body.push(0xA7);
+                            body.push(0x41);
+                            push_leb_i64(&mut body, 3);
+                            body.push(0x74);
+                            body.extend_from_slice(&[0xFC, 0x0A, 0x00, 0x00]); // memory.copy 0 0
+                            body.push(0x20);
+                            push_leb_u32(&mut body, arena_idx_local);
+                            body.push(0x21);
+                            push_leb_u32(&mut body, dst);
+                            continue;
+                        }
+                        "arena_free" | "place_free" if c.args.len() == 1 => {
                             continue;
                         }
                         "budget_new" if c.args.len() == 1 => {

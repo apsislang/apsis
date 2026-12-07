@@ -153,7 +153,9 @@ fn compile_fn_x86_64(
     for op in &f.ops {
         if matches!(op.opcode, OpCode::Call | OpCode::EffectCall) {
             let c = &f.calls[op.a as usize];
-            if c.callee == "arena_new" && c.args.len() == 1 {
+            if matches!(c.callee.as_str(), "arena_new" | "place_sram" | "place_dram")
+                && c.args.len() == 1
+            {
                 let cap_op = f.ops[c.args[0] as usize];
                 if cap_op.opcode != OpCode::ConstInt {
                     return Err(format!(
@@ -384,7 +386,7 @@ fn compile_fn_x86_64(
                 OpCode::Call | OpCode::EffectCall => {
                     let c = &f.calls[op.a as usize];
                     match c.callee.as_str() {
-                        "arena_new" if c.args.len() == 1 => {
+                        "arena_new" | "place_sram" | "place_dram" if c.args.len() == 1 => {
                             let cap_op = f.ops[c.args[0] as usize];
                             let cap = f.int_pool[cap_op.a as usize].max(0) as usize;
                             let n = 2 + cap;
@@ -397,7 +399,7 @@ fn compile_fn_x86_64(
                             code.extend_from_slice(&[0x48, 0x89, 0x48, 0x08]); // mov [rax+8], rcx
                             store_rax(code, dst);
                         }
-                        "arena_push" if c.args.len() == 2 => {
+                        "arena_push" | "place_push" if c.args.len() == 2 => {
                             load_rax(code, val_disp(c.args[0]));
                             load_rcx(code, val_disp(c.args[1]));
                             code.extend_from_slice(&[0x48, 0x8B, 0x10]); // mov rdx, [rax]
@@ -407,33 +409,47 @@ fn compile_fn_x86_64(
                             code.extend_from_slice(&[0x48, 0x89, 0xD0]); // mov rax, rdx
                             store_rax(code, dst);
                         }
-                        "arena_get" if c.args.len() == 2 => {
+                        "arena_get" | "place_get" if c.args.len() == 2 => {
                             load_rax(code, val_disp(c.args[0]));
                             load_rcx(code, val_disp(c.args[1]));
                             code.extend_from_slice(&[0x48, 0x8B, 0x44, 0xC8, 0x10]); // mov rax, [rax+rcx*8+16]
                             store_rax(code, dst);
                         }
-                        "arena_set" if c.args.len() == 3 => {
+                        "arena_set" | "place_set" if c.args.len() == 3 => {
                             load_rax(code, val_disp(c.args[0]));
                             load_rcx(code, val_disp(c.args[1]));
                             load_rbp(code, 0, 2, val_disp(c.args[2])); // mov rdx, val
                             code.extend_from_slice(&[0x48, 0x89, 0x54, 0xC8, 0x10]); // mov [rax+rcx*8+16], rdx
                         }
-                        "arena_len" if c.args.len() == 1 => {
+                        "arena_len" | "place_len" if c.args.len() == 1 => {
                             load_rax(code, val_disp(c.args[0]));
                             code.extend_from_slice(&[0x48, 0x8B, 0x00]); // mov rax, [rax]
                             store_rax(code, dst);
                         }
-                        "arena_cap" if c.args.len() == 1 => {
+                        "arena_cap" | "place_cap" if c.args.len() == 1 => {
                             load_rax(code, val_disp(c.args[0]));
                             code.extend_from_slice(&[0x48, 0x8B, 0x40, 0x08]); // mov rax, [rax+8]
                             store_rax(code, dst);
                         }
-                        "arena_reset" if c.args.len() == 1 => {
+                        "arena_reset" | "place_reset" if c.args.len() == 1 => {
                             load_rax(code, val_disp(c.args[0]));
                             code.extend_from_slice(&[0x48, 0xC7, 0x00, 0, 0, 0, 0]); // mov qword [rax], 0
                         }
-                        "arena_free" if c.args.len() == 1 => {}
+                        "place_dma_copy" if c.args.len() == 2 => {
+                            load_rbp(code, 1, 0, val_disp(c.args[0])); // mov r8, dst
+                            load_rbp(code, 1, 1, val_disp(c.args[1])); // mov r9, src
+                            code.extend_from_slice(&[0x49, 0x8B, 0x09]); // mov rcx, [r9] (src.len)
+                            code.extend_from_slice(&[0x49, 0x8B, 0x50, 0x08]); // mov rdx, [r8+8] (dst.cap)
+                            code.extend_from_slice(&[0x48, 0x39, 0xD1]); // cmp rcx, rdx
+                            code.extend_from_slice(&[0x48, 0x0F, 0x47, 0xCA]); // cmova rcx, rdx (count)
+                            code.extend_from_slice(&[0x49, 0x89, 0x08]); // mov [r8], rcx
+                            code.extend_from_slice(&[0x48, 0x89, 0xC8]); // mov rax, rcx
+                            code.extend_from_slice(&[0x49, 0x8D, 0x78, 0x10]); // lea rdi, [r8+16]
+                            code.extend_from_slice(&[0x49, 0x8D, 0x71, 0x10]); // lea rsi, [r9+16]
+                            code.extend_from_slice(&[0xFC, 0xF3, 0x48, 0xA5]); // cld; rep movsq
+                            store_rax(code, dst);
+                        }
+                        "arena_free" | "place_free" if c.args.len() == 1 => {}
                         "budget_new" if c.args.len() == 1 => {
                             let base = -(((k0 + arena_cursor + 1) * 8) as i32);
                             arena_cursor += 1;

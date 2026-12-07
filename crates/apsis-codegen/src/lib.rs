@@ -1125,6 +1125,97 @@ mod tests {
     }
 
     #[test]
+    fn executes_place_dma_copy_across_all_six_targets() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let src = r#"
+            fn dma_demo() -> i64 {
+                dram := place_dram(8)
+                sram := place_sram(3)
+                _0 := place_push(inout dram, 11)
+                _1 := place_push(inout dram, 22)
+                _2 := place_push(inout dram, 33)
+                _3 := place_push(inout dram, 44)
+                // Copy from DRAM (len 4) into SRAM (cap 3) => copies 3 words: 11, 22, 33
+                copied := place_dma_copy(inout sram, dram)
+                sum := place_get(sram, 0) + place_get(sram, 1) + place_get(sram, 2)
+                len := place_len(sram)
+                place_free(take sram)
+                place_free(take dram)
+                // copied=3, len=3, sum=66 => 3*1000 + 3*100 + 66 = 3366
+                return copied * 1000 + len * 100 + sum
+            }
+
+            fn main() -> i64 with !IO {
+                print_i64(dma_demo())
+                return 0
+            }
+        "#;
+        let (ast, _) = check_source(src).expect("place dma check ok");
+        let ir = lower_module(&ast);
+        let expected = "3366\n";
+
+        // 1. VM
+        let mut vm = apsis_ir::Vm::new(&ir, apsis_ir::Timeline::new_live());
+        let (ret, _) = vm.call_fn("main", vec![]).expect("vm run");
+        assert_eq!(ret, apsis_ir::Val::Int(0));
+        assert_eq!(vm.timeline.stdout_log.join("\n") + "\n", expected);
+
+        // 2. macOS ARM64 native
+        #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+        {
+            let macho = emit_target_binary(&ir, Target::MacosArm64).expect("macho emit");
+            let bin = std::env::temp_dir().join(format!("apsis_dma_mac_{}", std::process::id()));
+            std::fs::write(&bin, &macho).unwrap();
+            std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+            let out = std::process::Command::new(&bin).output().expect("run macos-arm64");
+            let _ = std::fs::remove_file(&bin);
+            assert_eq!(out.status.code(), Some(0));
+            assert_eq!(String::from_utf8_lossy(&out.stdout), expected);
+        }
+
+        // 3. Linux ARM64 + Linux x86_64 via Colima (`rep movsq` on x86_64!)
+        let colima_ok = std::process::Command::new("colima")
+            .args(["ssh", "--", "true"])
+            .output()
+            .is_ok_and(|o| o.status.success());
+        if colima_ok {
+            let dir = workspace_root().join("target/lnx");
+            let _ = std::fs::create_dir_all(&dir);
+            for (name, target) in [
+                ("linux_arm64", Target::LinuxArm64),
+                ("linux_x86_64", Target::LinuxX86_64),
+            ] {
+                let elf = emit_target_binary(&ir, target).expect("elf emit");
+                let bin = dir.join(format!("dma_{name}_{}", std::process::id()));
+                std::fs::write(&bin, &elf).unwrap();
+                std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+                let out = std::process::Command::new("colima")
+                    .args(["ssh", "--"])
+                    .arg(&bin)
+                    .output()
+                    .expect("run linux elf via colima");
+                let _ = std::fs::remove_file(&bin);
+                assert_eq!(out.status.code(), Some(0), "{name} non-zero exit");
+                assert_eq!(String::from_utf8_lossy(&out.stdout), expected);
+            }
+        }
+
+        // 4. WebAssembly (V8 `memory.copy`) & 5. RISC-V RV64IMFD emulator
+        let pure_src = src.replace(
+            "fn main() -> i64 with !IO {\n                print_i64(dma_demo())\n                return 0\n            }",
+            "fn main() -> i64 { return dma_demo() }",
+        );
+        let (past, _) = check_source(&pure_src).expect("pure check ok");
+        let pir = lower_module(&past);
+        let wasm = emit_target_binary(&pir, Target::Wasm32).expect("wasm emit");
+        if let Some(out) = run_wasm_in_node(&wasm, "console.log(e.main().toString());") {
+            assert_eq!(out, "3366", "Wasm V8 Place DMA mismatch");
+        }
+        assert_eq!(compile_and_emulate_rv64(&pure_src).unwrap(), 3366);
+    }
+
+    #[test]
     fn sha256_matches_nist_vector() {
         let digest = sha256::sha256(b"abc");
         let hex: String = digest.iter().map(|b| format!("{b:02x}")).collect();

@@ -131,7 +131,9 @@ fn compile_fn_arm64(
     for op in &f.ops {
         if matches!(op.opcode, OpCode::Call | OpCode::EffectCall) {
             let c = &f.calls[op.a as usize];
-            if c.callee == "arena_new" && c.args.len() == 1 {
+            if matches!(c.callee.as_str(), "arena_new" | "place_sram" | "place_dram")
+                && c.args.len() == 1
+            {
                 let cap_op = f.ops[c.args[0] as usize];
                 if cap_op.opcode != OpCode::ConstInt {
                     return Err(format!(
@@ -367,7 +369,9 @@ fn compile_fn_arm64(
                 }
                 OpCode::Call | OpCode::EffectCall => {
                     let c = &f.calls[op.a as usize];
-                    if c.callee == "arena_new" && c.args.len() == 1 {
+                    if matches!(c.callee.as_str(), "arena_new" | "place_sram" | "place_dram")
+                        && c.args.len() == 1
+                    {
                         let cap_op = f.ops[c.args[0] as usize];
                         let cap = f.int_pool[cap_op.a as usize].max(0) as usize;
                         emit_mov_imm64(words, 9, u64::from(cur_arena_byte_off));
@@ -377,7 +381,9 @@ fn compile_fn_arm64(
                         words.push(0xF900_052A); // str x10, [x9, #8] (cap)
                         emit_str_fp(words, 9, val_off(vid));
                         cur_arena_byte_off += ((2 + cap) * 8) as u32;
-                    } else if c.callee == "arena_push" && c.args.len() == 2 {
+                    } else if matches!(c.callee.as_str(), "arena_push" | "place_push")
+                        && c.args.len() == 2
+                    {
                         emit_ldr_fp(words, 9, val_off(c.args[0]));
                         emit_ldr_fp(words, 10, val_off(c.args[1]));
                         words.push(0xF940_012B); // ldr x11, [x9, #0] (idx = len)
@@ -386,30 +392,61 @@ fn compile_fn_arm64(
                         words.push(0x9100_056C); // add x12, x11, #1
                         words.push(0xF900_012C); // str x12, [x9, #0]
                         emit_str_fp(words, 11, val_off(vid));
-                    } else if c.callee == "arena_get" && c.args.len() == 2 {
+                    } else if matches!(c.callee.as_str(), "arena_get" | "place_get")
+                        && c.args.len() == 2
+                    {
                         emit_ldr_fp(words, 9, val_off(c.args[0]));
                         emit_ldr_fp(words, 10, val_off(c.args[1]));
                         words.push(0x9100_412B); // add x11, x9, #16
                         words.push(0xF86A_7969); // ldr x9, [x11, x10, lsl #3]
                         emit_str_fp(words, 9, val_off(vid));
-                    } else if c.callee == "arena_set" && c.args.len() == 3 {
+                    } else if matches!(c.callee.as_str(), "arena_set" | "place_set")
+                        && c.args.len() == 3
+                    {
                         emit_ldr_fp(words, 9, val_off(c.args[0]));
                         emit_ldr_fp(words, 10, val_off(c.args[1]));
                         emit_ldr_fp(words, 11, val_off(c.args[2]));
                         words.push(0x9100_412C); // add x12, x9, #16
                         words.push(0xF82A_798B); // str x11, [x12, x10, lsl #3]
-                    } else if c.callee == "arena_len" && c.args.len() == 1 {
+                    } else if matches!(c.callee.as_str(), "arena_len" | "place_len")
+                        && c.args.len() == 1
+                    {
                         emit_ldr_fp(words, 9, val_off(c.args[0]));
                         words.push(0xF940_0129); // ldr x9, [x9, #0]
                         emit_str_fp(words, 9, val_off(vid));
-                    } else if c.callee == "arena_cap" && c.args.len() == 1 {
+                    } else if matches!(c.callee.as_str(), "arena_cap" | "place_cap")
+                        && c.args.len() == 1
+                    {
                         emit_ldr_fp(words, 9, val_off(c.args[0]));
                         words.push(0xF940_0529); // ldr x9, [x9, #8]
                         emit_str_fp(words, 9, val_off(vid));
-                    } else if c.callee == "arena_reset" && c.args.len() == 1 {
+                    } else if matches!(c.callee.as_str(), "arena_reset" | "place_reset")
+                        && c.args.len() == 1
+                    {
                         emit_ldr_fp(words, 9, val_off(c.args[0]));
                         words.push(0xF900_013F); // str xzr, [x9, #0]
-                    } else if c.callee == "arena_free" && c.args.len() == 1 {
+                    } else if c.callee == "place_dma_copy" && c.args.len() == 2 {
+                        emit_ldr_fp(words, 9, val_off(c.args[0])); // dst
+                        emit_ldr_fp(words, 10, val_off(c.args[1])); // src
+                        words.push(0xF940_014B); // ldr x11, [x10, #0] (src.len)
+                        words.push(0xF940_052C); // ldr x12, [x9, #8] (dst.cap)
+                        words.push(0xEB0C_017F); // cmp x11, x12
+                        words.push(0x9A8C_916B); // csel x11, x11, x12, ls (count)
+                        words.push(0xF900_012B); // str x11, [x9, #0] (dst.len = count)
+                        words.push(0xD280_000C); // mov x12, #0 (i = 0)
+                        words.push(0x9100_412D); // add x13, x9, #16
+                        words.push(0x9100_414E); // add x14, x10, #16
+                        // loop:
+                        words.push(0xEB0B_019F); // cmp x12, x11
+                        words.push(0x5400_00AA); // b.ge +20 (5 insts)
+                        words.push(0xF86C_79CF); // ldr x15, [x14, x12, lsl #3]
+                        words.push(0xF82C_79AF); // str x15, [x13, x12, lsl #3]
+                        words.push(0x9100_058C); // add x12, x12, #1
+                        words.push(0x17FF_FFFB); // b -20
+                        emit_str_fp(words, 11, val_off(vid));
+                    } else if matches!(c.callee.as_str(), "arena_free" | "place_free")
+                        && c.args.len() == 1
+                    {
                         // Stack-backed region reclaimed deterministically on frame exit.
                     } else if c.callee == "budget_new" && c.args.len() == 1 {
                         emit_mov_imm64(words, 9, u64::from(cur_arena_byte_off));

@@ -109,7 +109,7 @@ specification is still design, not implementation.
 ### Not implemented yet
 
 - **Self-hosting.** `examples/10` and `examples/11` are ordinary Apsis programs that compute ARM64 instruction words; they are *not* a compiler written in Apsis. Stage 1/2 in [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) remain plans.
-- Native/Wasm codegen for `~Task`/`~Chan` (VM-only today), `Place` DMA allocators, and broader `std.*` coverage.
+- Native/Wasm codegen for `~Task`/`~Chan` (VM-only today) and broader `std.*` coverage.
 
 ---
 

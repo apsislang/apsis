@@ -1058,6 +1058,21 @@ impl Checker {
                     "arena_set" | "arena_reset" | "arena_free" => {
                         return Ty::UnitVoid;
                     }
+                    // Linear hardware-tier `~Place` DMA regions (SRAM / DRAM)
+                    "place_sram" | "place_dram" if arg_tys.len() == 1 => {
+                        return Ty::Linear {
+                            name: "Place".to_string(),
+                        };
+                    }
+                    "place_push" | "place_get" | "place_len" | "place_cap" | "place_dma_copy" => {
+                        return Ty::Scalar {
+                            base: "i64".to_string(),
+                            unit: BTreeMap::new(),
+                        };
+                    }
+                    "place_set" | "place_reset" | "place_free" => {
+                        return Ty::UnitVoid;
+                    }
                     // Structured concurrency (`~Task`) & ownership-transfer channels (`~Chan`)
                     "task_spawn" if !args.is_empty() => {
                         if let Expr::Path { segments, .. } = &args[0].expr {
