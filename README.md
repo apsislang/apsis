@@ -102,7 +102,7 @@ specification is still design, not implementation.
 | `metal` | **Compiled with Apple `metal` compiler** (`xcrun -sdk macosx metal`, `clang++` fallback) | Straight-line & multi-block control-flow kernels (`if/else`, `while`, bitwise/`@layout`, calls, `verify_or`) lowered to structured `while`/`switch`; `f64` lowered to `float`. |
 | `ptx` | **Assembled with NVIDIA `ptxas -arch=sm_90`** (when available) | Straight-line & multi-block control-flow kernels (`$BB_` branches, loops, bitwise/`@layout`, `call.uni`, `verify_or`). |
 | `spirv` | **Validated with Khronos `spirv-val --target-env vulkan1.3`** (when available) | `@shader` kernels emit runnable Vulkan 1.3 `GLCompute` entry points (`LocalSize 64 1 1`, `GlobalInvocationId`, `StorageBuffer` bindings in descriptor set 0) with structured `OpLoopMerge`/`OpSwitch` CFG & bitwise/`@layout` ops; non-kernel modules emit `Linkage` libraries. |
-| `linux-riscv64` | Shares RV64 codegen with emulator-tested path; ELF wrapper **not executed** | |
+| `linux-riscv64` | **Executed via ELF64 loader + Linux `ecall` (`SYS_exit`/`SYS_write`) in RV64IMFD emulator** | Verifies `ELF64` (`EM_RISCV`), `PT_LOAD` mapping at `0x10000`, `_start` -> `main`, `f64` autodiff, `~Task`/`~Chan`, and `SYS_exit`. |
 | `freestanding-arm64` | Header checks only — **not executed** | |
 | `qasm3` | Text output only | |
 

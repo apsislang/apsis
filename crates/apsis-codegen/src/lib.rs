@@ -1533,4 +1533,29 @@ mod tests {
         }
         assert_eq!(compile_and_emulate_rv64(&pure_src).unwrap(), 930);
     }
+
+    #[test]
+    fn executes_linux_riscv64_elf64_binaries_via_pt_load_and_sys_exit() {
+        let src = r#"
+            @grad(target: sq_loss, wrt: w)
+            fn sq_loss(w: f64, x: f64, y: f64) -> f64 {
+                d := w * x - y
+                return d * d
+            }
+            fn square(x: i64) -> i64 { return x * x }
+            fn main() -> i64 {
+                // grad_sq_loss(3.0, 4.0, 10.0) = 2*(12-10)*4 = 16.0
+                g := f64_to_i64(grad_sq_loss(3.0, 4.0, 10.0))
+                // task_par_sum(square, 1, 6) = 1 + 4 + 9 + 16 + 25 = 55
+                s := task_par_sum(square, 1, 6)
+                return g + s
+            }
+        "#;
+        let (ast, _) = check_source(src).expect("check ok");
+        let ir = lower_module(&ast);
+        let elf = emit_target_binary(&ir, Target::LinuxRiscv64).expect("linux-riscv64 elf emit");
+        let mut emu = rv64_emu::Rv64Emu::from_elf(&elf, 1 << 20).expect("load ELF64");
+        let exit_code = emu.run(5_000_000).expect("run linux-riscv64 ELF64");
+        assert_eq!(exit_code, 71, "linux-riscv64 ELF64 SYS_exit code mismatch");
+    }
 }

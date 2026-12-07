@@ -9,6 +9,7 @@ pub struct Rv64Emu {
     pub f: [f64; 32],
     pub pc: u64,
     pub mem: Vec<u8>,
+    pub stdout: Vec<u8>,
 }
 
 impl Rv64Emu {
@@ -22,7 +23,61 @@ impl Rv64Emu {
             f: [0.0; 32],
             pc: 0,
             mem,
+            stdout: Vec::new(),
         }
+    }
+
+    /// Parses a static `ELF64` (`EM_RISCV`) executable, maps all `PT_LOAD` segments at their
+    /// `p_vaddr`, and initializes `pc = e_entry`.
+    pub fn from_elf(elf: &[u8], mem_size: usize) -> Result<Self, String> {
+        if elf.len() < 64 || &elf[0..4] != b"\x7FELF" {
+            return Err("invalid ELF magic".into());
+        }
+        if elf[4] != 2 || elf[5] != 1 {
+            return Err("expected ELFCLASS64 little-endian".into());
+        }
+        let e_type = u16::from_le_bytes(elf[16..18].try_into().unwrap());
+        let e_machine = u16::from_le_bytes(elf[18..20].try_into().unwrap());
+        if e_type != 2 || e_machine != 243 {
+            return Err(format!(
+                "expected ET_EXEC(2) EM_RISCV(243), got type={e_type} machine={e_machine}"
+            ));
+        }
+        let e_entry = u64::from_le_bytes(elf[24..32].try_into().unwrap());
+        let e_phoff = u64::from_le_bytes(elf[32..40].try_into().unwrap()) as usize;
+        let e_phentsize = u16::from_le_bytes(elf[54..56].try_into().unwrap()) as usize;
+        let e_phnum = u16::from_le_bytes(elf[56..58].try_into().unwrap()) as usize;
+
+        let mut mem = vec![0u8; mem_size];
+        for i in 0..e_phnum {
+            let off = e_phoff + i * e_phentsize;
+            if off + 56 > elf.len() {
+                return Err("truncated ELF program header".into());
+            }
+            let p_type = u32::from_le_bytes(elf[off..off + 4].try_into().unwrap());
+            if p_type != 1 {
+                continue; // only PT_LOAD
+            }
+            let p_offset = u64::from_le_bytes(elf[off + 8..off + 16].try_into().unwrap()) as usize;
+            let p_vaddr = u64::from_le_bytes(elf[off + 16..off + 24].try_into().unwrap()) as usize;
+            let p_filesz = u64::from_le_bytes(elf[off + 32..off + 40].try_into().unwrap()) as usize;
+            if p_offset + p_filesz > elf.len() || p_vaddr + p_filesz > mem.len() {
+                return Err(format!(
+                    "PT_LOAD segment out of bounds (vaddr={p_vaddr:#x}, filesz={p_filesz})"
+                ));
+            }
+            mem[p_vaddr..p_vaddr + p_filesz].copy_from_slice(&elf[p_offset..p_offset + p_filesz]);
+        }
+
+        let mut x = [0u64; 32];
+        x[2] = (mem_size as u64) - 16;
+        Ok(Self {
+            x,
+            f: [0.0; 32],
+            pc: e_entry,
+            mem,
+            stdout: Vec::new(),
+        })
     }
 
     fn ld(&self, addr: u64) -> Result<u64, String> {
@@ -189,6 +244,26 @@ impl Rv64Emu {
                     }
                 }
                 0x73 if inst == 0x0010_0073 => return Ok(self.x[10] as i64), // ebreak
+                0x73 if inst == 0x0000_0073 => {
+                    // Linux RV64 ecall: a7 (x17) = syscall number
+                    match self.x[17] {
+                        93 => return Ok(self.x[10] as i64), // SYS_exit(code)
+                        64 => {
+                            // SYS_write(fd=a0, buf=a1, len=a2)
+                            let ptr = self.x[11] as usize;
+                            let len = self.x[12] as usize;
+                            let slice = self
+                                .mem
+                                .get(ptr..ptr + len)
+                                .ok_or("SYS_write buffer out of bounds")?;
+                            if self.x[10] == 1 {
+                                self.stdout.extend_from_slice(slice);
+                            }
+                            self.x[10] = len as u64;
+                        }
+                        nr => return Err(format!("unsupported Linux RV64 syscall {nr}")),
+                    }
+                }
                 _ => return Err(format!("unsupported instruction {inst:#010x} @ {:#x}", self.pc)),
             }
             self.pc = next;
