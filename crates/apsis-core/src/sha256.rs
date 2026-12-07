@@ -89,11 +89,112 @@ pub fn sha256(data: &[u8]) -> [u8; 32] {
     out
 }
 
-pub fn sha256_hex(data: &[u8]) -> String {
-    let digest = sha256(data);
-    let mut s = String::with_capacity(64);
-    for b in digest {
+pub fn hex_encode(bytes: &[u8]) -> String {
+    let mut s = String::with_capacity(bytes.len() * 2);
+    for b in bytes {
         s.push_str(&format!("{b:02x}"));
     }
     s
+}
+
+pub fn sha256_hex(data: &[u8]) -> String {
+    hex_encode(&sha256(data))
+}
+
+/// Domain-separated Merkle leaf hash (`SHA-256(0x00 || data)` per RFC 6962).
+pub fn merkle_leaf(data: &[u8]) -> [u8; 32] {
+    let mut buf = Vec::with_capacity(1 + data.len());
+    buf.push(0x00);
+    buf.extend_from_slice(data);
+    sha256(&buf)
+}
+
+/// Domain-separated Merkle internal node hash (`SHA-256(0x01 || left || right)`).
+pub fn merkle_node(left: &[u8; 32], right: &[u8; 32]) -> [u8; 32] {
+    let mut buf = [0u8; 65];
+    buf[0] = 0x01;
+    buf[1..33].copy_from_slice(left);
+    buf[33..65].copy_from_slice(right);
+    sha256(&buf)
+}
+
+/// Computes the binary SHA-256 Merkle root over a slice of leaf hashes.
+/// Odd trailing nodes are promoted without duplication (CVE-2012-2459 safe).
+pub fn merkle_root(leaves: &[[u8; 32]]) -> [u8; 32] {
+    if leaves.is_empty() {
+        return sha256(b"");
+    }
+    let mut level = leaves.to_vec();
+    while level.len() > 1 {
+        let mut next = Vec::with_capacity(level.len().div_ceil(2));
+        let mut i = 0;
+        while i < level.len() {
+            if i + 1 < level.len() {
+                next.push(merkle_node(&level[i], &level[i + 1]));
+            } else {
+                next.push(level[i]);
+            }
+            i += 2;
+        }
+        level = next;
+    }
+    level[0]
+}
+
+/// A single sibling step in a Merkle inclusion proof.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MerkleStep {
+    pub sibling: [u8; 32],
+    /// `true` if `sibling` is on the right (`H(cur || sibling)`), `false` if on the left.
+    pub sibling_is_right: bool,
+}
+
+/// Generates a compact O(log N) Merkle inclusion proof for `leaves[index]`.
+pub fn merkle_proof(leaves: &[[u8; 32]], mut index: usize) -> Option<Vec<MerkleStep>> {
+    if index >= leaves.len() {
+        return None;
+    }
+    let mut proof = Vec::new();
+    let mut level = leaves.to_vec();
+    while level.len() > 1 {
+        if index.is_multiple_of(2) {
+            if index + 1 < level.len() {
+                proof.push(MerkleStep {
+                    sibling: level[index + 1],
+                    sibling_is_right: true,
+                });
+            }
+        } else {
+            proof.push(MerkleStep {
+                sibling: level[index - 1],
+                sibling_is_right: false,
+            });
+        }
+        let mut next = Vec::with_capacity(level.len().div_ceil(2));
+        let mut i = 0;
+        while i < level.len() {
+            if i + 1 < level.len() {
+                next.push(merkle_node(&level[i], &level[i + 1]));
+            } else {
+                next.push(level[i]);
+            }
+            i += 2;
+        }
+        level = next;
+        index /= 2;
+    }
+    Some(proof)
+}
+
+/// Verifies a Merkle inclusion proof against an expected root hash.
+pub fn verify_merkle_proof(leaf: [u8; 32], proof: &[MerkleStep], expected_root: [u8; 32]) -> bool {
+    let mut cur = leaf;
+    for step in proof {
+        cur = if step.sibling_is_right {
+            merkle_node(&cur, &step.sibling)
+        } else {
+            merkle_node(&step.sibling, &cur)
+        };
+    }
+    cur == expected_root
 }

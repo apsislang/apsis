@@ -350,4 +350,46 @@ mod tests {
         let (res, _) = vm.call_fn("main", vec![]).expect("parallel run ok");
         assert_eq!(res, Val::Int(930));
     }
+
+    #[test]
+    fn hash_chained_flight_recorder_detects_single_bit_tampering_and_truncation() {
+        let mut live = Timeline::new_live();
+        live.events.push(vm::TimelineEvent {
+            effect: "Sensor".into(),
+            payload_bits: 12.5_f64.to_bits(),
+        });
+        live.events.push(vm::TimelineEvent {
+            effect: "Clock".into(),
+            payload_bits: 42_000,
+        });
+        live.events.push(vm::TimelineEvent {
+            effect: "Infer".into(),
+            payload_bits: 0.99_f64.to_bits(),
+        });
+
+        let tip_hex = live.chain_tip_hex();
+        assert_eq!(tip_hex.len(), 64);
+
+        let bytes = live.to_bytes();
+        assert_eq!(&bytes[0..8], b"APSISLG2");
+
+        // Intact replay verifies cleanly and preserves chain tip
+        let replayed = Timeline::from_replay_bytes(&bytes).expect("intact chain verifies");
+        assert_eq!(replayed.events.len(), 3);
+        assert_eq!(replayed.chain_tip_hex(), tip_hex);
+
+        // Flip 1 bit inside event #1's payload -> caught specifically at event #1!
+        let mut tampered = bytes.clone();
+        // Header(8) + count(4) + ev0(2 + 6 + 8 + 32 = 48) + ev1_len(2) + "Clock"(5) => payload at 67
+        tampered[67] ^= 0x01;
+        let err = Timeline::from_replay_bytes(&tampered).unwrap_err();
+        assert!(
+            err.contains("event #1") && err.contains("hash chain mismatch"),
+            "unexpected error: {err}"
+        );
+
+        // Truncated trailing chain tip -> caught!
+        let truncated = &bytes[..bytes.len() - 1];
+        assert!(Timeline::from_replay_bytes(truncated).is_err());
+    }
 }

@@ -78,14 +78,14 @@ specification is still design, not implementation.
 | `@envelope(wcet, max_heap)` | 🟡 | Rejects recursion, `while` without `decreases`, `dyn` params and known heap calls. No cycle-accurate WCET. |
 | Contract checking (`requires`/`ensures`) | 🟡 | Bounded **sampling** counterexample search plus a small difference-logic prover. Not a full SMT solver; it can miss bugs. |
 | `@literal` (`dna`, `rna`, `sql`, `ip`, `hex`), `apsis bindgen`, `apsis.lock` | ✅ (basic) | Validation/packing is shallow (e.g. SQL checks keyword + balanced parens only). C importer handles `#define`, `typedef struct`, prototypes. |
-| `std.*` imports, `apsis test`, `apsis diff`, `apsis snap`, `apsis lsp` | ✅ (basic) | Embedded `std.units`, `std.space`, `std.math`, `std.bits`, `std.crypto` (constant-time `ct_select`/`ct_eq_mask`/`rotl64`/`rotr64`), `std.nn`, `std.arena`, `std.sync`, `std.quantum`; SHA-256 `apsis.lock` & content-addressed AST proof snapshots (`apsis snap` / `apsis diff`); LSP publishes diagnostics + hover. |
+| `std.*` imports, `apsis test`, `apsis diff`, `apsis snap`, `apsis lsp` | ✅ (basic) | Embedded `std.units`, `std.space`, `std.math`, `std.bits`, `std.crypto` (constant-time `ct_select`/`ct_eq_mask`/`rotl64`/`rotr64`), `std.nn`, `std.arena`, `std.sync`, `std.quantum`; SHA-256 `apsis.lock` & Merkle-tree AST proof snapshots with `O(log N)` inclusion proofs (`apsis snap` / `apsis diff`); LSP publishes diagnostics + hover. |
 
 ### Execution & runtime
 
 | Subsystem | Status | Notes |
 | :--- | :---: | :--- |
 | `ApsisIR` + optimizer + effect specialization + `@layout` + `grad_*` | ✅ | Autodiff covers scalar `f64` functions including `if/else` branches and `while` loops (`+ - * /`, neg) across CPU, Wasm & GPU; `handle ... with { ... }` regions specialize into direct calls; `@layout(bits: N)` structs pack/unpack bit-exact register words. |
-| Interpreter VM, `.apsislog` replay, `~Arena`, `~Task`/`~Chan` & handlers | ✅ | Deterministic replay of `!Clock`/`!Sensor`/`!Infer`, dynamic `handle ... with { ... }`, linear `~Arena` bump/reset regions, and real OS-thread structured concurrency (`task_spawn`/`task_join`, scoped `task_par_sum`, `~Chan` `mpsc` handoff). |
+| Interpreter VM, `.apsislog` replay, `~Arena`, `~Task`/`~Chan` & handlers | ✅ | Tamper-evident SHA-256 hash-chained `.apsislog` deterministic replay of `!Clock`/`!Sensor`/`!Infer`, dynamic `handle ... with { ... }`, linear `~Arena` bump/reset regions, and real OS-thread structured concurrency (`task_spawn`/`task_join`, scoped `task_par_sum`, `~Chan` `mpsc` handoff). |
 | 2D tensors, SE(3) poses, drone rollout | 🟡 | Built-in VM primitives, not a general tensor library. |
 | Quantum state-vector simulator, OpenQASM 3 | 🟡 | Exact simulator is real; QASM emitter only handles simple circuits and inlines subcircuits heuristically. |
 | `@crystallize` | 🟡 | Demonstration: fits a 1-D linear model with a range-based OOD guard. |

@@ -81,8 +81,87 @@ impl Timeline {
         Self::default()
     }
 
+    fn hash_chain_step(prev: &[u8; 32], idx: u64, effect: &str, payload_bits: u64) -> [u8; 32] {
+        let nb = effect.as_bytes();
+        let mut buf = Vec::with_capacity(32 + 8 + 2 + nb.len() + 8);
+        buf.extend_from_slice(prev);
+        buf.extend_from_slice(&idx.to_le_bytes());
+        buf.extend_from_slice(&(nb.len() as u16).to_le_bytes());
+        buf.extend_from_slice(nb);
+        buf.extend_from_slice(&payload_bits.to_le_bytes());
+        apsis_core::sha256::sha256(&buf)
+    }
+
+    /// Computes the cryptographic SHA-256 hash-chain tip over all recorded events.
+    pub fn chain_tip(&self) -> [u8; 32] {
+        let mut tip = [0u8; 32];
+        for (i, ev) in self.events.iter().enumerate() {
+            tip = Self::hash_chain_step(&tip, i as u64, &ev.effect, ev.payload_bits);
+        }
+        tip
+    }
+
+    /// Returns the hex-encoded SHA-256 hash-chain tip of this flight recorder log.
+    pub fn chain_tip_hex(&self) -> String {
+        apsis_core::sha256::hex_encode(&self.chain_tip())
+    }
+
     pub fn from_replay_bytes(bytes: &[u8]) -> Result<Self, String> {
-        if bytes.len() < 8 || &bytes[0..8] != b"APSISLOG" {
+        if bytes.len() < 8 {
+            return Err("invalid .apsislog magic header".to_string());
+        }
+        if &bytes[0..8] == b"APSISLG2" {
+            if bytes.len() < 12 + 32 {
+                return Err("truncated hash-chained .apsislog".to_string());
+            }
+            let count =
+                u32::from_le_bytes([bytes[8], bytes[9], bytes[10], bytes[11]]) as usize;
+            let mut pos = 12;
+            let mut events = Vec::with_capacity(count);
+            let mut prev_hash = [0u8; 32];
+            for idx in 0..count {
+                if pos + 2 > bytes.len() {
+                    return Err(format!("truncated .apsislog at event #{idx}"));
+                }
+                let name_len = u16::from_le_bytes([bytes[pos], bytes[pos + 1]]) as usize;
+                pos += 2;
+                if pos + name_len + 8 + 32 > bytes.len() {
+                    return Err(format!("truncated .apsislog payload at event #{idx}"));
+                }
+                let effect = String::from_utf8(bytes[pos..pos + name_len].to_vec())
+                    .map_err(|_| format!("invalid UTF-8 effect tag at event #{idx}"))?;
+                pos += name_len;
+                let mut buf = [0u8; 8];
+                buf.copy_from_slice(&bytes[pos..pos + 8]);
+                let payload_bits = u64::from_le_bytes(buf);
+                pos += 8;
+                let expected = Self::hash_chain_step(&prev_hash, idx as u64, &effect, payload_bits);
+                if bytes[pos..pos + 32] != expected {
+                    return Err(format!(
+                        "tampered .apsislog detected at event #{idx}: SHA-256 hash chain mismatch"
+                    ));
+                }
+                pos += 32;
+                prev_hash = expected;
+                events.push(TimelineEvent {
+                    effect,
+                    payload_bits,
+                });
+            }
+            if pos + 32 != bytes.len() || bytes[pos..pos + 32] != prev_hash {
+                return Err(
+                    "tampered or truncated .apsislog: trailing SHA-256 chain tip mismatch"
+                        .to_string(),
+                );
+            }
+            return Ok(Self {
+                events,
+                cursor: 0,
+                replay_mode: true,
+                stdout_log: Vec::new(),
+            });
+        }
+        if &bytes[0..8] != b"APSISLOG" {
             return Err("invalid .apsislog magic header".to_string());
         }
         let mut pos = 8;
@@ -116,13 +195,20 @@ impl Timeline {
     }
 
     pub fn to_bytes(&self) -> Vec<u8> {
-        let mut out = Vec::from(&b"APSISLOG"[..]);
-        for ev in &self.events {
+        let mut out = Vec::from(&b"APSISLG2"[..]);
+        out.extend_from_slice(&(self.events.len() as u32).to_le_bytes());
+        let mut prev_hash = [0u8; 32];
+        for (idx, ev) in self.events.iter().enumerate() {
             let nb = ev.effect.as_bytes();
             out.extend_from_slice(&(nb.len() as u16).to_le_bytes());
             out.extend_from_slice(nb);
             out.extend_from_slice(&ev.payload_bits.to_le_bytes());
+            let entry_hash =
+                Self::hash_chain_step(&prev_hash, idx as u64, &ev.effect, ev.payload_bits);
+            out.extend_from_slice(&entry_hash);
+            prev_hash = entry_hash;
         }
+        out.extend_from_slice(&prev_hash);
         out
     }
 

@@ -10,6 +10,7 @@ use std::collections::BTreeMap;
 
 use crate::ast::*;
 use crate::lockfile::hash_source;
+use crate::sha256::{hex_encode, merkle_leaf, merkle_proof, merkle_root, verify_merkle_proof, MerkleStep};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ItemFingerprint {
@@ -44,7 +45,7 @@ pub struct ModuleSnapshot {
     pub items: BTreeMap<String, ItemFingerprint>,
 }
 
-/// Computes span-free semantic fingerprints for all declarations in a module.
+/// Computes span-free semantic fingerprints and a SHA-256 Merkle root for a module.
 pub fn fingerprint_module(module: &Module) -> ModuleSnapshot {
     let mut items = BTreeMap::new();
     for item in &module.items {
@@ -53,17 +54,47 @@ pub fn fingerprint_module(module: &Module) -> ModuleSnapshot {
             items.insert(key, fp);
         }
     }
-    let mut root_buf = String::new();
-    for (k, fp) in &items {
-        root_buf.push_str(k);
-        root_buf.push('=');
-        root_buf.push_str(&fp.full_hash);
-        root_buf.push('\n');
-    }
+    let leaves = snapshot_leaves(&items);
     ModuleSnapshot {
-        root_hash: hash_source(&root_buf),
+        root_hash: hex_encode(&merkle_root(&leaves)),
         items,
     }
+}
+
+fn snapshot_leaves(items: &BTreeMap<String, ItemFingerprint>) -> Vec<[u8; 32]> {
+    items
+        .iter()
+        .map(|(k, fp)| merkle_leaf(format!("{k}={}", fp.full_hash).as_bytes()))
+        .collect()
+}
+
+/// Generates an O(log N) Merkle inclusion proof that `key` (e.g. `"fn:control"`) belongs to `snap`.
+pub fn prove_item_inclusion(snap: &ModuleSnapshot, key: &str) -> Option<([u8; 32], Vec<MerkleStep>)> {
+    let leaves = snapshot_leaves(&snap.items);
+    let idx = snap.items.keys().position(|k| k == key)?;
+    let proof = merkle_proof(&leaves, idx)?;
+    Some((leaves[idx], proof))
+}
+
+/// Verifies a Merkle inclusion proof against a snapshot's hex `root_hash`.
+pub fn verify_item_inclusion(
+    key: &str,
+    full_hash: &str,
+    proof: &[MerkleStep],
+    expected_root_hex: &str,
+) -> bool {
+    if expected_root_hex.len() != 64 {
+        return false;
+    }
+    let mut root = [0u8; 32];
+    for (i, slot) in root.iter_mut().enumerate() {
+        let Ok(byte) = u8::from_str_radix(&expected_root_hex[i * 2..i * 2 + 2], 16) else {
+            return false;
+        };
+        *slot = byte;
+    }
+    let leaf = merkle_leaf(format!("{key}={full_hash}").as_bytes());
+    verify_merkle_proof(leaf, proof, root)
 }
 
 /// Computes a semantic diff between two parsed modules.

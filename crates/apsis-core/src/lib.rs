@@ -637,6 +637,46 @@ mod tests {
     }
 
     #[test]
+    fn merkle_tree_and_snapshot_inclusion_proofs_verify_and_detect_tampering() {
+        for n in [1usize, 2, 3, 5, 7, 8] {
+            let leaves: Vec<[u8; 32]> = (0..n)
+                .map(|i| sha256::merkle_leaf(format!("leaf-{i}").as_bytes()))
+                .collect();
+            let root = sha256::merkle_root(&leaves);
+            for (idx, &leaf) in leaves.iter().enumerate() {
+                let proof = sha256::merkle_proof(&leaves, idx).expect("proof");
+                assert!(sha256::verify_merkle_proof(leaf, &proof, root));
+                let mut forged = leaf;
+                forged[0] ^= 0x01;
+                assert!(!sha256::verify_merkle_proof(forged, &proof, root));
+            }
+        }
+
+        let src = r#"
+            fn a(x: i64) -> i64 { return x + 1 }
+            fn b(x: i64) -> i64 { return x + 2 }
+            fn c(x: i64) -> i64 { return x + 3 }
+        "#;
+        let m = parse_source(src).unwrap();
+        let snap = semdiff::fingerprint_module(&m);
+        let (_, proof) = semdiff::prove_item_inclusion(&snap, "fn:b").expect("proof for fn:b");
+        let fp_b = snap.items.get("fn:b").unwrap();
+        assert!(semdiff::verify_item_inclusion(
+            "fn:b",
+            &fp_b.full_hash,
+            &proof,
+            &snap.root_hash
+        ));
+        // Tampering with item hash or key fails Merkle verification
+        assert!(!semdiff::verify_item_inclusion(
+            "fn:b",
+            "0000000000000000000000000000000000000000000000000000000000000000",
+            &proof,
+            &snap.root_hash
+        ));
+    }
+
+    #[test]
     fn verifies_all_golden_examples() {
         for file in [
             "../../examples/01_uart_mmio.apsis",
