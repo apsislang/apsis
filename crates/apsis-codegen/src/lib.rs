@@ -1,4 +1,5 @@
 pub mod arm64;
+pub mod concurrency;
 pub mod elf;
 pub mod gpu;
 pub mod macho;
@@ -82,13 +83,34 @@ pub fn emit_target_binary(module: &IrModule, target: Target) -> Result<Vec<u8>, 
         return Err(e.clone());
     }
     match target {
-        Target::MacosArm64 => macho::emit_macos_arm64_macho(module),
-        Target::LinuxArm64 => elf::emit_linux_arm64_elf(module),
-        Target::LinuxX86_64 => x86_64::emit_linux_x86_64_elf(module),
-        Target::LinuxRiscv64 => riscv64::emit_linux_riscv64_elf(module),
-        Target::FreestandingArm64 => arm64::emit_freestanding_arm64(module),
-        Target::FreestandingRiscv64 => riscv64::emit_freestanding_riscv64(module),
-        Target::Wasm32 => wasm::emit_wasm_module(module),
+        Target::MacosArm64 => {
+            let m = concurrency::lower_structured_concurrency(module)?;
+            macho::emit_macos_arm64_macho(&m)
+        }
+        Target::LinuxArm64 => {
+            let m = concurrency::lower_structured_concurrency(module)?;
+            elf::emit_linux_arm64_elf(&m)
+        }
+        Target::LinuxX86_64 => {
+            let m = concurrency::lower_structured_concurrency(module)?;
+            x86_64::emit_linux_x86_64_elf(&m)
+        }
+        Target::LinuxRiscv64 => {
+            let m = concurrency::lower_structured_concurrency(module)?;
+            riscv64::emit_linux_riscv64_elf(&m)
+        }
+        Target::FreestandingArm64 => {
+            let m = concurrency::lower_structured_concurrency(module)?;
+            arm64::emit_freestanding_arm64(&m)
+        }
+        Target::FreestandingRiscv64 => {
+            let m = concurrency::lower_structured_concurrency(module)?;
+            riscv64::emit_freestanding_riscv64(&m)
+        }
+        Target::Wasm32 => {
+            let m = concurrency::lower_structured_concurrency(module)?;
+            wasm::emit_wasm_module(&m)
+        }
         Target::NvidiaPtx => gpu::emit_nvidia_ptx(module).map(String::into_bytes),
         Target::AppleMetal => gpu::emit_apple_metal(module).map(String::into_bytes),
         Target::VulkanSpirv => gpu::emit_vulkan_spirv(module),
@@ -1413,5 +1435,102 @@ mod tests {
             let _ = std::fs::remove_file(&bin_path);
             assert_eq!(status.code(), Some(59));
         }
+    }
+
+    #[test]
+    fn executes_structured_concurrency_task_and_chan_across_all_six_targets() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let src = r#"
+            fn square(x: i64) -> i64 {
+                return x * x
+            }
+            fn producer(inout ch: ~Chan, base: i64) -> i64 {
+                chan_send(inout ch, base + 10)
+                chan_send(inout ch, base + 20)
+                return 2
+            }
+            fn run_conc() -> i64 {
+                t1 := task_spawn(square, 12)
+                t2 := task_spawn(square, 13)
+                a := task_join(take t1)
+                b := task_join(take t2)
+                par := task_par_sum(square, 1, 11)
+                ch := chan_new()
+                tp := task_spawn(producer, ch, 100)
+                m1 := chan_recv(inout ch)
+                m2 := chan_recv(inout ch)
+                sent := task_join(take tp)
+                chan_close(take ch)
+                // a=144, b=169 => 313; par=385; m1+m2+sent = 110+120+2 = 232 => 930
+                return a + b + par + m1 + m2 + sent
+            }
+            fn main() -> i64 with !IO {
+                print_i64(run_conc())
+                return 0
+            }
+        "#;
+        let (ast, _) = check_source(src).expect("concurrency check ok");
+        let ir = lower_module(&ast);
+        let expected = "930\n";
+
+        // 1. VM (real OS threads + mpsc)
+        let mut vm = apsis_ir::Vm::new(&ir, apsis_ir::Timeline::new_live());
+        let (ret, _) = vm.call_fn("main", vec![]).expect("vm run");
+        assert_eq!(ret, apsis_ir::Val::Int(0));
+        assert_eq!(vm.timeline.stdout_log.join("\n") + "\n", expected);
+
+        // 2. macOS ARM64 native
+        #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+        {
+            let macho = emit_target_binary(&ir, Target::MacosArm64).expect("macho emit");
+            let bin = std::env::temp_dir().join(format!("apsis_conc_mac_{}", std::process::id()));
+            std::fs::write(&bin, &macho).unwrap();
+            std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+            let out = std::process::Command::new(&bin).output().expect("run macos-arm64");
+            let _ = std::fs::remove_file(&bin);
+            assert_eq!(out.status.code(), Some(0));
+            assert_eq!(String::from_utf8_lossy(&out.stdout), expected);
+        }
+
+        // 3 & 4. Linux ARM64 + Linux x86_64 via Colima
+        let colima_ok = std::process::Command::new("colima")
+            .args(["ssh", "--", "true"])
+            .output()
+            .is_ok_and(|o| o.status.success());
+        if colima_ok {
+            let dir = workspace_root().join("target/lnx");
+            let _ = std::fs::create_dir_all(&dir);
+            for (name, target) in [
+                ("linux_arm64", Target::LinuxArm64),
+                ("linux_x86_64", Target::LinuxX86_64),
+            ] {
+                let elf = emit_target_binary(&ir, target).expect("elf emit");
+                let bin = dir.join(format!("conc_{name}_{}", std::process::id()));
+                std::fs::write(&bin, &elf).unwrap();
+                std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+                let out = std::process::Command::new("colima")
+                    .args(["ssh", "--"])
+                    .arg(&bin)
+                    .output()
+                    .expect("run linux elf via colima");
+                let _ = std::fs::remove_file(&bin);
+                assert_eq!(out.status.code(), Some(0), "{name} non-zero exit");
+                assert_eq!(String::from_utf8_lossy(&out.stdout), expected);
+            }
+        }
+
+        // 5. WebAssembly (V8) & 6. RISC-V RV64IMFD emulator
+        let pure_src = src.replace(
+            "fn main() -> i64 with !IO {\n                print_i64(run_conc())\n                return 0\n            }",
+            "fn main() -> i64 { return run_conc() }",
+        );
+        let (past, _) = check_source(&pure_src).expect("pure check ok");
+        let pir = lower_module(&past);
+        let wasm = emit_target_binary(&pir, Target::Wasm32).expect("wasm emit");
+        if let Some(out) = run_wasm_in_node(&wasm, "console.log(e.main().toString());") {
+            assert_eq!(out, "930", "Wasm V8 structured concurrency mismatch");
+        }
+        assert_eq!(compile_and_emulate_rv64(&pure_src).unwrap(), 930);
     }
 }
