@@ -151,9 +151,11 @@ impl Rv64Emu {
                         (0x01, 4) => {
                             if sb == 0 { u64::MAX } else { sa.wrapping_div(sb) as u64 }
                         }
+                        (0x01, 5) => a.checked_div(b).unwrap_or(u64::MAX),
                         (0x01, 6) => {
                             if sb == 0 { a } else { sa.wrapping_rem(sb) as u64 }
                         }
+                        (0x01, 7) => a.checked_rem(b).unwrap_or(a),
                         _ => return Err(format!("unsupported OP f7={funct7:#x} f3={funct3} @ {:#x}", self.pc)),
                     };
                     if rd != 0 {
@@ -165,6 +167,16 @@ impl Rv64Emu {
                     if rd != 0 {
                         self.x[rd] = v;
                     }
+                }
+                0x23 if funct3 == 0 => {
+                    let imm = (((inst >> 25) << 5) | ((inst >> 7) & 0x1F)) as i32;
+                    let imm = ((imm << 20) >> 20) as i64;
+                    let addr = self.x[rs1].wrapping_add(imm as u64) as usize;
+                    let slot = self
+                        .mem
+                        .get_mut(addr)
+                        .ok_or_else(|| format!("sb out of bounds @ {addr:#x}"))?;
+                    *slot = self.x[rs2] as u8;
                 }
                 0x23 if funct3 == 3 => {
                     let imm = (((inst >> 25) << 5) | ((inst >> 7) & 0x1F)) as i32;

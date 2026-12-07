@@ -1543,11 +1543,15 @@ mod tests {
                 return d * d
             }
             fn square(x: i64) -> i64 { return x * x }
-            fn main() -> i64 {
+            fn main() -> i64 with !IO {
                 // grad_sq_loss(3.0, 4.0, 10.0) = 2*(12-10)*4 = 16.0
                 g := f64_to_i64(grad_sq_loss(3.0, 4.0, 10.0))
                 // task_par_sum(square, 1, 6) = 1 + 4 + 9 + 16 + 25 = 55
                 s := task_par_sum(square, 1, 6)
+                print_str("Apsis RV64 Linux Ready")
+                print_i64(g + s)
+                print_i64(0)
+                print_i64(-42)
                 return g + s
             }
         "#;
@@ -1557,5 +1561,9 @@ mod tests {
         let mut emu = rv64_emu::Rv64Emu::from_elf(&elf, 1 << 20).expect("load ELF64");
         let exit_code = emu.run(5_000_000).expect("run linux-riscv64 ELF64");
         assert_eq!(exit_code, 71, "linux-riscv64 ELF64 SYS_exit code mismatch");
+        assert_eq!(
+            String::from_utf8_lossy(&emu.stdout),
+            "Apsis RV64 Linux Ready\n71\n0\n-42\n"
+        );
     }
 }

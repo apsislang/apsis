@@ -187,6 +187,7 @@ fn compile_fn_rv64(
                     emit_li_rv64(words, 5, bits);
                     words.push(enc_sd(5, 2, val_off(vid)));
                 }
+                OpCode::ConstStr => {}
                 OpCode::ConstBool => {
                     words.push(enc_addi(5, 0, i32::from(op.a != 0)));
                     words.push(enc_sd(5, 2, val_off(vid)));
@@ -461,6 +462,60 @@ fn compile_fn_rv64(
                             words.push(enc_r(0x71, 0, 0, 0, 5, 0x53)); // fmv.x.d t0, f0
                             words.push(enc_sd(5, 2, val_off(vid)));
                         }
+                        "print_str" if c.args.len() == 1 => {
+                            let sop = f.ops[c.args[0] as usize];
+                            if sop.opcode == OpCode::ConstStr {
+                                let mut bytes = f.str_pool[sop.a as usize].as_bytes().to_vec();
+                                bytes.push(b'\n');
+                                let raw_len = bytes.len();
+                                while !bytes.len().is_multiple_of(4) {
+                                    bytes.push(0);
+                                }
+                                // `jal a1, +(4 + bytes.len())` sets a1 = PC + 4 (string start) and jumps over data
+                                words.push(enc_jal(11, (4 + bytes.len()) as i32));
+                                for chunk in bytes.chunks_exact(4) {
+                                    words.push(u32::from_le_bytes(chunk.try_into().unwrap()));
+                                }
+                                words.push(enc_addi(10, 0, 1)); // a0 = fd 1 (stdout)
+                                emit_li_rv64(words, 12, raw_len as i64); // a2 = len
+                                words.push(enc_addi(17, 0, 64)); // a7 = SYS_write (64)
+                                words.push(0x0000_0073); // ecall
+                            }
+                        }
+                        "print_i64" if c.args.len() == 1 => {
+                            // Convert signed i64 in a0 to ASCII decimal + '\n' on stack & SYS_write
+                            words.push(enc_ld(10, 2, val_off(c.args[0]))); // a0 = val
+                            words.push(enc_addi(2, 2, -32)); // sp -= 32
+                            words.push(enc_addi(5, 2, 31)); // t0 = p = sp + 31
+                            words.push(enc_addi(6, 0, 10)); // t1 = '\n'
+                            words.push(enc_sb(6, 5, 0)); // *p = '\n'
+                            words.push(enc_addi(7, 0, 0)); // t2 = is_neg = 0
+                            words.push(enc_r(0x00, 0, 10, 2, 28, 0x33)); // slt t3, a0, x0
+                            words.push(enc_beq(28, 0, 12)); // beq t3, x0, +12 (skip 2 insts)
+                            words.push(enc_addi(7, 0, 1)); // is_neg = 1
+                            words.push(enc_r(0x20, 10, 0, 0, 10, 0x33)); // sub a0, x0, a0
+                            words.push(enc_addi(29, 0, 10)); // t4 = 10
+                            // loop:
+                            words.push(enc_r(0x01, 29, 10, 7, 30, 0x33)); // remu t5, a0, t4
+                            words.push(enc_r(0x01, 29, 10, 5, 10, 0x33)); // divu a0, a0, t4
+                            words.push(enc_addi(30, 30, 48)); // t5 += '0'
+                            words.push(enc_addi(5, 5, -1)); // p -= 1
+                            words.push(enc_sb(30, 5, 0)); // *p = digit
+                            words.push(enc_bne(10, 0, -20)); // bne a0, x0, loop
+                            // if is_neg:
+                            words.push(enc_beq(7, 0, 16)); // beq t2, x0, +16 (skip 3 insts)
+                            words.push(enc_addi(30, 0, 45)); // '-'
+                            words.push(enc_addi(5, 5, -1)); // p -= 1
+                            words.push(enc_sb(30, 5, 0)); // *p = '-'
+                            // write(1, p, (sp + 32) - p)
+                            words.push(enc_addi(12, 2, 32)); // a2 = sp + 32
+                            words.push(enc_r(0x20, 5, 12, 0, 12, 0x33)); // a2 -= p
+                            words.push(enc_addi(11, 5, 0)); // a1 = p
+                            words.push(enc_addi(10, 0, 1)); // a0 = 1
+                            words.push(enc_addi(17, 0, 64)); // a7 = SYS_write
+                            words.push(0x0000_0073); // ecall
+                            words.push(enc_addi(2, 2, 32)); // sp += 32
+                        }
                         _ => {
                             for (i, &avid) in c.args.iter().take(8).enumerate() {
                                 words.push(enc_ld((10 + i) as u8, 2, val_off(avid)));
@@ -601,6 +656,21 @@ fn enc_sd(rs2: u8, rs1: u8, imm12: i32) -> u32 {
         | (3u32 << 12)
         | (lo << 7)
         | 0x23
+}
+
+fn enc_sb(rs2: u8, rs1: u8, imm12: i32) -> u32 {
+    let u = (imm12 as u32) & 0xFFF;
+    let hi = (u >> 5) & 0x7F;
+    let lo = u & 0x1F;
+    (hi << 25)
+        | (u32::from(rs2) << 20)
+        | (u32::from(rs1) << 15)
+        | (lo << 7)
+        | 0x23
+}
+
+fn enc_bne(rs1: u8, rs2: u8, off: i32) -> u32 {
+    enc_beq(rs1, rs2, off) | (1u32 << 12)
 }
 
 fn enc_beq(rs1: u8, rs2: u8, off: i32) -> u32 {
