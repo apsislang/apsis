@@ -1329,13 +1329,65 @@ impl Parser {
                 let start = self.bump().span;
                 let expr = self.parse_expr()?;
                 self.expect(&TokenKind::With, "`with` in handle expression")?;
-                let handler = self.parse_expr()?;
-                let end = handler.span();
-                Ok(Expr::Handle {
-                    expr: Box::new(expr),
-                    handler: Box::new(handler),
-                    span: Span::new(start.start, end.end, start.line, start.col),
-                })
+                if matches!(self.peek().kind, TokenKind::LBrace) {
+                    self.bump();
+                    let mut arms = Vec::new();
+                    while !matches!(self.peek().kind, TokenKind::RBrace | TokenKind::Eof) {
+                        let arm_start =
+                            self.expect(&TokenKind::Bang, "`!` before effect name in handle arm")?;
+                        let (effect, _) = self.expect_ident("effect name in handle arm")?;
+                        let op = if matches!(self.peek().kind, TokenKind::Dot) {
+                            self.bump();
+                            let (op_name, _) = self.expect_ident("effect operation name")?;
+                            Some(op_name)
+                        } else {
+                            None
+                        };
+                        let mut params = Vec::new();
+                        if matches!(self.peek().kind, TokenKind::LParen) {
+                            self.bump();
+                            while !matches!(self.peek().kind, TokenKind::RParen | TokenKind::Eof) {
+                                let (p, _) = self.expect_ident("handle arm parameter")?;
+                                params.push(p);
+                                if matches!(self.peek().kind, TokenKind::Comma) {
+                                    self.bump();
+                                } else {
+                                    break;
+                                }
+                            }
+                            self.expect(&TokenKind::RParen, "`)` after handle arm parameters")?;
+                        }
+                        self.expect(&TokenKind::FatArrow, "`=>` in handle arm")?;
+                        let body = self.parse_expr()?;
+                        let arm_end = body.span();
+                        arms.push(EffectArm {
+                            effect,
+                            op,
+                            params,
+                            body,
+                            span: Span::new(arm_start.start, arm_end.end, arm_start.line, arm_start.col),
+                        });
+                        if matches!(self.peek().kind, TokenKind::Comma) {
+                            self.bump();
+                        }
+                    }
+                    let end = self.expect(&TokenKind::RBrace, "`}` after handle arms")?;
+                    Ok(Expr::Handle {
+                        expr: Box::new(expr),
+                        arms,
+                        handler: None,
+                        span: Span::new(start.start, end.end, start.line, start.col),
+                    })
+                } else {
+                    let handler = self.parse_expr()?;
+                    let end = handler.span();
+                    Ok(Expr::Handle {
+                        expr: Box::new(expr),
+                        arms: Vec::new(),
+                        handler: Some(Box::new(handler)),
+                        span: Span::new(start.start, end.end, start.line, start.col),
+                    })
+                }
             }
             TokenKind::Pipe => {
                 let start = self.bump().span;

@@ -191,6 +191,8 @@ pub fn optimize_fn(f: &mut IrFunction) -> OptStats {
                     | OpCode::Move
                     | OpCode::Call
                     | OpCode::EffectCall
+                    | OpCode::PushHandler
+                    | OpCode::PopHandler
                     | OpCode::Jump
                     | OpCode::BranchIf
                     | OpCode::Ret
@@ -240,7 +242,17 @@ pub fn optimize_fn(f: &mut IrFunction) -> OptStats {
             OpCode::VerifyOr => {
                 let v = &f.verifies[op.a as usize];
                 mark(v.claim);
+                for &c in &v.captures {
+                    mark(c);
+                }
                 mark(v.fallback);
+            }
+            OpCode::PushHandler => {
+                for arm in &f.handlers[op.a as usize].arms {
+                    for &c in &arm.captures {
+                        mark(c);
+                    }
+                }
             }
             OpCode::StructInit => {
                 for (_, fv) in &f.structs[op.a as usize].fields {

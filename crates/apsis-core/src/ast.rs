@@ -250,6 +250,15 @@ pub enum BinOp {
 }
 
 #[derive(Debug, Clone, PartialEq)]
+pub struct EffectArm {
+    pub effect: String,
+    pub op: Option<String>,
+    pub params: Vec<String>,
+    pub body: Expr,
+    pub span: Span,
+}
+
+#[derive(Debug, Clone, PartialEq)]
 pub enum Expr {
     IntLit {
         value: i64,
@@ -336,7 +345,8 @@ pub enum Expr {
     },
     Handle {
         expr: Box<Expr>,
-        handler: Box<Expr>,
+        arms: Vec<EffectArm>,
+        handler: Option<Box<Expr>>,
         span: Span,
     },
 }

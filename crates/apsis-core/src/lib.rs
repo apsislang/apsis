@@ -331,6 +331,38 @@ mod tests {
     }
 
     #[test]
+    fn discharges_handled_effects_and_rejects_unhandled_effects() {
+        let ok_src = r#"
+            fn read_alt(seed: f64) -> f64 with !Sensor {
+                return sensor_read_f64(seed)
+            }
+            fn pure_caller() -> f64 {
+                return handle read_alt(2.0) with {
+                    !Sensor.sensor_read_f64(s) => s * 5.0
+                }
+            }
+        "#;
+        assert!(check_source(ok_src).is_ok());
+
+        let missing_clock = r#"
+            fn read_and_stamp(seed: f64) -> i64 with !Sensor, !Clock {
+                _a := sensor_read_f64(seed)
+                return clock_now_us()
+            }
+            fn pure_caller() -> i64 {
+                return handle read_and_stamp(2.0) with {
+                    !Sensor.sensor_read_f64(s) => s * 5.0
+                }
+            }
+        "#;
+        let errs = check_source(missing_clock).unwrap_err();
+        assert!(
+            errs.iter().any(|e| e.message.contains("Clock")),
+            "expected unhandled !Clock error, got: {errs:?}"
+        );
+    }
+
+    #[test]
     fn verifies_all_golden_examples() {
         for file in [
             "../../examples/01_uart_mmio.apsis",

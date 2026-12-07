@@ -74,7 +74,7 @@ specification is still design, not implementation.
 | MVS `let`/`inout`/`take` & `~` linearity | ✅ (partial) | Rejects overlapping `inout` on the same name, use-after-`take`, `~T` copy/leak, branch-inconsistent consumption. Does not yet reason about projections (`a[i]` vs `a[j]`). |
 | SI units, `Pose[A -> B]` frames | ✅ | Abelian unit exponents and frame chain checks on scalars, `Pose`, `Point3`/`Vec3`. |
 | Tensor shapes | 🟡 | Only `matmul` / `elem_mul` shape rules today. |
-| `Claim[T]` / `Untrusted[T]` gate & `!Effect` rows | ✅ | Blocks unverified values flowing into `!Actuator`/`!DB`/`!Net`/`!MMIO` calls; effect rows checked at call sites. |
+| `Claim[T]` / `Untrusted[T]` gate, `!Effect` rows & `handle ... with` | ✅ | Blocks unverified values flowing into `!Actuator`/`!DB`/`!Net`/`!MMIO` calls; effect rows checked at call sites and locally discharged by `handle ... with { !Effect.op(...) => ... }`. |
 | `@envelope(wcet, max_heap)` | 🟡 | Rejects recursion, `while` without `decreases`, `dyn` params and known heap calls. No cycle-accurate WCET. |
 | Contract checking (`requires`/`ensures`) | 🟡 | Bounded **sampling** counterexample search plus a small difference-logic prover. Not a full SMT solver; it can miss bugs. |
 | `@literal` (`dna`, `rna`, `sql`, `ip`, `hex`), `apsis bindgen`, `apsis.lock` | ✅ (basic) | Validation/packing is shallow (e.g. SQL checks keyword + balanced parens only). C importer handles `#define`, `typedef struct`, prototypes. |
@@ -85,7 +85,7 @@ specification is still design, not implementation.
 | Subsystem | Status | Notes |
 | :--- | :---: | :--- |
 | `ApsisIR` + optimizer + reverse-mode `grad_*` | ✅ | Autodiff covers single-block scalar `f64` functions (`+ - * /`, neg). |
-| Interpreter VM, `.apsislog` record/replay | ✅ | Deterministic replay of `!Clock`/`!Sensor`/`!Infer`. |
+| Interpreter VM, `.apsislog` record/replay & effect handlers | ✅ | Deterministic replay of `!Clock`/`!Sensor`/`!Infer` plus dynamic `handle ... with { ... }` interception with nesting and outer-variable captures. |
 | 2D tensors, SE(3) poses, drone rollout | 🟡 | Built-in VM primitives, not a general tensor library. |
 | Quantum state-vector simulator, OpenQASM 3 | 🟡 | Exact simulator is real; QASM emitter only handles simple circuits and inlines subcircuits heuristically. |
 | `@crystallize` | 🟡 | Demonstration: fits a 1-D linear model with a range-based OOD guard. |
@@ -109,7 +109,7 @@ specification is still design, not implementation.
 ### Not implemented yet
 
 - **Self-hosting.** `examples/10` and `examples/11` are ordinary Apsis programs that compute ARM64 instruction words; they are *not* a compiler written in Apsis. Stage 1/2 in [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) remain plans.
-- Structured concurrency, arenas/`Place`, `@layout` codegen, `Untrusted` sanitizers, real effect handlers (`handle ... with`), and most of `std.*`.
+- Structured concurrency, arenas/`Place`, `@layout` codegen, `Untrusted` sanitizers, native/Wasm compilation of `handle ... with` (VM-only today), and most of `std.*`.
 
 ---
 

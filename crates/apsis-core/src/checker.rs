@@ -845,14 +845,70 @@ impl Checker {
                 self.verify_assignable(&lt, &rt, *span);
                 lt
             }
-            Expr::Handle { expr, handler, .. } => {
+            Expr::Handle {
+                expr,
+                arms,
+                handler,
+                ..
+            } => {
                 let mut handled_ctx = ctx.clone();
-                // Algebraic `handle ... with` locally discharges replayable effects
-                for eff in ["Sensor", "Infer", "Clock", "Net", "IO"] {
-                    handled_ctx.caller_effects.insert(eff.to_string());
+                if !arms.is_empty() {
+                    // Discharge ONLY the effects explicitly handled by `arms`.
+                    for arm in arms {
+                        handled_ctx.caller_effects.insert(arm.effect.clone());
+                    }
+                } else {
+                    // Legacy `handle expr with HandlerExpr` discharges replayable effects.
+                    for eff in ["Sensor", "Infer", "Clock", "Net", "IO"] {
+                        handled_ctx.caller_effects.insert(eff.to_string());
+                    }
                 }
                 let res = self.check_expr(expr, scope, &handled_ctx);
-                self.check_expr(handler, scope, ctx);
+                for arm in arms {
+                    let mut arm_scope = scope.clone();
+                    for v in arm_scope.values_mut() {
+                        v.owned_linear = false;
+                    }
+                    let op_name = arm.op.as_deref().unwrap_or(match arm.effect.as_str() {
+                        "Sensor" => "sensor_read_f64",
+                        "Clock" => "clock_now_us",
+                        "Infer" => "infer_f64",
+                        "IO" => "print_i64",
+                        _ => "",
+                    });
+                    let param_tys: Vec<Ty> = if let Some(sig) = self.fns.get(op_name) {
+                        sig.params.iter().map(|(_, t)| t.clone()).collect()
+                    } else {
+                        match op_name {
+                            "sensor_read_f64" | "infer_f64" | "print_f64" => vec![Ty::Scalar {
+                                base: "f64".to_string(),
+                                unit: BTreeMap::new(),
+                            }],
+                            "print_i64" => vec![Ty::Scalar {
+                                base: "i64".to_string(),
+                                unit: BTreeMap::new(),
+                            }],
+                            _ => Vec::new(),
+                        }
+                    };
+                    for (idx, pname) in arm.params.iter().enumerate() {
+                        let pty = param_tys.get(idx).cloned().unwrap_or(Ty::Unknown);
+                        arm_scope.insert(
+                            pname.clone(),
+                            VarBinding {
+                                ty: pty,
+                                is_mutable: false,
+                                owned_linear: false,
+                                consumed_at: None,
+                                decl_span: arm.span,
+                            },
+                        );
+                    }
+                    self.check_expr(&arm.body, &mut arm_scope, ctx);
+                }
+                if let Some(h) = handler {
+                    self.check_expr(h, scope, ctx);
+                }
                 res
             }
             Expr::Closure { body, .. } => {

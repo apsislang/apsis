@@ -223,4 +223,45 @@ mod tests {
         // obs_y = 23.0, safe_thrust > 12.0 => sum > 35.0
         assert!(res.as_f64() > 35.0, "got {res:?}");
     }
+
+    #[test]
+    fn executes_algebraic_effect_handlers_with_nesting_and_captures() {
+        let src = r#"
+            fn sample_sensor(seed: f64) -> f64 with !Sensor {
+                return sensor_read_f64(seed) + 1.0
+            }
+
+            fn telemetry_step(seed: f64) -> i64 with !Sensor, !Clock {
+                s := sample_sensor(seed)
+                t := clock_now_us()
+                return f64_to_i64(s) + t
+            }
+
+            fn main() -> i64 {
+                bias := 10.0
+                base_ts := 1000
+                // Outer handler provides !Clock and default !Sensor; inner handler overrides !Sensor.
+                outer := handle telemetry_step(3.0) with {
+                    !Sensor(x) => x * 2.0 + bias,
+                    !Clock() => base_ts + 23
+                }
+                // outer: sample_sensor(3.0) = (3*2 + 10) + 1 = 17, t = 1023 => 1040
+                nested := handle (
+                    handle telemetry_step(3.0) with {
+                        !Sensor(x) => x * 100.0
+                    }
+                ) with {
+                    !Sensor(x) => x * 2.0,
+                    !Clock() => 50
+                }
+                // nested: inner !Sensor gives 300 (+1 = 301), outer !Clock gives 50 => 351
+                return outer * 1000 + nested
+            }
+        "#;
+        let (ast, _) = check_source(src).expect("check ok");
+        let ir = lower_module(&ast);
+        let mut vm = Vm::new(&ir, Timeline::new_live());
+        let (res, _) = vm.call_fn("main", vec![]).expect("effect handler run ok");
+        assert_eq!(res, Val::Int(1_040_351));
+    }
 }

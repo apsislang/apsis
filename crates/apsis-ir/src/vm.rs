@@ -163,11 +163,19 @@ impl Timeline {
     }
 }
 
+#[derive(Debug, Clone)]
+struct ActiveHandlerArm {
+    op_name: String,
+    handler_fn: String,
+    captures: Vec<Val>,
+}
+
 pub struct Vm<'a> {
     module: &'a IrModule,
     pub timeline: Timeline,
     pub crystal: CrystallizeTable,
     pub qsim: QuantumSimulator,
+    handler_stack: Vec<Vec<ActiveHandlerArm>>,
     step_counter: u64,
 }
 
@@ -184,6 +192,7 @@ impl<'a> Vm<'a> {
             timeline,
             crystal,
             qsim: QuantumSimulator::new(),
+            handler_stack: Vec::new(),
             step_counter: 0,
         }
     }
@@ -209,6 +218,7 @@ impl<'a> Vm<'a> {
         let mut regs = vec![Val::Void; func.ops.len()];
         let mut slots = vec![Val::Void; func.num_locals as usize];
         let mut cur_bb: BlockId = 0;
+        let saved_handler_depth = self.handler_stack.len();
 
         loop {
             let bb = &func.blocks[cur_bb as usize];
@@ -392,11 +402,57 @@ impl<'a> Vm<'a> {
                             regs[v.fallback as usize].clone()
                         }
                     }
+                    OpCode::PushHandler => {
+                        let h = &func.handlers[op.a as usize];
+                        let frame: Vec<ActiveHandlerArm> = h
+                            .arms
+                            .iter()
+                            .map(|arm| ActiveHandlerArm {
+                                op_name: arm.op_name.clone(),
+                                handler_fn: arm.handler_fn.clone(),
+                                captures: arm
+                                    .captures
+                                    .iter()
+                                    .map(|&cid| regs[cid as usize].clone())
+                                    .collect(),
+                            })
+                            .collect();
+                        self.handler_stack.push(frame);
+                        Val::Void
+                    }
+                    OpCode::PopHandler => {
+                        if self.handler_stack.len() > saved_handler_depth {
+                            self.handler_stack.pop();
+                        }
+                        Val::Void
+                    }
                     OpCode::Call | OpCode::EffectCall => {
                         let c = &func.calls[op.a as usize];
                         let mut call_args: Vec<Val> =
                             c.args.iter().map(|&id| regs[id as usize].clone()).collect();
-                        if let Some(builtin_res) = self.exec_builtin(&c.callee, &mut call_args)? {
+                        // Check dynamic algebraic effect handler stack (innermost first).
+                        let matched = self.handler_stack.iter().enumerate().rev().find_map(
+                            |(layer_idx, layer)| {
+                                layer
+                                    .iter()
+                                    .find(|arm| arm.op_name == c.callee)
+                                    .map(|arm| (layer_idx, arm.handler_fn.clone(), arm.captures.clone()))
+                            },
+                        );
+                        if let Some((layer_idx, handler_fn, captures)) = matched {
+                            let mut hargs = call_args;
+                            hargs.extend(captures);
+                            // Temporarily remove layers >= layer_idx so handler body runs
+                            // in the enclosing handler context (preventing self-interception).
+                            let popped: Vec<Vec<ActiveHandlerArm>> =
+                                self.handler_stack.drain(layer_idx..).collect();
+                            let hres = self.call_fn(&handler_fn, hargs);
+                            self.handler_stack.extend(popped);
+                            let (ret, _) = hres?;
+                            ret
+                        } else if let Some(builtin_res) =
+                            self.exec_builtin(&c.callee, &mut call_args)?
+                        {
                             for &(arg_idx, slot) in &c.inout_slots {
                                 if let Some(uv) = call_args.get(arg_idx) {
                                     slots[slot as usize] = uv.clone();
@@ -436,10 +492,12 @@ impl<'a> Vm<'a> {
                                     .record_verified_trace(name, first_x, ret_val.as_f64());
                             }
                         }
+                        self.handler_stack.truncate(saved_handler_depth);
                         writeback_inout_params(func, &slots, &mut args);
                         return Ok((ret_val, args));
                     }
                     OpCode::RetVoid => {
+                        self.handler_stack.truncate(saved_handler_depth);
                         writeback_inout_params(func, &slots, &mut args);
                         return Ok((Val::Void, args));
                     }
@@ -448,6 +506,7 @@ impl<'a> Vm<'a> {
             }
 
             if !jumped {
+                self.handler_stack.truncate(saved_handler_depth);
                 writeback_inout_params(func, &slots, &mut args);
                 return Ok((Val::Void, args));
             }

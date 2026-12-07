@@ -57,6 +57,8 @@ pub enum OpCode {
     VariantTagEq = 32,
     ArrayLit = 33,
     ArrayGet = 34,
+    PushHandler = 35,
+    PopHandler = 36,
 }
 
 /// Packed 16-byte IR instruction record (`size_of::<IrOp>() == 16`).
@@ -97,6 +99,19 @@ pub struct VerifyExtra {
 }
 
 #[derive(Debug, Clone)]
+pub struct HandlerArmIr {
+    pub effect: String,
+    pub op_name: String,
+    pub handler_fn: String,
+    pub captures: Vec<ValueId>,
+}
+
+#[derive(Debug, Clone)]
+pub struct HandlerExtra {
+    pub arms: Vec<HandlerArmIr>,
+}
+
+#[derive(Debug, Clone)]
 pub struct StructInitExtra {
     pub tag: String,
     pub fields: Vec<(String, ValueId)>,
@@ -125,6 +140,7 @@ pub struct IrFunction {
     pub calls: Vec<CallExtra>,
     pub branches: Vec<BranchExtra>,
     pub verifies: Vec<VerifyExtra>,
+    pub handlers: Vec<HandlerExtra>,
     pub structs: Vec<StructInitExtra>,
     pub arrays: Vec<Vec<ValueId>>,
     pub num_locals: u32,
@@ -248,6 +264,8 @@ fn format_op(f: &IrFunction, op: IrOp) -> String {
         }
         OpCode::Ret => format!("ret %{}", op.a),
         OpCode::RetVoid => "ret.void".to_string(),
+        OpCode::PushHandler => format!("push_handler h{}", op.a),
+        OpCode::PopHandler => "pop_handler".to_string(),
     }
 }
 
@@ -376,9 +394,21 @@ fn collect_free_vars(
             inner.extend(params.iter().cloned());
             collect_free_vars(body, &inner, fns, out);
         }
-        Expr::Handle { expr, handler, .. } => {
+        Expr::Handle {
+            expr,
+            arms,
+            handler,
+            ..
+        } => {
             rec(expr, out);
-            rec(handler, out);
+            for arm in arms {
+                let mut inner = bound.clone();
+                inner.extend(arm.params.iter().cloned());
+                collect_free_vars(&arm.body, &inner, fns, out);
+            }
+            if let Some(h) = handler {
+                rec(h, out);
+            }
         }
         Expr::IntLit { .. } | Expr::FloatLit { .. } | Expr::StringLit { .. } | Expr::BoolLit { .. } => {}
     }
@@ -564,6 +594,7 @@ fn lower_fn(
         calls: Vec::new(),
         branches: Vec::new(),
         verifies: Vec::new(),
+        handlers: Vec::new(),
         structs: Vec::new(),
         arrays: Vec::new(),
         num_locals: 0,
@@ -1245,7 +1276,123 @@ fn lower_expr(b: &mut FnBuilder<'_>, expr: &Expr) -> (ValueId, IrType) {
             };
             (b.emit(ir_op, out_ty, 0, lv, rv), out_ty)
         }
-        Expr::Handle { expr, .. } => lower_expr(b, expr),
+        Expr::Handle {
+            expr,
+            arms,
+            span,
+            ..
+        } => {
+            if arms.is_empty() {
+                return lower_expr(b, expr);
+            }
+            let mk_ty = |n: &str| TypeExpr {
+                is_linear: false,
+                is_dyn: false,
+                name: n.to_string(),
+                args: Vec::new(),
+                refinement: None,
+                span: *span,
+            };
+            let ty_name = |t: IrType| match t {
+                IrType::F64 => Some("f64"),
+                IrType::Bool => Some("bool"),
+                IrType::I64 => Some("i64"),
+                _ => None,
+            };
+            let mut ir_arms = Vec::new();
+            for arm in arms {
+                let op_name = arm
+                    .op
+                    .clone()
+                    .unwrap_or_else(|| match arm.effect.as_str() {
+                        "Sensor" => "sensor_read_f64".to_string(),
+                        "Clock" => "clock_now_us".to_string(),
+                        "Infer" => "infer_f64".to_string(),
+                        "IO" => "print_i64".to_string(),
+                        other => other.to_lowercase(),
+                    });
+                let default_param_ty = match op_name.as_str() {
+                    "sensor_read_f64" | "infer_f64" | "print_f64" => "f64",
+                    _ => "i64",
+                };
+                let ret_ty_name = match op_name.as_str() {
+                    "sensor_read_f64" | "infer_f64" => "f64",
+                    "clock_now_us" => "i64",
+                    other => match b.fn_ret_types.get(other).copied() {
+                        Some(IrType::F64) => "f64",
+                        Some(IrType::Bool) => "bool",
+                        Some(IrType::Void) => "void",
+                        _ => "i64",
+                    },
+                };
+
+                let mut fn_params: Vec<Param> = arm
+                    .params
+                    .iter()
+                    .map(|p| Param {
+                        mode: ParamMode::Let,
+                        name: p.clone(),
+                        ty: mk_ty(default_param_ty),
+                        span: arm.span,
+                    })
+                    .collect();
+
+                let mut free = BTreeSet::new();
+                let bound: BTreeSet<String> = arm.params.iter().cloned().collect();
+                collect_free_vars(&arm.body, &bound, b.fn_ret_types, &mut free);
+
+                let mut captures = Vec::new();
+                for cap_name in free {
+                    if let Some(&(slot, cap_ty)) = b.locals.get(&cap_name) {
+                        if let Some(ctn) = ty_name(cap_ty) {
+                            let cap_val = b.emit(OpCode::Move, cap_ty, 1, slot, 0);
+                            captures.push(cap_val);
+                            fn_params.push(Param {
+                                mode: ParamMode::Let,
+                                name: cap_name,
+                                ty: mk_ty(ctn),
+                                span: arm.span,
+                            });
+                        }
+                    }
+                }
+
+                *b.lift_counter += 1;
+                let hname = format!("__effect_handler_{}_{}", b.func.name, *b.lift_counter);
+                b.lifted.push(FnDecl {
+                    attrs: Vec::new(),
+                    name: hname.clone(),
+                    generics: Vec::new(),
+                    params: fn_params,
+                    ret_ty: if ret_ty_name == "void" {
+                        None
+                    } else {
+                        Some(mk_ty(ret_ty_name))
+                    },
+                    effects: Vec::new(),
+                    requires: Vec::new(),
+                    ensures: Vec::new(),
+                    body: vec![Stmt::Return {
+                        expr: Some(Box::new(arm.body.clone())),
+                        span: arm.span,
+                    }],
+                    span: arm.span,
+                });
+                ir_arms.push(HandlerArmIr {
+                    effect: arm.effect.clone(),
+                    op_name,
+                    handler_fn: hname,
+                    captures,
+                });
+            }
+
+            let h_idx = b.func.handlers.len() as u32;
+            b.func.handlers.push(HandlerExtra { arms: ir_arms });
+            b.emit(OpCode::PushHandler, IrType::Void, 0, h_idx, 0);
+            let res = lower_expr(b, expr);
+            b.emit(OpCode::PopHandler, IrType::Void, 0, 0, 0);
+            res
+        }
         _ => (b.const_int(0), IrType::I64),
     }
 }
