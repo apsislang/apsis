@@ -58,7 +58,10 @@ pub enum TokenKind {
     Pipe,      // |
     PipePipe,  // ||
     PipeGt,    // |>
+    Amp,       // &
     AmpAmp,    // &&
+    Shl,       // <<
+    Shr,       // >>
     Eq,        // =
     PlusEq,    // +=
     MinusEq,   // -=
@@ -358,7 +361,10 @@ pub fn tokenize(src: &str) -> Result<Vec<Token>, Diagnostic> {
             ('/', Some('='), _) => (TokenKind::SlashEq, 2),
             ('|', Some('>'), _) => (TokenKind::PipeGt, 2),
             ('|', Some('|'), _) => (TokenKind::PipePipe, 2),
+            ('<', Some('<'), _) => (TokenKind::Shl, 2),
+            ('>', Some('>'), _) => (TokenKind::Shr, 2),
             ('&', Some('&'), _) => (TokenKind::AmpAmp, 2),
+            ('&', _, _) => (TokenKind::Amp, 1),
             ('@', _, _) => (TokenKind::At, 1),
             ('~', _, _) => (TokenKind::Tilde, 1),
             ('!', _, _) => (TokenKind::Bang, 1),

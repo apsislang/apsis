@@ -263,6 +263,11 @@ fn eval_expr(expr: &Expr, env: &BTreeMap<String, f64>) -> Option<f64> {
                 BinOp::GtEq => if l >= r { 1.0 } else { 0.0 },
                 BinOp::And => if l > 0.5 && r > 0.5 { 1.0 } else { 0.0 },
                 BinOp::Or => if l > 0.5 || r > 0.5 { 1.0 } else { 0.0 },
+                BinOp::BitAnd => (((l as i64 as u64) & (r as i64 as u64)) as i64) as f64,
+                BinOp::BitOr => (((l as i64 as u64) | (r as i64 as u64)) as i64) as f64,
+                BinOp::BitXor => (((l as i64 as u64) ^ (r as i64 as u64)) as i64) as f64,
+                BinOp::Shl => (((l as i64 as u64) << ((r as i64 as u64) & 63)) as i64) as f64,
+                BinOp::Shr => (((l as i64 as u64) >> ((r as i64 as u64) & 63)) as i64) as f64,
                 BinOp::Pipe => return None,
             };
             Some(res)

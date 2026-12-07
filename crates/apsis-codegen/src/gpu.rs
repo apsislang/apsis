@@ -40,6 +40,11 @@ enum BinKind {
     Mul,
     Div,
     Rem,
+    BitAnd,
+    BitOr,
+    BitXor,
+    Shl,
+    Shr,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -180,6 +185,11 @@ fn analyze_fn(f: &IrFunction, module_fns: &BTreeSet<String>) -> Result<GpuFn, St
                 | OpCode::Mul
                 | OpCode::Div
                 | OpCode::Rem
+                | OpCode::BitAnd
+                | OpCode::BitOr
+                | OpCode::BitXor
+                | OpCode::Shl
+                | OpCode::Shr
                 | OpCode::Eq
                 | OpCode::NotEq
                 | OpCode::Lt
@@ -288,18 +298,41 @@ fn analyze_fn(f: &IrFunction, module_fns: &BTreeSet<String>) -> Result<GpuFn, St
                         kind: GKind::Not(a),
                     });
                 }
-                OpCode::Add | OpCode::Sub | OpCode::Mul | OpCode::Div | OpCode::Rem => {
+                OpCode::Add
+                | OpCode::Sub
+                | OpCode::Mul
+                | OpCode::Div
+                | OpCode::Rem
+                | OpCode::BitAnd
+                | OpCode::BitOr
+                | OpCode::BitXor
+                | OpCode::Shl
+                | OpCode::Shr => {
                     let k = match op.opcode {
                         OpCode::Add => BinKind::Add,
                         OpCode::Sub => BinKind::Sub,
                         OpCode::Mul => BinKind::Mul,
                         OpCode::Div => BinKind::Div,
-                        _ => BinKind::Rem,
+                        OpCode::Rem => BinKind::Rem,
+                        OpCode::BitAnd => BinKind::BitAnd,
+                        OpCode::BitOr => BinKind::BitOr,
+                        OpCode::BitXor => BinKind::BitXor,
+                        OpCode::Shl => BinKind::Shl,
+                        _ => BinKind::Shr,
                     };
                     let ty = scalar_ty(op.ty)?;
-                    if k == BinKind::Rem && ty == IrType::F64 {
+                    if matches!(
+                        k,
+                        BinKind::Rem
+                            | BinKind::BitAnd
+                            | BinKind::BitOr
+                            | BinKind::BitXor
+                            | BinKind::Shl
+                            | BinKind::Shr
+                    ) && ty == IrType::F64
+                    {
                         return Err(format!(
-                            "GPU function `{}` uses floating-point `%`, which is not supported on GPU targets",
+                            "GPU function `{}` uses integer-only op `{k:?}` on f64",
                             f.name
                         ));
                     }
@@ -587,18 +620,31 @@ fn msl_emit_inst(out: &mut String, indent: &str, inst: &GInst, predeclared: bool
             ));
         }
         GKind::Bin(k, a, b) => {
-            let sym = match k {
-                BinKind::Add => "+",
-                BinKind::Sub => "-",
-                BinKind::Mul => "*",
-                BinKind::Div => "/",
-                BinKind::Rem => "%",
-            };
-            out.push_str(&format!(
-                "{indent}{assign_lhs} = {} {sym} {};\n",
-                msl_operand(*a),
-                msl_operand(*b)
-            ));
+            if *k == BinKind::Shr {
+                out.push_str(&format!(
+                    "{indent}{assign_lhs} = (long)((ulong){} >> (ulong)({} & 63L));\n",
+                    msl_operand(*a),
+                    msl_operand(*b)
+                ));
+            } else {
+                let sym = match k {
+                    BinKind::Add => "+",
+                    BinKind::Sub => "-",
+                    BinKind::Mul => "*",
+                    BinKind::Div => "/",
+                    BinKind::Rem => "%",
+                    BinKind::BitAnd => "&",
+                    BinKind::BitOr => "|",
+                    BinKind::BitXor => "^",
+                    BinKind::Shl => "<<",
+                    BinKind::Shr => unreachable!(),
+                };
+                out.push_str(&format!(
+                    "{indent}{assign_lhs} = {} {sym} {};\n",
+                    msl_operand(*a),
+                    msl_operand(*b)
+                ));
+            }
         }
         GKind::Cmp(k, _, a, b) => {
             let sym = match k {
@@ -869,7 +915,7 @@ pub fn emit_nvidia_ptx(module: &IrModule) -> Result<String, String> {
             out.push_str(&format!(".func {ret}{}({ps})\n{{\n", g.name));
         }
 
-        out.push_str("    .reg .pred %p0, %p1;\n    .reg .s64 %c_tmp;\n");
+        out.push_str("    .reg .pred %p0, %p1;\n    .reg .s64 %c_tmp;\n    .reg .u32 %sh_tmp;\n");
         for (i, t) in g.param_tys.iter().enumerate() {
             out.push_str(&format!("    .reg .{} %a{i};\n", ptx_ty(*t)));
         }
@@ -947,24 +993,42 @@ pub fn emit_nvidia_ptx(module: &IrModule) -> Result<String, String> {
                         ));
                     }
                     GKind::Bin(k, a, b) => {
-                        let mnem = match (k, t == IrType::F64) {
-                            (BinKind::Add, _) => format!("add.{ty}"),
-                            (BinKind::Sub, _) => format!("sub.{ty}"),
-                            (BinKind::Mul, true) => "mul.rn.f64".to_string(),
-                            (BinKind::Mul, false) => "mul.lo.s64".to_string(),
-                            (BinKind::Div, true) => "div.rn.f64".to_string(),
-                            (BinKind::Div, false) => "div.s64".to_string(),
-                            (BinKind::Rem, false) => "rem.s64".to_string(),
-                            (BinKind::Rem, true) => {
-                                return Err(format!("float rem unsupported in PTX in `{}`", g.name))
+                        let av = ptx_operand(g, *a, t)?;
+                        let bv = ptx_operand(g, *b, t)?;
+                        match (k, t == IrType::F64) {
+                            (BinKind::Shl | BinKind::Shr, false) => {
+                                let sop = if *k == BinKind::Shl {
+                                    "shl.b64"
+                                } else {
+                                    "shr.u64"
+                                };
+                                out.push_str(&format!(
+                                    "    cvt.u32.s64 %sh_tmp, {bv};\n    {sop} %v{}, {av}, %sh_tmp;\n",
+                                    inst.dst
+                                ));
                             }
-                        };
-                        out.push_str(&format!(
-                            "    {mnem} %v{}, {}, {};\n",
-                            inst.dst,
-                            ptx_operand(g, *a, t)?,
-                            ptx_operand(g, *b, t)?
-                        ));
+                            _ => {
+                                let mnem = match (k, t == IrType::F64) {
+                                    (BinKind::Add, _) => format!("add.{ty}"),
+                                    (BinKind::Sub, _) => format!("sub.{ty}"),
+                                    (BinKind::Mul, true) => "mul.rn.f64".to_string(),
+                                    (BinKind::Mul, false) => "mul.lo.s64".to_string(),
+                                    (BinKind::Div, true) => "div.rn.f64".to_string(),
+                                    (BinKind::Div, false) => "div.s64".to_string(),
+                                    (BinKind::Rem, false) => "rem.s64".to_string(),
+                                    (BinKind::BitAnd, false) => "and.b64".to_string(),
+                                    (BinKind::BitOr, false) => "or.b64".to_string(),
+                                    (BinKind::BitXor, false) => "xor.b64".to_string(),
+                                    _ => {
+                                        return Err(format!(
+                                            "float bitwise/rem op `{k:?}` unsupported in PTX in `{}`",
+                                            g.name
+                                        ))
+                                    }
+                                };
+                                out.push_str(&format!("    {mnem} %v{}, {av}, {bv};\n", inst.dst));
+                            }
+                        }
                     }
                     GKind::Cmp(k, cmp_ty, a, b) => {
                         let is_f = *cmp_ty == IrType::F64;
@@ -1464,9 +1528,14 @@ pub fn emit_vulkan_spirv(module: &IrModule) -> Result<Vec<u8>, String> {
                             (BinKind::Div, true) => 136,
                             (BinKind::Div, false) => 135,
                             (BinKind::Rem, false) => 139,
-                            (BinKind::Rem, true) => {
+                            (BinKind::Shr, false) => 194,    // OpShiftRightLogical
+                            (BinKind::Shl, false) => 196,    // OpShiftLeftLogical
+                            (BinKind::BitOr, false) => 197,  // OpBitwiseOr
+                            (BinKind::BitXor, false) => 198, // OpBitwiseXor
+                            (BinKind::BitAnd, false) => 199, // OpBitwiseAnd
+                            (_, true) => {
                                 return Err(format!(
-                                    "float rem unsupported in SPIR-V in `{}`",
+                                    "float bitwise/rem op `{k:?}` unsupported in SPIR-V in `{}`",
                                     g.name
                                 ))
                             }

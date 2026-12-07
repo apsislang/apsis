@@ -532,7 +532,13 @@ fn emit_wasm_fn_body(
                     body.push(0x21);
                     push_leb_u32(&mut body, dst);
                 }
-                OpCode::And | OpCode::Or | OpCode::BitAnd | OpCode::BitOr | OpCode::Shl | OpCode::Shr => {
+                OpCode::And
+                | OpCode::Or
+                | OpCode::BitAnd
+                | OpCode::BitOr
+                | OpCode::BitXor
+                | OpCode::Shl
+                | OpCode::Shr => {
                     body.push(0x20);
                     push_leb_u32(&mut body, reg_local(op.a));
                     body.push(0x20);
@@ -540,6 +546,7 @@ fn emit_wasm_fn_body(
                     let opc = match op.opcode {
                         OpCode::And | OpCode::BitAnd => 0x83, // i64.and
                         OpCode::Or | OpCode::BitOr => 0x84,   // i64.or
+                        OpCode::BitXor => 0x85,               // i64.xor
                         OpCode::Shl => 0x86,                  // i64.shl
                         _ => 0x88,                            // i64.shr_u
                     };

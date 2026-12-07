@@ -61,6 +61,7 @@ pub fn optimize_fn(f: &mut IrFunction) -> OptStats {
             | OpCode::Or
             | OpCode::BitAnd
             | OpCode::BitOr
+            | OpCode::BitXor
             | OpCode::Shl
             | OpCode::Shr => {
                 op.a = resolve(op.a, &alias_of);
@@ -154,6 +155,7 @@ pub fn optimize_fn(f: &mut IrFunction) -> OptStats {
                     OpCode::Div if vb != 0 => Some(va / vb),
                     OpCode::BitAnd => Some(((va as u64) & (vb as u64)) as i64),
                     OpCode::BitOr => Some(((va as u64) | (vb as u64)) as i64),
+                    OpCode::BitXor => Some(((va as u64) ^ (vb as u64)) as i64),
                     OpCode::Shl => Some(((va as u64) << ((vb as u64) & 63)) as i64),
                     OpCode::Shr => Some(((va as u64) >> ((vb as u64) & 63)) as i64),
                     _ => None,
@@ -239,6 +241,7 @@ pub fn optimize_fn(f: &mut IrFunction) -> OptStats {
             | OpCode::Or
             | OpCode::BitAnd
             | OpCode::BitOr
+            | OpCode::BitXor
             | OpCode::Shl
             | OpCode::Shr
             | OpCode::ArrayGet => {

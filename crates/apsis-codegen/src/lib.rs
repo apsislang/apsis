@@ -1006,6 +1006,61 @@ mod tests {
     }
 
     #[test]
+    fn executes_bitwise_std_bits_and_validates_gpu_layout_bitwise_kernels() {
+        let src = r#"
+            import std.bits.{popcount_u64, set_bit, toggle_bit, get_bit}
+
+            @layout(bits: 32, endian: Little, align: 4)
+            type PacketHdr = {
+                ver:   u4  @ 0..4,
+                flags: u4  @ 4..8,
+                len:   u16 @ 8..24,
+                pad:   u8  @ 24..32 = 0,
+            }
+
+            @shader
+            fn packet_hash_kernel(raw_ver: i64, raw_len: i64) -> i64 {
+                hdr := PacketHdr {
+                    ver: raw_ver,
+                    flags: set_bit(0, 2) | (1 << 0),
+                    len: raw_len,
+                }
+                mixed := (hdr.bits ^ (hdr.len << 1)) >> 1
+                return popcount_u64(mixed & 255) + get_bit(toggle_bit(hdr.flags, 2), 0)
+            }
+
+            fn main() -> i64 {
+                // hdr: ver=4, flags=5 (0b0101), len=100 => hdr.bits = 0x6454 (25684)
+                // mixed = (0x6454 ^ 0x00C8) >> 1 = 0x649C >> 1 = 0x324E ; 0x4E = 0b01001110 -> popcount=4
+                // toggle_bit(5, 2) = 1 -> get_bit(1, 0) = 1 => 4 + 1 = 5
+                return packet_hash_kernel(4, 100)
+            }
+        "#;
+        let (ast, _) = check_source(src).expect("bitwise + gpu @layout check ok");
+        let ir = lower_module(&ast);
+
+        // 1. VM & Wasm V8 execution
+        let mut vm = apsis_ir::Vm::new(&ir, apsis_ir::Timeline::new_live());
+        let (ret, _) = vm.call_fn("main", vec![]).expect("vm run");
+        assert_eq!(ret, apsis_ir::Val::Int(5));
+
+        let wasm = emit_target_binary(&ir, Target::Wasm32).expect("wasm emit");
+        if let Some(out) = run_wasm_in_node(&wasm, "console.log(e.main().toString());") {
+            assert_eq!(out, "5", "Wasm V8 bitwise mismatch");
+        }
+
+        // 2. Validate GPU `@layout` + bitwise (`&`, `|`, `^`, `<<`, `>>`) kernel with all 3 real vendor tools!
+        let msl = gpu::emit_apple_metal(&ir).expect("metal emit");
+        validate_metal_source(&msl, "bitwise");
+
+        let ptx = gpu::emit_nvidia_ptx(&ir).expect("ptx emit");
+        validate_ptx_source(&ptx, "bitwise");
+
+        let spv = gpu::emit_vulkan_spirv(&ir).expect("spirv emit");
+        validate_spirv_bytes(&spv, "bitwise");
+    }
+
+    #[test]
     fn sha256_matches_nist_vector() {
         let digest = sha256::sha256(b"abc");
         let hex: String = digest.iter().map(|b| format!("{b:02x}")).collect();

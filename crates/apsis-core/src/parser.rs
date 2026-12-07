@@ -1019,7 +1019,7 @@ impl Parser {
     }
 
     fn parse_cmp_expr(&mut self) -> Result<Expr, Diagnostic> {
-        let lhs = self.parse_add_expr()?;
+        let lhs = self.parse_bitor_expr()?;
         let op = match self.peek().kind {
             TokenKind::EqEq => Some(BinOp::Eq),
             TokenKind::NotEq => Some(BinOp::NotEq),
@@ -1031,7 +1031,7 @@ impl Parser {
         };
         if let Some(op) = op {
             self.bump();
-            let rhs = self.parse_add_expr()?;
+            let rhs = self.parse_bitor_expr()?;
             let span = Span::new(
                 lhs.span().start,
                 rhs.span().end,
@@ -1047,6 +1047,72 @@ impl Parser {
         } else {
             Ok(lhs)
         }
+    }
+
+    fn parse_bitor_expr(&mut self) -> Result<Expr, Diagnostic> {
+        let mut lhs = self.parse_bitxor_expr()?;
+        while self.eat(&TokenKind::Pipe) {
+            let rhs = self.parse_bitxor_expr()?;
+            let span = Span::new(lhs.span().start, rhs.span().end, lhs.span().line, lhs.span().col);
+            lhs = Expr::Binary {
+                op: BinOp::BitOr,
+                lhs: Box::new(lhs),
+                rhs: Box::new(rhs),
+                span,
+            };
+        }
+        Ok(lhs)
+    }
+
+    fn parse_bitxor_expr(&mut self) -> Result<Expr, Diagnostic> {
+        let mut lhs = self.parse_bitand_expr()?;
+        while self.eat(&TokenKind::Caret) {
+            let rhs = self.parse_bitand_expr()?;
+            let span = Span::new(lhs.span().start, rhs.span().end, lhs.span().line, lhs.span().col);
+            lhs = Expr::Binary {
+                op: BinOp::BitXor,
+                lhs: Box::new(lhs),
+                rhs: Box::new(rhs),
+                span,
+            };
+        }
+        Ok(lhs)
+    }
+
+    fn parse_bitand_expr(&mut self) -> Result<Expr, Diagnostic> {
+        let mut lhs = self.parse_shift_expr()?;
+        while self.eat(&TokenKind::Amp) {
+            let rhs = self.parse_shift_expr()?;
+            let span = Span::new(lhs.span().start, rhs.span().end, lhs.span().line, lhs.span().col);
+            lhs = Expr::Binary {
+                op: BinOp::BitAnd,
+                lhs: Box::new(lhs),
+                rhs: Box::new(rhs),
+                span,
+            };
+        }
+        Ok(lhs)
+    }
+
+    fn parse_shift_expr(&mut self) -> Result<Expr, Diagnostic> {
+        let mut lhs = self.parse_add_expr()?;
+        loop {
+            let op = match self.peek().kind {
+                TokenKind::Shl => BinOp::Shl,
+                TokenKind::Shr => BinOp::Shr,
+                _ => break,
+            };
+            self.bump();
+            let rhs = self.parse_add_expr()?;
+            let span = Span::new(lhs.span().start, rhs.span().end, lhs.span().line, lhs.span().col);
+            lhs = Expr::Binary {
+                op,
+                lhs: Box::new(lhs),
+                rhs: Box::new(rhs),
+                span,
+            };
+        }
+        Ok(lhs)
     }
 
     fn parse_add_expr(&mut self) -> Result<Expr, Diagnostic> {

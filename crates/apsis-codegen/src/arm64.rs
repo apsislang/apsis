@@ -247,12 +247,13 @@ fn compile_fn_arm64(
                     words.push(0x9A9F_17E9);
                     words.push(enc_str_x(9, val_off(vid)));
                 }
-                OpCode::BitAnd | OpCode::BitOr | OpCode::Shl | OpCode::Shr => {
+                OpCode::BitAnd | OpCode::BitOr | OpCode::BitXor | OpCode::Shl | OpCode::Shr => {
                     emit_ldr_fp(words, 9, val_off(op.a));
                     emit_ldr_fp(words, 10, val_off(op.b));
                     let inst = match op.opcode {
                         OpCode::BitAnd => 0x8A0A_0129, // and x9, x9, x10
                         OpCode::BitOr => 0xAA0A_0129,  // orr x9, x9, x10
+                        OpCode::BitXor => 0xCA0A_0129, // eor x9, x9, x10
                         OpCode::Shl => 0x9ACA_2129,    // lslv x9, x9, x10
                         _ => 0x9ACA_2529,              // lsrv x9, x9, x10
                     };

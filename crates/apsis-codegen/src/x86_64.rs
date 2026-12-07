@@ -277,12 +277,19 @@ fn compile_fn_x86_64(
                     }
                     store_rax(code, dst);
                 }
-                OpCode::And | OpCode::Or | OpCode::BitAnd | OpCode::BitOr | OpCode::Shl | OpCode::Shr => {
+                OpCode::And
+                | OpCode::Or
+                | OpCode::BitAnd
+                | OpCode::BitOr
+                | OpCode::BitXor
+                | OpCode::Shl
+                | OpCode::Shr => {
                     load_rax(code, val_disp(op.a));
                     load_rcx(code, val_disp(op.b));
                     match op.opcode {
                         OpCode::And | OpCode::BitAnd => code.extend_from_slice(&[0x48, 0x21, 0xC8]),
                         OpCode::Or | OpCode::BitOr => code.extend_from_slice(&[0x48, 0x09, 0xC8]),
+                        OpCode::BitXor => code.extend_from_slice(&[0x48, 0x31, 0xC8]), // xor rax, rcx
                         OpCode::Shl => code.extend_from_slice(&[0x48, 0xD3, 0xE0]), // shl rax, cl
                         _ => code.extend_from_slice(&[0x48, 0xD3, 0xE8]),           // shr rax, cl
                     }

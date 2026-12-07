@@ -293,12 +293,19 @@ fn compile_fn_rv64(
                     words.push(0x0012_B293); // seqz t0, t0
                     words.push(enc_sd(5, 2, val_off(vid)));
                 }
-                OpCode::And | OpCode::Or | OpCode::BitAnd | OpCode::BitOr | OpCode::Shl | OpCode::Shr => {
+                OpCode::And
+                | OpCode::Or
+                | OpCode::BitAnd
+                | OpCode::BitOr
+                | OpCode::BitXor
+                | OpCode::Shl
+                | OpCode::Shr => {
                     words.push(enc_ld(5, 2, val_off(op.a)));
                     words.push(enc_ld(6, 2, val_off(op.b)));
                     let f3 = match op.opcode {
                         OpCode::And | OpCode::BitAnd => 7, // and
                         OpCode::Or | OpCode::BitOr => 6,   // or
+                        OpCode::BitXor => 4,               // xor
                         OpCode::Shl => 1,                  // sll
                         _ => 5,                            // srl
                     };

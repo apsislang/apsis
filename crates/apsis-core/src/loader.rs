@@ -118,10 +118,31 @@ pub fn builtin_std_module(path: &[String]) -> Option<&'static str> {
         "std.bits" => Some(
             r#"
             fn is_even(n: i64) -> bool {
-                return n % 2 == 0
+                return (n & 1) == 0
             }
             fn is_odd(n: i64) -> bool {
-                return n % 2 != 0
+                return (n & 1) != 0
+            }
+            fn get_bit(x: i64, bit: i64) -> i64 {
+                return (x >> bit) & 1
+            }
+            fn set_bit(x: i64, bit: i64) -> i64 {
+                return x | (1 << bit)
+            }
+            fn clear_bit(x: i64, bit: i64) -> i64 {
+                return x & (x ^ (1 << bit))
+            }
+            fn toggle_bit(x: i64, bit: i64) -> i64 {
+                return x ^ (1 << bit)
+            }
+            fn popcount_u64(x: i64) -> i64 {
+                mut v := x
+                mut count := 0
+                while v != 0 {
+                    count = count + (v & 1)
+                    v = v >> 1
+                }
+                return count
             }
             fn align_up(n: i64, align: i64) -> i64 {
                 rem := n % align

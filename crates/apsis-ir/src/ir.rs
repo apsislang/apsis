@@ -63,6 +63,7 @@ pub enum OpCode {
     BitOr = 38,
     Shl = 39,
     Shr = 40,
+    BitXor = 41,
 }
 
 /// Packed 16-byte IR instruction record (`size_of::<IrOp>() == 16`).
@@ -272,6 +273,7 @@ fn format_op(f: &IrFunction, op: IrOp) -> String {
         OpCode::PopHandler => "pop_handler".to_string(),
         OpCode::BitAnd => format!("bitand %{}, %{}", op.a, op.b),
         OpCode::BitOr => format!("bitor %{}, %{}", op.a, op.b),
+        OpCode::BitXor => format!("bitxor %{}, %{}", op.a, op.b),
         OpCode::Shl => format!("shl %{}, %{}", op.a, op.b),
         OpCode::Shr => format!("shr %{}, %{}", op.a, op.b),
     }
@@ -1718,6 +1720,11 @@ fn lower_expr(b: &mut FnBuilder<'_>, expr: &Expr) -> (ValueId, IrType) {
                 BinOp::GtEq => (OpCode::GtEq, IrType::Bool),
                 BinOp::And => (OpCode::And, IrType::Bool),
                 BinOp::Or => (OpCode::Or, IrType::Bool),
+                BinOp::BitAnd => (OpCode::BitAnd, IrType::I64),
+                BinOp::BitOr => (OpCode::BitOr, IrType::I64),
+                BinOp::BitXor => (OpCode::BitXor, IrType::I64),
+                BinOp::Shl => (OpCode::Shl, IrType::I64),
+                BinOp::Shr => (OpCode::Shr, IrType::I64),
                 BinOp::Pipe => (OpCode::Add, num_ty),
             };
             (b.emit(ir_op, out_ty, 0, lv, rv), out_ty)

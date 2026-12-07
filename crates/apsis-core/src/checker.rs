@@ -1293,7 +1293,16 @@ impl Checker {
         if tainted
             && matches!(
                 op,
-                BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Div | BinOp::Rem
+                BinOp::Add
+                    | BinOp::Sub
+                    | BinOp::Mul
+                    | BinOp::Div
+                    | BinOp::Rem
+                    | BinOp::BitAnd
+                    | BinOp::BitOr
+                    | BinOp::BitXor
+                    | BinOp::Shl
+                    | BinOp::Shr
             )
         {
             Ty::Untrusted(Box::new(res))
@@ -1404,7 +1413,9 @@ impl Checker {
                 }
                 Ty::Unknown
             }
-            BinOp::Rem => lt,
+            BinOp::Rem | BinOp::BitAnd | BinOp::BitOr | BinOp::BitXor | BinOp::Shl | BinOp::Shr => {
+                lt
+            }
             BinOp::Eq
             | BinOp::NotEq
             | BinOp::Lt

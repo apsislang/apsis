@@ -414,6 +414,10 @@ impl<'a> Vm<'a> {
                         ((regs[op.a as usize].as_i64() as u64)
                             | (regs[op.b as usize].as_i64() as u64)) as i64,
                     ),
+                    OpCode::BitXor => Val::Int(
+                        ((regs[op.a as usize].as_i64() as u64)
+                            ^ (regs[op.b as usize].as_i64() as u64)) as i64,
+                    ),
                     OpCode::Shl => Val::Int(
                         ((regs[op.a as usize].as_i64() as u64)
                             << ((regs[op.b as usize].as_i64() as u64) & 63)) as i64,
