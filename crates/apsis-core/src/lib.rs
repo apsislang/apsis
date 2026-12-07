@@ -9,6 +9,7 @@ pub mod loader;
 pub mod lockfile;
 pub mod parser;
 pub mod semdiff;
+pub mod sha256;
 pub mod smt;
 
 use std::collections::BTreeSet;
@@ -555,6 +556,84 @@ mod tests {
             )),
             "expected Added `extra`, got: {diff:?}"
         );
+    }
+
+    #[test]
+    fn sha256_matches_nist_fips_180_4_vectors() {
+        assert_eq!(
+            sha256::sha256_hex(b""),
+            "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+        );
+        assert_eq!(
+            sha256::sha256_hex(b"abc"),
+            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+        );
+        assert_eq!(
+            sha256::sha256_hex(b"abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq"),
+            "248d6a61d20638b8e5c026930c3e6039a33ce45964ff2167f6ecedd419db06c1"
+        );
+    }
+
+    #[test]
+    fn secret_type_enforces_constant_time_and_no_leak_isolation() {
+        // 1. Secret-dependent branch (`if a == b`) is rejected with E0406.
+        let bad_branch = r#"
+            fn check_tag(a: Secret[i64], b: Secret[i64]) -> i64 {
+                if a == b {
+                    return 1
+                }
+                return 0
+            }
+        "#;
+        let errs = check_source(bad_branch).unwrap_err();
+        assert!(errs.iter().any(|e| e.kind == "E0406"), "got: {errs:?}");
+
+        // 2. Secret-dependent array index (`tbl[idx]`) is rejected with E0406.
+        let bad_index = r#"
+            fn sbox_leak(tbl: i64, k: Secret[i64]) -> i64 {
+                x := tbl[k]
+                return x
+            }
+        "#;
+        let errs2 = check_source(bad_index).unwrap_err();
+        assert!(errs2.iter().any(|e| e.kind == "E0406"), "got: {errs2:?}");
+
+        // 3. Variable-time division on `Secret` is rejected with E0406.
+        let bad_div = r#"
+            fn div_leak(k: Secret[i64]) -> Secret[i64] {
+                return k / 7
+            }
+        "#;
+        let errs3 = check_source(bad_div).unwrap_err();
+        assert!(errs3.iter().any(|e| e.kind == "E0406"), "got: {errs3:?}");
+
+        // 4. Direct leak to `!IO` (`print_i64`) without `.declassify()` is rejected with E0406.
+        let bad_leak = r#"
+            fn io_leak(k: Secret[i64]) with !IO {
+                print_i64(k)
+            }
+        "#;
+        let errs4 = check_source(bad_leak).unwrap_err();
+        assert!(errs4.iter().any(|e| e.kind == "E0406"), "got: {errs4:?}");
+
+        // 5. Constant-time branchless `std.crypto` operations + explicit `.declassify()` pass!
+        let good = r#"
+            import std.crypto
+            fn verify_mac(expected: Secret[i64], received: Secret[i64]) -> i64 {
+                mixed := rotl64_secret(expected ^ secret(1337), 7)
+                recv_mixed := rotl64_secret(received ^ secret(1337), 7)
+                eq_mask := ct_eq_mask_secret(mixed, recv_mixed)
+                out := ct_select_secret(eq_mask, secret(1), secret(0))
+                return out.declassify()
+            }
+        "#;
+        let mut visited = std::collections::BTreeSet::new();
+        let resolved = loader::resolve_source_with_imports(good, None, &mut visited)
+            .expect("resolve std.crypto");
+        let mut checker = checker::Checker::new();
+        checker
+            .check_module(&resolved)
+            .expect("constant-time Secret[T] code should pass");
     }
 
     #[test]

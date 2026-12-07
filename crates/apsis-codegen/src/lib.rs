@@ -1356,4 +1356,62 @@ mod tests {
         let stdout = String::from_utf8_lossy(&out.stdout);
         assert_eq!(stdout, "Apsis Zero-LLVM Silicon Ready\n6765\n-42\n");
     }
+
+    #[test]
+    fn executes_secret_constant_time_std_crypto_identically_across_vm_rv64_wasm_and_arm64() {
+        let src = r#"
+            import std.crypto
+            fn ct_mac_check(a: Secret[i64], b: Secret[i64]) -> i64 {
+                m1 := rotl64_secret(a ^ secret(918273), 13)
+                m2 := rotl64_secret(b ^ secret(918273), 13)
+                eq_mask := ct_eq_mask_secret(m1, m2)
+                return ct_select_secret(eq_mask, secret(42), secret(7)).declassify()
+            }
+            fn main() -> i64 {
+                hit := ct_mac_check(secret(123456), secret(123456))
+                miss := ct_mac_check(secret(123456), secret(123457))
+                r := rotr64(rotl64(10, 17), 17)
+                return hit + miss + r
+            }
+        "#;
+        let mut visited = std::collections::BTreeSet::new();
+        let ast = apsis_core::loader::resolve_source_with_imports(src, None, &mut visited)
+            .expect("resolve std.crypto");
+        let mut checker = apsis_core::checker::Checker::new();
+        checker.check_module(&ast).expect("check ok");
+        let ir = lower_module(&ast);
+
+        // Expected: hit=42, miss=7, r=10 -> 59
+        let mut vm = apsis_ir::vm::Vm::new(&ir, apsis_ir::vm::Timeline::new_live());
+        let (vm_val, _) = vm.call_fn("main", vec![]).expect("vm ok");
+        assert_eq!(vm_val.as_i64(), 59);
+
+        // RV64IMFD
+        let rv_image = emit_target_binary(&ir, Target::FreestandingRiscv64).expect("rv64 emit ok");
+        let mut emu = rv64_emu::Rv64Emu::new(&rv_image, 1 << 20);
+        assert_eq!(emu.run(5_000_000).expect("rv64 emu ok"), 59);
+
+        // Wasm32 (V8 if node available)
+        let wasm = emit_target_binary(&ir, Target::Wasm32).expect("wasm emit ok");
+        assert_eq!(&wasm[0..4], b"\0asm");
+        if let Some(out) = run_wasm_in_node(&wasm, "console.log(e.main().toString());") {
+            assert_eq!(out.trim(), "59");
+        }
+
+        // Native macOS ARM64
+        #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let macho = emit_target_binary(&ir, Target::MacosArm64).expect("arm64 emit ok");
+            let bin_path = std::env::temp_dir().join("apsis_std_crypto_arm64_test");
+            std::fs::write(&bin_path, &macho).expect("write macho");
+            std::fs::set_permissions(&bin_path, std::fs::Permissions::from_mode(0o755))
+                .expect("chmod +x");
+            let status = std::process::Command::new(&bin_path)
+                .status()
+                .expect("exec arm64");
+            let _ = std::fs::remove_file(&bin_path);
+            assert_eq!(status.code(), Some(59));
+        }
+    }
 }

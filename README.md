@@ -74,11 +74,11 @@ specification is still design, not implementation.
 | MVS `let`/`inout`/`take` & `~` linearity | ✅ (partial) | Rejects overlapping `inout` on the same name, use-after-`take`, `~T` copy/leak, branch-inconsistent consumption. Does not yet reason about projections (`a[i]` vs `a[j]`). |
 | SI units, `Pose[A -> B]` frames | ✅ | Abelian unit exponents and frame chain checks on scalars, `Pose`, `Point3`/`Vec3`. |
 | Tensor shapes | 🟡 | Only `matmul` / `elem_mul` shape rules today. |
-| `Claim[T]` / `Untrusted[T]` gate, taint & `handle ... with` | ✅ | Blocks unverified values from `!Actuator`/`!DB`/`!Net`/`!MMIO` and trusted assignments; propagates `Untrusted[T]` through arithmetic; unwraps via `.verify_or`, `.sanitize`, or pure `.sanitize_with`; discharges `!Effect` rows in `handle ... with`. |
+| `Claim[T]` / `Untrusted[T]` / `Secret[T]` & `handle ... with` | ✅ | Blocks unverified values from `!Actuator`/`!DB`/`!Net`/`!MMIO` and trusted assignments; propagates `Untrusted[T]` and `Secret[T]`; enforces constant-time `Secret[T]` isolation (rejects secret branches, memory indexing, variable-time `/` `%`, and non-secret leaks without `.declassify()`); discharges `!Effect` rows in `handle ... with`. |
 | `@envelope(wcet, max_heap)` | 🟡 | Rejects recursion, `while` without `decreases`, `dyn` params and known heap calls. No cycle-accurate WCET. |
 | Contract checking (`requires`/`ensures`) | 🟡 | Bounded **sampling** counterexample search plus a small difference-logic prover. Not a full SMT solver; it can miss bugs. |
 | `@literal` (`dna`, `rna`, `sql`, `ip`, `hex`), `apsis bindgen`, `apsis.lock` | ✅ (basic) | Validation/packing is shallow (e.g. SQL checks keyword + balanced parens only). C importer handles `#define`, `typedef struct`, prototypes. |
-| `std.*` imports, `apsis test`, `apsis init`, `apsis lsp` | ✅ (basic) | Embedded `std.units`, `std.space`, `std.math`, `std.bits`, `std.nn`, `std.arena`, `std.sync`, `std.quantum`; LSP publishes diagnostics + hover. |
+| `std.*` imports, `apsis test`, `apsis diff`, `apsis snap`, `apsis lsp` | ✅ (basic) | Embedded `std.units`, `std.space`, `std.math`, `std.bits`, `std.crypto` (constant-time `ct_select`/`ct_eq_mask`/`rotl64`/`rotr64`), `std.nn`, `std.arena`, `std.sync`, `std.quantum`; SHA-256 `apsis.lock` & content-addressed AST proof snapshots (`apsis snap` / `apsis diff`); LSP publishes diagnostics + hover. |
 
 ### Execution & runtime
 

@@ -154,6 +154,40 @@ pub fn builtin_std_module(path: &[String]) -> Option<&'static str> {
             }
             "#,
         ),
+        "std.crypto" => Some(
+            r#"
+            fn ct_select_i64(mask: i64, a: i64, b: i64) -> i64 {
+                return b ^ ((a ^ b) & mask)
+            }
+            fn ct_is_zero_mask(x: i64) -> i64 {
+                nz := (x | (0 - x)) >> 63
+                return 0 - (1 - nz)
+            }
+            fn ct_eq_mask_i64(a: i64, b: i64) -> i64 {
+                return ct_is_zero_mask(a ^ b)
+            }
+            fn rotl64(x: i64, r: i64) -> i64 {
+                return (x << r) | (x >> (64 - r))
+            }
+            fn rotr64(x: i64, r: i64) -> i64 {
+                return (x >> r) | (x << (64 - r))
+            }
+            fn ct_select_secret(mask: Secret[i64], a: Secret[i64], b: Secret[i64]) -> Secret[i64] {
+                return b ^ ((a ^ b) & mask)
+            }
+            fn ct_eq_mask_secret(a: Secret[i64], b: Secret[i64]) -> Secret[i64] {
+                diff := a ^ b
+                nz := (diff | (0 - diff)) >> 63
+                return 0 - (1 - nz)
+            }
+            fn rotl64_secret(x: Secret[i64], r: i64) -> Secret[i64] {
+                return (x << r) | (x >> (64 - r))
+            }
+            fn rotr64_secret(x: Secret[i64], r: i64) -> Secret[i64] {
+                return (x >> r) | (x << (64 - r))
+            }
+            "#,
+        ),
         "std.sync" | "std.arena" | "std.core" | "std.io" | "std.bio" | "std.world" | "std.db" => {
             Some("")
         }

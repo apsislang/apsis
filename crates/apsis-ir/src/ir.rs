@@ -748,8 +748,8 @@ fn lower_ast_type_with_layouts(
 }
 
 pub fn lower_ast_type(te: &TypeExpr) -> IrType {
-    // `Claim[T]` / `Untrusted[T]` are static trust markers: same runtime representation as `T`.
-    if matches!(te.name.as_str(), "Claim" | "Untrusted") {
+    // `Claim[T]` / `Untrusted[T]` / `Secret[T]` are static trust/security markers: same runtime representation as `T`.
+    if matches!(te.name.as_str(), "Claim" | "Untrusted" | "Secret") {
         if let Some(TypeArg::Type(inner)) = te.args.first() {
             return lower_ast_type(inner);
         }
@@ -1572,6 +1572,9 @@ fn lower_expr(b: &mut FnBuilder<'_>, expr: &Expr) -> (ValueId, IrType) {
                     b.func.name
                 ));
             }
+            if method == "declassify" && args.is_empty() {
+                return (recv_v, recv_ty);
+            }
             (recv_v, IrType::I64)
         }
         Expr::Call { callee, args, .. } => {
@@ -1588,7 +1591,7 @@ fn lower_expr(b: &mut FnBuilder<'_>, expr: &Expr) -> (ValueId, IrType) {
                 let (v, vty) = lower_expr(b, &args[0].expr);
                 return (b.emit(OpCode::ClaimWrap, vty, 0, v, 0), vty);
             }
-            if callee_name == "untrusted" && args.len() == 1 {
+            if matches!(callee_name.as_str(), "untrusted" | "secret") && args.len() == 1 {
                 return lower_expr(b, &args[0].expr);
             }
 

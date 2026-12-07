@@ -34,6 +34,7 @@ pub enum Ty {
     },
     Claim(Box<Ty>),
     Untrusted(Box<Ty>),
+    Secret(Box<Ty>),
     Result(Box<Ty>, Box<Ty>),
     Linear {
         name: String,
@@ -55,6 +56,10 @@ impl Ty {
 
     pub fn is_epistemically_unverified(&self) -> bool {
         matches!(self, Ty::Claim(_) | Ty::Untrusted(_))
+    }
+
+    pub fn is_secret(&self) -> bool {
+        matches!(self, Ty::Secret(_))
     }
 }
 
@@ -393,6 +398,13 @@ impl Checker {
                 };
                 Ty::Untrusted(Box::new(inner))
             }
+            "Secret" => {
+                let inner = match te.args.first() {
+                    Some(TypeArg::Type(t)) => self.lower_type(t),
+                    _ => Ty::Unknown,
+                };
+                Ty::Secret(Box::new(inner))
+            }
             "Result" => {
                 let ok = match te.args.first() {
                     Some(TypeArg::Type(t)) => self.lower_type(t),
@@ -571,7 +583,14 @@ impl Checker {
                     else_body,
                     span,
                 } => {
-                    let _ = self.check_expr(cond, scope, ctx);
+                    let cond_ty = self.check_expr(cond, scope, ctx);
+                    if cond_ty.is_secret() {
+                        self.diagnostics.push(Diagnostic::error(
+                            "E0406",
+                            "Constant-Time violation: cannot branch on `Secret` condition (control-flow timing leak); use branchless `ct_select_secret`",
+                            *span,
+                        ));
+                    }
                     let mut then_scope = scope.clone();
                     let mut else_scope = scope.clone();
                     self.check_stmts(then_body, &mut then_scope, ctx);
@@ -615,7 +634,14 @@ impl Checker {
                             *span,
                         ));
                     }
-                    let _ = self.check_expr(cond, scope, ctx);
+                    let cond_ty = self.check_expr(cond, scope, ctx);
+                    if cond_ty.is_secret() {
+                        self.diagnostics.push(Diagnostic::error(
+                            "E0406",
+                            "Constant-Time violation: cannot loop on `Secret` condition (control-flow timing leak)",
+                            *span,
+                        ));
+                    }
                     if let Some(dec) = decreases {
                         let _ = self.check_expr(dec, scope, ctx);
                     }
@@ -623,9 +649,18 @@ impl Checker {
                     self.check_stmts(body, &mut loop_scope, ctx);
                 }
                 Stmt::Match {
-                    scrutinee, arms, ..
+                    scrutinee,
+                    arms,
+                    span,
                 } => {
-                    let _ = self.check_expr(scrutinee, scope, ctx);
+                    let scrut_ty = self.check_expr(scrutinee, scope, ctx);
+                    if scrut_ty.is_secret() {
+                        self.diagnostics.push(Diagnostic::error(
+                            "E0406",
+                            "Constant-Time violation: cannot `match` on `Secret` value (control-flow timing leak)",
+                            *span,
+                        ));
+                    }
                     for arm in arms {
                         let mut arm_scope = scope.clone();
                         if let Pattern::Variant { bindings, .. } = &arm.pattern {
@@ -733,6 +768,16 @@ impl Checker {
                     span,
                 ));
             }
+            (exp, Ty::Secret(_)) if !matches!(exp, Ty::Secret(_)) => {
+                self.diagnostics.push(Diagnostic::error(
+                    "E0406",
+                    "Constant-Time violation: cannot assign `Secret` value to non-secret type without explicit `.declassify()`".to_string(),
+                    span,
+                ));
+            }
+            (Ty::Secret(e_in), Ty::Secret(a_in)) => {
+                self.verify_assignable(e_in, a_in, span);
+            }
             _ => {}
         }
     }
@@ -820,10 +865,19 @@ impl Checker {
                 Ty::Unknown
             }
             Expr::Index {
-                receiver, index, ..
+                receiver,
+                index,
+                span,
             } => {
                 self.check_expr(receiver, scope, ctx);
-                self.check_expr(index, scope, ctx);
+                let idx_ty = self.check_expr(index, scope, ctx);
+                if idx_ty.is_secret() {
+                    self.diagnostics.push(Diagnostic::error(
+                        "E0406",
+                        "Constant-Time violation: cannot index memory with `Secret` offset (cache-timing leak)",
+                        *span,
+                    ));
+                }
                 Ty::Unknown
             }
             Expr::Try { inner, .. } => {
@@ -835,9 +889,14 @@ impl Checker {
             }
             Expr::UnaryNeg { inner, .. } => self.check_expr(inner, scope, ctx),
             Expr::UnaryNot { inner, .. } => {
-                self.check_expr(inner, scope, ctx);
-                Ty::Named {
+                let it = self.check_expr(inner, scope, ctx);
+                let b = Ty::Named {
                     name: "bool".to_string(),
+                };
+                if it.is_secret() {
+                    Ty::Secret(Box::new(b))
+                } else {
+                    b
                 }
             }
             Expr::IfExpr {
@@ -846,7 +905,14 @@ impl Checker {
                 else_expr,
                 span,
             } => {
-                self.check_expr(cond, scope, ctx);
+                let cond_ty = self.check_expr(cond, scope, ctx);
+                if cond_ty.is_secret() {
+                    self.diagnostics.push(Diagnostic::error(
+                        "E0406",
+                        "Constant-Time violation: cannot branch on `Secret` condition in `if` expression (control-flow timing leak)",
+                        *span,
+                    ));
+                }
                 let lt = self.check_expr(then_expr, scope, ctx);
                 let rt = self.check_expr(else_expr, scope, ctx);
                 self.verify_assignable(&lt, &rt, *span);
@@ -972,6 +1038,10 @@ impl Checker {
                         }
                         return *inner;
                     }
+                } else if let Ty::Secret(inner) = recv_ty {
+                    if method == "declassify" && args.is_empty() {
+                        return *inner;
+                    }
                 }
                 Ty::Unknown
             }
@@ -1041,6 +1111,22 @@ impl Checker {
                 }
                 if callee_name == "untrusted" && arg_tys.len() == 1 {
                     return Ty::Untrusted(Box::new(arg_tys[0].1.clone()));
+                }
+                if callee_name == "secret" && arg_tys.len() == 1 {
+                    return Ty::Secret(Box::new(arg_tys[0].1.clone()));
+                }
+                if matches!(callee_name.as_str(), "print_i64" | "print_f64" | "print") {
+                    for (aspan, aty) in &arg_tys {
+                        if aty.is_secret() {
+                            self.diagnostics.push(Diagnostic::error(
+                                "E0406",
+                                format!(
+                                    "Constant-Time violation: cannot leak `Secret` value to `{callee_name}` without explicit `.declassify()`"
+                                ),
+                                *aspan,
+                            ));
+                        }
+                    }
                 }
                 // Deterministic linear region arenas (`~Arena`)
                 match callee_name.as_str() {
@@ -1260,6 +1346,21 @@ impl Checker {
                                 *aspan,
                             ));
                         }
+
+                        let param_expects_secret = sig
+                            .params
+                            .get(idx)
+                            .map(|(_, pty)| pty.is_secret())
+                            .unwrap_or(false);
+                        if aty.is_secret() && !param_expects_secret {
+                            self.diagnostics.push(Diagnostic::error(
+                                "E0406",
+                                format!(
+                                    "Constant-Time violation: cannot pass `Secret` value to non-secret parameter of `{callee_name}` without explicit `.declassify()`"
+                                ),
+                                *aspan,
+                            ));
+                        }
                     }
 
                     return sig.ret;
@@ -1295,16 +1396,32 @@ impl Checker {
     }
 
     fn check_binary(&mut self, op: BinOp, lt: Ty, rt: Ty, span: Span) -> Ty {
-        let tainted = matches!(lt, Ty::Untrusted(_)) || matches!(rt, Ty::Untrusted(_));
-        let lt_u = match lt {
+        let is_secret = lt.is_secret() || rt.is_secret();
+        let lt_s = match lt {
+            Ty::Secret(inner) => *inner,
+            other => other,
+        };
+        let rt_s = match rt {
+            Ty::Secret(inner) => *inner,
+            other => other,
+        };
+        if is_secret && matches!(op, BinOp::Div | BinOp::Rem) {
+            self.diagnostics.push(Diagnostic::error(
+                "E0406",
+                "Constant-Time violation: integer division/remainder on `Secret` values has data-dependent hardware latency",
+                span,
+            ));
+        }
+        let tainted = matches!(lt_s, Ty::Untrusted(_)) || matches!(rt_s, Ty::Untrusted(_));
+        let lt_u = match lt_s {
             Ty::Untrusted(inner) => *inner,
             other => other,
         };
-        let rt_u = match rt {
+        let rt_u = match rt_s {
             Ty::Untrusted(inner) => *inner,
             other => other,
         };
-        let res = self.check_binary_inner(op, lt_u, rt_u, span);
+        let mut res = self.check_binary_inner(op, lt_u, rt_u, span);
         if tainted
             && matches!(
                 op,
@@ -1320,7 +1437,10 @@ impl Checker {
                     | BinOp::Shr
             )
         {
-            Ty::Untrusted(Box::new(res))
+            res = Ty::Untrusted(Box::new(res));
+        }
+        if is_secret && !matches!(op, BinOp::Pipe) {
+            Ty::Secret(Box::new(res))
         } else {
             res
         }

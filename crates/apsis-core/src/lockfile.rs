@@ -94,15 +94,7 @@ impl Lockfile {
     }
 }
 
-/// Deterministic 128-bit dual-lane FNV-1a hash formatted as 32 hex chars.
+/// Cryptographic FIPS 180-4 SHA-256 hex digest (64 hex chars).
 pub fn hash_source(src: &str) -> String {
-    let mut h1: u64 = 0xcbf2_9ce4_8422_2325;
-    let mut h2: u64 = 0x8422_2325_cbf2_9ce4;
-    for &b in src.as_bytes() {
-        h1 ^= u64::from(b);
-        h1 = h1.wrapping_mul(0x0000_0100_0000_01b3);
-        h2 ^= u64::from(b.rotate_left(3));
-        h2 = h2.wrapping_mul(0x0000_0100_0000_01b3);
-    }
-    format!("{h1:016x}{h2:016x}")
+    crate::sha256::sha256_hex(src.as_bytes())
 }

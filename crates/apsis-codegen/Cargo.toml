@@ -9,7 +9,5 @@ description = "Zero-LLVM native machine code and executable emitters (aarch64 Ma
 path = "src/lib.rs"
 
 [dependencies]
-apsis-ir = { path = "../apsis-ir" }
-
-[dev-dependencies]
 apsis-core = { path = "../apsis-core" }
+apsis-ir = { path = "../apsis-ir" }
