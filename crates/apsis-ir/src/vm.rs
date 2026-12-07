@@ -164,6 +164,13 @@ impl Timeline {
 }
 
 #[derive(Debug, Clone)]
+struct RegionArena {
+    cap: usize,
+    len: usize,
+    data: Vec<i64>,
+}
+
+#[derive(Debug, Clone)]
 struct ActiveHandlerArm {
     op_name: String,
     handler_fn: String,
@@ -176,6 +183,7 @@ pub struct Vm<'a> {
     pub crystal: CrystallizeTable,
     pub qsim: QuantumSimulator,
     handler_stack: Vec<Vec<ActiveHandlerArm>>,
+    arenas: Vec<Option<RegionArena>>,
     step_counter: u64,
 }
 
@@ -193,6 +201,7 @@ impl<'a> Vm<'a> {
             crystal,
             qsim: QuantumSimulator::new(),
             handler_stack: Vec::new(),
+            arenas: Vec::new(),
             step_counter: 0,
         }
     }
@@ -826,6 +835,109 @@ impl<'a> Vm<'a> {
                     }
                 }
                 Ok(Some(Val::Claim(Box::new(Val::Float(best_thrust)))))
+            }
+            "arena_new" if args.len() == 1 => {
+                let cap = args[0].as_i64().max(0) as usize;
+                let id = self.arenas.len() as i64;
+                self.arenas.push(Some(RegionArena {
+                    cap,
+                    len: 0,
+                    data: vec![0; cap],
+                }));
+                Ok(Some(Val::Int(id)))
+            }
+            "arena_push" if args.len() == 2 => {
+                let id = args[0].as_i64() as usize;
+                let val = args[1].as_i64();
+                let arena = self
+                    .arenas
+                    .get_mut(id)
+                    .and_then(|s| s.as_mut())
+                    .ok_or_else(|| format!("use of freed or invalid Arena handle {id}"))?;
+                if arena.len >= arena.cap {
+                    return Err(format!(
+                        "Arena capacity exceeded (cap = {}, cannot push without heap growth)",
+                        arena.cap
+                    ));
+                }
+                let idx = arena.len;
+                arena.data[idx] = val;
+                arena.len += 1;
+                Ok(Some(Val::Int(idx as i64)))
+            }
+            "arena_get" if args.len() == 2 => {
+                let id = args[0].as_i64() as usize;
+                let idx = args[1].as_i64();
+                let arena = self
+                    .arenas
+                    .get(id)
+                    .and_then(|s| s.as_ref())
+                    .ok_or_else(|| format!("use of freed or invalid Arena handle {id}"))?;
+                if idx < 0 || (idx as usize) >= arena.len {
+                    return Err(format!(
+                        "Arena index {idx} out of bounds (len = {})",
+                        arena.len
+                    ));
+                }
+                Ok(Some(Val::Int(arena.data[idx as usize])))
+            }
+            "arena_set" if args.len() == 3 => {
+                let id = args[0].as_i64() as usize;
+                let idx = args[1].as_i64();
+                let val = args[2].as_i64();
+                let arena = self
+                    .arenas
+                    .get_mut(id)
+                    .and_then(|s| s.as_mut())
+                    .ok_or_else(|| format!("use of freed or invalid Arena handle {id}"))?;
+                if idx < 0 || (idx as usize) >= arena.len {
+                    return Err(format!(
+                        "Arena index {idx} out of bounds (len = {})",
+                        arena.len
+                    ));
+                }
+                arena.data[idx as usize] = val;
+                Ok(Some(Val::Void))
+            }
+            "arena_len" if args.len() == 1 => {
+                let id = args[0].as_i64() as usize;
+                let arena = self
+                    .arenas
+                    .get(id)
+                    .and_then(|s| s.as_ref())
+                    .ok_or_else(|| format!("use of freed or invalid Arena handle {id}"))?;
+                Ok(Some(Val::Int(arena.len as i64)))
+            }
+            "arena_cap" if args.len() == 1 => {
+                let id = args[0].as_i64() as usize;
+                let arena = self
+                    .arenas
+                    .get(id)
+                    .and_then(|s| s.as_ref())
+                    .ok_or_else(|| format!("use of freed or invalid Arena handle {id}"))?;
+                Ok(Some(Val::Int(arena.cap as i64)))
+            }
+            "arena_reset" if args.len() == 1 => {
+                let id = args[0].as_i64() as usize;
+                let arena = self
+                    .arenas
+                    .get_mut(id)
+                    .and_then(|s| s.as_mut())
+                    .ok_or_else(|| format!("use of freed or invalid Arena handle {id}"))?;
+                arena.len = 0;
+                Ok(Some(Val::Void))
+            }
+            "arena_free" if args.len() == 1 => {
+                let id = args[0].as_i64() as usize;
+                let slot = self
+                    .arenas
+                    .get_mut(id)
+                    .ok_or_else(|| format!("invalid Arena handle {id}"))?;
+                if slot.is_none() {
+                    return Err(format!("double free of Arena handle {id}"));
+                }
+                *slot = None;
+                Ok(Some(Val::Void))
             }
             "f64_to_i64" if args.len() == 1 => Ok(Some(Val::Int(args[0].as_f64() as i64))),
             "i64_to_f64" if args.len() == 1 => Ok(Some(Val::Float(args[0].as_i64() as f64))),

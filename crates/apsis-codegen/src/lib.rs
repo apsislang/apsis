@@ -755,6 +755,39 @@ mod tests {
     }
 
     #[test]
+    fn executes_std_math_bits_nn_natively_and_in_wasm() {
+        let src = r#"
+            import std.math.{sqrt_f64, clamp_f64, lerp_f64}
+            import std.bits.{align_up, is_even}
+            import std.nn.{leaky_relu_f64}
+
+            fn main() -> i64 {
+                s := sqrt_f64(81.0)
+                c := clamp_f64(150.0, 0.0, 100.0)
+                l := lerp_f64(10.0, 20.0, 0.5)
+                r := leaky_relu_f64(-10.0, 0.1)
+                a := align_up(19, 8)
+                e := if is_even(a) { 1 } else { 0 }
+                // s=9, c=100, l=15, r=-1 => sum=123 ; a=24, e=1 => 123*100 + 24 + 1 = 12325
+                return f64_to_i64(s + c + l + r) * 100 + a + e
+            }
+        "#;
+        let (ast, _) = check_source(src).expect("std check ok");
+        let ir = lower_module(&ast);
+
+        // VM
+        let mut vm = apsis_ir::Vm::new(&ir, apsis_ir::Timeline::new_live());
+        let (ret, _) = vm.call_fn("main", vec![]).expect("vm run");
+        assert_eq!(ret, apsis_ir::Val::Int(12325));
+
+        // Wasm (V8)
+        let wasm = emit_target_binary(&ir, Target::Wasm32).expect("wasm emit");
+        if let Some(out) = run_wasm_in_node(&wasm, "console.log(e.main().toString());") {
+            assert_eq!(out, "12325", "Wasm V8 std.* mismatch");
+        }
+    }
+
+    #[test]
     fn sha256_matches_nist_vector() {
         let digest = sha256::sha256(b"abc");
         let hex: String = digest.iter().map(|b| format!("{b:02x}")).collect();

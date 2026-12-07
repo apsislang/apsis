@@ -264,4 +264,46 @@ mod tests {
         let (res, _) = vm.call_fn("main", vec![]).expect("effect handler run ok");
         assert_eq!(res, Val::Int(1_040_351));
     }
+
+    #[test]
+    fn executes_deterministic_region_arena_bump_reset_and_traps_overflow() {
+        let src = r#"
+            fn main() -> i64 {
+                a := arena_new(4)
+                i0 := arena_push(inout a, 10)
+                i1 := arena_push(inout a, 25)
+                arena_set(inout a, i0, 15)
+                sum1 := arena_get(a, i0) + arena_get(a, i1) + arena_len(a) * 100
+                // O(1) bulk reset reuses the exact same backing region
+                arena_reset(inout a)
+                _r0 := arena_push(inout a, 7)
+                sum2 := arena_get(a, 0) + arena_len(a) * 10 + arena_cap(a)
+                arena_free(take a)
+                return sum1 * 1000 + sum2
+            }
+        "#;
+        let (ast, _) = check_source(src).expect("check ok");
+        let ir = lower_module(&ast);
+        let mut vm = Vm::new(&ir, Timeline::new_live());
+        let (res, _) = vm.call_fn("main", vec![]).expect("arena run ok");
+        // sum1 = 15 + 25 + 200 = 240 ; sum2 = 7 + 10 + 4 = 21 => 240021
+        assert_eq!(res, Val::Int(240_021));
+
+        // Exceeding fixed capacity must trap deterministically (no silent heap growth).
+        let overflow = r#"
+            fn main() -> i64 {
+                a := arena_new(2)
+                _0 := arena_push(inout a, 1)
+                _1 := arena_push(inout a, 2)
+                _2 := arena_push(inout a, 3)
+                arena_free(take a)
+                return 0
+            }
+        "#;
+        let (oast, _) = check_source(overflow).expect("check ok");
+        let oir = lower_module(&oast);
+        let mut ovm = Vm::new(&oir, Timeline::new_live());
+        let err = ovm.call_fn("main", vec![]).unwrap_err();
+        assert!(err.contains("capacity exceeded"), "got: {err}");
+    }
 }

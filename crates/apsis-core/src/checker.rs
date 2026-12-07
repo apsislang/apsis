@@ -1042,6 +1042,24 @@ impl Checker {
                 if callee_name == "untrusted" && arg_tys.len() == 1 {
                     return Ty::Untrusted(Box::new(arg_tys[0].1.clone()));
                 }
+                // Deterministic linear region arenas (`~Arena`)
+                match callee_name.as_str() {
+                    "arena_new" if arg_tys.len() == 1 => {
+                        return Ty::Linear {
+                            name: "Arena".to_string(),
+                        };
+                    }
+                    "arena_push" | "arena_get" | "arena_len" | "arena_cap" => {
+                        return Ty::Scalar {
+                            base: "i64".to_string(),
+                            unit: BTreeMap::new(),
+                        };
+                    }
+                    "arena_set" | "arena_reset" | "arena_free" => {
+                        return Ty::UnitVoid;
+                    }
+                    _ => {}
+                }
 
                 if callee_name == "matmul" && arg_tys.len() == 2 {
                     if let (

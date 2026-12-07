@@ -78,14 +78,14 @@ specification is still design, not implementation.
 | `@envelope(wcet, max_heap)` | 🟡 | Rejects recursion, `while` without `decreases`, `dyn` params and known heap calls. No cycle-accurate WCET. |
 | Contract checking (`requires`/`ensures`) | 🟡 | Bounded **sampling** counterexample search plus a small difference-logic prover. Not a full SMT solver; it can miss bugs. |
 | `@literal` (`dna`, `rna`, `sql`, `ip`, `hex`), `apsis bindgen`, `apsis.lock` | ✅ (basic) | Validation/packing is shallow (e.g. SQL checks keyword + balanced parens only). C importer handles `#define`, `typedef struct`, prototypes. |
-| `std.*` imports, `apsis test`, `apsis init`, `apsis lsp` | ✅ (basic) | Small embedded std modules; LSP publishes diagnostics + hover. |
+| `std.*` imports, `apsis test`, `apsis init`, `apsis lsp` | ✅ (basic) | Embedded `std.units`, `std.space`, `std.math`, `std.bits`, `std.nn`, `std.arena`, `std.quantum`; LSP publishes diagnostics + hover. |
 
 ### Execution & runtime
 
 | Subsystem | Status | Notes |
 | :--- | :---: | :--- |
 | `ApsisIR` + optimizer + effect specialization + `@layout` + `grad_*` | ✅ | Autodiff covers single-block scalar `f64` functions (`+ - * /`, neg); `handle ... with { ... }` regions are statically specialized into direct calls; `@layout(bits: N)` structs pack/unpack bit-exact register words across all CPU & Wasm backends. |
-| Interpreter VM, `.apsislog` record/replay & effect handlers | ✅ | Deterministic replay of `!Clock`/`!Sensor`/`!Infer` plus dynamic `handle ... with { ... }` interception with nesting and outer-variable captures. |
+| Interpreter VM, `.apsislog` record/replay, `~Arena` & effect handlers | ✅ | Deterministic replay of `!Clock`/`!Sensor`/`!Infer`, dynamic `handle ... with { ... }`, and fixed-capacity linear `~Arena` bump/reset regions (traps on overflow, static leak/UAF errors). |
 | 2D tensors, SE(3) poses, drone rollout | 🟡 | Built-in VM primitives, not a general tensor library. |
 | Quantum state-vector simulator, OpenQASM 3 | 🟡 | Exact simulator is real; QASM emitter only handles simple circuits and inlines subcircuits heuristically. |
 | `@crystallize` | 🟡 | Demonstration: fits a 1-D linear model with a range-based OOD guard. |
@@ -109,7 +109,7 @@ specification is still design, not implementation.
 ### Not implemented yet
 
 - **Self-hosting.** `examples/10` and `examples/11` are ordinary Apsis programs that compute ARM64 instruction words; they are *not* a compiler written in Apsis. Stage 1/2 in [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) remain plans.
-- Structured concurrency, arenas/`Place`, and most of `std.*`.
+- Structured concurrency (`task.scope`), `Place` / native `Arena` codegen (VM-only today), and broader `std.*` coverage.
 
 ---
 

@@ -415,6 +415,44 @@ mod tests {
     }
 
     #[test]
+    fn enforces_linear_arena_no_leak_and_no_use_after_free() {
+        // 1. Leaking `~Arena` without `arena_free(take a)` is a compile-time linearity error (E0302).
+        let leak = r#"
+            fn leaky() -> i64 {
+                a := arena_new(16)
+                _i := arena_push(inout a, 42)
+                return arena_len(a)
+            }
+        "#;
+        let errs = check_source(leak).unwrap_err();
+        assert!(errs.iter().any(|e| e.kind == "E0302"), "got: {errs:?}");
+
+        // 2. Using `~Arena` after `arena_free(take a)` is a use-after-take error (E0303).
+        let uaf = r#"
+            fn use_after_free() -> i64 {
+                a := arena_new(16)
+                arena_free(take a)
+                return arena_len(a)
+            }
+        "#;
+        let errs2 = check_source(uaf).unwrap_err();
+        assert!(errs2.iter().any(|e| e.kind == "E0303"), "got: {errs2:?}");
+
+        // 3. Proper linear lifecycle compiles cleanly.
+        let ok = r#"
+            fn clean() -> i64 {
+                a := arena_new(16)
+                idx := arena_push(inout a, 99)
+                v := arena_get(a, idx)
+                arena_reset(inout a)
+                arena_free(take a)
+                return v
+            }
+        "#;
+        assert!(check_source(ok).is_ok());
+    }
+
+    #[test]
     fn verifies_all_golden_examples() {
         for file in [
             "../../examples/01_uart_mmio.apsis",

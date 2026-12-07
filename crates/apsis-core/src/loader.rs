@@ -57,9 +57,83 @@ pub fn builtin_std_module(path: &[String]) -> Option<&'static str> {
                     return 0.0
                 }
             }
+            fn leaky_relu_f64(x: f64, alpha: f64) -> f64 {
+                if x > 0.0 {
+                    return x
+                } else {
+                    return alpha * x
+                }
+            }
+            fn mse_scalar_f64(pred: f64, target: f64) -> f64 {
+                d := pred - target
+                return d * d
+            }
             "#,
         ),
-        "std.core" | "std.io" | "std.bio" | "std.world" | "std.db" => Some(""),
+        "std.math" => Some(
+            r#"
+            fn abs_f64(x: f64) -> f64 {
+                if x < 0.0 { return 0.0 - x } else { return x }
+            }
+            fn abs_i64(x: i64) -> i64 {
+                if x < 0 { return 0 - x } else { return x }
+            }
+            fn min_f64(a: f64, b: f64) -> f64 {
+                if a < b { return a } else { return b }
+            }
+            fn max_f64(a: f64, b: f64) -> f64 {
+                if a > b { return a } else { return b }
+            }
+            fn min_i64(a: i64, b: i64) -> i64 {
+                if a < b { return a } else { return b }
+            }
+            fn max_i64(a: i64, b: i64) -> i64 {
+                if a > b { return a } else { return b }
+            }
+            fn clamp_f64(x: f64, lo: f64, hi: f64) -> f64 {
+                if x < lo { return lo }
+                if x > hi { return hi }
+                return x
+            }
+            fn clamp_i64(x: i64, lo: i64, hi: i64) -> i64 {
+                if x < lo { return lo }
+                if x > hi { return hi }
+                return x
+            }
+            fn lerp_f64(a: f64, b: f64, t: f64) -> f64 {
+                return a + (b - a) * t
+            }
+            fn sqrt_f64(x: f64) -> f64 {
+                if x <= 0.0 { return 0.0 }
+                mut g := x
+                mut i := 0
+                while i < 12 {
+                    g = 0.5 * (g + x / g)
+                    i = i + 1
+                }
+                return g
+            }
+            "#,
+        ),
+        "std.bits" => Some(
+            r#"
+            fn is_even(n: i64) -> bool {
+                return n % 2 == 0
+            }
+            fn is_odd(n: i64) -> bool {
+                return n % 2 != 0
+            }
+            fn align_up(n: i64, align: i64) -> i64 {
+                rem := n % align
+                if rem == 0 {
+                    return n
+                } else {
+                    return n + (align - rem)
+                }
+            }
+            "#,
+        ),
+        "std.arena" | "std.core" | "std.io" | "std.bio" | "std.world" | "std.db" => Some(""),
         _ => None,
     }
 }
