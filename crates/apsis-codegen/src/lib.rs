@@ -518,6 +518,122 @@ mod tests {
     }
 
     #[test]
+    fn executes_algebraic_effect_handlers_natively_across_all_targets() {
+        use std::os::unix::fs::PermissionsExt;
+
+        // Pure `main` discharges `!Sensor` and `!Clock` via nested `handle ... with`
+        // with captured outer locals (`bias`, `base_ts`), compiled with zero runtime
+        // handler-stack overhead across VM, macOS ARM64, Linux ARM64, Linux x86_64,
+        // and WebAssembly (V8).
+        let src = r#"
+            fn sample_sensor(seed: f64) -> f64 with !Sensor {
+                return sensor_read_f64(seed) + 1.0
+            }
+            fn telemetry_step(seed: f64) -> i64 with !Sensor, !Clock {
+                s := sample_sensor(seed)
+                t := clock_now_us()
+                return f64_to_i64(s) + t
+            }
+            fn compute() -> i64 {
+                bias := 10.0
+                base_ts := 1000
+                outer := handle telemetry_step(3.0) with {
+                    !Sensor(x) => x * 2.0 + bias,
+                    !Clock() => base_ts + 23
+                }
+                nested := handle (
+                    handle telemetry_step(3.0) with {
+                        !Sensor(x) => x * 100.0
+                    }
+                ) with {
+                    !Sensor(x) => x * 2.0,
+                    !Clock() => 50
+                }
+                return outer * 1000 + nested
+            }
+            fn main() -> i64 with !IO {
+                print_i64(compute())
+                return 0
+            }
+        "#;
+        let (ast, _) = check_source(src).expect("check ok");
+        let ir = lower_module(&ast);
+        let expected = "1040351\n";
+
+        // 1. VM
+        let mut vm = apsis_ir::Vm::new(&ir, apsis_ir::Timeline::new_live());
+        let (ret, _) = vm.call_fn("main", vec![]).expect("vm run");
+        assert_eq!(ret, apsis_ir::Val::Int(0));
+        assert_eq!(vm.timeline.stdout_log.join("\n") + "\n", expected);
+
+        // 2. macOS ARM64 native
+        #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+        {
+            let macho = emit_target_binary(&ir, Target::MacosArm64).expect("macho emit");
+            let bin = std::env::temp_dir().join(format!("apsis_eff_mac_{}", std::process::id()));
+            std::fs::write(&bin, &macho).unwrap();
+            std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+            let out = std::process::Command::new(&bin).output().expect("run macos-arm64");
+            let _ = std::fs::remove_file(&bin);
+            assert_eq!(out.status.code(), Some(0));
+            assert_eq!(String::from_utf8_lossy(&out.stdout), expected);
+        }
+
+        // 3. Linux ARM64 + Linux x86_64 via Colima
+        let colima_ok = std::process::Command::new("colima")
+            .args(["ssh", "--", "true"])
+            .output()
+            .is_ok_and(|o| o.status.success());
+        if colima_ok {
+            let dir = workspace_root().join("target/lnx");
+            let _ = std::fs::create_dir_all(&dir);
+            for (name, target) in [
+                ("linux_arm64", Target::LinuxArm64),
+                ("linux_x86_64", Target::LinuxX86_64),
+            ] {
+                let elf = emit_target_binary(&ir, target).expect("elf emit");
+                let bin = dir.join(format!("eff_{name}_{}", std::process::id()));
+                std::fs::write(&bin, &elf).unwrap();
+                std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+                let out = std::process::Command::new("colima")
+                    .args(["ssh", "--"])
+                    .arg(&bin)
+                    .output()
+                    .expect("run linux elf via colima");
+                let _ = std::fs::remove_file(&bin);
+                assert_eq!(out.status.code(), Some(0), "{name} non-zero exit");
+                assert_eq!(String::from_utf8_lossy(&out.stdout), expected);
+            }
+        }
+
+        // 4. WebAssembly (V8) — pure `main` without `!IO`
+        let pure_wasm_src = src.replace(
+            "fn main() -> i64 with !IO {\n                print_i64(compute())\n                return 0\n            }",
+            "fn main() -> i64 { return compute() }",
+        );
+        let (wast, _) = check_source(&pure_wasm_src).expect("wasm check ok");
+        let wir = lower_module(&wast);
+        let wasm = emit_target_binary(&wir, Target::Wasm32).expect("wasm emit");
+        if let Some(out) = run_wasm_in_node(&wasm, "console.log(e.main().toString());") {
+            assert_eq!(out, "1040351", "Wasm V8 effect handler mismatch");
+        }
+
+        // 5. RISC-V RV64IM emulator (integer `!Clock` handler with capture)
+        let rv_src = r#"
+            fn stamp(offset: i64) -> i64 with !Clock {
+                return clock_now_us() + offset
+            }
+            fn main() -> i64 {
+                base := 4000
+                return handle stamp(23) with {
+                    !Clock() => base + 100
+                }
+            }
+        "#;
+        assert_eq!(compile_and_emulate_rv64(rv_src).unwrap(), 4123);
+    }
+
+    #[test]
     fn sha256_matches_nist_vector() {
         let digest = sha256::sha256(b"abc");
         let hex: String = digest.iter().map(|b| format!("{b:02x}")).collect();

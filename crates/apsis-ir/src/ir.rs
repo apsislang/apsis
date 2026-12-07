@@ -306,7 +306,12 @@ pub fn lower_module(ast: &Module) -> IrModule {
         let (func, lifted, errs) = lower_fn(&f, &fn_ret_types, &unit_variants, &mut lift_counter);
         functions.push(func);
         for lf in &lifted {
-            fn_ret_types.insert(lf.name.clone(), IrType::Bool);
+            let lret = lf
+                .ret_ty
+                .as_ref()
+                .map(lower_ast_type)
+                .unwrap_or(IrType::Void);
+            fn_ret_types.insert(lf.name.clone(), lret);
         }
         pending.extend(lifted);
         lowering_errors.extend(errs);
@@ -328,8 +333,222 @@ pub fn lower_module(ast: &Module) -> IrModule {
         functions,
         lowering_errors,
     };
+    specialize_effect_handlers(&mut ir_mod);
     crate::opt::optimize_module(&mut ir_mod);
     ir_mod
+}
+
+type ActiveHandlerMap = BTreeMap<String, (String, Vec<(ValueId, IrType)>)>;
+
+fn callee_uses_any_op(
+    root: &str,
+    ops: &BTreeSet<String>,
+    fn_map: &BTreeMap<String, IrFunction>,
+) -> bool {
+    let mut visited = BTreeSet::new();
+    let mut queue = vec![root.to_string()];
+    while let Some(cur) = queue.pop() {
+        if !visited.insert(cur.clone()) {
+            continue;
+        }
+        let Some(f) = fn_map.get(&cur) else {
+            continue;
+        };
+        for c in &f.calls {
+            if ops.contains(&c.callee) {
+                return true;
+            }
+            if fn_map.contains_key(&c.callee) {
+                queue.push(c.callee.clone());
+            }
+        }
+    }
+    false
+}
+
+fn specialize_fn_body(
+    f: &mut IrFunction,
+    inherited: &ActiveHandlerMap,
+    fn_map: &BTreeMap<String, IrFunction>,
+    new_fns: &mut Vec<IrFunction>,
+    specialized_origins: &mut BTreeSet<String>,
+    counter: &mut usize,
+    depth: usize,
+) {
+    let mut stack: Vec<ActiveHandlerMap> = Vec::new();
+    if !inherited.is_empty() {
+        stack.push(inherited.clone());
+    }
+    let base_depth = stack.len();
+
+    for bi in 0..f.blocks.len() {
+        let insts = f.blocks[bi].insts.clone();
+        for vid in insts {
+            let op = f.ops[vid as usize];
+            match op.opcode {
+                OpCode::PushHandler => {
+                    let h = &f.handlers[op.a as usize];
+                    let mut layer = ActiveHandlerMap::new();
+                    for arm in &h.arms {
+                        let caps: Vec<(ValueId, IrType)> = arm
+                            .captures
+                            .iter()
+                            .map(|&cid| (cid, f.ops[cid as usize].ty))
+                            .collect();
+                        layer.insert(arm.op_name.clone(), (arm.handler_fn.clone(), caps));
+                    }
+                    stack.push(layer);
+                    f.ops[vid as usize].opcode = OpCode::Nop;
+                }
+                OpCode::PopHandler => {
+                    if stack.len() > base_depth {
+                        stack.pop();
+                    }
+                    f.ops[vid as usize].opcode = OpCode::Nop;
+                }
+                OpCode::Call | OpCode::EffectCall if !stack.is_empty() => {
+                    // Flatten active handler stack (innermost layer overrides outer layers).
+                    let mut effective = ActiveHandlerMap::new();
+                    for layer in &stack {
+                        for (k, v) in layer {
+                            effective.insert(k.clone(), v.clone());
+                        }
+                    }
+                    let call_idx = op.a as usize;
+                    let callee = f.calls[call_idx].callee.clone();
+                    if let Some((handler_fn, caps)) = effective.get(&callee) {
+                        f.calls[call_idx].callee = handler_fn.clone();
+                        for &(cid, _) in caps {
+                            f.calls[call_idx].args.push(cid);
+                        }
+                        f.ops[vid as usize].opcode = OpCode::Call;
+                    } else if fn_map.contains_key(&callee) && depth < 16 {
+                        let all_ops: BTreeSet<String> = effective.keys().cloned().collect();
+                        if !callee_uses_any_op(&callee, &all_ops, fn_map) {
+                            continue;
+                        }
+                        let mut orig = fn_map[&callee].clone();
+                        *counter += 1;
+                        let spec_name = format!("{callee}__h{}", *counter);
+                        orig.name = spec_name.clone();
+
+                        let mut child_inherited = ActiveHandlerMap::new();
+                        let mut extra_args = Vec::new();
+                        let mut prepended_insts = Vec::new();
+
+                        for (op_name, (hfn, caps)) in &effective {
+                            let mut single = BTreeSet::new();
+                            single.insert(op_name.clone());
+                            if !callee_uses_any_op(&callee, &single, fn_map) {
+                                continue;
+                            }
+                            let mut child_caps = Vec::with_capacity(caps.len());
+                            for &(caller_vid, cap_ty) in caps {
+                                let p_idx = orig.params.len() as u32;
+                                orig.params.push((format!("__hcap_{p_idx}"), cap_ty, false));
+                                let p_vid = orig.ops.len() as ValueId;
+                                orig.ops.push(IrOp {
+                                    opcode: OpCode::Param,
+                                    ty: cap_ty,
+                                    flags: 0,
+                                    a: p_idx,
+                                    b: 0,
+                                });
+                                prepended_insts.push(p_vid);
+                                child_caps.push((p_vid, cap_ty));
+                                extra_args.push(caller_vid);
+                            }
+                            child_inherited.insert(op_name.clone(), (hfn.clone(), child_caps));
+                        }
+
+                        if !prepended_insts.is_empty() && !orig.blocks.is_empty() {
+                            prepended_insts.extend(orig.blocks[0].insts.iter().copied());
+                            orig.blocks[0].insts = prepended_insts;
+                        }
+
+                        f.calls[call_idx].callee = spec_name;
+                        f.calls[call_idx].args.extend(extra_args);
+                        f.ops[vid as usize].opcode = OpCode::Call;
+                        specialized_origins.insert(callee);
+
+                        specialize_fn_body(
+                            &mut orig,
+                            &child_inherited,
+                            fn_map,
+                            new_fns,
+                            specialized_origins,
+                            counter,
+                            depth + 1,
+                        );
+                        new_fns.push(orig);
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+}
+
+/// Zero-overhead static specialization of `handle ... with { ... }` regions.
+///
+/// Rewrites handled effect operations into direct static calls to their lifted
+/// `__effect_handler_*` functions (passing captured outer locals as trailing
+/// parameters) and monomorphizes transitively called functions inside each
+/// `handle` region. Eliminates `PushHandler`/`PopHandler` so native (ARM64,
+/// x86_64, RISC-V) and WebAssembly backends execute algebraic effect handlers
+/// with zero runtime handler-stack overhead.
+fn specialize_effect_handlers(module: &mut IrModule) {
+    let has_handlers = module.functions.iter().any(|f| !f.handlers.is_empty());
+    if !has_handlers {
+        return;
+    }
+
+    let fn_map: BTreeMap<String, IrFunction> = module
+        .functions
+        .iter()
+        .map(|f| (f.name.clone(), f.clone()))
+        .collect();
+    let mut new_fns = Vec::new();
+    let mut specialized_origins = BTreeSet::new();
+    let mut counter = 0usize;
+    let empty = ActiveHandlerMap::new();
+
+    for f in &mut module.functions {
+        specialize_fn_body(
+            f,
+            &empty,
+            &fn_map,
+            &mut new_fns,
+            &mut specialized_origins,
+            &mut counter,
+            0,
+        );
+    }
+    module.functions.extend(new_fns);
+
+    // Prune original unspecialized effectful functions that are no longer referenced
+    // anywhere after specialization so native/Wasm backends don't see dead effect calls.
+    if !specialized_origins.is_empty() {
+        let mut referenced = BTreeSet::new();
+        for f in &module.functions {
+            if specialized_origins.contains(&f.name) {
+                continue;
+            }
+            for c in &f.calls {
+                referenced.insert(c.callee.clone());
+            }
+            for v in &f.verifies {
+                referenced.insert(v.pred_fn.clone());
+            }
+        }
+        module.functions.retain(|f| {
+            !specialized_origins.contains(&f.name)
+                || f.name == "main"
+                || f.is_shader
+                || f.is_test
+                || referenced.contains(&f.name)
+        });
+    }
 }
 
 /// Collects free (captured) variable names in a closure body.

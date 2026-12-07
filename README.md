@@ -84,7 +84,7 @@ specification is still design, not implementation.
 
 | Subsystem | Status | Notes |
 | :--- | :---: | :--- |
-| `ApsisIR` + optimizer + reverse-mode `grad_*` | ✅ | Autodiff covers single-block scalar `f64` functions (`+ - * /`, neg). |
+| `ApsisIR` + optimizer + effect specialization + reverse-mode `grad_*` | ✅ | Autodiff covers single-block scalar `f64` functions (`+ - * /`, neg); `handle ... with { ... }` regions are statically specialized into direct calls across all CPU & Wasm backends. |
 | Interpreter VM, `.apsislog` record/replay & effect handlers | ✅ | Deterministic replay of `!Clock`/`!Sensor`/`!Infer` plus dynamic `handle ... with { ... }` interception with nesting and outer-variable captures. |
 | 2D tensors, SE(3) poses, drone rollout | 🟡 | Built-in VM primitives, not a general tensor library. |
 | Quantum state-vector simulator, OpenQASM 3 | 🟡 | Exact simulator is real; QASM emitter only handles simple circuits and inlines subcircuits heuristically. |
@@ -109,7 +109,7 @@ specification is still design, not implementation.
 ### Not implemented yet
 
 - **Self-hosting.** `examples/10` and `examples/11` are ordinary Apsis programs that compute ARM64 instruction words; they are *not* a compiler written in Apsis. Stage 1/2 in [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) remain plans.
-- Structured concurrency, arenas/`Place`, `@layout` codegen, `Untrusted` sanitizers, native/Wasm compilation of `handle ... with` (VM-only today), and most of `std.*`.
+- Structured concurrency, arenas/`Place`, `@layout` codegen, `Untrusted` sanitizers, and most of `std.*`.
 
 ---
 
