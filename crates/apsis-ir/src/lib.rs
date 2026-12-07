@@ -1,7 +1,9 @@
 pub mod autodiff;
+pub mod crystallize;
 pub mod ir;
 pub mod vm;
 
+pub use crystallize::{CrystallizeTable, DistilledKernel};
 pub use ir::{lower_module, BlockId, IrFunction, IrModule, IrOp, IrType, OpCode, ValueId};
 pub use vm::{Timeline, Val, Vm};
 
@@ -17,9 +19,6 @@ mod tests {
 
     #[test]
     fn synthesizes_exact_reverse_mode_gradient_in_apsis_ir() {
-        // L(w, x, target) = (w * x - target) * (w * x - target)
-        // dL/dw = 2 * (w * x - target) * x
-        // For w=3.0, x=4.0, target=10.0 => pred=12.0, err=2.0, dL/dw = 2 * 2 * 4 = 16.0!
         let src = r#"
             fn sq_loss(w: f64, x: f64, target: f64) -> f64 {
                 err := w * x - target
@@ -58,16 +57,87 @@ mod tests {
         let (ast, _) = check_source(src).expect("typecheck ok");
         let ir = lower_module(&ast);
 
-        // Live run records `!Clock` into binary `.apsislog`
         let mut live_vm = Vm::new(&ir, Timeline::new_live());
         let (live_val, _) = live_vm.call_fn("main", vec![]).expect("live run ok");
         let log_bytes = live_vm.timeline.to_bytes();
 
-        // Deterministic replay reproduces exact microsecond timestamp + loop result bit-for-bit!
         let replay_tl = Timeline::from_replay_bytes(&log_bytes).expect("valid log");
         let mut replay_vm = Vm::new(&ir, replay_tl);
         let (replay_val, _) = replay_vm.call_fn("main", vec![]).expect("replay run ok");
 
         assert_eq!(live_val, replay_val);
+    }
+
+    #[test]
+    fn executes_enum_match_2d_tensor_training_and_conformal_crystallize() {
+        // 1. Multi-arm enum `match` + 2D Tensor `grad_mse` + `apply_adamw` convergence test
+        let train_src = r#"
+            enum Route {
+                Fast { gain: f64 },
+                Safe { limit: f64 },
+            }
+
+            fn eval_route(r: Route) -> f64 {
+                match r {
+                    Route.Fast { gain } => { return gain * 2.0 },
+                    Route.Safe { limit } => { return limit },
+                }
+                return 0.0
+            }
+
+            fn main() -> f64 {
+                mut w: Tensor[bf16, [2, 2]] = tensor_2d(2, 2, 0.1)
+                x: Tensor[bf16, [2, 2]] = tensor_2d(2, 2, 1.0)
+                y: Tensor[bf16, [2, 2]] = tensor_2d(2, 2, 2.0)
+
+                loss_before := mse_loss(w, x, y)
+                mut step := 0
+                while step < 20 {
+                    dw := grad_mse(w, x, y)
+                    apply_adamw(inout w, dw, 0.08)
+                    step += 1
+                }
+                loss_after := mse_loss(w, x, y)
+
+                r := Route.Safe { limit: 10.0 }
+                bonus := eval_route(r)
+                // Return positive improvement + matched variant value (10.0)
+                return (loss_before - loss_after) + bonus
+            }
+        "#;
+        let (ast, _) = check_source(train_src).expect("check ok");
+        let ir = lower_module(&ast);
+        let mut vm = Vm::new(&ir, Timeline::new_live());
+        let (res, _) = vm.call_fn("main", vec![]).expect("train run ok");
+        assert!(res.as_f64() > 10.5, "expected MSE reduction + 10.0, got {res:?}");
+
+        // 2. `@crystallize` distills after `min_traces: 4`, hits fast-path in-distribution (0 `!Infer` calls!),
+        //    and falls back to `!Infer` on out-of-distribution (OOD) shift!
+        let cryst_src = r#"
+            @crystallize(min_traces: 4)
+            fn smart_scale(x: f64) -> f64 with !Infer {
+                c: Claim[f64] = infer_f64(x)
+                return c.verify_or(|v| v >= -1000.0, 0.0)
+            }
+        "#;
+        let (c_ast, _) = check_source(cryst_src).expect("check ok");
+        let c_ir = lower_module(&c_ast);
+        let mut c_vm = Vm::new(&c_ir, Timeline::new_live());
+
+        for x in [10.0, 20.0, 30.0, 40.0] {
+            let _ = c_vm.call_fn("smart_scale", vec![Val::Float(x)]).unwrap();
+        }
+        assert_eq!(c_vm.timeline.events.len(), 4); // 4 `!Infer` calls recorded
+
+        // 5th call in-distribution (`x = 25.0`): served by crystallized fast-path (ZERO new `!Infer` events!)
+        let (pred, _) = c_vm.call_fn("smart_scale", vec![Val::Float(25.0)]).unwrap();
+        assert!((pred.as_f64() - 25.0 * 0.85).abs() < 1e-9);
+        assert_eq!(c_vm.timeline.events.len(), 4);
+        assert_eq!(c_vm.crystal.state("smart_scale").unwrap().fast_path_hits, 1);
+
+        // 6th call out-of-distribution (`x = 999.0`): Conformal OOD guard triggers fallback to `!Infer`!
+        let _ = c_vm.call_fn("smart_scale", vec![Val::Float(999.0)]).unwrap();
+        assert_eq!(c_vm.timeline.events.len(), 5);
+        assert_eq!(c_vm.crystal.state("smart_scale").unwrap().ood_fallbacks, 1);
     }
 }

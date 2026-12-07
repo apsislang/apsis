@@ -757,9 +757,25 @@ impl Checker {
                     unit: u,
                 }
             }
-            Expr::StringLit { .. } => Ty::Named {
-                name: "Str".to_string(),
-            },
+            Expr::StringLit {
+                prefix,
+                value,
+                span,
+            } => {
+                if let Some(pref) = prefix {
+                    match crate::literals::validate_and_pack_literal(pref, value, *span) {
+                        Ok(packed) => {
+                            return Ty::Named { name: packed.kind };
+                        }
+                        Err(diag) => {
+                            self.diagnostics.push(diag);
+                        }
+                    }
+                }
+                Ty::Named {
+                    name: "Str".to_string(),
+                }
+            }
             Expr::BoolLit { .. } => Ty::Named {
                 name: "bool".to_string(),
             },

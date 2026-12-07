@@ -102,6 +102,11 @@ fn compile_fn_arm64(
                     emit_mov_imm64(words, 9, u64::from(op.a != 0));
                     words.push(enc_str_x(9, val_off(vid)));
                 }
+                OpCode::ConstFloat => {
+                    let bits = f.float_pool[op.a as usize].to_bits();
+                    emit_mov_imm64(words, 9, bits);
+                    words.push(enc_str_x(9, val_off(vid)));
+                }
                 OpCode::Move => {
                     if op.flags == 0 {
                         words.push(enc_ldr_x(9, val_off(op.b)));
@@ -114,7 +119,13 @@ fn compile_fn_arm64(
                 }
                 OpCode::Neg => {
                     words.push(enc_ldr_x(9, val_off(op.a)));
-                    words.push(0xCB09_03E9); // neg x9, x9 (sub x9, xzr, x9)
+                    if op.ty == apsis_ir::IrType::F64 {
+                        words.push(0x9E67_0129); // fmov d9, x9
+                        words.push(0x1E61_4129); // fneg d9, d9
+                        words.push(0x9E66_0129); // fmov x9, d9
+                    } else {
+                        words.push(0xCB09_03E9); // neg x9, x9
+                    }
                     words.push(enc_str_x(9, val_off(vid)));
                 }
                 OpCode::Not => {
@@ -126,16 +137,29 @@ fn compile_fn_arm64(
                 OpCode::Add | OpCode::Sub | OpCode::Mul | OpCode::Div | OpCode::Rem => {
                     words.push(enc_ldr_x(9, val_off(op.a)));
                     words.push(enc_ldr_x(10, val_off(op.b)));
-                    match op.opcode {
-                        OpCode::Add => words.push(0x8B0A_0129), // add x9, x9, x10
-                        OpCode::Sub => words.push(0xCB0A_0129), // sub x9, x9, x10
-                        OpCode::Mul => words.push(0x9B0A_7D29), // mul x9, x9, x10
-                        OpCode::Div => words.push(0x9ACA_0D29), // sdiv x9, x9, x10
-                        OpCode::Rem => {
-                            words.push(0x9ACA_0D2B); // sdiv x11, x9, x10
-                            words.push(0x9B0A_A569); // msub x9, x11, x10, x9
+                    if op.ty == apsis_ir::IrType::F64 {
+                        words.push(0x9E67_0129); // fmov d9, x9
+                        words.push(0x9E67_014A); // fmov d10, x10
+                        match op.opcode {
+                            OpCode::Add => words.push(0x1E6A_2929), // fadd d9, d9, d10
+                            OpCode::Sub => words.push(0x1E6A_3929), // fsub d9, d9, d10
+                            OpCode::Mul => words.push(0x1E6A_0929), // fmul d9, d9, d10
+                            OpCode::Div => words.push(0x1E6A_1929), // fdiv d9, d9, d10
+                            _ => {}
                         }
-                        _ => unreachable!(),
+                        words.push(0x9E66_0129); // fmov x9, d9
+                    } else {
+                        match op.opcode {
+                            OpCode::Add => words.push(0x8B0A_0129), // add x9, x9, x10
+                            OpCode::Sub => words.push(0xCB0A_0129), // sub x9, x9, x10
+                            OpCode::Mul => words.push(0x9B0A_7D29), // mul x9, x9, x10
+                            OpCode::Div => words.push(0x9ACA_0D29), // sdiv x9, x9, x10
+                            OpCode::Rem => {
+                                words.push(0x9ACA_0D2B); // sdiv x11, x9, x10
+                                words.push(0x9B0A_A569); // msub x9, x11, x10, x9
+                            }
+                            _ => unreachable!(),
+                        }
                     }
                     words.push(enc_str_x(9, val_off(vid)));
                 }
@@ -174,16 +198,23 @@ fn compile_fn_arm64(
                 }
                 OpCode::Call => {
                     let c = &f.calls[op.a as usize];
-                    for (i, &arg_vid) in c.args.iter().take(8).enumerate() {
-                        words.push(enc_ldr_x(i as u8, val_off(arg_vid)));
+                    if c.callee == "f64_to_i64" && c.args.len() == 1 {
+                        words.push(enc_ldr_x(9, val_off(c.args[0])));
+                        words.push(0x9E67_0129); // fmov d9, x9
+                        words.push(0x9E78_0129); // fcvtzs x9, d9
+                        words.push(enc_str_x(9, val_off(vid)));
+                    } else {
+                        for (i, &arg_vid) in c.args.iter().take(8).enumerate() {
+                            words.push(enc_ldr_x(i as u8, val_off(arg_vid)));
+                        }
+                        let call_idx = words.len();
+                        words.push(0x9400_0000); // patched BL
+                        call_patches.push(CallPatch {
+                            inst_idx: call_idx,
+                            target_fn: c.callee.clone(),
+                        });
+                        words.push(enc_str_x(0, val_off(vid)));
                     }
-                    let call_idx = words.len();
-                    words.push(0x9400_0000); // patched BL
-                    call_patches.push(CallPatch {
-                        inst_idx: call_idx,
-                        target_fn: c.callee.clone(),
-                    });
-                    words.push(enc_str_x(0, val_off(vid)));
                 }
                 OpCode::Jump => {
                     let idx = words.len();

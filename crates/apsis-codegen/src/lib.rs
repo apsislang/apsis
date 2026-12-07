@@ -1,8 +1,10 @@
 pub mod arm64;
 pub mod elf;
+pub mod gpu;
 pub mod macho;
 pub mod sha256;
 pub mod wasm;
+pub mod x86_64;
 
 use apsis_ir::IrModule;
 
@@ -10,7 +12,11 @@ use apsis_ir::IrModule;
 pub enum Target {
     MacosArm64,
     LinuxArm64,
+    LinuxX86_64,
     Wasm32,
+    NvidiaPtx,
+    AppleMetal,
+    VulkanSpirv,
 }
 
 impl Target {
@@ -18,7 +24,11 @@ impl Target {
         match s {
             "macos-arm64" | "aarch64-apple-darwin" | "native" => Some(Self::MacosArm64),
             "linux-arm64" | "aarch64-unknown-linux" | "elf-arm64" => Some(Self::LinuxArm64),
+            "linux-x86_64" | "x86_64-unknown-linux" | "elf-x86_64" => Some(Self::LinuxX86_64),
             "wasm32" | "wasm" => Some(Self::Wasm32),
+            "ptx" | "cuda" | "nvidia-ptx" => Some(Self::NvidiaPtx),
+            "metal" | "msl" | "apple-metal" => Some(Self::AppleMetal),
+            "spirv" | "spv" | "vulkan-spirv" => Some(Self::VulkanSpirv),
             _ => None,
         }
     }
@@ -28,9 +38,28 @@ impl Target {
             Self::MacosArm64
         } else if cfg!(all(target_os = "linux", target_arch = "aarch64")) {
             Self::LinuxArm64
+        } else if cfg!(all(target_os = "linux", target_arch = "x86_64")) {
+            Self::LinuxX86_64
         } else {
             Self::Wasm32
         }
+    }
+
+    pub fn default_extension(self) -> &'static str {
+        match self {
+            Self::MacosArm64 | Self::LinuxArm64 | Self::LinuxX86_64 => "",
+            Self::Wasm32 => "wasm",
+            Self::NvidiaPtx => "ptx",
+            Self::AppleMetal => "metal",
+            Self::VulkanSpirv => "spv",
+        }
+    }
+
+    pub fn is_host_executable(self) -> bool {
+        matches!(
+            self,
+            Self::MacosArm64 | Self::LinuxArm64 | Self::LinuxX86_64
+        )
     }
 }
 
@@ -38,7 +67,11 @@ pub fn emit_target_binary(module: &IrModule, target: Target) -> Result<Vec<u8>, 
     match target {
         Target::MacosArm64 => macho::emit_macos_arm64_macho(module),
         Target::LinuxArm64 => elf::emit_linux_arm64_elf(module),
+        Target::LinuxX86_64 => x86_64::emit_linux_x86_64_elf(module),
         Target::Wasm32 => wasm::emit_wasm_module(module),
+        Target::NvidiaPtx => Ok(gpu::emit_nvidia_ptx(module).into_bytes()),
+        Target::AppleMetal => Ok(gpu::emit_apple_metal(module).into_bytes()),
+        Target::VulkanSpirv => Ok(gpu::emit_vulkan_spirv(module)),
     }
 }
 
@@ -59,17 +92,14 @@ mod tests {
     }
 
     #[test]
-    fn emits_valid_wasm32_and_linux_elf64_binaries() {
+    fn emits_valid_wasm32_linux_elf64_x86_64_and_gpu_targets() {
         let src = r#"
-            fn fib(n: i64) -> i64 {
-                if n <= 1 {
-                    return n
-                } else {
-                    return fib(n - 1) + fib(n - 2)
-                }
+            @shader
+            fn saxpy_kernel(a: f64, x: f64, y: f64) -> f64 {
+                return a * x + y
             }
             fn main() -> i64 {
-                return fib(10)
+                return 42
             }
         "#;
         let (ast, _) = check_source(src).expect("check ok");
@@ -78,16 +108,37 @@ mod tests {
         let wasm_bytes = emit_target_binary(&ir, Target::Wasm32).expect("wasm emit ok");
         assert_eq!(&wasm_bytes[0..8], b"\0asm\x01\x00\x00\x00");
 
-        let elf_bytes = emit_target_binary(&ir, Target::LinuxArm64).expect("elf emit ok");
-        assert_eq!(&elf_bytes[0..4], b"\x7FELF");
+        let elf_arm = emit_target_binary(&ir, Target::LinuxArm64).expect("elf arm64 ok");
+        assert_eq!(&elf_arm[0..4], b"\x7FELF");
+        assert_eq!(u16::from_le_bytes([elf_arm[18], elf_arm[19]]), 183);
+
+        let elf_x64 = emit_target_binary(&ir, Target::LinuxX86_64).expect("elf x86_64 ok");
+        assert_eq!(&elf_x64[0..4], b"\x7FELF");
+        assert_eq!(u16::from_le_bytes([elf_x64[18], elf_x64[19]]), 62);
+
+        let ptx = String::from_utf8(emit_target_binary(&ir, Target::NvidiaPtx).unwrap()).unwrap();
+        assert!(ptx.contains(".version 8.0") && ptx.contains(".visible .entry saxpy_kernel"));
+
+        let msl = String::from_utf8(emit_target_binary(&ir, Target::AppleMetal).unwrap()).unwrap();
+        assert!(msl.contains("kernel void saxpy_kernel"));
+
+        let spv = emit_target_binary(&ir, Target::VulkanSpirv).unwrap();
+        assert_eq!(u32::from_le_bytes([spv[0], spv[1], spv[2], spv[3]]), 0x0723_0203);
     }
 
     #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
     #[test]
-    fn executes_zero_llvm_native_macos_arm64_binary_on_silicon() {
+    fn executes_zero_llvm_native_arm64_int_and_fp64_autodiff_on_silicon() {
         use std::os::unix::fs::PermissionsExt;
 
+        // Synthesizes reverse-mode `grad_sq_loss(3.0, 4.0, 10.0)` (= 16.0) + `fib(10)` (= 55) = 71,
+        // compiles BOTH IEEE-754 ARM64 `fmul`/`fsub`/`fadd` AND integer recursion to bare ARM64
+        // machine code, signs the Mach-O binary in pure Rust, and executes it on Apple Silicon!
         let src = r#"
+            fn sq_loss(w: f64, x: f64, target: f64) -> f64 {
+                err := w * x - target
+                return err * err
+            }
             fn fib(n: i64) -> i64 {
                 if n <= 1 {
                     return n
@@ -96,15 +147,15 @@ mod tests {
                 }
             }
             fn main() -> i64 {
-                // fib(10) = 55 — verify OS process exit status == 55!
-                return fib(10)
+                dl_dw := grad_sq_loss(3.0, 4.0, 10.0)
+                return fib(10) + f64_to_i64(dl_dw)
             }
         "#;
         let (ast, _) = check_source(src).expect("check ok");
         let ir = lower_module(&ast);
         let macho = emit_target_binary(&ir, Target::MacosArm64).expect("macho emit ok");
 
-        let bin_path = std::env::temp_dir().join("apsis_zero_llvm_fib_test");
+        let bin_path = std::env::temp_dir().join("apsis_zero_llvm_fp64_grad_test");
         std::fs::write(&bin_path, &macho).expect("write binary");
         std::fs::set_permissions(&bin_path, std::fs::Permissions::from_mode(0o755))
             .expect("chmod +x");
@@ -114,6 +165,10 @@ mod tests {
             .expect("spawn native arm64 binary");
         let _ = std::fs::remove_file(&bin_path);
 
-        assert_eq!(status.code(), Some(55), "native arm64 binary exit status mismatch!");
+        assert_eq!(
+            status.code(),
+            Some(71),
+            "native ARM64 FP64 autodiff + fib binary exit status mismatch!"
+        );
     }
 }

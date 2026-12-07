@@ -15,6 +15,8 @@ pub enum IrType {
     Bool = 3,
     Str = 4,
     Claim = 5,
+    Record = 6,
+    Tensor = 7,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -50,10 +52,13 @@ pub enum OpCode {
     BranchIf = 27,
     Ret = 28,
     RetVoid = 29,
+    StructInit = 30,
+    FieldGet = 31,
+    VariantTagEq = 32,
+    ArrayLit = 33,
 }
 
 /// Packed 16-byte IR instruction record (`size_of::<IrOp>() == 16`).
-/// A 100,000-instruction module occupies 1.6 MB inside L2 CPU cache.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(C)]
 pub struct IrOp {
@@ -70,7 +75,7 @@ const _: () = assert!(std::mem::size_of::<IrOp>() == 16);
 pub struct CallExtra {
     pub callee: String,
     pub args: Vec<ValueId>,
-    pub inout_slots: Vec<(usize, u32)>, // (arg_idx, local_slot)
+    pub inout_slots: Vec<(usize, u32)>,
 }
 
 #[derive(Debug, Clone)]
@@ -89,6 +94,12 @@ pub struct VerifyExtra {
 }
 
 #[derive(Debug, Clone)]
+pub struct StructInitExtra {
+    pub tag: String,
+    pub fields: Vec<(String, ValueId)>,
+}
+
+#[derive(Debug, Clone)]
 pub struct IrBlock {
     pub id: BlockId,
     pub name: String,
@@ -98,7 +109,9 @@ pub struct IrBlock {
 #[derive(Debug, Clone)]
 pub struct IrFunction {
     pub name: String,
-    pub params: Vec<(String, IrType, bool)>, // (name, ty, is_inout)
+    pub is_shader: bool,
+    pub crystallize_min_traces: Option<usize>,
+    pub params: Vec<(String, IrType, bool)>,
     pub ret_ty: IrType,
     pub ops: Vec<IrOp>,
     pub blocks: Vec<IrBlock>,
@@ -108,6 +121,8 @@ pub struct IrFunction {
     pub calls: Vec<CallExtra>,
     pub branches: Vec<BranchExtra>,
     pub verifies: Vec<VerifyExtra>,
+    pub structs: Vec<StructInitExtra>,
+    pub arrays: Vec<Vec<ValueId>>,
     pub num_locals: u32,
 }
 
@@ -134,7 +149,8 @@ impl IrModule {
                 })
                 .collect::<Vec<_>>()
                 .join(", ");
-            out.push_str(&format!("fn @{}({}) -> {:?} {{\n", f.name, params, f.ret_ty));
+            let tag = if f.is_shader { "@shader " } else { "" };
+            out.push_str(&format!("{tag}fn @{}({}) -> {:?} {{\n", f.name, params, f.ret_ty));
             for bb in &f.blocks {
                 out.push_str(&format!("  bb{} ({}):\n", bb.id, bb.name));
                 for &vid in &bb.insts {
@@ -156,7 +172,13 @@ fn format_op(f: &IrFunction, op: IrOp) -> String {
         OpCode::ConstFloat => format!("const.f64 {:.6}", f.float_pool[op.a as usize]),
         OpCode::ConstBool => format!("const.bool {}", op.a != 0),
         OpCode::ConstStr => format!("const.str {:?}", f.str_pool[op.a as usize]),
-        OpCode::Move => format!("mov slot[{}] <- %{}", op.a, op.b),
+        OpCode::Move => {
+            if op.flags == 0 {
+                format!("mov slot[{}] <- %{}", op.a, op.b)
+            } else {
+                format!("load slot[{}] : {:?}", op.a, op.ty)
+            }
+        }
         OpCode::Neg => format!("neg.{:?} %{}", op.ty, op.a),
         OpCode::Not => format!("not %{}", op.a),
         OpCode::Add => format!("add.{:?} %{}, %{}", op.ty, op.a, op.b),
@@ -192,6 +214,26 @@ fn format_op(f: &IrFunction, op: IrOp) -> String {
             };
             format!("{kind} @{}({args}) : {:?}", c.callee, op.ty)
         }
+        OpCode::StructInit => {
+            let s = &f.structs[op.a as usize];
+            let flds = s
+                .fields
+                .iter()
+                .map(|(k, v)| format!("{k}: %{v}"))
+                .collect::<Vec<_>>()
+                .join(", ");
+            format!("record.init {} {{ {flds} }}", s.tag)
+        }
+        OpCode::FieldGet => format!("record.get %{}.{}", op.a, f.str_pool[op.b as usize]),
+        OpCode::VariantTagEq => format!("variant.tag_eq %{}, {:?}", op.a, f.str_pool[op.b as usize]),
+        OpCode::ArrayLit => {
+            let els = f.arrays[op.a as usize]
+                .iter()
+                .map(|v| format!("%{v}"))
+                .collect::<Vec<_>>()
+                .join(", ");
+            format!("array.lit [{els}]")
+        }
         OpCode::Jump => format!("jmp bb{}", op.a),
         OpCode::BranchIf => {
             let b = &f.branches[op.a as usize];
@@ -204,25 +246,36 @@ fn format_op(f: &IrFunction, op: IrOp) -> String {
 
 pub fn lower_module(ast: &Module) -> IrModule {
     let mut fn_ret_types = BTreeMap::new();
+    let mut unit_variants = Vec::new();
+
     for item in &ast.items {
-        if let Item::FnDecl(f) = item {
-            let rty = f
-                .ret_ty
-                .as_ref()
-                .map(lower_ast_type)
-                .unwrap_or(IrType::Void);
-            fn_ret_types.insert(f.name.clone(), rty);
+        match item {
+            Item::FnDecl(f) => {
+                let rty = f
+                    .ret_ty
+                    .as_ref()
+                    .map(lower_ast_type)
+                    .unwrap_or(IrType::Void);
+                fn_ret_types.insert(f.name.clone(), rty);
+            }
+            Item::EnumDecl { name, variants, .. } => {
+                for v in variants {
+                    if v.fields.is_empty() {
+                        unit_variants.push(format!("{name}.{}", v.name));
+                    }
+                }
+            }
+            _ => {}
         }
     }
 
     let mut functions = Vec::new();
     for item in &ast.items {
         if let Item::FnDecl(f) = item {
-            functions.push(lower_fn(f, &fn_ret_types));
+            functions.push(lower_fn(f, &fn_ret_types, &unit_variants));
         }
     }
 
-    // Collect any `grad_<target>` or `value_and_grad(<target>)` requests and synthesize IR adjoints
     let requested_grads = collect_grad_requests(&functions);
     for target in requested_grads {
         if let Some(primal) = functions.iter().find(|f| f.name == target).cloned() {
@@ -256,16 +309,20 @@ pub fn lower_ast_type(te: &TypeExpr) -> IrType {
         "bool" => IrType::Bool,
         "Str" => IrType::Str,
         "Claim" => IrType::Claim,
-        _ => IrType::I64,
+        "Tensor" => IrType::Tensor,
+        "i8" | "i16" | "i32" | "i64" | "u1" | "u2" | "u8" | "u13" | "u16" | "u32" | "u64"
+        | "usize" => IrType::I64,
+        _ => IrType::Record,
     }
 }
 
 struct FnBuilder<'a> {
     func: IrFunction,
     cur_bb: BlockId,
-    locals: BTreeMap<String, (u32, IrType)>, // name -> (slot, ty)
+    locals: BTreeMap<String, (u32, IrType)>,
     slot_values: BTreeMap<u32, ValueId>,
     fn_ret_types: &'a BTreeMap<String, IrType>,
+    unit_variants: &'a [String],
 }
 
 impl<'a> FnBuilder<'a> {
@@ -280,6 +337,16 @@ impl<'a> FnBuilder<'a> {
         });
         self.func.blocks[self.cur_bb as usize].insts.push(id);
         id
+    }
+
+    fn intern_str(&mut self, s: &str) -> u32 {
+        if let Some(pos) = self.func.str_pool.iter().position(|x| x == s) {
+            pos as u32
+        } else {
+            let idx = self.func.str_pool.len() as u32;
+            self.func.str_pool.push(s.to_string());
+            idx
+        }
     }
 
     fn new_block(&mut self, name: impl Into<String>) -> BlockId {
@@ -337,15 +404,44 @@ impl<'a> FnBuilder<'a> {
     }
 }
 
-fn lower_fn(f: &FnDecl, fn_ret_types: &BTreeMap<String, IrType>) -> IrFunction {
+fn parse_fn_ir_attrs(attrs: &[Attribute]) -> (bool, Option<usize>) {
+    let mut is_shader = false;
+    let mut crystallize = None;
+    for a in attrs {
+        if a.name == "shader" || a.name == "kernel" {
+            is_shader = true;
+        }
+        if a.name == "crystallize" {
+            let mut min_t = 8usize;
+            for (k, v) in &a.args {
+                if k.as_deref() == Some("min_traces") {
+                    if let Expr::IntLit { value, .. } = v {
+                        min_t = (*value).max(2) as usize;
+                    }
+                }
+            }
+            crystallize = Some(min_t);
+        }
+    }
+    (is_shader, crystallize)
+}
+
+fn lower_fn(
+    f: &FnDecl,
+    fn_ret_types: &BTreeMap<String, IrType>,
+    unit_variants: &[String],
+) -> IrFunction {
     let ret_ty = f
         .ret_ty
         .as_ref()
         .map(lower_ast_type)
         .unwrap_or(IrType::Void);
+    let (is_shader, crystallize_min_traces) = parse_fn_ir_attrs(&f.attrs);
 
     let func = IrFunction {
         name: f.name.clone(),
+        is_shader,
+        crystallize_min_traces,
         params: Vec::new(),
         ret_ty,
         ops: Vec::new(),
@@ -360,6 +456,8 @@ fn lower_fn(f: &FnDecl, fn_ret_types: &BTreeMap<String, IrType>) -> IrFunction {
         calls: Vec::new(),
         branches: Vec::new(),
         verifies: Vec::new(),
+        structs: Vec::new(),
+        arrays: Vec::new(),
         num_locals: 0,
     };
 
@@ -369,6 +467,7 @@ fn lower_fn(f: &FnDecl, fn_ret_types: &BTreeMap<String, IrType>) -> IrFunction {
         locals: BTreeMap::new(),
         slot_values: BTreeMap::new(),
         fn_ret_types,
+        unit_variants,
     };
 
     for (idx, p) in f.params.iter().enumerate() {
@@ -462,7 +561,6 @@ fn lower_stmts(b: &mut FnBuilder<'_>, stmts: &[Stmt]) {
                 }
 
                 b.cur_bb = merge_bb;
-                // Reload variables from slots across control-flow join
                 reload_slots(b);
             }
             Stmt::While { cond, body, .. } => {
@@ -494,10 +592,75 @@ fn lower_stmts(b: &mut FnBuilder<'_>, stmts: &[Stmt]) {
             Stmt::Match {
                 scrutinee, arms, ..
             } => {
-                let _ = lower_expr(b, scrutinee);
-                if let Some(first) = arms.first() {
-                    lower_stmts(b, &first.body);
+                let (scrut_v, scrut_ty) = lower_expr(b, scrutinee);
+                let merge_bb = b.new_block("match_merge");
+
+                for (idx, arm) in arms.iter().enumerate() {
+                    let arm_bb = b.new_block(format!("match_arm_{idx}"));
+                    let next_bb = b.new_block(format!("match_next_{idx}"));
+
+                    match &arm.pattern {
+                        Pattern::Wildcard(_) | Pattern::Ident(_, _) => {
+                            b.emit(OpCode::Jump, IrType::Void, 0, arm_bb, 0);
+                        }
+                        Pattern::IntLit(v, _) => {
+                            let cv = b.const_int(*v);
+                            let cond = b.emit(OpCode::Eq, IrType::Bool, 0, scrut_v, cv);
+                            let br_idx = b.func.branches.len() as u32;
+                            b.func.branches.push(BranchExtra {
+                                cond,
+                                then_bb: arm_bb,
+                                else_bb: next_bb,
+                            });
+                            b.emit(OpCode::BranchIf, IrType::Void, 0, br_idx, 0);
+                        }
+                        Pattern::Variant { path, .. } => {
+                            let tag_name = path.join(".");
+                            let sidx = b.intern_str(&tag_name);
+                            let cond = b.emit(OpCode::VariantTagEq, IrType::Bool, 0, scrut_v, sidx);
+                            let br_idx = b.func.branches.len() as u32;
+                            b.func.branches.push(BranchExtra {
+                                cond,
+                                then_bb: arm_bb,
+                                else_bb: next_bb,
+                            });
+                            b.emit(OpCode::BranchIf, IrType::Void, 0, br_idx, 0);
+                        }
+                    }
+
+                    let saved_locals = b.locals.clone();
+                    let saved_slots = b.slot_values.clone();
+                    b.cur_bb = arm_bb;
+
+                    match &arm.pattern {
+                        Pattern::Ident(bind_name, _) => {
+                            b.alloc_slot(bind_name, scrut_ty, scrut_v);
+                        }
+                        Pattern::Variant { bindings, .. } => {
+                            for field_name in bindings {
+                                let fidx = b.intern_str(field_name);
+                                let fv = b.emit(OpCode::FieldGet, IrType::F64, 0, scrut_v, fidx);
+                                b.alloc_slot(field_name, IrType::F64, fv);
+                            }
+                        }
+                        _ => {}
+                    }
+
+                    lower_stmts(b, &arm.body);
+                    if !b.is_terminated(b.cur_bb) {
+                        b.emit(OpCode::Jump, IrType::Void, 0, merge_bb, 0);
+                    }
+
+                    b.locals = saved_locals;
+                    b.slot_values = saved_slots;
+                    b.cur_bb = next_bb;
                 }
+
+                if !b.is_terminated(b.cur_bb) {
+                    b.emit(OpCode::Jump, IrType::Void, 0, merge_bb, 0);
+                }
+                b.cur_bb = merge_bb;
+                reload_slots(b);
             }
             Stmt::Return { expr, .. } => {
                 if let Some(e) = expr {
@@ -514,7 +677,6 @@ fn lower_stmts(b: &mut FnBuilder<'_>, stmts: &[Stmt]) {
     }
 }
 
-/// Emits identity slot reads (`flags = 1` on `OpCode::Move`) so loops & branches observe mutated locals.
 fn reload_slots(b: &mut FnBuilder<'_>) {
     let entries: Vec<(u32, IrType)> = b.locals.values().copied().collect();
     for (slot, ty) in entries {
@@ -531,15 +693,83 @@ fn lower_expr(b: &mut FnBuilder<'_>, expr: &Expr) -> (ValueId, IrType) {
             b.emit(OpCode::ConstBool, IrType::Bool, 0, u32::from(*value), 0),
             IrType::Bool,
         ),
-        Expr::StringLit { value, .. } => {
-            let idx = b.func.str_pool.len() as u32;
-            b.func.str_pool.push(value.clone());
+        Expr::StringLit { prefix, value, span } => {
+            if let Some(pref) = prefix {
+                if let Ok(packed) = apsis_core::literals::validate_and_pack_literal(pref, value, *span)
+                {
+                    let hex: String = packed.packed_bytes.iter().map(|x| format!("{x:02x}")).collect();
+                    let idx = b.intern_str(&format!("{}:{hex}", packed.kind));
+                    return (b.emit(OpCode::ConstStr, IrType::Str, 0, idx, 0), IrType::Str);
+                }
+            }
+            let idx = b.intern_str(value);
             (b.emit(OpCode::ConstStr, IrType::Str, 0, idx, 0), IrType::Str)
+        }
+        Expr::ArrayLit { elements, .. } => {
+            let mut vals = Vec::with_capacity(elements.len());
+            for el in elements {
+                let (v, _) = lower_expr(b, el);
+                vals.push(v);
+            }
+            let aidx = b.func.arrays.len() as u32;
+            b.func.arrays.push(vals);
+            (
+                b.emit(OpCode::ArrayLit, IrType::Tensor, 0, aidx, 0),
+                IrType::Tensor,
+            )
+        }
+        Expr::StructInit { path, fields, .. } => {
+            let tag = path.join(".");
+            let mut lowered_fields = Vec::with_capacity(fields.len());
+            for (fname, fexpr) in fields {
+                let (fv, _) = lower_expr(b, fexpr);
+                lowered_fields.push((fname.clone(), fv));
+            }
+            let sidx = b.func.structs.len() as u32;
+            b.func.structs.push(StructInitExtra {
+                tag,
+                fields: lowered_fields,
+            });
+            (
+                b.emit(OpCode::StructInit, IrType::Record, 0, sidx, 0),
+                IrType::Record,
+            )
+        }
+        Expr::FieldAccess {
+            receiver, field, ..
+        } => {
+            let (rv, _) = lower_expr(b, receiver);
+            let fidx = b.intern_str(field);
+            (
+                b.emit(OpCode::FieldGet, IrType::F64, 0, rv, fidx),
+                IrType::F64,
+            )
         }
         Expr::Path { segments, .. } => {
             if segments.len() == 1 {
                 b.read_var(&segments[0])
             } else {
+                let joined = segments.join(".");
+                if b.unit_variants.iter().any(|u| u == &joined) {
+                    let sidx = b.func.structs.len() as u32;
+                    b.func.structs.push(StructInitExtra {
+                        tag: joined,
+                        fields: Vec::new(),
+                    });
+                    return (
+                        b.emit(OpCode::StructInit, IrType::Record, 0, sidx, 0),
+                        IrType::Record,
+                    );
+                }
+                // `record.field` access when parser parsed `a.b` as a 2-segment Path!
+                if segments.len() == 2 && b.locals.contains_key(&segments[0]) {
+                    let (rv, _) = b.read_var(&segments[0]);
+                    let fidx = b.intern_str(&segments[1]);
+                    return (
+                        b.emit(OpCode::FieldGet, IrType::F64, 0, rv, fidx),
+                        IrType::F64,
+                    );
+                }
                 (b.const_int(0), IrType::I64)
             }
         }
@@ -635,6 +865,10 @@ fn lower_expr(b: &mut FnBuilder<'_>, expr: &Expr) -> (ValueId, IrType) {
                 _ => String::new(),
             };
 
+            if callee_name == "Ok" && args.len() == 1 {
+                return lower_expr(b, &args[0].expr);
+            }
+
             if callee_name == "claim" && args.len() == 1 {
                 let (v, _) = lower_expr(b, &args[0].expr);
                 return (
@@ -670,15 +904,18 @@ fn lower_expr(b: &mut FnBuilder<'_>, expr: &Expr) -> (ValueId, IrType) {
                     | "actuate_f64"
             );
 
-            let ret_ty = if callee_name.starts_with("grad_") || callee_name.ends_with("_f64") {
-                IrType::F64
-            } else if callee_name == "infer_f64" {
-                IrType::Claim
-            } else {
-                b.fn_ret_types
+            let ret_ty = match callee_name.as_str() {
+                "tensor_2d" | "matmul" | "elem_mul" | "grad_mse" => IrType::Tensor,
+                "mse_loss" | "tensor_sum" => IrType::F64,
+                "infer_f64" => IrType::Claim,
+                _ if callee_name.starts_with("grad_") || callee_name.ends_with("_f64") => {
+                    IrType::F64
+                }
+                _ => b
+                    .fn_ret_types
                     .get(&callee_name)
                     .copied()
-                    .unwrap_or(IrType::I64)
+                    .unwrap_or(IrType::I64),
             };
 
             let c_idx = b.func.calls.len() as u32;
@@ -694,7 +931,6 @@ fn lower_expr(b: &mut FnBuilder<'_>, expr: &Expr) -> (ValueId, IrType) {
             };
             let res = b.emit(op, ret_ty, 0, c_idx, 0);
 
-            // Refresh `inout` locals after call
             for (_, slot) in inout_slots {
                 let (_, sty) = b
                     .locals

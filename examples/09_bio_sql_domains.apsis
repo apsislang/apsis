@@ -1,0 +1,47 @@
+// 09_bio_sql_domains.apsis — Domain extensibility (`dna"..."`, `rna"..."`, `sql"..."`,
+// `ip"..."`, `hex"..."`) + 2D Tensor `grad_mse` training + multi-arm enum `match`!
+
+enum ScreeningDecision {
+    Candidate { score: f64 },
+    Reject,
+}
+
+fn score_decision(d: ScreeningDecision) -> f64 {
+    match d {
+        ScreeningDecision.Candidate { score } => {
+            return score * 10.0
+        },
+        ScreeningDecision.Reject => {
+            return 0.0
+        },
+    }
+    return 0.0
+}
+
+fn load_primer() -> DnaSeq2Bit {
+    _mrna := rna"AUGGCCAUUGUAAUGGGCCGCUGAAAGGGUGCCCGAUAG"
+    _query := sql"SELECT seq_id, gc_ratio FROM primers WHERE active = 1"
+    _subnet := ip"192.168.10.0/24"
+    _magic := hex"cafebabe_2026"
+    return dna"ACGTACGTACGTACGT"
+}
+
+fn main() -> f64 {
+    _primer := load_primer()
+
+    // Train a 2x2 bf16 linear projection via functional `grad_mse` + `apply_adamw`
+    mut w: Tensor[bf16, [2, 2]] = tensor_2d(2, 2, 0.2)
+    x: Tensor[bf16, [2, 2]] = tensor_2d(2, 2, 1.0)
+    y: Tensor[bf16, [2, 2]] = tensor_2d(2, 2, 3.0)
+
+    mut epoch := 0
+    while epoch < 25 {
+        dw := grad_mse(w, x, y)
+        apply_adamw(inout w, dw, 0.06)
+        epoch += 1
+    }
+
+    final_loss := mse_loss(w, x, y)
+    dec := ScreeningDecision.Candidate { score: 1.0 - final_loss }
+    return score_decision(dec)
+}

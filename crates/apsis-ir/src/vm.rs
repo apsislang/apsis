@@ -1,5 +1,7 @@
-//! Zero-GC `ApsisIR` Virtual Machine & Deterministic `Timeline` Flight Recorder.
+//! Zero-GC `ApsisIR` Virtual Machine, 2D Tensor Engine, `@crystallize` Runtime & `Timeline` Replay.
 
+use std::collections::BTreeMap;
+use crate::crystallize::CrystallizeTable;
 use crate::ir::*;
 
 #[derive(Debug, Clone, PartialEq)]
@@ -10,6 +12,15 @@ pub enum Val {
     Bool(bool),
     Str(String),
     Claim(Box<Val>),
+    Record {
+        tag: String,
+        fields: BTreeMap<String, Val>,
+    },
+    Tensor {
+        rows: usize,
+        cols: usize,
+        data: Vec<f64>,
+    },
 }
 
 impl Val {
@@ -41,7 +52,6 @@ impl Val {
     }
 }
 
-/// Binary causal flight-recorder entry for deterministic `apsis replay`.
 #[derive(Debug, Clone, PartialEq)]
 pub struct TimelineEvent {
     pub effect: String,
@@ -148,14 +158,22 @@ impl Timeline {
 pub struct Vm<'a> {
     module: &'a IrModule,
     pub timeline: Timeline,
+    pub crystal: CrystallizeTable,
     step_counter: u64,
 }
 
 impl<'a> Vm<'a> {
     pub fn new(module: &'a IrModule, timeline: Timeline) -> Self {
+        let mut crystal = CrystallizeTable::new();
+        for f in &module.functions {
+            if let Some(min_t) = f.crystallize_min_traces {
+                crystal.register_fn(&f.name, min_t);
+            }
+        }
         Self {
             module,
             timeline,
+            crystal,
             step_counter: 0,
         }
     }
@@ -164,6 +182,16 @@ impl<'a> Vm<'a> {
         let Some(func) = self.module.find_fn(name) else {
             return Err(format!("undefined function `@{name}`"));
         };
+
+        // Guarded `@crystallize` check for scalar-input functions:
+        // If distilled AND input passes `< 1 us` conformal OOD bounds, skip `!Infer` effects!
+        if func.crystallize_min_traces.is_some() {
+            if let Some(first_x) = args.first().map(Val::as_f64) {
+                if let Some(fast_y) = self.crystal.try_fast_path(name, first_x) {
+                    return Ok((Val::Float(fast_y), args));
+                }
+            }
+        }
 
         let mut regs = vec![Val::Void; func.ops.len()];
         let mut slots = vec![Val::Void; func.num_locals as usize];
@@ -196,27 +224,127 @@ impl<'a> Vm<'a> {
                             slots[op.a as usize].clone()
                         }
                     }
-                    OpCode::Neg => {
-                        if op.ty == IrType::F64 {
-                            Val::Float(-regs[op.a as usize].as_f64())
-                        } else {
-                            Val::Int(-regs[op.a as usize].as_i64())
+                    OpCode::StructInit => {
+                        let s = &func.structs[op.a as usize];
+                        let mut fields = BTreeMap::new();
+                        for (fname, fvid) in &s.fields {
+                            fields.insert(fname.clone(), regs[*fvid as usize].clone());
+                        }
+                        Val::Record {
+                            tag: s.tag.clone(),
+                            fields,
                         }
                     }
+                    OpCode::FieldGet => {
+                        let fname = &func.str_pool[op.b as usize];
+                        match &regs[op.a as usize] {
+                            Val::Record { fields, .. } => {
+                                fields.get(fname).cloned().unwrap_or(Val::Int(0))
+                            }
+                            _ => Val::Int(0),
+                        }
+                    }
+                    OpCode::VariantTagEq => {
+                        let expected = &func.str_pool[op.b as usize];
+                        let matches_tag = match &regs[op.a as usize] {
+                            Val::Record { tag, .. } => {
+                                tag == expected
+                                    || tag.rsplit('.').next() == expected.rsplit('.').next()
+                            }
+                            _ => false,
+                        };
+                        Val::Bool(matches_tag)
+                    }
+                    OpCode::ArrayLit => {
+                        let ids = &func.arrays[op.a as usize];
+                        let data: Vec<f64> =
+                            ids.iter().map(|&id| regs[id as usize].as_f64()).collect();
+                        let cols = data.len();
+                        Val::Tensor {
+                            rows: 1,
+                            cols,
+                            data,
+                        }
+                    }
+                    OpCode::Neg => match &regs[op.a as usize] {
+                        Val::Float(v) => Val::Float(-v),
+                        _ if op.ty == IrType::F64 => Val::Float(-regs[op.a as usize].as_f64()),
+                        _ => Val::Int(-regs[op.a as usize].as_i64()),
+                    },
                     OpCode::Not => Val::Bool(!regs[op.a as usize].as_bool()),
-                    OpCode::Add => eval_num_bin(op.ty, &regs[op.a as usize], &regs[op.b as usize], |a, b| a + b, |a, b| a + b),
-                    OpCode::Sub => eval_num_bin(op.ty, &regs[op.a as usize], &regs[op.b as usize], |a, b| a - b, |a, b| a - b),
-                    OpCode::Mul => eval_num_bin(op.ty, &regs[op.a as usize], &regs[op.b as usize], |a, b| a * b, |a, b| a * b),
-                    OpCode::Div => eval_num_bin(op.ty, &regs[op.a as usize], &regs[op.b as usize], |a, b| a / b, |a, b| a / b),
-                    OpCode::Rem => Val::Int(regs[op.a as usize].as_i64() % regs[op.b as usize].as_i64()),
-                    OpCode::Eq => eval_cmp(&regs[op.a as usize], &regs[op.b as usize], |a, b| (a - b).abs() < 1e-12, |a, b| a == b),
-                    OpCode::NotEq => eval_cmp(&regs[op.a as usize], &regs[op.b as usize], |a, b| (a - b).abs() >= 1e-12, |a, b| a != b),
-                    OpCode::Lt => eval_cmp(&regs[op.a as usize], &regs[op.b as usize], |a, b| a < b, |a, b| a < b),
-                    OpCode::LtEq => eval_cmp(&regs[op.a as usize], &regs[op.b as usize], |a, b| a <= b, |a, b| a <= b),
-                    OpCode::Gt => eval_cmp(&regs[op.a as usize], &regs[op.b as usize], |a, b| a > b, |a, b| a > b),
-                    OpCode::GtEq => eval_cmp(&regs[op.a as usize], &regs[op.b as usize], |a, b| a >= b, |a, b| a >= b),
-                    OpCode::And => Val::Bool(regs[op.a as usize].as_bool() && regs[op.b as usize].as_bool()),
-                    OpCode::Or => Val::Bool(regs[op.a as usize].as_bool() || regs[op.b as usize].as_bool()),
+                    OpCode::Add => eval_num_bin(
+                        op.ty,
+                        &regs[op.a as usize],
+                        &regs[op.b as usize],
+                        |a, b| a + b,
+                        |a, b| a + b,
+                    ),
+                    OpCode::Sub => eval_num_bin(
+                        op.ty,
+                        &regs[op.a as usize],
+                        &regs[op.b as usize],
+                        |a, b| a - b,
+                        |a, b| a - b,
+                    ),
+                    OpCode::Mul => eval_num_bin(
+                        op.ty,
+                        &regs[op.a as usize],
+                        &regs[op.b as usize],
+                        |a, b| a * b,
+                        |a, b| a * b,
+                    ),
+                    OpCode::Div => eval_num_bin(
+                        op.ty,
+                        &regs[op.a as usize],
+                        &regs[op.b as usize],
+                        |a, b| a / b,
+                        |a, b| a / b,
+                    ),
+                    OpCode::Rem => {
+                        Val::Int(regs[op.a as usize].as_i64() % regs[op.b as usize].as_i64())
+                    }
+                    OpCode::Eq => eval_cmp(
+                        &regs[op.a as usize],
+                        &regs[op.b as usize],
+                        |a, b| (a - b).abs() < 1e-12,
+                        |a, b| a == b,
+                    ),
+                    OpCode::NotEq => eval_cmp(
+                        &regs[op.a as usize],
+                        &regs[op.b as usize],
+                        |a, b| (a - b).abs() >= 1e-12,
+                        |a, b| a != b,
+                    ),
+                    OpCode::Lt => eval_cmp(
+                        &regs[op.a as usize],
+                        &regs[op.b as usize],
+                        |a, b| a < b,
+                        |a, b| a < b,
+                    ),
+                    OpCode::LtEq => eval_cmp(
+                        &regs[op.a as usize],
+                        &regs[op.b as usize],
+                        |a, b| a <= b,
+                        |a, b| a <= b,
+                    ),
+                    OpCode::Gt => eval_cmp(
+                        &regs[op.a as usize],
+                        &regs[op.b as usize],
+                        |a, b| a > b,
+                        |a, b| a > b,
+                    ),
+                    OpCode::GtEq => eval_cmp(
+                        &regs[op.a as usize],
+                        &regs[op.b as usize],
+                        |a, b| a >= b,
+                        |a, b| a >= b,
+                    ),
+                    OpCode::And => {
+                        Val::Bool(regs[op.a as usize].as_bool() && regs[op.b as usize].as_bool())
+                    }
+                    OpCode::Or => {
+                        Val::Bool(regs[op.a as usize].as_bool() || regs[op.b as usize].as_bool())
+                    }
                     OpCode::ClaimWrap => Val::Claim(Box::new(regs[op.a as usize].clone())),
                     OpCode::VerifyOr => {
                         let v = &func.verifies[op.a as usize];
@@ -240,9 +368,14 @@ impl<'a> Vm<'a> {
                     }
                     OpCode::Call | OpCode::EffectCall => {
                         let c = &func.calls[op.a as usize];
-                        let call_args: Vec<Val> =
+                        let mut call_args: Vec<Val> =
                             c.args.iter().map(|&id| regs[id as usize].clone()).collect();
-                        if let Some(builtin_res) = self.exec_builtin(&c.callee, &call_args) {
+                        if let Some(builtin_res) = self.exec_builtin(&c.callee, &mut call_args)? {
+                            for &(arg_idx, slot) in &c.inout_slots {
+                                if let Some(uv) = call_args.get(arg_idx) {
+                                    slots[slot as usize] = uv.clone();
+                                }
+                            }
                             builtin_res
                         } else {
                             let (ret, updated_args) = self.call_fn(&c.callee, call_args)?;
@@ -270,8 +403,15 @@ impl<'a> Vm<'a> {
                         break;
                     }
                     OpCode::Ret => {
+                        let ret_val = regs[op.a as usize].clone();
+                        if func.crystallize_min_traces.is_some() {
+                            if let Some(first_x) = args.first().map(Val::as_f64) {
+                                self.crystal
+                                    .record_verified_trace(name, first_x, ret_val.as_f64());
+                            }
+                        }
                         writeback_inout_params(func, &slots, &mut args);
-                        return Ok((regs[op.a as usize].clone(), args));
+                        return Ok((ret_val, args));
                     }
                     OpCode::RetVoid => {
                         writeback_inout_params(func, &slots, &mut args);
@@ -288,36 +428,161 @@ impl<'a> Vm<'a> {
         }
     }
 
-    fn exec_builtin(&mut self, name: &str, args: &[Val]) -> Option<Val> {
+    fn exec_builtin(&mut self, name: &str, args: &mut [Val]) -> Result<Option<Val>, String> {
         match name {
             "clamp" if args.len() == 3 => {
                 let x = args[0].as_f64();
                 let lo = args[1].as_f64();
                 let hi = args[2].as_f64();
-                Some(Val::Float(x.clamp(lo, hi)))
+                Ok(Some(Val::Float(x.clamp(lo, hi))))
             }
             "abs" if args.len() == 1 => match args[0] {
-                Val::Float(v) => Some(Val::Float(v.abs())),
-                _ => Some(Val::Int(args[0].as_i64().abs())),
+                Val::Float(v) => Ok(Some(Val::Float(v.abs()))),
+                _ => Ok(Some(Val::Int(args[0].as_i64().abs()))),
             },
+            // 2D Tensor Primitives (`tensor_2d`, `matmul`, `elem_mul`, `mse_loss`, `grad_mse`, `apply_adamw`)
+            "tensor_2d" if args.len() == 3 => {
+                let rows = args[0].as_i64().max(1) as usize;
+                let cols = args[1].as_i64().max(1) as usize;
+                let base = args[2].as_f64();
+                let mut data = Vec::with_capacity(rows * cols);
+                for i in 0..(rows * cols) {
+                    data.push(base + (i as f64) * 0.25);
+                }
+                Ok(Some(Val::Tensor { rows, cols, data }))
+            }
+            "matmul" if args.len() == 2 => {
+                let (Val::Tensor { rows: m, cols: k1, data: a }, Val::Tensor { rows: k2, cols: n, data: b }) =
+                    (&args[0], &args[1])
+                else {
+                    return Err("`matmul` expects two 2D Tensor values".to_string());
+                };
+                if k1 != k2 {
+                    return Err(format!("runtime `matmul` shape mismatch: {m}x{k1} vs {k2}x{n}"));
+                }
+                let mut out = vec![0.0; m * n];
+                for r in 0..*m {
+                    for c in 0..*n {
+                        let mut acc = 0.0;
+                        for kk in 0..*k1 {
+                            acc += a[r * k1 + kk] * b[kk * n + c];
+                        }
+                        out[r * n + c] = acc;
+                    }
+                }
+                Ok(Some(Val::Tensor {
+                    rows: *m,
+                    cols: *n,
+                    data: out,
+                }))
+            }
+            "elem_mul" if args.len() == 2 => {
+                if let (
+                    Val::Tensor { rows, cols, data: a },
+                    Val::Tensor { data: b, .. },
+                ) = (&args[0], &args[1])
+                {
+                    let mut out = vec![0.0; a.len()];
+                    for (i, &av) in a.iter().enumerate() {
+                        out[i] = av * b[i % b.len().max(1)];
+                    }
+                    return Ok(Some(Val::Tensor {
+                        rows: *rows,
+                        cols: *cols,
+                        data: out,
+                    }));
+                }
+                Ok(None)
+            }
+            "mse_loss" if args.len() == 3 => {
+                // MSE(X @ W, Y)
+                let pred = self
+                    .exec_builtin("matmul", &mut [args[1].clone(), args[0].clone()])?
+                    .ok_or("matmul failed")?;
+                if let (Val::Tensor { data: p, .. }, Val::Tensor { data: y, .. }) = (&pred, &args[2])
+                {
+                    let n = p.len().max(1) as f64;
+                    let sum_sq: f64 = p.iter().zip(y.iter()).map(|(pv, yv)| (pv - yv).powi(2)).sum();
+                    return Ok(Some(Val::Float(sum_sq / n)));
+                }
+                Ok(None)
+            }
+            "grad_mse" if args.len() == 3 => {
+                // Exact analytical gradient d/dW [ mean((X @ W - Y)^2) ] = (2/N) * X^T @ (X @ W - Y)
+                let pred = self
+                    .exec_builtin("matmul", &mut [args[1].clone(), args[0].clone()])?
+                    .ok_or("matmul failed")?;
+                if let (
+                    Val::Tensor { rows: d, cols: out_c, .. },
+                    Val::Tensor { rows: bsz, cols: d2, data: x },
+                    Val::Tensor { data: p, .. },
+                    Val::Tensor { data: y, .. },
+                ) = (&args[0], &args[1], &pred, &args[2])
+                {
+                    let _ = d2;
+                    let scale = 2.0 / (p.len().max(1) as f64);
+                    let mut dw = vec![0.0; d * out_c];
+                    for i in 0..*d {
+                        for j in 0..*out_c {
+                            let mut acc = 0.0;
+                            for batch in 0..*bsz {
+                                let err = p[batch * out_c + j] - y[batch * out_c + j];
+                                acc += x[batch * d + i] * err;
+                            }
+                            dw[i * out_c + j] = scale * acc;
+                        }
+                    }
+                    return Ok(Some(Val::Tensor {
+                        rows: *d,
+                        cols: *out_c,
+                        data: dw,
+                    }));
+                }
+                Ok(None)
+            }
+            "apply_adamw" if args.len() == 3 => {
+                let lr = args[2].as_f64();
+                if let (
+                    Val::Tensor {
+                        rows,
+                        cols,
+                        data: w_old,
+                    },
+                    Val::Tensor { data: dw, .. },
+                ) = (&args[0], &args[1])
+                {
+                    let updated: Vec<f64> = w_old
+                        .iter()
+                        .zip(dw.iter())
+                        .map(|(&wv, &gv)| wv * (1.0 - 1e-4 * lr) - lr * gv)
+                        .collect();
+                    args[0] = Val::Tensor {
+                        rows: *rows,
+                        cols: *cols,
+                        data: updated,
+                    };
+                    return Ok(Some(Val::Void));
+                }
+                Ok(None)
+            }
             "print_i64" if !args.is_empty() => {
                 let line = format!("{}", args[0].as_i64());
                 println!("{line}");
                 self.timeline.stdout_log.push(line);
-                Some(Val::Void)
+                Ok(Some(Val::Void))
             }
             "print_f64" if !args.is_empty() => {
                 let line = format!("{:.4}", args[0].as_f64());
                 println!("{line}");
                 self.timeline.stdout_log.push(line);
-                Some(Val::Void)
+                Ok(Some(Val::Void))
             }
             "print_str" if !args.is_empty() => {
                 if let Val::Str(s) = &args[0] {
                     println!("{s}");
                     self.timeline.stdout_log.push(s.clone());
                 }
-                Some(Val::Void)
+                Ok(Some(Val::Void))
             }
             "clock_now_us" => {
                 let ts = self.timeline.record_or_replay_i64("Clock", || {
@@ -326,29 +591,29 @@ impl<'a> Vm<'a> {
                         .map(|d| d.as_micros() as i64)
                         .unwrap_or(0)
                 });
-                Some(Val::Int(ts))
+                Ok(Some(Val::Int(ts)))
             }
             "sensor_read_f64" => {
                 let seed = args.first().map(Val::as_f64).unwrap_or(1.0);
                 let reading = self
                     .timeline
                     .record_or_replay_f64("Sensor", || seed * 9.80665);
-                Some(Val::Float(reading))
+                Ok(Some(Val::Float(reading)))
             }
             "infer_f64" => {
                 let hint = args.first().map(Val::as_f64).unwrap_or(0.0);
                 let proposal = self
                     .timeline
                     .record_or_replay_f64("Infer", || hint * 0.85);
-                Some(Val::Claim(Box::new(Val::Float(proposal))))
+                Ok(Some(Val::Claim(Box::new(Val::Float(proposal)))))
             }
             "actuate_f64" if !args.is_empty() => {
                 let v = args[0].as_f64();
                 let line = format!("[!Actuator] command={v:.4}");
                 self.timeline.stdout_log.push(line);
-                Some(Val::Void)
+                Ok(Some(Val::Void))
             }
-            _ => None,
+            _ => Ok(None),
         }
     }
 }

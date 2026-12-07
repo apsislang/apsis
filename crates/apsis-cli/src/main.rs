@@ -1,3 +1,6 @@
+mod lsp;
+mod playground;
+
 use std::env;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -5,7 +8,7 @@ use std::process::ExitCode;
 use std::time::Instant;
 
 use apsis_codegen::{emit_target_binary, Target};
-use apsis_core::{check_source, lexer, parse_source};
+use apsis_core::{check_source, fmt::format_source, lexer, lockfile::Lockfile, parse_source};
 use apsis_ir::{lower_module, Timeline, Vm};
 
 fn collect_apsis_files(path: &Path, out: &mut Vec<PathBuf>) -> std::io::Result<()> {
@@ -28,13 +31,16 @@ fn collect_apsis_files(path: &Path, out: &mut Vec<PathBuf>) -> std::io::Result<(
 
 fn print_usage() {
     eprintln!(
-        "apsis 0.1.0 — Zero-LLVM Sovereign Compiler & Verifier (https://apsislang.org)\n\
+        "apsis 0.1.0 — Zero-LLVM Sovereign Compiler, LSP & Verifier (https://apsislang.org)\n\
          \n\
          USAGE:\n\
-         \x20 apsis check [file.apsis | dir]...                         Verify MVS, linearity, SI units, Pose frames, WCET & contracts\n\
-         \x20 apsis run <file.apsis> [--record <trace.apsislog>]        Compile to ApsisIR (with autodiff) and execute `main`\n\
+         \x20 apsis check [file | dir]... [--lock]                      Verify MVS, linearity, SI units, Pose frames, WCET & contracts\n\
+         \x20 apsis fmt [file | dir]... [--check]                       Format .apsis source files deterministically\n\
+         \x20 apsis run <file.apsis> [--record <trace.apsislog>]        Compile to ApsisIR (with autodiff & @crystallize) and run `main`\n\
          \x20 apsis replay <trace.apsislog> <file.apsis>                Deterministically replay recorded effects bit-for-bit\n\
-         \x20 apsis build <file.apsis> [-o <out>] [--target <target>]   Emit Zero-LLVM native binary (`macos-arm64`, `linux-arm64`, `wasm32`)\n\
+         \x20 apsis build <file.apsis> [-o <out>] [--target <target>]   Emit Zero-LLVM binary (`macos-arm64`, `linux-arm64`, `linux-x86_64`, `wasm32`, `ptx`, `metal`, `spirv`)\n\
+         \x20 apsis lsp                                                 Start stdio JSON-RPC 2.0 Language Server (`apsis-lsp`)\n\
+         \x20 apsis playground [-o <dir>]                               Generate self-contained Wasm playground (`index.html` + `apsis.wasm`)\n\
          \x20 apsis ir <file.apsis>                                     Dump 16-byte packed SoA ApsisIR SSA & synthesized `@grad_*`\n\
          \x20 apsis ast <file.apsis>                                    Dump parsed AST\n\
          \x20 apsis tokens <file.apsis>                                 Dump lexical token stream"
@@ -50,9 +56,18 @@ fn main() -> ExitCode {
 
     match args[0].as_str() {
         "check" => cmd_check(&args[1..]),
+        "fmt" => cmd_fmt(&args[1..]),
         "run" => cmd_run(&args[1..]),
         "replay" => cmd_replay(&args[1..]),
         "build" => cmd_build(&args[1..]),
+        "lsp" => match lsp::run_stdio_lsp() {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(e) => {
+                eprintln!("lsp error: {e}");
+                ExitCode::FAILURE
+            }
+        },
+        "playground" => cmd_playground(&args[1..]),
         "ir" => cmd_ir(&args[1..]),
         "ast" => cmd_ast(&args[1..]),
         "tokens" => cmd_tokens(&args[1..]),
@@ -65,14 +80,21 @@ fn main() -> ExitCode {
 }
 
 fn cmd_check(args: &[String]) -> ExitCode {
-    let targets = if !args.is_empty() {
-        args.iter().map(PathBuf::from).collect::<Vec<_>>()
-    } else {
-        vec![PathBuf::from("examples")]
-    };
+    let mut use_lock = false;
+    let mut paths = Vec::new();
+    for a in args {
+        if a == "--lock" {
+            use_lock = true;
+        } else {
+            paths.push(PathBuf::from(a));
+        }
+    }
+    if paths.is_empty() {
+        paths.push(PathBuf::from("examples"));
+    }
 
     let mut files = Vec::new();
-    for t in &targets {
+    for t in &paths {
         if let Err(e) = collect_apsis_files(t, &mut files) {
             eprintln!("error: cannot read `{}`: {e}", t.display());
             return ExitCode::FAILURE;
@@ -83,11 +105,21 @@ fn cmd_check(args: &[String]) -> ExitCode {
         return ExitCode::FAILURE;
     }
 
+    let lock_path = Path::new("apsis.lock");
+    let mut lock = if use_lock && lock_path.exists() {
+        fs::read_to_string(lock_path)
+            .map(|s| Lockfile::parse(&s))
+            .unwrap_or_default()
+    } else {
+        Lockfile::new()
+    };
+
     let t0 = Instant::now();
     let mut failed = 0usize;
     let mut total_fns = 0usize;
     let mut total_types = 0usize;
     let mut total_contracts = 0usize;
+    let mut cache_hits = 0usize;
 
     for file in &files {
         let disp = file.display().to_string();
@@ -99,11 +131,35 @@ fn cmd_check(args: &[String]) -> ExitCode {
                 continue;
             }
         };
+
+        if use_lock {
+            if let Some(hit) = lock.check_hit(&disp, &src) {
+                cache_hits += 1;
+                total_fns += hit.functions;
+                total_types += hit.types;
+                total_contracts += hit.contracts;
+                println!(
+                    "  \x1b[36m⚡\x1b[0m {} (cached in apsis.lock: {} types, {} fns, {} contracts)",
+                    disp, hit.types, hit.functions, hit.contracts
+                );
+                continue;
+            }
+        }
+
         match check_source(&src) {
             Ok((_, summary)) => {
                 total_fns += summary.functions;
                 total_types += summary.types;
                 total_contracts += summary.contracts_verified;
+                if use_lock {
+                    lock.record(
+                        &disp,
+                        &src,
+                        summary.types,
+                        summary.functions,
+                        summary.contracts_verified,
+                    );
+                }
                 println!(
                     "  \x1b[32m✓\x1b[0m {} ({} types, {} fns, {} units, {} spaces, {} contracts)",
                     disp,
@@ -125,8 +181,16 @@ fn cmd_check(args: &[String]) -> ExitCode {
 
     let elapsed = t0.elapsed();
     if failed == 0 {
+        if use_lock {
+            let _ = fs::write(lock_path, lock.serialize());
+        }
+        let cache_note = if use_lock {
+            format!(" ({cache_hits} lockfile cache hits)")
+        } else {
+            String::new()
+        };
         println!(
-            "\n\x1b[1;32mVerified {} file(s)\x1b[0m ({} types, {} functions, {} contracts) in {:.2} ms — zero external dependencies.",
+            "\n\x1b[1;32mVerified {} file(s)\x1b[0m ({} types, {} functions, {} contracts) in {:.2} ms{cache_note}.",
             files.len(),
             total_types,
             total_fns,
@@ -140,6 +204,51 @@ fn cmd_check(args: &[String]) -> ExitCode {
             files.len()
         );
         ExitCode::FAILURE
+    }
+}
+
+fn cmd_fmt(args: &[String]) -> ExitCode {
+    let mut check_only = false;
+    let mut paths = Vec::new();
+    for a in args {
+        if a == "--check" {
+            check_only = true;
+        } else {
+            paths.push(PathBuf::from(a));
+        }
+    }
+    if paths.is_empty() {
+        paths.push(PathBuf::from("examples"));
+    }
+
+    let mut files = Vec::new();
+    for p in &paths {
+        if let Err(e) = collect_apsis_files(p, &mut files) {
+            eprintln!("error: cannot read `{}`: {e}", p.display());
+            return ExitCode::FAILURE;
+        }
+    }
+
+    let mut unformatted = 0usize;
+    for f in &files {
+        let Ok(src) = fs::read_to_string(f) else {
+            continue;
+        };
+        let formatted = format_source(&src);
+        if formatted != src {
+            if check_only {
+                eprintln!("would reformat `{}`", f.display());
+                unformatted += 1;
+            } else if fs::write(f, &formatted).is_ok() {
+                println!("formatted `{}`", f.display());
+            }
+        }
+    }
+
+    if check_only && unformatted > 0 {
+        ExitCode::FAILURE
+    } else {
+        ExitCode::SUCCESS
     }
 }
 
@@ -281,12 +390,12 @@ fn cmd_build(args: &[String]) -> ExitCode {
             }
             "--target" => {
                 let Some(tname) = args.get(i + 1) else {
-                    eprintln!("error: `--target` expects `macos-arm64`, `linux-arm64`, or `wasm32`");
+                    eprintln!("error: `--target` requires a target name");
                     return ExitCode::FAILURE;
                 };
                 let Some(parsed) = Target::parse(tname) else {
                     eprintln!(
-                        "error: unknown target `{tname}` (supported: `macos-arm64`, `linux-arm64`, `wasm32`)"
+                        "error: unknown target `{tname}` (supported: `macos-arm64`, `linux-arm64`, `linux-x86_64`, `wasm32`, `ptx`, `metal`, `spirv`)"
                     );
                     return ExitCode::FAILURE;
                 };
@@ -302,10 +411,11 @@ fn cmd_build(args: &[String]) -> ExitCode {
             .file_stem()
             .and_then(|s| s.to_str())
             .unwrap_or("a.out");
-        if target == Target::Wasm32 {
-            PathBuf::from(format!("{stem}.wasm"))
-        } else {
+        let ext = target.default_extension();
+        if ext.is_empty() {
             PathBuf::from(stem)
+        } else {
+            PathBuf::from(format!("{stem}.{ext}"))
         }
     };
     let out = out_path.unwrap_or(default_out);
@@ -344,18 +454,66 @@ fn cmd_build(args: &[String]) -> ExitCode {
     }
 
     #[cfg(unix)]
-    if target != Target::Wasm32 {
+    if target.is_host_executable() {
         use std::os::unix::fs::PermissionsExt;
         let _ = fs::set_permissions(&out, fs::Permissions::from_mode(0o755));
     }
 
     let ms = t0.elapsed().as_secs_f64() * 1000.0;
     println!(
-        "\x1b[1;32m✓ Built Zero-LLVM {:?} binary\x1b[0m -> `{}` ({} bytes in {:.2} ms)",
+        "\x1b[1;32m✓ Built Zero-LLVM {:?} artifact\x1b[0m -> `{}` ({} bytes in {:.2} ms)",
         target,
         out.display(),
         bytes.len(),
         ms
+    );
+    ExitCode::SUCCESS
+}
+
+fn cmd_playground(args: &[String]) -> ExitCode {
+    let mut out_dir = PathBuf::from("playground");
+    let mut i = 0;
+    while i < args.len() {
+        if args[i] == "-o" {
+            if let Some(d) = args.get(i + 1) {
+                out_dir = PathBuf::from(d);
+            }
+            i += 2;
+        } else {
+            i += 1;
+        }
+    }
+
+    let t0 = Instant::now();
+    let (wasm, html) = match playground::build_playground_bundle() {
+        Ok(b) => b,
+        Err(e) => {
+            eprintln!("playground build error: {e}");
+            return ExitCode::FAILURE;
+        }
+    };
+
+    if let Err(e) = fs::create_dir_all(&out_dir) {
+        eprintln!("error: cannot create `{}`: {e}", out_dir.display());
+        return ExitCode::FAILURE;
+    }
+    let wasm_path = out_dir.join("apsis_playground.wasm");
+    let html_path = out_dir.join("index.html");
+    if let Err(e) = fs::write(&wasm_path, &wasm) {
+        eprintln!("error: cannot write `{}`: {e}", wasm_path.display());
+        return ExitCode::FAILURE;
+    }
+    if let Err(e) = fs::write(&html_path, &html) {
+        eprintln!("error: cannot write `{}`: {e}", html_path.display());
+        return ExitCode::FAILURE;
+    }
+
+    println!(
+        "\x1b[1;32m✓ Generated WebAssembly playground\x1b[0m -> `{}` & `{}` ({}B Wasm in {:.2} ms)",
+        html_path.display(),
+        wasm_path.display(),
+        wasm.len(),
+        t0.elapsed().as_secs_f64() * 1000.0
     );
     ExitCode::SUCCESS
 }

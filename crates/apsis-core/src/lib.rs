@@ -1,7 +1,10 @@
 pub mod ast;
 pub mod checker;
 pub mod diag;
+pub mod fmt;
 pub mod lexer;
+pub mod literals;
+pub mod lockfile;
 pub mod parser;
 pub mod smt;
 
@@ -207,6 +210,44 @@ mod tests {
     }
 
     #[test]
+    fn validates_compile_time_custom_literals_and_lockfile() {
+        let valid_bio_sql = r#"
+            fn bio_query() -> DnaSeq2Bit {
+                _q := sql"SELECT id, motif FROM sequences WHERE len >= 4"
+                _net := ip"10.0.42.1/24"
+                _key := hex"deadbeef_0102"
+                return dna"ACGTACGT"
+            }
+        "#;
+        let (_, summary) = check_source(valid_bio_sql).expect("valid literals");
+        assert_eq!(summary.functions, 1);
+
+        let bad_dna = r#"
+            fn broken_dna() -> DnaSeq2Bit {
+                return dna"ACGX"
+            }
+        "#;
+        let errs = check_source(bad_dna).unwrap_err();
+        assert!(errs.iter().any(|e| e.kind == "E0602"), "got: {errs:?}");
+
+        let bad_sql = r#"
+            fn broken_sql() {
+                _q := sql"SELEC (1 + 2"
+            }
+        "#;
+        let errs2 = check_source(bad_sql).unwrap_err();
+        assert!(errs2.iter().any(|e| e.kind == "E0604"), "got: {errs2:?}");
+
+        // Verify Lockfile cache hit / miss behavior
+        let mut lock = lockfile::Lockfile::new();
+        lock.record("bio.apsis", valid_bio_sql, 0, 1, 0);
+        let serialized = lock.serialize();
+        let parsed = lockfile::Lockfile::parse(&serialized);
+        assert!(parsed.check_hit("bio.apsis", valid_bio_sql).is_some());
+        assert!(parsed.check_hit("bio.apsis", bad_dna).is_none());
+    }
+
+    #[test]
     fn verifies_all_golden_examples() {
         for file in [
             "../../examples/01_uart_mmio.apsis",
@@ -216,6 +257,8 @@ mod tests {
             "../../examples/05_quantum_vqe.apsis",
             "../../examples/06_autodiff_flight_demo.apsis",
             "../../examples/07_native_arm64_fib.apsis",
+            "../../examples/08_gpu_shader_kernel.apsis",
+            "../../examples/09_bio_sql_domains.apsis",
         ] {
             let src = std::fs::read_to_string(
                 std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(file),

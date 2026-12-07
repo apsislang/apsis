@@ -1,0 +1,18 @@
+// 08_gpu_shader_kernel.apsis — Compiles directly to NVIDIA PTX 8.0 (`--target ptx`),
+// Apple Silicon Metal (`--target metal`), or binary Khronos SPIR-V 1.6 (`--target spirv`),
+// including synthesized reverse-mode `@grad_energy_term`!
+
+fn energy_term(k: f64, disp: f64, rest: f64) -> f64 {
+    stretch := disp - rest
+    return 0.5 * k * stretch * stretch
+}
+
+@shader
+fn spring_force_kernel(k: f64, disp: f64, rest: f64) -> f64 {
+    return grad_energy_term(k, disp, rest)
+}
+
+fn main() -> i64 {
+    force_dk := grad_energy_term(10.0, 5.0, 1.0)
+    return f64_to_i64(force_dk)
+}
