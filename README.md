@@ -94,11 +94,11 @@ specification is still design, not implementation.
 
 | Target | Verified by | Notes |
 | :--- | :--- | :--- |
-| `macos-arm64` | **Native execution** in tests | Int + IEEE-754 `f64` (including NaN-safe compares), calls, branches, loops, stack arrays, `verify_or` closure lifting, `stdout` via `_write`. Self-signed Mach-O. |
+| `macos-arm64` | **Native execution** in tests | Int + IEEE-754 `f64` (NaN-safe compares), calls, branches, loops, stack arrays, zero-heap `~Arena`, `@layout` bitfields, `verify_or`/`.sanitize`, `handle ... with`, `stdout` via `_write`. Self-signed Mach-O. |
 | `linux-arm64` | **Executed in Linux VM (Colima)** in differential tests | Shares ARM64 codegen with `macos-arm64`; Linux ELF64 `SYS_write`/`SYS_exit` verified identically against VM and `macos-arm64`. |
-| `linux-x86_64` | **Executed via QEMU in Linux VM (Colima)** in differential tests | Int + SSE2 IEEE-754 `f64` (NaN-safe `ucomisd`), `f64_to_i64`, stack arrays, `verify_or` closure lifting, Linux `SYS_write`/`SYS_exit`. |
-| `freestanding-riscv64` | **Executed in an in-repo RV64IM emulator** | Recursion, loops, mul/div/rem, 64-bit immediates, `verify_or` closure lifting (integer-only; `f64` rejected explicitly). |
-| `wasm32` | **Executed in V8 (Node)** in tests (skipped if `node` absent) | Loops, branches, recursion, `f64`, autodiff output, `verify_or` closure lifting. |
+| `linux-x86_64` | **Executed via QEMU in Linux VM (Colima)** in differential tests | Int + SSE2 IEEE-754 `f64` (NaN-safe `ucomisd`), `f64_to_i64`, stack arrays, zero-heap `~Arena`, `@layout` bitfields, `verify_or`/`.sanitize`, `handle ... with`, Linux `SYS_write`/`SYS_exit`. |
+| `freestanding-riscv64` | **Executed in an in-repo RV64IM emulator** | Recursion, loops, mul/div/rem, 64-bit immediates, zero-heap `~Arena`, `@layout` bitfields, `verify_or`, `handle ... with` (integer-only; `f64` rejected explicitly). |
+| `wasm32` | **Executed in V8 (Node)** in tests (skipped if `node` absent) | Loops, branches, recursion, `f64`, autodiff output, linear-memory `~Arena`, `@layout` bitfields, `verify_or`, `handle ... with`. |
 | `metal` | **Compiled with Apple `metal` compiler** (`xcrun -sdk macosx metal`, `clang++` fallback) | Straight-line & multi-block control-flow kernels (`if/else`, `while`, calls, `verify_or`) lowered to structured `while`/`switch`; `f64` lowered to `float`. |
 | `ptx` | **Assembled with NVIDIA `ptxas -arch=sm_90`** (when available) | Straight-line & multi-block control-flow kernels (`$BB_` branches, loops, `call.uni`, `verify_or`). |
 | `spirv` | **Validated with Khronos `spirv-val --target-env vulkan1.3`** (when available) | `@shader` kernels emit runnable Vulkan 1.3 `GLCompute` entry points (`LocalSize 64 1 1`, `GlobalInvocationId`, `StorageBuffer` bindings in descriptor set 0) with structured `OpLoopMerge`/`OpSwitch` CFG; non-kernel modules emit `Linkage` libraries. |
@@ -109,7 +109,7 @@ specification is still design, not implementation.
 ### Not implemented yet
 
 - **Self-hosting.** `examples/10` and `examples/11` are ordinary Apsis programs that compute ARM64 instruction words; they are *not* a compiler written in Apsis. Stage 1/2 in [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) remain plans.
-- Native/Wasm codegen for `~Arena` and `~Task`/`~Chan` (VM-only today), `Place` DMA allocators, and broader `std.*` coverage.
+- Native/Wasm codegen for `~Task`/`~Chan` (VM-only today), `Place` DMA allocators, and broader `std.*` coverage.
 
 ---
 

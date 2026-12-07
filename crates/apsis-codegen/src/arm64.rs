@@ -127,13 +127,32 @@ fn compile_fn_arm64(
     rodata: &mut Vec<u8>,
 ) -> Result<(), String> {
     let extra_array_elems: usize = f.arrays.iter().map(Vec::len).sum();
-    let total_qwords = 2 + (f.num_locals as usize) + f.ops.len() + extra_array_elems;
+    let mut extra_arena_qwords: usize = 0;
+    for op in &f.ops {
+        if matches!(op.opcode, OpCode::Call | OpCode::EffectCall) {
+            let c = &f.calls[op.a as usize];
+            if c.callee == "arena_new" && c.args.len() == 1 {
+                let cap_op = f.ops[c.args[0] as usize];
+                if cap_op.opcode != OpCode::ConstInt {
+                    return Err(format!(
+                        "`arena_new` in `{}` requires a compile-time constant capacity on ARM64",
+                        f.name
+                    ));
+                }
+                let cap = f.int_pool[cap_op.a as usize].max(0) as usize;
+                extra_arena_qwords += 2 + cap;
+            }
+        }
+    }
+    let total_qwords =
+        2 + (f.num_locals as usize) + f.ops.len() + extra_array_elems + extra_arena_qwords;
     let frame_bytes = total_qwords.div_ceil(2) * 16;
 
     let slot_off = |s: u32| -> u32 { 16 + s * 8 };
     let val_off = |v: ValueId| -> u32 { 16 + (f.num_locals + v) * 8 };
     let arr_base_start = 16 + ((f.num_locals as usize) + f.ops.len()) * 8;
     let mut cur_arr_byte_off = arr_base_start as u32;
+    let mut cur_arena_byte_off = (arr_base_start + extra_array_elems * 8) as u32;
 
     emit_sub_sp_any(words, frame_bytes as u64);
     words.push(0xA900_7BFD); // stp x29, x30, [sp]
@@ -345,7 +364,51 @@ fn compile_fn_arm64(
                 }
                 OpCode::Call | OpCode::EffectCall => {
                     let c = &f.calls[op.a as usize];
-                    if c.callee == "f64_to_i64" && c.args.len() == 1 {
+                    if c.callee == "arena_new" && c.args.len() == 1 {
+                        let cap_op = f.ops[c.args[0] as usize];
+                        let cap = f.int_pool[cap_op.a as usize].max(0) as usize;
+                        emit_mov_imm64(words, 9, u64::from(cur_arena_byte_off));
+                        words.push(0x8B09_03A9); // add x9, x29, x9
+                        words.push(0xF900_013F); // str xzr, [x9, #0] (len = 0)
+                        emit_ldr_fp(words, 10, val_off(c.args[0]));
+                        words.push(0xF900_052A); // str x10, [x9, #8] (cap)
+                        emit_str_fp(words, 9, val_off(vid));
+                        cur_arena_byte_off += ((2 + cap) * 8) as u32;
+                    } else if c.callee == "arena_push" && c.args.len() == 2 {
+                        emit_ldr_fp(words, 9, val_off(c.args[0]));
+                        emit_ldr_fp(words, 10, val_off(c.args[1]));
+                        words.push(0xF940_012B); // ldr x11, [x9, #0] (idx = len)
+                        words.push(0x9100_412C); // add x12, x9, #16
+                        words.push(0xF82B_798A); // str x10, [x12, x11, lsl #3]
+                        words.push(0x9100_056C); // add x12, x11, #1
+                        words.push(0xF900_012C); // str x12, [x9, #0]
+                        emit_str_fp(words, 11, val_off(vid));
+                    } else if c.callee == "arena_get" && c.args.len() == 2 {
+                        emit_ldr_fp(words, 9, val_off(c.args[0]));
+                        emit_ldr_fp(words, 10, val_off(c.args[1]));
+                        words.push(0x9100_412B); // add x11, x9, #16
+                        words.push(0xF86A_7969); // ldr x9, [x11, x10, lsl #3]
+                        emit_str_fp(words, 9, val_off(vid));
+                    } else if c.callee == "arena_set" && c.args.len() == 3 {
+                        emit_ldr_fp(words, 9, val_off(c.args[0]));
+                        emit_ldr_fp(words, 10, val_off(c.args[1]));
+                        emit_ldr_fp(words, 11, val_off(c.args[2]));
+                        words.push(0x9100_412C); // add x12, x9, #16
+                        words.push(0xF82A_798B); // str x11, [x12, x10, lsl #3]
+                    } else if c.callee == "arena_len" && c.args.len() == 1 {
+                        emit_ldr_fp(words, 9, val_off(c.args[0]));
+                        words.push(0xF940_0129); // ldr x9, [x9, #0]
+                        emit_str_fp(words, 9, val_off(vid));
+                    } else if c.callee == "arena_cap" && c.args.len() == 1 {
+                        emit_ldr_fp(words, 9, val_off(c.args[0]));
+                        words.push(0xF940_0529); // ldr x9, [x9, #8]
+                        emit_str_fp(words, 9, val_off(vid));
+                    } else if c.callee == "arena_reset" && c.args.len() == 1 {
+                        emit_ldr_fp(words, 9, val_off(c.args[0]));
+                        words.push(0xF900_013F); // str xzr, [x9, #0]
+                    } else if c.callee == "arena_free" && c.args.len() == 1 {
+                        // Stack-backed region reclaimed deterministically on frame exit.
+                    } else if c.callee == "f64_to_i64" && c.args.len() == 1 {
                         words.push(enc_ldr_x(9, val_off(c.args[0])));
                         words.push(0x9E67_0129); // fmov d9, x9
                         words.push(0x9E78_0129); // fcvtzs x9, d9

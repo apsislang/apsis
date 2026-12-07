@@ -149,12 +149,30 @@ fn compile_fn_x86_64(
 ) -> Result<(), String> {
     let k0 = (f.num_locals as usize) + f.ops.len();
     let arr_elems: usize = f.arrays.iter().map(Vec::len).sum();
-    let total_qwords = (k0 + arr_elems).div_ceil(2) * 2;
+    let mut arena_qwords: usize = 0;
+    for op in &f.ops {
+        if matches!(op.opcode, OpCode::Call | OpCode::EffectCall) {
+            let c = &f.calls[op.a as usize];
+            if c.callee == "arena_new" && c.args.len() == 1 {
+                let cap_op = f.ops[c.args[0] as usize];
+                if cap_op.opcode != OpCode::ConstInt {
+                    return Err(format!(
+                        "`arena_new` in `{}` requires a compile-time constant capacity on x86_64",
+                        f.name
+                    ));
+                }
+                let cap = f.int_pool[cap_op.a as usize].max(0) as usize;
+                arena_qwords += 2 + cap;
+            }
+        }
+    }
+    let total_qwords = (k0 + arr_elems + arena_qwords).div_ceil(2) * 2;
     let frame_bytes = (total_qwords * 8) as i32;
 
     let slot_disp = |s: u32| -> i32 { -(((s + 1) * 8) as i32) };
     let val_disp = |v: ValueId| -> i32 { -(((f.num_locals + v + 1) * 8) as i32) };
     let mut arr_cursor = 0usize;
+    let mut arena_cursor = arr_elems;
 
     code.push(0x55); // push rbp
     code.extend_from_slice(&[0x48, 0x89, 0xE5]); // mov rbp, rsp
@@ -357,6 +375,56 @@ fn compile_fn_x86_64(
                 OpCode::Call | OpCode::EffectCall => {
                     let c = &f.calls[op.a as usize];
                     match c.callee.as_str() {
+                        "arena_new" if c.args.len() == 1 => {
+                            let cap_op = f.ops[c.args[0] as usize];
+                            let cap = f.int_pool[cap_op.a as usize].max(0) as usize;
+                            let n = 2 + cap;
+                            let base = -(((k0 + arena_cursor + n) * 8) as i32);
+                            arena_cursor += n;
+                            code.extend_from_slice(&[0x48, 0x8D, 0x85]); // lea rax, [rbp+disp32]
+                            code.extend_from_slice(&base.to_le_bytes());
+                            code.extend_from_slice(&[0x48, 0xC7, 0x00, 0, 0, 0, 0]); // mov qword [rax], 0
+                            load_rcx(code, val_disp(c.args[0]));
+                            code.extend_from_slice(&[0x48, 0x89, 0x48, 0x08]); // mov [rax+8], rcx
+                            store_rax(code, dst);
+                        }
+                        "arena_push" if c.args.len() == 2 => {
+                            load_rax(code, val_disp(c.args[0]));
+                            load_rcx(code, val_disp(c.args[1]));
+                            code.extend_from_slice(&[0x48, 0x8B, 0x10]); // mov rdx, [rax]
+                            code.extend_from_slice(&[0x48, 0x89, 0x4C, 0xD0, 0x10]); // mov [rax+rdx*8+16], rcx
+                            code.extend_from_slice(&[0x48, 0x8D, 0x4A, 0x01]); // lea rcx, [rdx+1]
+                            code.extend_from_slice(&[0x48, 0x89, 0x08]); // mov [rax], rcx
+                            code.extend_from_slice(&[0x48, 0x89, 0xD0]); // mov rax, rdx
+                            store_rax(code, dst);
+                        }
+                        "arena_get" if c.args.len() == 2 => {
+                            load_rax(code, val_disp(c.args[0]));
+                            load_rcx(code, val_disp(c.args[1]));
+                            code.extend_from_slice(&[0x48, 0x8B, 0x44, 0xC8, 0x10]); // mov rax, [rax+rcx*8+16]
+                            store_rax(code, dst);
+                        }
+                        "arena_set" if c.args.len() == 3 => {
+                            load_rax(code, val_disp(c.args[0]));
+                            load_rcx(code, val_disp(c.args[1]));
+                            load_rbp(code, 0, 2, val_disp(c.args[2])); // mov rdx, val
+                            code.extend_from_slice(&[0x48, 0x89, 0x54, 0xC8, 0x10]); // mov [rax+rcx*8+16], rdx
+                        }
+                        "arena_len" if c.args.len() == 1 => {
+                            load_rax(code, val_disp(c.args[0]));
+                            code.extend_from_slice(&[0x48, 0x8B, 0x00]); // mov rax, [rax]
+                            store_rax(code, dst);
+                        }
+                        "arena_cap" if c.args.len() == 1 => {
+                            load_rax(code, val_disp(c.args[0]));
+                            code.extend_from_slice(&[0x48, 0x8B, 0x40, 0x08]); // mov rax, [rax+8]
+                            store_rax(code, dst);
+                        }
+                        "arena_reset" if c.args.len() == 1 => {
+                            load_rax(code, val_disp(c.args[0]));
+                            code.extend_from_slice(&[0x48, 0xC7, 0x00, 0, 0, 0, 0]); // mov qword [rax], 0
+                        }
+                        "arena_free" if c.args.len() == 1 => {}
                         "f64_to_i64" if c.args.len() == 1 => {
                             load_rax(code, val_disp(c.args[0]));
                             movq_xmm0_rax(code);

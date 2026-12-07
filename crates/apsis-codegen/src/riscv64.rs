@@ -124,8 +124,25 @@ fn compile_fn_rv64(
     words: &mut Vec<u32>,
     call_patches: &mut Vec<RvCallPatch>,
 ) -> Result<(), String> {
-    // Registers: sp=x2, ra=x1, fp/s0=x8, a0..a7=x10..x17, t0=x5, t1=x6, t2=x7
-    let total_qwords = 2 + (f.num_locals as usize) + f.ops.len();
+    // Registers: sp=x2, ra=x1, fp/s0=x8, a0..a7=x10..x17, t0=x5, t1=x6, t2=x7, t3=x28, t4=x29
+    let mut extra_arena_qwords: usize = 0;
+    for op in &f.ops {
+        if matches!(op.opcode, OpCode::Call | OpCode::EffectCall) {
+            let c = &f.calls[op.a as usize];
+            if c.callee == "arena_new" && c.args.len() == 1 {
+                let cap_op = f.ops[c.args[0] as usize];
+                if cap_op.opcode != OpCode::ConstInt {
+                    return Err(format!(
+                        "`arena_new` in `{}` requires a compile-time constant capacity on RISC-V",
+                        f.name
+                    ));
+                }
+                let cap = f.int_pool[cap_op.a as usize].max(0) as usize;
+                extra_arena_qwords += 2 + cap;
+            }
+        }
+    }
+    let total_qwords = 2 + (f.num_locals as usize) + f.ops.len() + extra_arena_qwords;
     let frame_bytes = (total_qwords.div_ceil(2) * 16) as i32;
     if frame_bytes >= 2048 {
         return Err(format!("RISC-V frame `{}` exceeds 2047B immediate window", f.name));
@@ -133,6 +150,7 @@ fn compile_fn_rv64(
 
     let slot_off = |s: u32| -> i32 { 16 + (s as i32) * 8 };
     let val_off = |v: ValueId| -> i32 { 16 + ((f.num_locals + v) as i32) * 8 };
+    let mut cur_arena_off: i32 = 16 + (((f.num_locals as usize) + f.ops.len()) as i32) * 8;
 
     // Prologue: addi sp, sp, -frame; sd ra, 0(sp); sd s0, 8(sp)
     words.push(enc_addi(2, 2, -frame_bytes));
@@ -276,18 +294,77 @@ fn compile_fn_rv64(
                     words.push(enc_addi(5, 6, 0)); // mv t0, t1
                     words.push(enc_sd(5, 2, val_off(vid)));
                 }
-                OpCode::Call => {
+                OpCode::Call | OpCode::EffectCall => {
                     let c = &f.calls[op.a as usize];
-                    for (i, &avid) in c.args.iter().take(8).enumerate() {
-                        words.push(enc_ld((10 + i) as u8, 2, val_off(avid)));
+                    match c.callee.as_str() {
+                        "arena_new" if c.args.len() == 1 => {
+                            let cap_op = f.ops[c.args[0] as usize];
+                            let cap = f.int_pool[cap_op.a as usize].max(0) as usize;
+                            words.push(enc_addi(5, 2, cur_arena_off)); // t0 = sp + off
+                            words.push(enc_sd(0, 5, 0)); // len = 0
+                            words.push(enc_ld(6, 2, val_off(c.args[0])));
+                            words.push(enc_sd(6, 5, 8)); // cap
+                            words.push(enc_sd(5, 2, val_off(vid)));
+                            cur_arena_off += ((2 + cap) * 8) as i32;
+                        }
+                        "arena_push" if c.args.len() == 2 => {
+                            words.push(enc_ld(5, 2, val_off(c.args[0]))); // t0 = ptr
+                            words.push(enc_ld(6, 2, val_off(c.args[1]))); // t1 = val
+                            words.push(enc_ld(7, 5, 0)); // t2 = idx = len
+                            words.push(enc_addi(29, 0, 3)); // t4 = 3
+                            words.push(enc_r(0x00, 29, 7, 1, 28, 0x33)); // sll t3, t2, t4
+                            words.push(enc_r(0x00, 28, 5, 0, 28, 0x33)); // add t3, t0, t3
+                            words.push(enc_sd(6, 28, 16)); // data[idx] = val
+                            words.push(enc_addi(28, 7, 1)); // t3 = idx + 1
+                            words.push(enc_sd(28, 5, 0)); // len = idx + 1
+                            words.push(enc_sd(7, 2, val_off(vid))); // ret idx
+                        }
+                        "arena_get" if c.args.len() == 2 => {
+                            words.push(enc_ld(5, 2, val_off(c.args[0])));
+                            words.push(enc_ld(6, 2, val_off(c.args[1])));
+                            words.push(enc_addi(7, 0, 3));
+                            words.push(enc_r(0x00, 7, 6, 1, 6, 0x33)); // sll t1, t1, t2
+                            words.push(enc_r(0x00, 6, 5, 0, 5, 0x33)); // add t0, t0, t1
+                            words.push(enc_ld(5, 5, 16));
+                            words.push(enc_sd(5, 2, val_off(vid)));
+                        }
+                        "arena_set" if c.args.len() == 3 => {
+                            words.push(enc_ld(5, 2, val_off(c.args[0])));
+                            words.push(enc_ld(6, 2, val_off(c.args[1])));
+                            words.push(enc_addi(7, 0, 3));
+                            words.push(enc_r(0x00, 7, 6, 1, 6, 0x33));
+                            words.push(enc_r(0x00, 6, 5, 0, 5, 0x33));
+                            words.push(enc_ld(7, 2, val_off(c.args[2])));
+                            words.push(enc_sd(7, 5, 16));
+                        }
+                        "arena_len" if c.args.len() == 1 => {
+                            words.push(enc_ld(5, 2, val_off(c.args[0])));
+                            words.push(enc_ld(5, 5, 0));
+                            words.push(enc_sd(5, 2, val_off(vid)));
+                        }
+                        "arena_cap" if c.args.len() == 1 => {
+                            words.push(enc_ld(5, 2, val_off(c.args[0])));
+                            words.push(enc_ld(5, 5, 8));
+                            words.push(enc_sd(5, 2, val_off(vid)));
+                        }
+                        "arena_reset" if c.args.len() == 1 => {
+                            words.push(enc_ld(5, 2, val_off(c.args[0])));
+                            words.push(enc_sd(0, 5, 0));
+                        }
+                        "arena_free" if c.args.len() == 1 => {}
+                        _ => {
+                            for (i, &avid) in c.args.iter().take(8).enumerate() {
+                                words.push(enc_ld((10 + i) as u8, 2, val_off(avid)));
+                            }
+                            let idx = words.len();
+                            words.push(0x0000_00EF); // patched jal ra
+                            call_patches.push(RvCallPatch {
+                                inst_idx: idx,
+                                target_fn: c.callee.clone(),
+                            });
+                            words.push(enc_sd(10, 2, val_off(vid)));
+                        }
                     }
-                    let idx = words.len();
-                    words.push(0x0000_00EF); // patched jal ra
-                    call_patches.push(RvCallPatch {
-                        inst_idx: idx,
-                        target_fn: c.callee.clone(),
-                    });
-                    words.push(enc_sd(10, 2, val_off(vid)));
                 }
                 OpCode::Jump => {
                     let idx = words.len();
