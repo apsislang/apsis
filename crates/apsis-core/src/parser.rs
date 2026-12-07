@@ -56,6 +56,24 @@ impl Parser {
         }
     }
 
+    fn expect_import_segment(&mut self) -> Result<(String, Span), Diagnostic> {
+        let tok = self.bump();
+        let name = match tok.kind {
+            TokenKind::Ident(s) => s,
+            TokenKind::Space => "space".to_string(),
+            TokenKind::Unit => "unit".to_string(),
+            TokenKind::Type => "type".to_string(),
+            other => {
+                return Err(Diagnostic::error(
+                    "E0010",
+                    format!("expected import path segment, found `{other:?}`"),
+                    tok.span,
+                ))
+            }
+        };
+        Ok((name, tok.span))
+    }
+
     fn expect(&mut self, expected: &TokenKind, ctx: &str) -> Result<Span, Diagnostic> {
         let tok = self.bump();
         if std::mem::discriminant(&tok.kind) == std::mem::discriminant(expected) {
@@ -167,7 +185,7 @@ impl Parser {
                 end = self.expect(&TokenKind::RBrace, "`}` in import list")?;
                 break;
             } else {
-                let (seg, s) = self.expect_ident("import path segment")?;
+                let (seg, s) = self.expect_import_segment()?;
                 end = s;
                 path.push(seg);
             }

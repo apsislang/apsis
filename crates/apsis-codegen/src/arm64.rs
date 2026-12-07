@@ -101,6 +101,22 @@ pub fn compile_module_arm64(module: &IrModule, abi: Arm64Abi) -> Result<Compiled
     Ok(CompiledArm64 { code, fn_offsets })
 }
 
+pub fn emit_freestanding_arm64(module: &IrModule) -> Result<Vec<u8>, String> {
+    let compiled = compile_module_arm64(module, Arm64Abi::Linux)?;
+    let Some(&main_off) = compiled.fn_offsets.get("main") else {
+        return Err("module has no `main` entrypoint".to_string());
+    };
+    // Bare-metal ARMv8-A reset stub (8 bytes):
+    //   bl main
+    //   wfi (0xD503_207F — enter low-power wait with return result in x0)
+    let bl_words = ((8 + main_off) / 4) as u32;
+    let mut raw = Vec::with_capacity(8 + compiled.code.len());
+    raw.extend_from_slice(&(0x9400_0000 | (bl_words & 0x03FF_FFFF)).to_le_bytes());
+    raw.extend_from_slice(&0xD503_207Fu32.to_le_bytes());
+    raw.extend_from_slice(&compiled.code);
+    Ok(raw)
+}
+
 #[allow(clippy::too_many_arguments)]
 fn compile_fn_arm64(
     f: &IrFunction,
@@ -110,26 +126,23 @@ fn compile_fn_arm64(
     str_patches: &mut Vec<StrAdrPatch>,
     rodata: &mut Vec<u8>,
 ) -> Result<(), String> {
-    let total_qwords = 2 + (f.num_locals as usize) + f.ops.len();
+    let extra_array_elems: usize = f.arrays.iter().map(Vec::len).sum();
+    let total_qwords = 2 + (f.num_locals as usize) + f.ops.len() + extra_array_elems;
     let frame_bytes = total_qwords.div_ceil(2) * 16;
-    if frame_bytes >= 4096 {
-        return Err(format!(
-            "function `{}` stack frame exceeds 4095B Stage-0 immediate limit",
-            f.name
-        ));
-    }
 
     let slot_off = |s: u32| -> u32 { 16 + s * 8 };
     let val_off = |v: ValueId| -> u32 { 16 + (f.num_locals + v) * 8 };
+    let arr_base_start = 16 + ((f.num_locals as usize) + f.ops.len()) * 8;
+    let mut cur_arr_byte_off = arr_base_start as u32;
 
-    words.push(enc_sub_sp(frame_bytes as u32));
+    emit_sub_sp_any(words, frame_bytes as u64);
     words.push(0xA900_7BFD); // stp x29, x30, [sp]
     words.push(0x9100_03FD); // mov x29, sp
 
     for &vid in &f.blocks[0].insts {
         let op = f.ops[vid as usize];
         if op.opcode == OpCode::Param && op.a < 8 {
-            words.push(enc_str_x(op.a as u8, val_off(vid)));
+            emit_str_fp(words, op.a as u8, val_off(vid));
         }
     }
 
@@ -162,7 +175,26 @@ fn compile_fn_arm64(
                 OpCode::ConstFloat => {
                     let bits = f.float_pool[op.a as usize].to_bits();
                     emit_mov_imm64(words, 9, bits);
-                    words.push(enc_str_x(9, val_off(vid)));
+                    emit_str_fp(words, 9, val_off(vid));
+                }
+                OpCode::ArrayLit => {
+                    let elems = &f.arrays[op.a as usize];
+                    let base_off = cur_arr_byte_off;
+                    for (i, &evid) in elems.iter().enumerate() {
+                        emit_ldr_fp(words, 9, val_off(evid));
+                        emit_str_fp(words, 9, base_off + (i as u32) * 8);
+                    }
+                    cur_arr_byte_off += (elems.len() as u32) * 8;
+                    // Store pointer `x29 + base_off` into `val_off(vid)`
+                    emit_mov_imm64(words, 9, u64::from(base_off));
+                    words.push(0x8B09_03A9); // add x9, x29, x9
+                    emit_str_fp(words, 9, val_off(vid));
+                }
+                OpCode::ArrayGet => {
+                    emit_ldr_fp(words, 9, val_off(op.a));  // x9 = array base ptr
+                    emit_ldr_fp(words, 10, val_off(op.b)); // x10 = index
+                    words.push(0xF86A_7929);               // ldr x9, [x9, x10, lsl #3]
+                    emit_str_fp(words, 9, val_off(vid));
                 }
                 OpCode::Move => {
                     if op.flags == 0 {
@@ -323,16 +355,16 @@ fn compile_fn_arm64(
                     });
                 }
                 OpCode::Ret => {
-                    words.push(enc_ldr_x(0, val_off(op.a)));
-                    emit_epilogue(words, frame_bytes as u32);
+                    emit_ldr_fp(words, 0, val_off(op.a));
+                    emit_epilogue_any(words, frame_bytes as u64);
                 }
                 OpCode::RetVoid => {
                     emit_mov_imm64(words, 0, 0);
-                    emit_epilogue(words, frame_bytes as u32);
+                    emit_epilogue_any(words, frame_bytes as u64);
                 }
                 _ => {
                     emit_mov_imm64(words, 9, 0);
-                    words.push(enc_str_x(9, val_off(vid)));
+                    emit_str_fp(words, 9, val_off(vid));
                 }
             }
         }
@@ -418,10 +450,42 @@ fn emit_os_write_call(words: &mut Vec<u32>, abi: Arm64Abi) {
     }
 }
 
-fn emit_epilogue(words: &mut Vec<u32>, frame_bytes: u32) {
-    words.push(0xA940_7BFD);
-    words.push(enc_add_sp(frame_bytes));
+fn emit_sub_sp_any(words: &mut Vec<u32>, frame_bytes: u64) {
+    if frame_bytes < 4096 {
+        words.push(enc_sub_sp(frame_bytes as u32));
+    } else {
+        emit_mov_imm64(words, 16, frame_bytes);
+        words.push(0xCB30_63FF); // sub sp, sp, x16 (extended register)
+    }
+}
+
+fn emit_epilogue_any(words: &mut Vec<u32>, frame_bytes: u64) {
+    words.push(0xA940_7BFD); // ldp x29, x30, [sp]
+    if frame_bytes < 4096 {
+        words.push(enc_add_sp(frame_bytes as u32));
+    } else {
+        emit_mov_imm64(words, 16, frame_bytes);
+        words.push(0x8B30_63FF); // add sp, sp, x16
+    }
     words.push(0xD65F_03C0);
+}
+
+fn emit_str_fp(words: &mut Vec<u32>, reg: u8, byte_off: u32) {
+    if byte_off / 8 < 4096 {
+        words.push(enc_str_x(reg, byte_off));
+    } else {
+        emit_mov_imm64(words, 17, u64::from(byte_off));
+        words.push(0xF831_6BA0 | u32::from(reg & 0x1F)); // str xR, [x29, x17]
+    }
+}
+
+fn emit_ldr_fp(words: &mut Vec<u32>, reg: u8, byte_off: u32) {
+    if byte_off / 8 < 4096 {
+        words.push(enc_ldr_x(reg, byte_off));
+    } else {
+        emit_mov_imm64(words, 17, u64::from(byte_off));
+        words.push(0xF871_6BA0 | u32::from(reg & 0x1F)); // ldr xR, [x29, x17]
+    }
 }
 
 fn enc_sub_sp(imm12: u32) -> u32 {

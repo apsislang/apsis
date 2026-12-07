@@ -1,14 +1,8 @@
-// 04_drone_mpc.apsis — SI units, chain-canceling Pose[A -> B] & world-model rollouts
-unit m
-unit s
-unit V
-unit W
-unit ms
-unit B
+// 04_drone_mpc.apsis — SI units (`std.units`), chain-canceling Pose[A -> B] (`std.space`),
+// SE(3) rigid-body transforms & counterfactual world-model rollouts!
 
-space World
-space Body
-space Camera
+import std.units.{m, s, V, W, ms, B}
+import std.space.{World, Body, Camera}
 
 type DroneState = {
     pose:    Pose[Body -> World, m],
@@ -24,24 +18,38 @@ fn obstacle_in_world(
     t_cam_body:   Pose[Camera -> Body, m],
     pt_cam:       Point3[Camera, m],
 ) -> Point3[World, m] {
-    // Chain-cancels: Pose[Body -> World] * Pose[Camera -> Body] => Pose[Camera -> World]
+    // Chain-cancels statically: Pose[Body -> World] * Pose[Camera -> Body] => Pose[Camera -> World]
     t_cam_world: Pose[Camera -> World, m] = t_body_world * t_cam_body
     return t_cam_world * pt_cam
 }
 
 fn compute_braking_vel(dist: f32[m], dt: f32[s]) -> f32[m / s] {
-    // Dimensional algebra: f32[m] / f32[s] => f32[m / s]
     return dist / dt
 }
 
 @envelope(wcet: 4_ms, max_heap: 0_B, watts: 10.0_W)
-fn select_safe_rotor_cmd(
-    state: DroneState,
-    candidates: Array[RotorCmd, 16],
-    inout budget: ~Budget[Time: 3_ms],
-) -> RotorCmd with !GPU, !Actuator {
-    best_claim: Claim[RotorCmd] = simulate_best(state, candidates, inout budget)
-    safe_cmd := best_claim.verify_or(|cmd| is_rotor_within_limits(cmd), emergency_hover())
-    actuate_rotors(safe_cmd)
-    return safe_cmd
+fn select_safe_thrust(alt_m: f64, vz_mps: f64, batt_v: f64, goal_z: f64) -> f64 with !GPU, !Actuator {
+    best_claim: Claim[f64] = simulate_best_thrust(alt_m, vz_mps, batt_v, goal_z)
+    safe_thrust := best_claim.verify_or(|u| u >= 0.0, 9.80665)
+    actuate_f64(safe_thrust)
+    return safe_thrust
+}
+
+@test
+fn test_drone_se3_and_mpc() -> bool with !GPU, !Actuator {
+    t_bw: Pose[Body -> World, m] = pose_rot_z(1.5707963267948966, 10.0, 20.0, 5.0)
+    t_cb: Pose[Camera -> Body, m] = pose_translate(1.0, 0.0, 0.5)
+    pt_c: Point3[Camera, m] = point3(2.0, 0.0, -1.0)
+    pt_w := obstacle_in_world(t_bw, t_cb, pt_c)
+    thrust := select_safe_thrust(0.8, -1.2, 16.0, 2.0)
+    return pt_w[1] > 22.9 && thrust > 9.8
+}
+
+fn main() -> f64 with !GPU, !Actuator {
+    t_bw: Pose[Body -> World, m] = pose_rot_z(1.5707963267948966, 10.0, 20.0, 5.0)
+    t_cb: Pose[Camera -> Body, m] = pose_translate(1.0, 0.0, 0.5)
+    pt_c: Point3[Camera, m] = point3(2.0, 0.0, -1.0)
+    pt_w := obstacle_in_world(t_bw, t_cb, pt_c)
+    thrust := select_safe_thrust(0.8, -1.2, 16.0, 2.0)
+    return pt_w[2] + thrust
 }

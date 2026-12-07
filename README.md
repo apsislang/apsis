@@ -28,12 +28,16 @@ Apsis binds both extremes under one conserved mathematical type system—and com
 Built in 100% pure Rust (`std` only—**zero external crates, zero LLVM, zero `ld`, zero `clang`, zero `nvcc`**):
 
 ```bash
-# 1. Verify all 10 golden .apsis examples + populate content-addressed apsis.lock (~2.5 ms cold / ~0.3 ms warm)
+# 1. Verify all 11 golden .apsis examples + run `@test` suite (~2 ms)
 cargo run -p apsis-cli -- check examples --lock
+cargo run -p apsis-cli -- test examples
 
-# 2. Build & run the Stage-1 self-hosting compiler seed as a Zero-LLVM native Apple Silicon binary
-cargo run -p apsis-cli -- build examples/10_selfhost_compiler_seed.apsis -o /tmp/apsis_seed
-/tmp/apsis_seed
+# 2. Build & run the Stage-1 self-hosted bytecode & ARM64 compiler natively on Apple Silicon
+cargo run -p apsis-cli -- build examples/11_selfhost_bytecode_compiler.apsis -o /tmp/apsis_stage1
+/tmp/apsis_stage1
+
+# 3. Run 3D SE(3) Pose + counterfactual Drone MPC world-model rollouts
+cargo run -p apsis-cli -- run examples/04_drone_mpc.apsis
 
 # 3. Run exact 2^n quantum state-vector VQE simulation & emit OpenQASM 3.0 hardware circuit
 cargo run -p apsis-cli -- run examples/05_quantum_vqe.apsis
@@ -68,7 +72,8 @@ cargo test
 | `@envelope(wcet, max_heap)` & Symbolic/Counterexample SMT | ✅ Working | Difference-logic transitivity, `@rewrite` soundness & concrete `ensures` counterexamples |
 | Packed 16-Byte `ApsisIR`, Optimizer, Autodiff & Replay VM | ✅ Working | Constant folding + `@rewrite` + DCE, `grad_*` / `grad_mse`, `.apsislog` replay |
 | Quantum Simulator (`std.quantum`) & OpenQASM 3.0 (`qasm3`) | ✅ Working | Exact $2^n$ complex state-vector sim, ancilla disentanglement trap & OpenQASM 3.0 |
-| Zero-LLVM CPU & Wasm Backends (`macos-arm64`, `linux-arm64`, `linux-x86_64`, `wasm32`) | ✅ Working | ARM64 int + IEEE-754 `f64`, native `stdout` via Mach-O GOT `_write`, ELF64, `.wasm` |
+| Embedded `std.*`, Multi-File `import` & `apsis test`/`init` | ✅ Working | `std.units`, `std.space`, `std.nn`, workspace `.apsis` loader & `@test` runner |
+| Zero-LLVM CPU, Bare-Metal & Wasm (`macos-arm64`, `linux-arm64`, `linux-x86_64`, `linux-riscv64`, `freestanding-*`, `wasm32`) | ✅ Working | Multi-page Mach-O + GOT `stdout`, ARM64/x86_64/RV64IM ELF64, raw firmware `.bin`, `.wasm` |
 | Zero-LLVM GPU Emitters (`PTX` 8.0, `Metal`, `SPIR-V` 1.6) | ✅ Working | Direct `@shader` & `@grad_*` emission without NVCC, LLVM, or `glslang` |
 | Editor Tooling (`apsis lsp`) & Wasm Playground (`apsis playground`) | ✅ Working | Stdio JSON-RPC 2.0 LSP server + zero-CDN interactive `.wasm` browser bundle |
 | Full Stage-2 Fixed-Point Self-Hosting (`apsis2 == apsis3`) | 🚧 Stage 2 | Seeded in `examples/10_selfhost_compiler_seed.apsis` |

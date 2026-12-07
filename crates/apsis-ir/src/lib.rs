@@ -190,4 +190,37 @@ mod tests {
         let err = bvm.call_fn("main", vec![]).unwrap_err();
         assert!(err.contains("disentanglement violation"), "got: {err}");
     }
+
+    #[test]
+    fn executes_3d_se3_pose_chain_and_counterfactual_drone_rollouts() {
+        let src = r#"
+            import std.units.{m, s, V}
+            import std.space.{World, Body, Camera}
+
+            fn main() -> f64 {
+                // Body is at (10, 20, 5) in World, rotated +90 deg (pi/2) around Z.
+                // Camera is offset (+1, 0, +0.5) in Body -> rotated into World becomes (0, +1, +0.5),
+                // so Camera origin in World = (10, 21, 5.5).
+                // Obstacle at (2, 0, -1) in Camera -> in World = (10, 23, 4.5)!
+                t_bw: Pose[Body -> World, m] = pose_rot_z(1.5707963267948966, 10.0, 20.0, 5.0)
+                t_cb: Pose[Camera -> Body, m] = pose_translate(1.0, 0.0, 0.5)
+                pt_c: Point3[Camera, m] = point3(2.0, 0.0, -1.0)
+
+                pt_w: Point3[World, m] = (t_bw * t_cb) * pt_c
+                obs_y := pt_w[1]
+
+                // Drone at low altitude z=0.7m descending at -1.5 m/s must choose thrust > gravity (9.81)
+                // to avoid violating invariant `z >= 0.5_m`!
+                thrust_claim: Claim[f64] = simulate_best_thrust(0.7, -1.5, 15.8, 2.0)
+                safe_thrust := thrust_claim.verify_or(|u| u >= 0.0, 9.81)
+                return obs_y + safe_thrust
+            }
+        "#;
+        let (ast, _) = check_source(src).expect("check ok");
+        let ir = lower_module(&ast);
+        let mut vm = Vm::new(&ir, Timeline::new_live());
+        let (res, _) = vm.call_fn("main", vec![]).expect("se3 + rollout ok");
+        // obs_y = 23.0, safe_thrust > 12.0 => sum > 35.0
+        assert!(res.as_f64() > 35.0, "got {res:?}");
+    }
 }

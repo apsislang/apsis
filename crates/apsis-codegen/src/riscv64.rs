@@ -1,0 +1,382 @@
+//! Native 64-bit RISC-V (`RV64IM`) machine code generator, static `ELF64` (`linux-riscv64`),
+//! and freestanding bare-metal firmware emitter (`freestanding-riscv64`).
+//! Zero LLVM, zero `riscv64-unknown-elf-ld` — encodes 32-bit RV64IM words directly.
+
+use std::collections::BTreeMap;
+use apsis_ir::{BlockId, IrFunction, IrModule, OpCode, ValueId};
+
+struct RvCallPatch {
+    inst_idx: usize,
+    target_fn: String,
+}
+
+struct RvBranchPatch {
+    inst_idx: usize,
+    target_bb: BlockId,
+    is_beq_zero: bool,
+}
+
+pub fn emit_freestanding_riscv64(module: &IrModule) -> Result<Vec<u8>, String> {
+    let (words, fn_words) = compile_rv64_words(module)?;
+    let Some(&main_w) = fn_words.get("main") else {
+        return Err("module has no `main` entrypoint".to_string());
+    };
+
+    // Bare-metal reset vector at offset 0x0:
+    //   jal ra, main
+    //   ebreak (0x0010_0073 — halts QEMU/OpenOCD cleanly with return value in `a0` / `x10`)
+    let jal_byte_delta = ((2 + main_w) * 4) as i32;
+    let mut out = Vec::with_capacity((2 + words.len()) * 4);
+    out.extend_from_slice(&enc_jal(1, jal_byte_delta).to_le_bytes());
+    out.extend_from_slice(&0x0010_0073u32.to_le_bytes());
+    for w in words {
+        out.extend_from_slice(&w.to_le_bytes());
+    }
+    Ok(out)
+}
+
+pub fn emit_linux_riscv64_elf(module: &IrModule) -> Result<Vec<u8>, String> {
+    let (words, fn_words) = compile_rv64_words(module)?;
+    let Some(&main_w) = fn_words.get("main") else {
+        return Err("module has no `main` entrypoint".to_string());
+    };
+
+    // Linux RV64 `_start` stub (3 instructions = 12 bytes):
+    //   jal ra, main          (return value lands in `a0` = x10)
+    //   addi a7, x0, 93       (Linux RV64 SYS_exit = 93, a7 = x17)
+    //   ecall                 (0x0000_0073)
+    let jal_byte_delta = ((3 + main_w) * 4) as i32;
+    let mut text = Vec::with_capacity((3 + words.len()) * 4);
+    text.extend_from_slice(&enc_jal(1, jal_byte_delta).to_le_bytes());
+    text.extend_from_slice(&enc_addi(17, 0, 93).to_le_bytes());
+    text.extend_from_slice(&0x0000_0073u32.to_le_bytes());
+    for w in words {
+        text.extend_from_slice(&w.to_le_bytes());
+    }
+
+    let base_vaddr: u64 = 0x0001_0000;
+    let ehdr_size: u64 = 64;
+    let phdr_size: u64 = 56;
+    let code_offset: u64 = ehdr_size + phdr_size;
+    let entry_vaddr: u64 = base_vaddr + code_offset;
+    let total_size: u64 = code_offset + (text.len() as u64);
+
+    let mut elf = Vec::with_capacity(total_size as usize);
+    elf.extend_from_slice(b"\x7FELF");
+    elf.push(2); // ELFCLASS64
+    elf.push(1); // ELFDATA2LSB
+    elf.push(1); // EV_CURRENT
+    elf.push(0); // SYSV
+    elf.extend_from_slice(&[0u8; 8]);
+    elf.extend_from_slice(&2u16.to_le_bytes());   // ET_EXEC
+    elf.extend_from_slice(&243u16.to_le_bytes()); // EM_RISCV (243)
+    elf.extend_from_slice(&1u32.to_le_bytes());
+    elf.extend_from_slice(&entry_vaddr.to_le_bytes());
+    elf.extend_from_slice(&ehdr_size.to_le_bytes());
+    elf.extend_from_slice(&0u64.to_le_bytes());
+    elf.extend_from_slice(&0x0004u32.to_le_bytes()); // EF_RISCV_FLOAT_ABI_DOUBLE
+    elf.extend_from_slice(&(ehdr_size as u16).to_le_bytes());
+    elf.extend_from_slice(&(phdr_size as u16).to_le_bytes());
+    elf.extend_from_slice(&1u16.to_le_bytes());
+    elf.extend_from_slice(&0u16.to_le_bytes());
+    elf.extend_from_slice(&0u16.to_le_bytes());
+    elf.extend_from_slice(&0u16.to_le_bytes());
+
+    elf.extend_from_slice(&1u32.to_le_bytes()); // PT_LOAD
+    elf.extend_from_slice(&5u32.to_le_bytes()); // PF_R | PF_X
+    elf.extend_from_slice(&0u64.to_le_bytes());
+    elf.extend_from_slice(&base_vaddr.to_le_bytes());
+    elf.extend_from_slice(&base_vaddr.to_le_bytes());
+    elf.extend_from_slice(&total_size.to_le_bytes());
+    elf.extend_from_slice(&total_size.to_le_bytes());
+    elf.extend_from_slice(&0x1000u64.to_le_bytes());
+
+    elf.extend_from_slice(&text);
+    Ok(elf)
+}
+
+fn compile_rv64_words(module: &IrModule) -> Result<(Vec<u32>, BTreeMap<String, usize>), String> {
+    let mut words = Vec::new();
+    let mut fn_words = BTreeMap::new();
+    let mut call_patches = Vec::new();
+
+    for f in &module.functions {
+        fn_words.insert(f.name.clone(), words.len());
+        compile_fn_rv64(f, &mut words, &mut call_patches)?;
+    }
+
+    for cp in call_patches {
+        let Some(&target_w) = fn_words.get(&cp.target_fn) else {
+            return Err(format!("undefined RISC-V symbol `{}`", cp.target_fn));
+        };
+        let byte_delta = ((target_w as i64 - cp.inst_idx as i64) * 4) as i32;
+        words[cp.inst_idx] = enc_jal(1, byte_delta); // jal ra, target
+    }
+
+    Ok((words, fn_words))
+}
+
+fn compile_fn_rv64(
+    f: &IrFunction,
+    words: &mut Vec<u32>,
+    call_patches: &mut Vec<RvCallPatch>,
+) -> Result<(), String> {
+    // Registers: sp=x2, ra=x1, fp/s0=x8, a0..a7=x10..x17, t0=x5, t1=x6, t2=x7
+    let total_qwords = 2 + (f.num_locals as usize) + f.ops.len();
+    let frame_bytes = (total_qwords.div_ceil(2) * 16) as i32;
+    if frame_bytes >= 2048 {
+        return Err(format!("RISC-V frame `{}` exceeds 2047B immediate window", f.name));
+    }
+
+    let slot_off = |s: u32| -> i32 { 16 + (s as i32) * 8 };
+    let val_off = |v: ValueId| -> i32 { 16 + ((f.num_locals + v) as i32) * 8 };
+
+    // Prologue: addi sp, sp, -frame; sd ra, 0(sp); sd s0, 8(sp)
+    words.push(enc_addi(2, 2, -frame_bytes));
+    words.push(enc_sd(1, 2, 0));
+    words.push(enc_sd(8, 2, 8));
+
+    for &vid in &f.blocks[0].insts {
+        let op = f.ops[vid as usize];
+        if op.opcode == OpCode::Param && op.a < 8 {
+            words.push(enc_sd((10 + op.a) as u8, 2, val_off(vid)));
+        }
+    }
+
+    let mut bb_starts = BTreeMap::new();
+    let mut br_patches = Vec::new();
+
+    for bb in &f.blocks {
+        bb_starts.insert(bb.id, words.len());
+        for &vid in &bb.insts {
+            let op = f.ops[vid as usize];
+            match op.opcode {
+                OpCode::Nop | OpCode::Param => {}
+                OpCode::ConstInt => {
+                    let imm = f.int_pool[op.a as usize];
+                    emit_li_rv64(words, 5, imm);
+                    words.push(enc_sd(5, 2, val_off(vid)));
+                }
+                OpCode::ConstBool => {
+                    words.push(enc_addi(5, 0, i32::from(op.a != 0)));
+                    words.push(enc_sd(5, 2, val_off(vid)));
+                }
+                OpCode::Move => {
+                    if op.flags == 0 {
+                        words.push(enc_ld(5, 2, val_off(op.b)));
+                        words.push(enc_sd(5, 2, slot_off(op.a)));
+                        words.push(enc_sd(5, 2, val_off(vid)));
+                    } else {
+                        words.push(enc_ld(5, 2, slot_off(op.a)));
+                        words.push(enc_sd(5, 2, val_off(vid)));
+                    }
+                }
+                OpCode::Neg => {
+                    words.push(enc_ld(5, 2, val_off(op.a)));
+                    words.push(enc_r(0x20, 5, 0, 0, 5, 0x33)); // sub t0, x0, t0
+                    words.push(enc_sd(5, 2, val_off(vid)));
+                }
+                OpCode::Add | OpCode::Sub | OpCode::Mul | OpCode::Div | OpCode::Rem => {
+                    words.push(enc_ld(5, 2, val_off(op.a)));
+                    words.push(enc_ld(6, 2, val_off(op.b)));
+                    let inst = match op.opcode {
+                        OpCode::Add => enc_r(0x00, 6, 5, 0, 5, 0x33), // add t0, t0, t1
+                        OpCode::Sub => enc_r(0x20, 6, 5, 0, 5, 0x33), // sub t0, t0, t1
+                        OpCode::Mul => enc_r(0x01, 6, 5, 0, 5, 0x33), // mul t0, t0, t1 (RV64M)
+                        OpCode::Div => enc_r(0x01, 6, 5, 4, 5, 0x33), // div t0, t0, t1 (RV64M)
+                        OpCode::Rem => enc_r(0x01, 6, 5, 6, 5, 0x33), // rem t0, t0, t1 (RV64M)
+                        _ => unreachable!(),
+                    };
+                    words.push(inst);
+                    words.push(enc_sd(5, 2, val_off(vid)));
+                }
+                OpCode::Lt | OpCode::LtEq | OpCode::Gt | OpCode::GtEq | OpCode::Eq | OpCode::NotEq => {
+                    words.push(enc_ld(5, 2, val_off(op.a)));
+                    words.push(enc_ld(6, 2, val_off(op.b)));
+                    match op.opcode {
+                        OpCode::Lt => words.push(enc_r(0x00, 6, 5, 2, 5, 0x33)), // slt t0, t0, t1
+                        OpCode::Gt => words.push(enc_r(0x00, 5, 6, 2, 5, 0x33)), // slt t0, t1, t0
+                        OpCode::LtEq => {
+                            words.push(enc_r(0x00, 5, 6, 2, 5, 0x33)); // t1 < t0
+                            words.push(enc_xori(5, 5, 1));
+                        }
+                        OpCode::GtEq => {
+                            words.push(enc_r(0x00, 6, 5, 2, 5, 0x33)); // t0 < t1
+                            words.push(enc_xori(5, 5, 1));
+                        }
+                        OpCode::Eq => {
+                            words.push(enc_r(0x20, 6, 5, 0, 5, 0x33)); // sub t0, t0, t1
+                            words.push(0x0012_B293); // sltiu t0, t0, 1 (seqz)
+                        }
+                        OpCode::NotEq => {
+                            words.push(enc_r(0x20, 6, 5, 0, 5, 0x33));
+                            words.push(enc_r(0x00, 5, 0, 3, 5, 0x33)); // sltu t0, x0, t0 (snez)
+                        }
+                        _ => {}
+                    }
+                    words.push(enc_sd(5, 2, val_off(vid)));
+                }
+                OpCode::Call => {
+                    let c = &f.calls[op.a as usize];
+                    for (i, &avid) in c.args.iter().take(8).enumerate() {
+                        words.push(enc_ld((10 + i) as u8, 2, val_off(avid)));
+                    }
+                    let idx = words.len();
+                    words.push(0x0000_00EF); // patched jal ra
+                    call_patches.push(RvCallPatch {
+                        inst_idx: idx,
+                        target_fn: c.callee.clone(),
+                    });
+                    words.push(enc_sd(10, 2, val_off(vid)));
+                }
+                OpCode::Jump => {
+                    let idx = words.len();
+                    words.push(0x0000_006F);
+                    br_patches.push(RvBranchPatch {
+                        inst_idx: idx,
+                        target_bb: op.a,
+                        is_beq_zero: false,
+                    });
+                }
+                OpCode::BranchIf => {
+                    let br = &f.branches[op.a as usize];
+                    words.push(enc_ld(5, 2, val_off(br.cond)));
+                    let beq_idx = words.len();
+                    words.push(0x0002_8063); // beq t0, x0, else_bb
+                    br_patches.push(RvBranchPatch {
+                        inst_idx: beq_idx,
+                        target_bb: br.else_bb,
+                        is_beq_zero: true,
+                    });
+                    let j_idx = words.len();
+                    words.push(0x0000_006F); // jal x0, then_bb
+                    br_patches.push(RvBranchPatch {
+                        inst_idx: j_idx,
+                        target_bb: br.then_bb,
+                        is_beq_zero: false,
+                    });
+                }
+                OpCode::Ret => {
+                    words.push(enc_ld(10, 2, val_off(op.a)));
+                    emit_rv64_epilogue(words, frame_bytes);
+                }
+                OpCode::RetVoid => {
+                    words.push(enc_addi(10, 0, 0));
+                    emit_rv64_epilogue(words, frame_bytes);
+                }
+                _ => {}
+            }
+        }
+    }
+
+    for bp in br_patches {
+        let tw = bb_starts[&bp.target_bb];
+        let byte_delta = ((tw as i64 - bp.inst_idx as i64) * 4) as i32;
+        if bp.is_beq_zero {
+            words[bp.inst_idx] = enc_beq(5, 0, byte_delta);
+        } else {
+            words[bp.inst_idx] = enc_jal(0, byte_delta);
+        }
+    }
+
+    Ok(())
+}
+
+fn emit_rv64_epilogue(words: &mut Vec<u32>, frame_bytes: i32) {
+    words.push(enc_ld(1, 2, 0));
+    words.push(enc_ld(8, 2, 8));
+    words.push(enc_addi(2, 2, frame_bytes));
+    words.push(0x0000_8067); // jalr x0, 0(ra) (ret)
+}
+
+fn emit_li_rv64(words: &mut Vec<u32>, rd: u8, val: i64) {
+    if (-2048..=2047).contains(&val) {
+        words.push(enc_addi(rd, 0, val as i32));
+    } else {
+        // Materialize arbitrary 64-bit constant cleanly via shift-and-add chunks
+        words.push(enc_addi(rd, 0, 0));
+        for shift in (0..64).step_by(11).rev() {
+            let chunk = ((val as u64 >> shift) & 0x7FF) as i32;
+            if shift < 53 {
+                // slli rd, rd, 11
+                words.push(0x00B0_1013 | (u32::from(rd) << 15) | (u32::from(rd) << 7));
+            }
+            if chunk != 0 {
+                words.push(enc_addi(rd, rd, chunk));
+            }
+        }
+    }
+}
+
+fn enc_r(funct7: u8, rs2: u8, rs1: u8, funct3: u8, rd: u8, opcode: u8) -> u32 {
+    (u32::from(funct7) << 25)
+        | (u32::from(rs2) << 20)
+        | (u32::from(rs1) << 15)
+        | (u32::from(funct3) << 12)
+        | (u32::from(rd) << 7)
+        | u32::from(opcode)
+}
+
+fn enc_addi(rd: u8, rs1: u8, imm12: i32) -> u32 {
+    (((imm12 as u32) & 0xFFF) << 20)
+        | (u32::from(rs1) << 15)
+        | (u32::from(rd) << 7)
+        | 0x13
+}
+
+fn enc_xori(rd: u8, rs1: u8, imm12: i32) -> u32 {
+    (((imm12 as u32) & 0xFFF) << 20)
+        | (u32::from(rs1) << 15)
+        | (4u32 << 12)
+        | (u32::from(rd) << 7)
+        | 0x13
+}
+
+fn enc_ld(rd: u8, rs1: u8, imm12: i32) -> u32 {
+    (((imm12 as u32) & 0xFFF) << 20)
+        | (u32::from(rs1) << 15)
+        | (3u32 << 12)
+        | (u32::from(rd) << 7)
+        | 0x03
+}
+
+fn enc_sd(rs2: u8, rs1: u8, imm12: i32) -> u32 {
+    let u = (imm12 as u32) & 0xFFF;
+    let hi = (u >> 5) & 0x7F;
+    let lo = u & 0x1F;
+    (hi << 25)
+        | (u32::from(rs2) << 20)
+        | (u32::from(rs1) << 15)
+        | (3u32 << 12)
+        | (lo << 7)
+        | 0x23
+}
+
+fn enc_beq(rs1: u8, rs2: u8, off: i32) -> u32 {
+    let u = off as u32;
+    let b12 = (u >> 12) & 1;
+    let b11 = (u >> 11) & 1;
+    let b10_5 = (u >> 5) & 0x3F;
+    let b4_1 = (u >> 1) & 0xF;
+    (b12 << 31)
+        | (b10_5 << 25)
+        | (u32::from(rs2) << 20)
+        | (u32::from(rs1) << 15)
+        | (b4_1 << 8)
+        | (b11 << 7)
+        | 0x63
+}
+
+fn enc_jal(rd: u8, off: i32) -> u32 {
+    let u = off as u32;
+    let b20 = (u >> 20) & 1;
+    let b19_12 = (u >> 12) & 0xFF;
+    let b11 = (u >> 11) & 1;
+    let b10_1 = (u >> 1) & 0x3FF;
+    (b20 << 31)
+        | (b10_1 << 21)
+        | (b11 << 20)
+        | (b19_12 << 12)
+        | (u32::from(rd) << 7)
+        | 0x6F
+}

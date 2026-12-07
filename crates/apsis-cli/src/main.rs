@@ -9,10 +9,10 @@ use std::time::Instant;
 
 use apsis_codegen::{emit_target_binary, Target};
 use apsis_core::{
-    c_import::import_c_header, check_source, fmt::format_source, lexer, lockfile::Lockfile,
+    c_import::import_c_header, check_file, fmt::format_source, lexer, lockfile::Lockfile,
     parse_source,
 };
-use apsis_ir::{lower_module, Timeline, Vm};
+use apsis_ir::{lower_module, Timeline, Val, Vm};
 
 fn collect_apsis_files(path: &Path, out: &mut Vec<PathBuf>) -> std::io::Result<()> {
     if path.is_file() {
@@ -38,10 +38,12 @@ fn print_usage() {
          \n\
          USAGE:\n\
          \x20 apsis check [file | dir]... [--lock]                      Verify MVS, linearity, SI units, Pose frames, WCET & contracts\n\
+         \x20 apsis test [file | dir]...                                Execute `@test` functions across .apsis modules\n\
+         \x20 apsis init <project_dir>                                  Scaffold a new Apsis workspace (`apsis.toml` + `src/`)\n\
          \x20 apsis fmt [file | dir]... [--check]                       Format .apsis source files deterministically\n\
          \x20 apsis run <file.apsis> [--record <trace.apsislog>]        Compile to ApsisIR (with autodiff & @crystallize) and run `main`\n\
          \x20 apsis replay <trace.apsislog> <file.apsis>                Deterministically replay recorded effects bit-for-bit\n\
-         \x20 apsis build <file.apsis> [-o <out>] [--target <target>]   Emit Zero-LLVM binary (`macos-arm64`, `linux-arm64`, `linux-x86_64`, `wasm32`, `ptx`, `metal`, `spirv`, `qasm3`)\n\
+         \x20 apsis build <file.apsis> [-o <out>] [--target <target>]   Emit Zero-LLVM binary (`macos-arm64`, `linux-arm64`, `linux-x86_64`, `linux-riscv64`, `freestanding-arm64`, `freestanding-riscv64`, `wasm32`, `ptx`, `metal`, `spirv`, `qasm3`)\n\
          \x20 apsis bindgen <header.h> [-o <out.apsis>]                 Import C11 header declarations without Clang (`@import_c`)\n\
          \x20 apsis lsp                                                 Start stdio JSON-RPC 2.0 Language Server (`apsis-lsp`)\n\
          \x20 apsis playground [-o <dir>]                               Generate self-contained Wasm playground (`index.html` + `apsis.wasm`)\n\
@@ -60,6 +62,8 @@ fn main() -> ExitCode {
 
     match args[0].as_str() {
         "check" => cmd_check(&args[1..]),
+        "test" => cmd_test(&args[1..]),
+        "init" => cmd_init(&args[1..]),
         "fmt" => cmd_fmt(&args[1..]),
         "run" => cmd_run(&args[1..]),
         "replay" => cmd_replay(&args[1..]),
@@ -151,8 +155,8 @@ fn cmd_check(args: &[String]) -> ExitCode {
             }
         }
 
-        match check_source(&src) {
-            Ok((_, summary)) => {
+        match check_file(file) {
+            Ok((_, _, summary)) => {
                 total_fns += summary.functions;
                 total_types += summary.types;
                 total_contracts += summary.contracts_verified;
@@ -282,7 +286,7 @@ fn cmd_run(args: &[String]) -> ExitCode {
     };
 
     let t0 = Instant::now();
-    let (ast, _) = match check_source(&src) {
+    let (_, ast, _) = match check_file(Path::new(path)) {
         Ok(v) => v,
         Err(diags) => {
             for d in diags {
@@ -350,7 +354,7 @@ fn cmd_replay(args: &[String]) -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
-    let (ast, _) = match check_source(&src) {
+    let (_, ast, _) = match check_file(Path::new(src_path)) {
         Ok(v) => v,
         Err(diags) => {
             for d in diags {
@@ -400,7 +404,7 @@ fn cmd_build(args: &[String]) -> ExitCode {
                 };
                 let Some(parsed) = Target::parse(tname) else {
                     eprintln!(
-                        "error: unknown target `{tname}` (supported: `macos-arm64`, `linux-arm64`, `linux-x86_64`, `wasm32`, `ptx`, `metal`, `spirv`, `qasm3`)"
+                        "error: unknown target `{tname}` (supported: `macos-arm64`, `linux-arm64`, `linux-x86_64`, `linux-riscv64`, `freestanding-arm64`, `freestanding-riscv64`, `wasm32`, `ptx`, `metal`, `spirv`, `qasm3`)"
                     );
                     return ExitCode::FAILURE;
                 };
@@ -434,7 +438,7 @@ fn cmd_build(args: &[String]) -> ExitCode {
     };
 
     let t0 = Instant::now();
-    let (ast, _) = match check_source(&src) {
+    let (_, ast, _) = match check_file(Path::new(path)) {
         Ok(v) => v,
         Err(diags) => {
             for d in diags {
@@ -471,6 +475,105 @@ fn cmd_build(args: &[String]) -> ExitCode {
         out.display(),
         bytes.len(),
         ms
+    );
+    ExitCode::SUCCESS
+}
+
+fn cmd_test(args: &[String]) -> ExitCode {
+    let targets = if !args.is_empty() {
+        args.iter().map(PathBuf::from).collect::<Vec<_>>()
+    } else {
+        vec![PathBuf::from("examples")]
+    };
+    let mut files = Vec::new();
+    for t in &targets {
+        if let Err(e) = collect_apsis_files(t, &mut files) {
+            eprintln!("error: cannot read `{}`: {e}", t.display());
+            return ExitCode::FAILURE;
+        }
+    }
+
+    let t0 = Instant::now();
+    let mut passed = 0usize;
+    let mut failed = 0usize;
+
+    for file in &files {
+        let disp = file.display().to_string();
+        let (_, ast, _) = match check_file(file) {
+            Ok(v) => v,
+            Err(diags) => {
+                let s = fs::read_to_string(file).unwrap_or_default();
+                for d in diags {
+                    eprint!("{}", d.render(&disp, &s));
+                }
+                failed += 1;
+                continue;
+            }
+        };
+        let ir = lower_module(&ast);
+        let test_names: Vec<String> = ir
+            .functions
+            .iter()
+            .filter(|f| f.is_test)
+            .map(|f| f.name.clone())
+            .collect();
+
+        for tname in test_names {
+            let mut vm = Vm::new(&ir, Timeline::new_live());
+            match vm.call_fn(&tname, Vec::new()) {
+                Ok((Val::Bool(false), _)) => {
+                    eprintln!("  \x1b[31m✗\x1b[0m {disp}::{tname} (returned false)");
+                    failed += 1;
+                }
+                Ok(_) => {
+                    println!("  \x1b[32m✓\x1b[0m {disp}::{tname}");
+                    passed += 1;
+                }
+                Err(e) => {
+                    eprintln!("  \x1b[31m✗\x1b[0m {disp}::{tname} ({e})");
+                    failed += 1;
+                }
+            }
+        }
+    }
+
+    let ms = t0.elapsed().as_secs_f64() * 1000.0;
+    if failed == 0 {
+        println!(
+            "\n\x1b[1;32mTest suite passed:\x1b[0m {passed} `@test` function(s) verified & executed in {ms:.2} ms."
+        );
+        ExitCode::SUCCESS
+    } else {
+        eprintln!("\n\x1b[1;31mTest suite failed:\x1b[0m {failed} failed, {passed} passed.");
+        ExitCode::FAILURE
+    }
+}
+
+fn cmd_init(args: &[String]) -> ExitCode {
+    let Some(dir_str) = args.first() else {
+        eprintln!("error: `apsis init <project_dir>` requires a target directory");
+        return ExitCode::FAILURE;
+    };
+    let root = PathBuf::from(dir_str);
+    let name = root
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("apsis-app");
+    if let Err(e) = fs::create_dir_all(root.join("src")) {
+        eprintln!("error: cannot create `{}`: {e}", root.display());
+        return ExitCode::FAILURE;
+    }
+
+    let toml = format!(
+        "[package]\nname = \"{name}\"\nversion = \"0.1.0\"\nedition = \"2026\"\nprofile = \"default\"\n"
+    );
+    let main_src = "import std.units.{m, s}\n\nfn velocity(d: f32[m], t: f32[s]) -> f32[m / s] {\n    return d / t\n}\n\n@test\nfn test_velocity() -> bool {\n    v := velocity(100.0_m, 4.0_s)\n    return v == 25.0_m / 1.0_s\n}\n\nfn main() -> i64 with !IO {\n    print_str(\"Hello from Apsis!\")\n    return 0\n}\n";
+
+    let _ = fs::write(root.join("apsis.toml"), toml);
+    let _ = fs::write(root.join("src/main.apsis"), main_src);
+    println!(
+        "\x1b[1;32m✓ Initialized Apsis project `{name}`\x1b[0m in `{}`",
+        root.display()
     );
     ExitCode::SUCCESS
 }
@@ -573,8 +676,8 @@ fn cmd_ir(args: &[String]) -> ExitCode {
         return ExitCode::FAILURE;
     };
     let src = fs::read_to_string(path).expect("failed to read file");
-    match check_source(&src) {
-        Ok((ast, _)) => {
+    match check_file(Path::new(path)) {
+        Ok((_, ast, _)) => {
             let ir = lower_module(&ast);
             print!("{}", ir.dump());
             ExitCode::SUCCESS

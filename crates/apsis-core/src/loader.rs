@@ -1,0 +1,197 @@
+//! Embedded `std.*` Modular Standard Library & Multi-File Workspace `import` Resolver.
+//!
+//! Resolves `import std.units.{...}`, `import std.space.{...}`, `import std.quantum.{...}`,
+//! `import std.nn.{...}`, `import std.bio.{...}`, and relative workspace `.apsis` modules
+//! with deterministic cycle detection and zero external package-registry dependencies.
+
+use std::collections::BTreeSet;
+use std::fs;
+use std::path::{Path, PathBuf};
+
+use crate::ast::{Item, Module};
+use crate::diag::{Diagnostic, Span};
+use crate::parse_source;
+
+/// Returns built-in Apsis source text for embedded `std.*` modules.
+pub fn builtin_std_module(path: &[String]) -> Option<&'static str> {
+    let key = path.join(".");
+    match key.as_str() {
+        "std.units" => Some(
+            r#"
+            unit m
+            unit s
+            unit ms
+            unit us
+            unit kg
+            unit A
+            unit K
+            unit V
+            unit W
+            unit J
+            unit N
+            unit Hz
+            unit B
+            unit rad
+            "#,
+        ),
+        "std.space" => Some(
+            r#"
+            space World
+            space Body
+            space Camera
+            space Lidar
+            space Imu
+            "#,
+        ),
+        "std.quantum" => Some(
+            r#"
+            unit rad
+            "#,
+        ),
+        "std.nn" => Some(
+            r#"
+            fn relu_f64(x: f64) -> f64 {
+                if x > 0.0 {
+                    return x
+                } else {
+                    return 0.0
+                }
+            }
+            "#,
+        ),
+        "std.core" | "std.io" | "std.bio" | "std.world" | "std.db" => Some(""),
+        _ => None,
+    }
+}
+
+/// Parses `entry_file` and recursively splices imported `std.*` and sibling `.apsis` declarations.
+pub fn load_and_resolve_file(entry_file: &Path) -> Result<(String, Module), Vec<Diagnostic>> {
+    let root_src = fs::read_to_string(entry_file).map_err(|e| {
+        vec![Diagnostic::error(
+            "E0020",
+            format!("cannot read `{}`: {e}", entry_file.display()),
+            Span::default(),
+        )]
+    })?;
+    let base_dir = entry_file.parent().unwrap_or_else(|| Path::new("."));
+    let mut visited = BTreeSet::new();
+    if let Ok(canon) = entry_file.canonicalize() {
+        visited.insert(canon);
+    }
+    let module = resolve_source_with_imports(&root_src, Some(base_dir), &mut visited)?;
+    Ok((root_src, module))
+}
+
+pub fn resolve_source_with_imports(
+    source: &str,
+    base_dir: Option<&Path>,
+    visited: &mut BTreeSet<PathBuf>,
+) -> Result<Module, Vec<Diagnostic>> {
+    let mut root = parse_source(source).map_err(|e| vec![e])?;
+    let mut merged_items: Vec<Item> = Vec::new();
+    let mut seen_std = BTreeSet::new();
+
+    for item in &root.items {
+        if let Item::ImportDecl {
+            path,
+            members,
+            span,
+        } = item
+        {
+            if path.first().map(String::as_str) == Some("std") {
+                let std_key = path.join(".");
+                if seen_std.insert(std_key) {
+                    if let Some(std_src) = builtin_std_module(path) {
+                        if !std_src.trim().is_empty() {
+                            let std_mod = parse_source(std_src).map_err(|e| vec![e])?;
+                            merged_items.extend(filter_imported_items(std_mod.items, members));
+                        }
+                    } else {
+                        return Err(vec![Diagnostic::error(
+                            "E0021",
+                            format!("unknown standard library module `{}`", path.join(".")),
+                            *span,
+                        )]);
+                    }
+                }
+            } else if let Some(dir) = base_dir {
+                let mut rel = dir.to_path_buf();
+                for seg in path {
+                    rel.push(seg);
+                }
+                rel.set_extension("apsis");
+
+                if !rel.exists() {
+                    return Err(vec![Diagnostic::error(
+                        "E0022",
+                        format!(
+                            "cannot resolve imported module `{}` (looked for `{}`)",
+                            path.join("."),
+                            rel.display()
+                        ),
+                        *span,
+                    )]);
+                }
+
+                let canon = rel.canonicalize().unwrap_or_else(|_| rel.clone());
+                if visited.insert(canon) {
+                    let sub_src = fs::read_to_string(&rel).map_err(|e| {
+                        vec![Diagnostic::error(
+                            "E0020",
+                            format!("failed reading `{}`: {e}", rel.display()),
+                            *span,
+                        )]
+                    })?;
+                    let sub_dir = rel.parent().unwrap_or(dir);
+                    let sub_mod = resolve_source_with_imports(&sub_src, Some(sub_dir), visited)?;
+                    merged_items.extend(filter_imported_items(sub_mod.items, members));
+                }
+            }
+        }
+    }
+
+    merged_items.append(&mut root.items);
+    root.items = deduplicate_decls(merged_items);
+    Ok(root)
+}
+
+fn filter_imported_items(items: Vec<Item>, members: &[String]) -> Vec<Item> {
+    if members.is_empty() {
+        return items;
+    }
+    items
+        .into_iter()
+        .filter(|it| match it {
+            Item::UnitDecl { name, .. }
+            | Item::SpaceDecl { name, .. }
+            | Item::TypeDecl { name, .. }
+            | Item::EnumDecl { name, .. }
+            | Item::TraitDecl { name, .. }
+            | Item::ConstDecl { name, .. } => members.iter().any(|m| m == name),
+            Item::FnDecl(f) => members.iter().any(|m| m == &f.name),
+            _ => true,
+        })
+        .collect()
+}
+
+fn deduplicate_decls(items: Vec<Item>) -> Vec<Item> {
+    let mut seen_units = BTreeSet::new();
+    let mut seen_spaces = BTreeSet::new();
+    let mut out = Vec::with_capacity(items.len());
+    for it in items {
+        match &it {
+            Item::UnitDecl { name, .. } => {
+                if seen_units.insert(name.clone()) {
+                    out.push(it);
+                }
+            }
+            Item::SpaceDecl { name, .. } => {
+                if seen_spaces.insert(name.clone()) {
+                    out.push(it);
+                }
+            }
+            _ => out.push(it),
+        }
+    }
+    out
+}

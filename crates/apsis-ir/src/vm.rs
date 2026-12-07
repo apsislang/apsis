@@ -22,6 +22,13 @@ pub enum Val {
         cols: usize,
         data: Vec<f64>,
     },
+    /// 3D point or vector `[x, y, z]`
+    Vec3([f64; 3]),
+    /// Rigid-body SE(3) transformation `(R_3x3, t_3)`
+    Pose {
+        rot: [f64; 9],
+        trans: [f64; 3],
+    },
 }
 
 impl Val {
@@ -269,6 +276,19 @@ impl<'a> Vm<'a> {
                             data,
                         }
                     }
+                    OpCode::ArrayGet => {
+                        let idx = regs[op.b as usize].as_i64().max(0) as usize;
+                        let raw = match &regs[op.a as usize] {
+                            Val::Tensor { data, .. } => data.get(idx).copied().unwrap_or(0.0),
+                            Val::Vec3(v) => v.get(idx).copied().unwrap_or(0.0),
+                            _ => 0.0,
+                        };
+                        if op.ty == IrType::I64 {
+                            Val::Int(raw as i64)
+                        } else {
+                            Val::Float(raw)
+                        }
+                    }
                     OpCode::Neg => match &regs[op.a as usize] {
                         Val::Float(v) => Val::Float(-v),
                         _ if op.ty == IrType::F64 => Val::Float(-regs[op.a as usize].as_f64()),
@@ -289,13 +309,14 @@ impl<'a> Vm<'a> {
                         |a, b| a - b,
                         |a, b| a - b,
                     ),
-                    OpCode::Mul => eval_num_bin(
-                        op.ty,
-                        &regs[op.a as usize],
-                        &regs[op.b as usize],
-                        |a, b| a * b,
-                        |a, b| a * b,
-                    ),
+                    OpCode::Mul => match (&regs[op.a as usize], &regs[op.b as usize]) {
+                        (
+                            Val::Pose { rot: r1, trans: t1 },
+                            Val::Pose { rot: r2, trans: t2 },
+                        ) => compose_se3(r1, t1, r2, t2),
+                        (Val::Pose { rot, trans }, Val::Vec3(p)) => transform_se3(rot, trans, p),
+                        (lhs, rhs) => eval_num_bin(op.ty, lhs, rhs, |a, b| a * b, |a, b| a * b),
+                    },
                     OpCode::Div => eval_num_bin(
                         op.ty,
                         &regs[op.a as usize],
@@ -656,6 +677,79 @@ impl<'a> Vm<'a> {
             }
             "alloc_budget" => Ok(Some(Val::Int(1024))),
             "consume_budget" => Ok(Some(Val::Void)),
+            // 3D Spatial SE(3) & Counterfactual World-Model Rollouts (`std.space` / `std.world`)
+            "point3" | "vec3" if args.len() == 3 => Ok(Some(Val::Vec3([
+                args[0].as_f64(),
+                args[1].as_f64(),
+                args[2].as_f64(),
+            ]))),
+            "vec3_x" if !args.is_empty() => match args[0] {
+                Val::Vec3(v) => Ok(Some(Val::Float(v[0]))),
+                _ => Ok(Some(Val::Float(0.0))),
+            },
+            "vec3_y" if !args.is_empty() => match args[0] {
+                Val::Vec3(v) => Ok(Some(Val::Float(v[1]))),
+                _ => Ok(Some(Val::Float(0.0))),
+            },
+            "vec3_z" if !args.is_empty() => match args[0] {
+                Val::Vec3(v) => Ok(Some(Val::Float(v[2]))),
+                _ => Ok(Some(Val::Float(0.0))),
+            },
+            "pose_translate" if args.len() == 3 => Ok(Some(Val::Pose {
+                rot: [1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0],
+                trans: [args[0].as_f64(), args[1].as_f64(), args[2].as_f64()],
+            })),
+            "pose_rot_z" if args.len() == 4 => {
+                let yaw = args[0].as_f64();
+                let c = yaw.cos();
+                let s = yaw.sin();
+                Ok(Some(Val::Pose {
+                    rot: [c, -s, 0.0, s, c, 0.0, 0.0, 0.0, 1.0],
+                    trans: [args[1].as_f64(), args[2].as_f64(), args[3].as_f64()],
+                }))
+            }
+            "simulate_best_thrust" if args.len() >= 4 => {
+                // Counterfactual batch rollout over 16 vertical thrust accelerations (0..22.5 m/s^2)
+                // across 40 steps x 10ms = 400ms horizon under gravity (-9.80665 m/s^2),
+                // trapping any rollout that violates physical `DroneState` invariants:
+                //   z >= 0.5_m, |vz| <= 30.0_m/s, battery >= 14.0_V
+                let z0 = args[0].as_f64();
+                let vz0 = args[1].as_f64();
+                let batt0 = args[2].as_f64();
+                let goal_z = args[3].as_f64();
+
+                let mut best_thrust = 9.80665;
+                let mut best_cost = f64::INFINITY;
+
+                for k in 0..16 {
+                    let thrust = (k as f64) * 1.5;
+                    let mut z = z0;
+                    let mut vz = vz0;
+                    let mut batt = batt0;
+                    let mut invariant_ok = true;
+
+                    for _ in 0..40 {
+                        let dt = 0.01;
+                        let acc = thrust - 9.80665;
+                        vz += acc * dt;
+                        z += vz * dt;
+                        batt -= thrust * 0.0005;
+                        if z < 0.5 || vz.abs() > 30.0 || batt < 14.0 {
+                            invariant_ok = false;
+                            break;
+                        }
+                    }
+
+                    if invariant_ok {
+                        let cost = (z - goal_z).abs() + 0.1 * vz.abs();
+                        if cost < best_cost {
+                            best_cost = cost;
+                            best_thrust = thrust;
+                        }
+                    }
+                }
+                Ok(Some(Val::Claim(Box::new(Val::Float(best_thrust)))))
+            }
             _ => Ok(None),
         }
     }
@@ -694,4 +788,27 @@ fn eval_cmp(
     } else {
         Val::Bool(int_cmp(lhs.as_i64(), rhs.as_i64()))
     }
+}
+
+fn compose_se3(r1: &[f64; 9], t1: &[f64; 3], r2: &[f64; 9], t2: &[f64; 3]) -> Val {
+    let mut rot = [0.0; 9];
+    for i in 0..3 {
+        for j in 0..3 {
+            rot[i * 3 + j] = r1[i * 3] * r2[j] + r1[i * 3 + 1] * r2[3 + j] + r1[i * 3 + 2] * r2[6 + j];
+        }
+    }
+    let trans = [
+        r1[0] * t2[0] + r1[1] * t2[1] + r1[2] * t2[2] + t1[0],
+        r1[3] * t2[0] + r1[4] * t2[1] + r1[5] * t2[2] + t1[1],
+        r1[6] * t2[0] + r1[7] * t2[1] + r1[8] * t2[2] + t1[2],
+    ];
+    Val::Pose { rot, trans }
+}
+
+fn transform_se3(rot: &[f64; 9], trans: &[f64; 3], p: &[f64; 3]) -> Val {
+    Val::Vec3([
+        rot[0] * p[0] + rot[1] * p[1] + rot[2] * p[2] + trans[0],
+        rot[3] * p[0] + rot[4] * p[1] + rot[5] * p[2] + trans[1],
+        rot[6] * p[0] + rot[7] * p[1] + rot[8] * p[2] + trans[2],
+    ])
 }

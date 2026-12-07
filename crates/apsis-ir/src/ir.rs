@@ -56,6 +56,7 @@ pub enum OpCode {
     FieldGet = 31,
     VariantTagEq = 32,
     ArrayLit = 33,
+    ArrayGet = 34,
 }
 
 /// Packed 16-byte IR instruction record (`size_of::<IrOp>() == 16`).
@@ -110,6 +111,7 @@ pub struct IrBlock {
 pub struct IrFunction {
     pub name: String,
     pub is_shader: bool,
+    pub is_test: bool,
     pub crystallize_min_traces: Option<usize>,
     pub params: Vec<(String, IrType, bool)>,
     pub ret_ty: IrType,
@@ -234,6 +236,7 @@ fn format_op(f: &IrFunction, op: IrOp) -> String {
                 .join(", ");
             format!("array.lit [{els}]")
         }
+        OpCode::ArrayGet => format!("array.get %{}[%{}]", op.a, op.b),
         OpCode::Jump => format!("jmp bb{}", op.a),
         OpCode::BranchIf => {
             let b = &f.branches[op.a as usize];
@@ -406,12 +409,16 @@ impl<'a> FnBuilder<'a> {
     }
 }
 
-fn parse_fn_ir_attrs(attrs: &[Attribute]) -> (bool, Option<usize>) {
+fn parse_fn_ir_attrs(attrs: &[Attribute]) -> (bool, bool, Option<usize>) {
     let mut is_shader = false;
+    let mut is_test = false;
     let mut crystallize = None;
     for a in attrs {
         if a.name == "shader" || a.name == "kernel" {
             is_shader = true;
+        }
+        if a.name == "test" {
+            is_test = true;
         }
         if a.name == "crystallize" {
             let mut min_t = 8usize;
@@ -425,7 +432,7 @@ fn parse_fn_ir_attrs(attrs: &[Attribute]) -> (bool, Option<usize>) {
             crystallize = Some(min_t);
         }
     }
-    (is_shader, crystallize)
+    (is_shader, is_test, crystallize)
 }
 
 fn lower_fn(
@@ -438,11 +445,12 @@ fn lower_fn(
         .as_ref()
         .map(lower_ast_type)
         .unwrap_or(IrType::Void);
-    let (is_shader, crystallize_min_traces) = parse_fn_ir_attrs(&f.attrs);
+    let (is_shader, is_test, crystallize_min_traces) = parse_fn_ir_attrs(&f.attrs);
 
     let func = IrFunction {
         name: f.name.clone(),
         is_shader,
+        is_test,
         crystallize_min_traces,
         params: Vec::new(),
         ret_ty,
@@ -709,15 +717,58 @@ fn lower_expr(b: &mut FnBuilder<'_>, expr: &Expr) -> (ValueId, IrType) {
         }
         Expr::ArrayLit { elements, .. } => {
             let mut vals = Vec::with_capacity(elements.len());
+            let mut elem_ty = IrType::I64;
             for el in elements {
-                let (v, _) = lower_expr(b, el);
+                let (v, ety) = lower_expr(b, el);
+                if ety == IrType::F64 {
+                    elem_ty = IrType::F64;
+                }
                 vals.push(v);
             }
             let aidx = b.func.arrays.len() as u32;
             b.func.arrays.push(vals);
+            let flags = u32::from(elem_ty == IrType::F64);
             (
-                b.emit(OpCode::ArrayLit, IrType::Tensor, 0, aidx, 0),
+                b.emit(OpCode::ArrayLit, IrType::Tensor, flags, aidx, 0),
                 IrType::Tensor,
+            )
+        }
+        Expr::Index {
+            receiver, index, ..
+        } => {
+            let (rv, rty) = lower_expr(b, receiver);
+            let (iv, _) = lower_expr(b, index);
+            let elem_ty = if rty == IrType::Record {
+                IrType::F64
+            } else if b.func.ops[rv as usize].opcode == OpCode::ArrayLit {
+                if b.func.ops[rv as usize].flags == 1 {
+                    IrType::F64
+                } else {
+                    IrType::I64
+                }
+            } else if b.func.ops[rv as usize].opcode == OpCode::Move {
+                // Check defining Move's RHS or default to I64 unless Record/F64
+                let slot = b.func.ops[rv as usize].a;
+                let is_flt_arr = b.func.ops.iter().any(|op| {
+                    op.opcode == OpCode::Move
+                        && op.flags == 0
+                        && op.a == slot
+                        && b.func.ops[op.b as usize].opcode == OpCode::ArrayLit
+                        && b.func.ops[op.b as usize].flags == 1
+                });
+                if is_flt_arr {
+                    IrType::F64
+                } else if rty == IrType::Tensor {
+                    IrType::I64
+                } else {
+                    IrType::F64
+                }
+            } else {
+                IrType::F64
+            };
+            (
+                b.emit(OpCode::ArrayGet, elem_ty, 0, rv, iv),
+                elem_ty,
             )
         }
         Expr::StructInit { path, fields, .. } => {
@@ -908,8 +959,9 @@ fn lower_expr(b: &mut FnBuilder<'_>, expr: &Expr) -> (ValueId, IrType) {
 
             let ret_ty = match callee_name.as_str() {
                 "tensor_2d" | "matmul" | "elem_mul" | "grad_mse" => IrType::Tensor,
-                "mse_loss" | "tensor_sum" => IrType::F64,
-                "infer_f64" | "measure_z_expectation" => IrType::Claim,
+                "pose_translate" | "pose_rot_z" | "point3" | "vec3" => IrType::Record,
+                "mse_loss" | "tensor_sum" | "vec3_x" | "vec3_y" | "vec3_z" => IrType::F64,
+                "infer_f64" | "measure_z_expectation" | "simulate_best_thrust" => IrType::Claim,
                 _ if callee_name.starts_with("grad_") || callee_name.ends_with("_f64") => {
                     IrType::F64
                 }

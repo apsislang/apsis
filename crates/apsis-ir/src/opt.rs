@@ -226,7 +226,8 @@ pub fn optimize_fn(f: &mut IrFunction) -> OptStats {
             | OpCode::Gt
             | OpCode::GtEq
             | OpCode::And
-            | OpCode::Or => {
+            | OpCode::Or
+            | OpCode::ArrayGet => {
                 mark(op.a);
                 mark(op.b);
             }

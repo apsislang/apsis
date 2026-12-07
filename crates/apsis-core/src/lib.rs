@@ -5,10 +5,13 @@ pub mod diag;
 pub mod fmt;
 pub mod lexer;
 pub mod literals;
+pub mod loader;
 pub mod lockfile;
 pub mod parser;
 pub mod smt;
 
+use std::collections::BTreeSet;
+use std::path::Path;
 use ast::Module;
 use checker::{CheckSummary, Checker};
 use diag::Diagnostic;
@@ -21,10 +24,18 @@ pub fn parse_source(source: &str) -> Result<Module, Diagnostic> {
 }
 
 pub fn check_source(source: &str) -> Result<(Module, CheckSummary), Vec<Diagnostic>> {
-    let module = parse_source(source).map_err(|e| vec![e])?;
+    let mut visited = BTreeSet::new();
+    let module = loader::resolve_source_with_imports(source, None, &mut visited)?;
     let mut checker = Checker::new();
     let summary = checker.check_module(&module)?;
     Ok((module, summary))
+}
+
+pub fn check_file(path: &Path) -> Result<(String, Module, CheckSummary), Vec<Diagnostic>> {
+    let (raw_src, module) = loader::load_and_resolve_file(path)?;
+    let mut checker = Checker::new();
+    let summary = checker.check_module(&module)?;
+    Ok((raw_src, module, summary))
 }
 
 #[cfg(test)]
@@ -297,6 +308,29 @@ mod tests {
     }
 
     #[test]
+    fn resolves_builtin_std_imports_and_rejects_unknown_std_module() {
+        let src = r#"
+            import std.units.{m, s}
+            import std.space.{World, Body}
+            import std.nn.{relu_f64}
+
+            fn clipped_speed(d: f32[m], t: f32[s], p: Point3[Body, m], tf: Pose[Body -> World, m]) -> Point3[World, m] {
+                _v: f32[m / s] = d / t
+                _r := relu_f64(-3.5)
+                return tf * p
+            }
+        "#;
+        let (_, summary) = check_source(src).expect("std imports ok");
+        assert_eq!(summary.units, 2);
+        assert_eq!(summary.spaces, 2);
+        assert_eq!(summary.functions, 2); // relu_f64 + clipped_speed
+
+        let bad_std = "import std.nonexistent\nfn main() {}\n";
+        let errs = check_source(bad_std).unwrap_err();
+        assert!(errs.iter().any(|e| e.kind == "E0021"), "got: {errs:?}");
+    }
+
+    #[test]
     fn verifies_all_golden_examples() {
         for file in [
             "../../examples/01_uart_mmio.apsis",
@@ -309,6 +343,7 @@ mod tests {
             "../../examples/08_gpu_shader_kernel.apsis",
             "../../examples/09_bio_sql_domains.apsis",
             "../../examples/10_selfhost_compiler_seed.apsis",
+            "../../examples/11_selfhost_bytecode_compiler.apsis",
         ] {
             let src = std::fs::read_to_string(
                 std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(file),

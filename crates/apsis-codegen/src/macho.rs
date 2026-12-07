@@ -8,30 +8,39 @@ use crate::sha256::sha256;
 
 const PAGE_SIZE_ARM64: usize = 0x4000; // 16 KB VM page alignment on Apple Silicon
 const TEXT_OFFSET: usize = 0x800;      // Machine code offset inside `__TEXT`
-const DATA_CONST_OFF: usize = 0x4000;  // `__DATA_CONST` segment file/VM offset from `__TEXT`
-const LINKEDIT_OFF: usize = 0x8000;    // `__LINKEDIT` segment file/VM offset from `__TEXT`
 
 pub fn emit_macos_arm64_macho(module: &IrModule) -> Result<Vec<u8>, String> {
-    let compiled = compile_module_arm64(
+    // First pass determines code size so `__TEXT` scales dynamically across N x 16KB pages
+    let probe = compile_module_arm64(
         module,
         Arm64Abi::Macos {
             text_offset: TEXT_OFFSET,
-            got_vaddr_off: DATA_CONST_OFF,
+            got_vaddr_off: PAGE_SIZE_ARM64,
         },
     )?;
+    let text_vmsz = (TEXT_OFFSET + probe.code.len())
+        .max(PAGE_SIZE_ARM64)
+        .div_ceil(PAGE_SIZE_ARM64)
+        * PAGE_SIZE_ARM64;
+    let data_const_off = text_vmsz;
+    let linkedit_off = data_const_off + PAGE_SIZE_ARM64;
+
+    let compiled = if data_const_off == PAGE_SIZE_ARM64 {
+        probe
+    } else {
+        compile_module_arm64(
+            module,
+            Arm64Abi::Macos {
+                text_offset: TEXT_OFFSET,
+                got_vaddr_off: data_const_off,
+            },
+        )?
+    };
     let Some(&main_off) = compiled.fn_offsets.get("main") else {
         return Err("module has no `main` function for executable entrypoint".to_string());
     };
-    if TEXT_OFFSET + compiled.code.len() > PAGE_SIZE_ARM64 {
-        return Err("Stage-0 single-page `__TEXT` capacity exceeded".to_string());
-    }
 
-    // `__LINKEDIT` layout starting at file offset 0x8000:
-    //   +0x00..0x60: dyld_chained_fixups (96 bytes — binds `__DATA_CONST,__got[0]` -> `_write`)
-    //   +0x60..0x68: empty exports trie (8 bytes)
-    //   +0x68..0x70: string table ("\0\0" padded to 8 bytes)
-    //   +0x70..    : LC_CODE_SIGNATURE SuperBlob (16-byte aligned)
-    let fixups_off = LINKEDIT_OFF;
+    let fixups_off = linkedit_off;
     let fixups_size = 96usize;
     let trie_off = fixups_off + fixups_size;
     let trie_size = 0usize;
@@ -46,7 +55,7 @@ pub fn emit_macos_arm64_macho(module: &IrModule) -> Result<Vec<u8>, String> {
     let cd_len = hashes_off_in_cd + n_code_slots * 32;
     let superblob_len = 12 + 8 + cd_len;
 
-    let linkedit_filesz = (codesig_off + superblob_len) - LINKEDIT_OFF;
+    let linkedit_filesz = (codesig_off + superblob_len) - linkedit_off;
     let linkedit_vmsz = linkedit_filesz.div_ceil(PAGE_SIZE_ARM64) * PAGE_SIZE_ARM64;
 
     let mut cmds = Vec::new();
@@ -70,9 +79,9 @@ pub fn emit_macos_arm64_macho(module: &IrModule) -> Result<Vec<u8>, String> {
         &mut cmds,
         b"__TEXT",
         0x1_0000_0000,
-        PAGE_SIZE_ARM64 as u64,
+        text_vmsz as u64,
         0,
-        PAGE_SIZE_ARM64 as u64,
+        text_vmsz as u64,
         5,
         5,
         &[text_sec],
@@ -83,18 +92,18 @@ pub fn emit_macos_arm64_macho(module: &IrModule) -> Result<Vec<u8>, String> {
     let got_sec = Section64 {
         sectname: *b"__got\0\0\0\0\0\0\0\0\0\0\0",
         segname: *b"__DATA_CONST\0\0\0\0",
-        addr: 0x1_0000_0000 + (DATA_CONST_OFF as u64),
+        addr: 0x1_0000_0000 + (data_const_off as u64),
         size: 8,
-        offset: DATA_CONST_OFF as u32,
+        offset: data_const_off as u32,
         align: 3, // 8-byte aligned
         flags: 0x06, // S_NON_LAZY_SYMBOL_POINTERS
     };
     push_segment_64(
         &mut cmds,
         b"__DATA_CONST",
-        0x1_0000_0000 + (DATA_CONST_OFF as u64),
+        0x1_0000_0000 + (data_const_off as u64),
         PAGE_SIZE_ARM64 as u64,
-        DATA_CONST_OFF as u64,
+        data_const_off as u64,
         PAGE_SIZE_ARM64 as u64,
         3, // VM_PROT_READ | VM_PROT_WRITE
         3,
@@ -106,9 +115,9 @@ pub fn emit_macos_arm64_macho(module: &IrModule) -> Result<Vec<u8>, String> {
     push_segment_64(
         &mut cmds,
         b"__LINKEDIT",
-        0x1_0000_0000 + (LINKEDIT_OFF as u64),
+        0x1_0000_0000 + (linkedit_off as u64),
         linkedit_vmsz as u64,
-        LINKEDIT_OFF as u64,
+        linkedit_off as u64,
         linkedit_filesz as u64,
         1,
         1,
@@ -199,7 +208,7 @@ pub fn emit_macos_arm64_macho(module: &IrModule) -> Result<Vec<u8>, String> {
     bin[TEXT_OFFSET..TEXT_OFFSET + compiled.code.len()].copy_from_slice(&compiled.code);
 
     // `__DATA_CONST,__got[0]`: `dyld_chained_ptr_64_bind` (bit 63 = 1, ordinal = 0, next = 0)
-    bin[DATA_CONST_OFF..DATA_CONST_OFF + 8].copy_from_slice(&0x8000_0000_0000_0000u64.to_le_bytes());
+    bin[data_const_off..data_const_off + 8].copy_from_slice(&0x8000_0000_0000_0000u64.to_le_bytes());
 
     // Populate `dyld_chained_fixups` at `fixups_off`:
     //   +0..28  : dyld_chained_fixups_header
@@ -227,7 +236,7 @@ pub fn emit_macos_arm64_macho(module: &IrModule) -> Result<Vec<u8>, String> {
     fx[56..60].copy_from_slice(&24u32.to_le_bytes()); // size = 24
     fx[60..62].copy_from_slice(&(PAGE_SIZE_ARM64 as u16).to_le_bytes()); // page_size = 0x4000
     fx[62..64].copy_from_slice(&6u16.to_le_bytes());  // pointer_format = DYLD_CHAINED_PTR_64_OFFSET (6)
-    fx[64..72].copy_from_slice(&(DATA_CONST_OFF as u64).to_le_bytes()); // segment_offset = 0x4000
+    fx[64..72].copy_from_slice(&(data_const_off as u64).to_le_bytes()); // segment_offset
     fx[72..76].copy_from_slice(&0u32.to_le_bytes());  // max_valid_pointer = 0
     fx[76..78].copy_from_slice(&1u16.to_le_bytes());  // page_count = 1
     fx[78..80].copy_from_slice(&0u16.to_le_bytes());  // page_start[0] = 0
@@ -260,7 +269,7 @@ pub fn emit_macos_arm64_macho(module: &IrModule) -> Result<Vec<u8>, String> {
     cd[38] = 0;
     cd[39] = 12;
     cd[64..72].copy_from_slice(&0u64.to_be_bytes());
-    cd[72..80].copy_from_slice(&(PAGE_SIZE_ARM64 as u64).to_be_bytes());
+    cd[72..80].copy_from_slice(&(text_vmsz as u64).to_be_bytes());
     cd[80..88].copy_from_slice(&1u64.to_be_bytes());
     cd[cd_header_len..cd_header_len + ident.len()].copy_from_slice(ident);
 

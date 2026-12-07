@@ -3,6 +3,7 @@ pub mod elf;
 pub mod gpu;
 pub mod macho;
 pub mod qasm;
+pub mod riscv64;
 pub mod sha256;
 pub mod wasm;
 pub mod x86_64;
@@ -14,6 +15,9 @@ pub enum Target {
     MacosArm64,
     LinuxArm64,
     LinuxX86_64,
+    LinuxRiscv64,
+    FreestandingArm64,
+    FreestandingRiscv64,
     Wasm32,
     NvidiaPtx,
     AppleMetal,
@@ -27,6 +31,9 @@ impl Target {
             "macos-arm64" | "aarch64-apple-darwin" | "native" => Some(Self::MacosArm64),
             "linux-arm64" | "aarch64-unknown-linux" | "elf-arm64" => Some(Self::LinuxArm64),
             "linux-x86_64" | "x86_64-unknown-linux" | "elf-x86_64" => Some(Self::LinuxX86_64),
+            "linux-riscv64" | "riscv64-unknown-linux" | "elf-riscv64" => Some(Self::LinuxRiscv64),
+            "freestanding-arm64" | "aarch64-none" => Some(Self::FreestandingArm64),
+            "freestanding-riscv64" | "riscv64-none" => Some(Self::FreestandingRiscv64),
             "wasm32" | "wasm" => Some(Self::Wasm32),
             "ptx" | "cuda" | "nvidia-ptx" => Some(Self::NvidiaPtx),
             "metal" | "msl" | "apple-metal" => Some(Self::AppleMetal),
@@ -50,7 +57,8 @@ impl Target {
 
     pub fn default_extension(self) -> &'static str {
         match self {
-            Self::MacosArm64 | Self::LinuxArm64 | Self::LinuxX86_64 => "",
+            Self::MacosArm64 | Self::LinuxArm64 | Self::LinuxX86_64 | Self::LinuxRiscv64 => "",
+            Self::FreestandingArm64 | Self::FreestandingRiscv64 => "bin",
             Self::Wasm32 => "wasm",
             Self::NvidiaPtx => "ptx",
             Self::AppleMetal => "metal",
@@ -62,7 +70,7 @@ impl Target {
     pub fn is_host_executable(self) -> bool {
         matches!(
             self,
-            Self::MacosArm64 | Self::LinuxArm64 | Self::LinuxX86_64
+            Self::MacosArm64 | Self::LinuxArm64 | Self::LinuxX86_64 | Self::LinuxRiscv64
         )
     }
 }
@@ -72,6 +80,9 @@ pub fn emit_target_binary(module: &IrModule, target: Target) -> Result<Vec<u8>, 
         Target::MacosArm64 => macho::emit_macos_arm64_macho(module),
         Target::LinuxArm64 => elf::emit_linux_arm64_elf(module),
         Target::LinuxX86_64 => x86_64::emit_linux_x86_64_elf(module),
+        Target::LinuxRiscv64 => riscv64::emit_linux_riscv64_elf(module),
+        Target::FreestandingArm64 => arm64::emit_freestanding_arm64(module),
+        Target::FreestandingRiscv64 => riscv64::emit_freestanding_riscv64(module),
         Target::Wasm32 => wasm::emit_wasm_module(module),
         Target::NvidiaPtx => Ok(gpu::emit_nvidia_ptx(module).into_bytes()),
         Target::AppleMetal => Ok(gpu::emit_apple_metal(module).into_bytes()),
@@ -120,6 +131,16 @@ mod tests {
         let elf_x64 = emit_target_binary(&ir, Target::LinuxX86_64).expect("elf x86_64 ok");
         assert_eq!(&elf_x64[0..4], b"\x7FELF");
         assert_eq!(u16::from_le_bytes([elf_x64[18], elf_x64[19]]), 62);
+
+        let elf_rv64 = emit_target_binary(&ir, Target::LinuxRiscv64).expect("elf riscv64 ok");
+        assert_eq!(&elf_rv64[0..4], b"\x7FELF");
+        assert_eq!(u16::from_le_bytes([elf_rv64[18], elf_rv64[19]]), 243);
+
+        let fw_arm = emit_target_binary(&ir, Target::FreestandingArm64).expect("fw arm64 ok");
+        assert!(fw_arm.len() >= 16);
+
+        let fw_rv = emit_target_binary(&ir, Target::FreestandingRiscv64).expect("fw riscv64 ok");
+        assert!(fw_rv.len() >= 16);
 
         let ptx = String::from_utf8(emit_target_binary(&ir, Target::NvidiaPtx).unwrap()).unwrap();
         assert!(ptx.contains(".version 8.0") && ptx.contains(".visible .entry saxpy_kernel"));
