@@ -60,23 +60,56 @@ cargo test
 
 ---
 
-## Implementation Status Matrix
+## Implementation Status (honest)
+
+Apsis is an early **Stage-0 prototype**. The compiler accepts a meaningful subset of the
+language described in [docs/SPECIFICATION.md](docs/SPECIFICATION.md); much of the
+specification is still design, not implementation.
+
+### Front end & analysis
+
+| Subsystem | Status | What actually exists |
+| :--- | :---: | :--- |
+| Lexer, parser, `apsis fmt` | ✅ | Structs, enums, traits/impls, `if/else`, `while`, `match`, closures, pipes. Formatter is indentation-based. |
+| MVS `let`/`inout`/`take` & `~` linearity | ✅ (partial) | Rejects overlapping `inout` on the same name, use-after-`take`, `~T` copy/leak, branch-inconsistent consumption. Does not yet reason about projections (`a[i]` vs `a[j]`). |
+| SI units, `Pose[A -> B]` frames | ✅ | Abelian unit exponents and frame chain checks on scalars, `Pose`, `Point3`/`Vec3`. |
+| Tensor shapes | 🟡 | Only `matmul` / `elem_mul` shape rules today. |
+| `Claim[T]` / `Untrusted[T]` gate & `!Effect` rows | ✅ | Blocks unverified values flowing into `!Actuator`/`!DB`/`!Net`/`!MMIO` calls; effect rows checked at call sites. |
+| `@envelope(wcet, max_heap)` | 🟡 | Rejects recursion, `while` without `decreases`, `dyn` params and known heap calls. No cycle-accurate WCET. |
+| Contract checking (`requires`/`ensures`) | 🟡 | Bounded **sampling** counterexample search plus a small difference-logic prover. Not a full SMT solver; it can miss bugs. |
+| `@literal` (`dna`, `rna`, `sql`, `ip`, `hex`), `apsis bindgen`, `apsis.lock` | ✅ (basic) | Validation/packing is shallow (e.g. SQL checks keyword + balanced parens only). C importer handles `#define`, `typedef struct`, prototypes. |
+| `std.*` imports, `apsis test`, `apsis init`, `apsis lsp` | ✅ (basic) | Small embedded std modules; LSP publishes diagnostics + hover. |
+
+### Execution & runtime
 
 | Subsystem | Status | Notes |
 | :--- | :---: | :--- |
-| Lexer, LL(k) Parser, `apsis fmt` & `GRAMMAR.ebnf` | ✅ Working | Structs, enums, traits/impls, `if/else`, `while`, `match`, closures, pipelines |
-| MVS Exclusivity (`let`/`inout`/`take`) & `~` Linear Checker | ✅ Working | Catches overlapping `inout`, use-after-`take`, `~Qubit` cloning & leaks |
-| Tier-1 Solver: SI `unit`s, `Pose[A -> B]` & `Tensor` Shapes | ✅ Working | `< 1 ms` Abelian unit solver, 3D frame chain-cancellation & `matmul` unification |
-| Compile-Time `@literal` Packers, `apsis bindgen` & `apsis.lock` | ✅ Working | 2-bit `dna`/`rna`, `sql`, `ip`, `hex`, Zero-Clang C11 header importer & lockfile |
-| Epistemic Gate (`Claim[T]`), `!Effect` Rows & `@crystallize` | ✅ Working | Blocks unverified `Claim` from `!Actuator`/`!DB` + conformal OOD fast-path distillation |
-| `@envelope(wcet, max_heap)` & Symbolic/Counterexample SMT | ✅ Working | Difference-logic transitivity, `@rewrite` soundness & concrete `ensures` counterexamples |
-| Packed 16-Byte `ApsisIR`, Optimizer, Autodiff & Replay VM | ✅ Working | Constant folding + `@rewrite` + DCE, `grad_*` / `grad_mse`, `.apsislog` replay |
-| Quantum Simulator (`std.quantum`) & OpenQASM 3.0 (`qasm3`) | ✅ Working | Exact $2^n$ complex state-vector sim, ancilla disentanglement trap & OpenQASM 3.0 |
-| Embedded `std.*`, Multi-File `import` & `apsis test`/`init` | ✅ Working | `std.units`, `std.space`, `std.nn`, workspace `.apsis` loader & `@test` runner |
-| Zero-LLVM CPU, Bare-Metal & Wasm (`macos-arm64`, `linux-arm64`, `linux-x86_64`, `linux-riscv64`, `freestanding-*`, `wasm32`) | ✅ Working | Multi-page Mach-O + GOT `stdout`, ARM64/x86_64/RV64IM ELF64, raw firmware `.bin`, `.wasm` |
-| Zero-LLVM GPU Emitters (`PTX` 8.0, `Metal`, `SPIR-V` 1.6) | ✅ Working | Direct `@shader` & `@grad_*` emission without NVCC, LLVM, or `glslang` |
-| Editor Tooling (`apsis lsp`) & Wasm Playground (`apsis playground`) | ✅ Working | Stdio JSON-RPC 2.0 LSP server + zero-CDN interactive `.wasm` browser bundle |
-| Full Stage-2 Fixed-Point Self-Hosting (`apsis2 == apsis3`) | 🚧 Stage 2 | Seeded in `examples/10_selfhost_compiler_seed.apsis` |
+| `ApsisIR` + optimizer + reverse-mode `grad_*` | ✅ | Autodiff covers single-block scalar `f64` functions (`+ - * /`, neg). |
+| Interpreter VM, `.apsislog` record/replay | ✅ | Deterministic replay of `!Clock`/`!Sensor`/`!Infer`. |
+| 2D tensors, SE(3) poses, drone rollout | 🟡 | Built-in VM primitives, not a general tensor library. |
+| Quantum state-vector simulator, OpenQASM 3 | 🟡 | Exact simulator is real; QASM emitter only handles simple circuits and inlines subcircuits heuristically. |
+| `@crystallize` | 🟡 | Demonstration: fits a 1-D linear model with a range-based OOD guard. |
+
+### Code generation — verification level per target
+
+| Target | Verified by | Notes |
+| :--- | :--- | :--- |
+| `macos-arm64` | **Native execution** in tests | Int + IEEE-754 `f64`, calls, branches, loops, stack arrays, `stdout` via `_write`. Self-signed Mach-O. |
+| `freestanding-riscv64` | **Executed in an in-repo RV64IM emulator** | Recursion, loops, mul/div/rem, 64-bit immediates. |
+| `wasm32` | **Executed in V8 (Node)** in tests (skipped if `node` absent) | Loops, branches, recursion, `f64`, autodiff output. |
+| `metal` | **clang++ syntax check** in tests (skipped if absent) | Straight-line kernels + calls; `f64` lowered to `float`. Not compiled by Apple's `metal` toolchain yet. |
+| `linux-arm64` | Shares ARM64 codegen with `macos-arm64`; ELF wrapper **not executed** | |
+| `linux-riscv64` | Shares RV64 codegen with emulator-tested path; ELF wrapper **not executed** | |
+| `linux-x86_64` | Header checks only — **not executed** | Integer subset; no float support yet. |
+| `freestanding-arm64` | Header checks only — **not executed** | |
+| `ptx` | Structural tests only — **not validated with `ptxas`** | Straight-line kernels with real `call.uni` device calls. |
+| `spirv` | Structural tests only — **not validated with `spirv-val`** | Emitted as a `Linkage` library module; no compute entry point yet. |
+| `qasm3` | Text output only | |
+
+### Not implemented yet
+
+- **Self-hosting.** `examples/10` and `examples/11` are ordinary Apsis programs that compute ARM64 instruction words; they are *not* a compiler written in Apsis. Stage 1/2 in [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) remain plans.
+- Structured concurrency, arenas/`Place`, `@layout` codegen, `Untrusted` sanitizers, GPU control flow, real effect handlers (`handle ... with`), and most of `std.*`.
 
 ---
 

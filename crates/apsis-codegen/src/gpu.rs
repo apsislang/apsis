@@ -1,392 +1,739 @@
-//! Direct Zero-LLVM GPU Compute & Shader Emitters (`PTX` 8.0, `Metal` MSL, and `SPIR-V` 1.6).
+//! Zero-LLVM GPU emitters: NVIDIA `PTX`, Apple `Metal` (MSL) and Khronos `SPIR-V`.
 //!
-//! Lowers `ApsisIR` functions (including `@shader` kernels and synthesized `@grad_*` adjoints)
-//! directly to NVIDIA PTX ISA, Apple Metal Shading Language, or binary Khronos SPIR-V words
-//! without `nvcc`, `llvm`, `glslang`, or `shaderc`.
+//! All three share one analysis pass (`analyze_gpu_module`) that:
+//!   * selects the functions reachable from `@shader` kernels (callee-first order),
+//!   * resolves slot moves / params / constants into direct SSA operands,
+//!   * lowers inter-function calls explicitly,
+//!   * rejects anything outside the supported GPU subset with a clear error
+//!     (multi-block control flow, recursion, effects, unsupported builtins).
+//!
+//! Supported subset today: single-basic-block functions over `f64`/`i64` with
+//! `+ - * /`, unary negation and calls to other GPU-eligible functions.
+//!
+//! Validation status: Metal output is syntax-checked in tests with clang++ (when
+//! available). PTX and SPIR-V are structurally emitted but have NOT been validated
+//! with `ptxas` / `spirv-val`. SPIR-V is emitted as a `Linkage` library module
+//! (exported functions); a GLCompute entry point with buffer bindings is not yet
+//! generated.
 
-use apsis_ir::{IrFunction, IrModule, IrType, OpCode};
+use std::collections::{BTreeMap, BTreeSet};
 
-/// Emits NVIDIA `PTX` 8.0 (`sm_90` Hopper/Blackwell compatible) directly from `ApsisIR`.
-pub fn emit_nvidia_ptx(module: &IrModule) -> String {
+use apsis_ir::{IrFunction, IrModule, IrType, OpCode, ValueId};
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Operand {
+    Param(u32),
+    ConstF(f64),
+    ConstI(i64),
+    Temp(ValueId),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum BinKind {
+    Add,
+    Sub,
+    Mul,
+    Div,
+}
+
+#[derive(Debug, Clone)]
+enum GKind {
+    Neg(Operand),
+    Bin(BinKind, Operand, Operand),
+    Call(String, Vec<Operand>),
+}
+
+#[derive(Debug, Clone)]
+struct GInst {
+    dst: ValueId,
+    ty: IrType,
+    kind: GKind,
+}
+
+#[derive(Debug, Clone)]
+struct GpuFn {
+    name: String,
+    is_kernel: bool,
+    param_names: Vec<String>,
+    param_tys: Vec<IrType>,
+    ret_ty: IrType,
+    body: Vec<GInst>,
+    ret: Option<Operand>,
+}
+
+impl GpuFn {
+    fn operand_ty(&self, o: Operand) -> IrType {
+        match o {
+            Operand::Param(i) => self.param_tys[i as usize],
+            Operand::ConstF(_) => IrType::F64,
+            Operand::ConstI(_) => IrType::I64,
+            Operand::Temp(v) => self
+                .body
+                .iter()
+                .find(|g| g.dst == v)
+                .map(|g| g.ty)
+                .unwrap_or(IrType::I64),
+        }
+    }
+}
+
+fn scalar_ty(t: IrType) -> Result<IrType, String> {
+    match t {
+        IrType::F64 => Ok(IrType::F64),
+        IrType::I64 | IrType::Bool => Ok(IrType::I64),
+        IrType::Void => Ok(IrType::Void),
+        other => Err(format!("type `{other:?}` is not supported on GPU targets")),
+    }
+}
+
+fn analyze_fn(f: &IrFunction, module_fns: &BTreeSet<String>) -> Result<GpuFn, String> {
+    if f.blocks.len() != 1 {
+        return Err(format!(
+            "GPU function `{}` uses control flow ({} basic blocks); only straight-line functions are supported on GPU targets today",
+            f.name,
+            f.blocks.len()
+        ));
+    }
+    let mut names: BTreeMap<ValueId, Operand> = BTreeMap::new();
+    let mut slots: BTreeMap<u32, Operand> = BTreeMap::new();
+    let mut body = Vec::new();
+    let mut ret = None;
+
+    let get = |names: &BTreeMap<ValueId, Operand>, v: ValueId| -> Result<Operand, String> {
+        names
+            .get(&v)
+            .copied()
+            .ok_or_else(|| format!("GPU lowering in `{}`: value %{v} used before definition", f.name))
+    };
+
+    for &vid in &f.blocks[0].insts {
+        let op = f.ops[vid as usize];
+        match op.opcode {
+            OpCode::Nop => {}
+            OpCode::Param => {
+                names.insert(vid, Operand::Param(op.a));
+            }
+            OpCode::ConstFloat => {
+                names.insert(vid, Operand::ConstF(f.float_pool[op.a as usize]));
+            }
+            OpCode::ConstInt => {
+                names.insert(vid, Operand::ConstI(f.int_pool[op.a as usize]));
+            }
+            OpCode::ConstBool => {
+                names.insert(vid, Operand::ConstI(i64::from(op.a != 0)));
+            }
+            OpCode::Move if op.flags == 0 => {
+                let src = get(&names, op.b)?;
+                slots.insert(op.a, src);
+                names.insert(vid, src);
+            }
+            OpCode::Move => {
+                let src = *slots
+                    .get(&op.a)
+                    .ok_or_else(|| format!("GPU lowering in `{}`: read of uninitialized slot {}", f.name, op.a))?;
+                names.insert(vid, src);
+            }
+            OpCode::Neg => {
+                let a = get(&names, op.a)?;
+                body.push(GInst { dst: vid, ty: scalar_ty(op.ty)?, kind: GKind::Neg(a) });
+                names.insert(vid, Operand::Temp(vid));
+            }
+            OpCode::Add | OpCode::Sub | OpCode::Mul | OpCode::Div => {
+                let k = match op.opcode {
+                    OpCode::Add => BinKind::Add,
+                    OpCode::Sub => BinKind::Sub,
+                    OpCode::Mul => BinKind::Mul,
+                    _ => BinKind::Div,
+                };
+                let a = get(&names, op.a)?;
+                let b = get(&names, op.b)?;
+                body.push(GInst { dst: vid, ty: scalar_ty(op.ty)?, kind: GKind::Bin(k, a, b) });
+                names.insert(vid, Operand::Temp(vid));
+            }
+            OpCode::Call => {
+                let c = &f.calls[op.a as usize];
+                if !module_fns.contains(&c.callee) {
+                    return Err(format!(
+                        "GPU function `{}` calls `{}`, which is not a GPU-eligible Apsis function",
+                        f.name, c.callee
+                    ));
+                }
+                let args = c
+                    .args
+                    .iter()
+                    .map(|&a| get(&names, a))
+                    .collect::<Result<Vec<_>, _>>()?;
+                body.push(GInst {
+                    dst: vid,
+                    ty: scalar_ty(op.ty)?,
+                    kind: GKind::Call(c.callee.clone(), args),
+                });
+                names.insert(vid, Operand::Temp(vid));
+            }
+            OpCode::Ret => ret = Some(get(&names, op.a)?),
+            OpCode::RetVoid => {}
+            other => {
+                return Err(format!(
+                    "GPU function `{}` uses `{other:?}`, which is not supported on GPU targets",
+                    f.name
+                ))
+            }
+        }
+    }
+
+    Ok(GpuFn {
+        name: f.name.clone(),
+        is_kernel: f.is_shader,
+        param_names: f.params.iter().map(|(n, _, _)| n.clone()).collect(),
+        param_tys: f
+            .params
+            .iter()
+            .map(|(_, t, _)| scalar_ty(*t))
+            .collect::<Result<_, _>>()?,
+        ret_ty: scalar_ty(f.ret_ty)?,
+        body,
+        ret,
+    })
+}
+
+/// Selects kernels + transitive callees in callee-first order and analyzes them.
+fn analyze_gpu_module(module: &IrModule) -> Result<Vec<GpuFn>, String> {
+    let by_name: BTreeMap<&str, &IrFunction> =
+        module.functions.iter().map(|f| (f.name.as_str(), f)).collect();
+
+    let mut roots: Vec<&str> = module
+        .functions
+        .iter()
+        .filter(|f| f.is_shader)
+        .map(|f| f.name.as_str())
+        .collect();
+    if roots.is_empty() {
+        // No kernels: emit every single-block non-`main` function as a device library.
+        roots = module
+            .functions
+            .iter()
+            .filter(|f| f.name != "main" && f.blocks.len() == 1)
+            .map(|f| f.name.as_str())
+            .collect();
+    }
+
+    let mut order: Vec<&str> = Vec::new();
+    let mut done: BTreeSet<&str> = BTreeSet::new();
+    let mut on_stack: BTreeSet<&str> = BTreeSet::new();
+
+    fn visit<'a>(
+        name: &'a str,
+        by_name: &BTreeMap<&'a str, &'a IrFunction>,
+        done: &mut BTreeSet<&'a str>,
+        on_stack: &mut BTreeSet<&'a str>,
+        order: &mut Vec<&'a str>,
+    ) -> Result<(), String> {
+        if done.contains(name) {
+            return Ok(());
+        }
+        if !on_stack.insert(name) {
+            return Err(format!("recursion through `{name}` is not supported on GPU targets"));
+        }
+        let f = by_name
+            .get(name)
+            .ok_or_else(|| format!("unknown GPU function `{name}`"))?;
+        for c in &f.calls {
+            if by_name.contains_key(c.callee.as_str()) {
+                visit(c.callee.as_str(), by_name, done, on_stack, order)?;
+            }
+        }
+        on_stack.remove(name);
+        done.insert(name);
+        order.push(name);
+        Ok(())
+    }
+
+    for r in roots {
+        visit(r, &by_name, &mut done, &mut on_stack, &mut order)?;
+    }
+
+    let eligible: BTreeSet<String> = order.iter().map(|s| s.to_string()).collect();
+    let mut out = Vec::new();
+    for name in order {
+        let g = analyze_fn(by_name[name], &eligible)?;
+        for inst in &g.body {
+            if let GKind::Call(callee, _) = &inst.kind {
+                if by_name[callee.as_str()].is_shader {
+                    return Err(format!(
+                        "`{}` calls kernel `{callee}`; kernels cannot be called from GPU code",
+                        g.name
+                    ));
+                }
+            }
+        }
+        out.push(g);
+    }
+    Ok(out)
+}
+
+// ---------------------------------------------------------------- Metal ----
+
+fn msl_ty(t: IrType) -> &'static str {
+    match t {
+        IrType::Void => "void",
+        IrType::F64 => "float", // Metal has no double; f64 lowers to 32-bit float
+        _ => "long",
+    }
+}
+
+fn msl_operand(g: &GpuFn, o: Operand) -> String {
+    match o {
+        Operand::Param(i) => format!("p{i}"),
+        Operand::ConstF(v) => format!("{v:?}f"),
+        Operand::ConstI(v) => format!("{v}L"),
+        Operand::Temp(v) => {
+            let _ = g;
+            format!("v{v}")
+        }
+    }
+}
+
+pub fn emit_apple_metal(module: &IrModule) -> Result<String, String> {
+    let fns = analyze_gpu_module(module)?;
     let mut out = String::from(
-        "// Generated by Apsis Zero-LLVM Sovereign GPU Backend (https://apsislang.org)\n\
+        "// Generated by Apsis Zero-LLVM Apple Metal backend (https://apsislang.org)\n\
+         // Note: Apsis f64 is lowered to Metal 32-bit float.\n\
+         #include <metal_stdlib>\n\
+         using namespace metal;\n\n",
+    );
+
+    for g in &fns {
+        if g.is_kernel {
+            let mut params: Vec<String> = g
+                .param_names
+                .iter()
+                .enumerate()
+                .map(|(i, n)| format!("const device {}* in_{n} [[buffer({i})]]", msl_ty(g.param_tys[i])))
+                .collect();
+            if g.ret_ty != IrType::Void {
+                params.push(format!(
+                    "device {}* out [[buffer({})]]",
+                    msl_ty(g.ret_ty),
+                    g.param_names.len()
+                ));
+            }
+            params.push("uint tid [[thread_position_in_grid]]".to_string());
+            out.push_str(&format!("kernel void {}({}) {{\n", g.name, params.join(", ")));
+            for (i, n) in g.param_names.iter().enumerate() {
+                out.push_str(&format!("    {} p{i} = in_{n}[tid];\n", msl_ty(g.param_tys[i])));
+            }
+        } else {
+            let params = g
+                .param_tys
+                .iter()
+                .enumerate()
+                .map(|(i, t)| format!("{} p{i}", msl_ty(*t)))
+                .collect::<Vec<_>>()
+                .join(", ");
+            out.push_str(&format!("inline {} {}({params}) {{\n", msl_ty(g.ret_ty), g.name));
+        }
+
+        for inst in &g.body {
+            let rhs = match &inst.kind {
+                GKind::Neg(a) => format!("-{}", msl_operand(g, *a)),
+                GKind::Bin(k, a, b) => {
+                    let sym = match k {
+                        BinKind::Add => "+",
+                        BinKind::Sub => "-",
+                        BinKind::Mul => "*",
+                        BinKind::Div => "/",
+                    };
+                    format!("{} {sym} {}", msl_operand(g, *a), msl_operand(g, *b))
+                }
+                GKind::Call(callee, args) => format!(
+                    "{callee}({})",
+                    args.iter().map(|a| msl_operand(g, *a)).collect::<Vec<_>>().join(", ")
+                ),
+            };
+            out.push_str(&format!("    {} v{} = {rhs};\n", msl_ty(inst.ty), inst.dst));
+        }
+
+        match (g.is_kernel, g.ret) {
+            (true, Some(r)) if g.ret_ty != IrType::Void => {
+                out.push_str(&format!("    out[tid] = {};\n", msl_operand(g, r)));
+            }
+            (false, Some(r)) => out.push_str(&format!("    return {};\n", msl_operand(g, r))),
+            _ => {}
+        }
+        out.push_str("}\n\n");
+    }
+    Ok(out)
+}
+
+// ------------------------------------------------------------------ PTX ----
+
+fn ptx_ty(t: IrType) -> &'static str {
+    if t == IrType::F64 { "f64" } else { "s64" }
+}
+
+fn ptx_operand(g: &GpuFn, o: Operand, want: IrType) -> Result<String, String> {
+    match o {
+        Operand::ConstF(v) if want == IrType::F64 => Ok(format!("0d{:016X}", v.to_bits())),
+        Operand::ConstI(v) if want == IrType::F64 => Ok(format!("0d{:016X}", (v as f64).to_bits())),
+        Operand::ConstI(v) => Ok(v.to_string()),
+        Operand::ConstF(v) => Err(format!("float constant {v} used in integer PTX op in `{}`", g.name)),
+        Operand::Param(i) => {
+            if g.param_tys[i as usize] != want {
+                return Err(format!("implicit int/float conversion of param {i} in `{}` is not supported in PTX", g.name));
+            }
+            Ok(format!("%a{i}"))
+        }
+        Operand::Temp(v) => {
+            if g.operand_ty(o) != want {
+                return Err(format!("implicit int/float conversion of %{v} in `{}` is not supported in PTX", g.name));
+            }
+            Ok(format!("%v{v}"))
+        }
+    }
+}
+
+pub fn emit_nvidia_ptx(module: &IrModule) -> Result<String, String> {
+    let fns = analyze_gpu_module(module)?;
+    let ret_tys: BTreeMap<&str, IrType> = fns.iter().map(|g| (g.name.as_str(), g.ret_ty)).collect();
+    let param_tys: BTreeMap<&str, &Vec<IrType>> =
+        fns.iter().map(|g| (g.name.as_str(), &g.param_tys)).collect();
+
+    let mut out = String::from(
+        "// Generated by Apsis Zero-LLVM PTX backend (https://apsislang.org)\n\
+         // Not yet validated with ptxas.\n\
          .version 8.0\n\
          .target sm_90\n\
          .address_size 64\n\n",
     );
 
-    for f in &module.functions {
-        let directive = if f.is_shader {
-            ".visible .entry"
-        } else {
-            ".visible .func"
-        };
-        let ret_sig = if !f.is_shader && f.ret_ty != IrType::Void {
-            format!(" (.param {} %ret_val)", ptx_type(f.ret_ty))
-        } else {
-            String::new()
-        };
-        let params = f
-            .params
-            .iter()
-            .enumerate()
-            .map(|(i, (_, ty, _))| format!(".param {} %p{i}", ptx_type(*ty)))
-            .collect::<Vec<_>>()
-            .join(", ");
-
-        out.push_str(&format!("{directive}{ret_sig} {}({params}) {{\n", f.name));
-        out.push_str(&format!(
-            "    .reg .f64 %fd<{}>;\n    .reg .s64 %rd<{}>;\n    .reg .pred %pr<{}>;\n",
-            f.ops.len() + 4,
-            f.ops.len() + 4,
-            f.ops.len() + 4
-        ));
-
-        for bb in &f.blocks {
-            out.push_str(&format!("$BB_{}_{}:\n", f.name, bb.id));
-            for &vid in &bb.insts {
-                let op = f.ops[vid as usize];
-                let r = ptx_reg(op.ty, vid);
-                match op.opcode {
-                    OpCode::Param => {
-                        let pty = ptx_type(op.ty);
-                        out.push_str(&format!("    ld.param.{pty} {r}, [%p{}];\n", op.a));
-                    }
-                    OpCode::ConstInt => {
-                        out.push_str(&format!("    mov.s64 {r}, {};\n", f.int_pool[op.a as usize]));
-                    }
-                    OpCode::ConstFloat => {
-                        let bits = f.float_pool[op.a as usize].to_bits();
-                        out.push_str(&format!("    mov.f64 {r}, 0d{bits:016X};\n"));
-                    }
-                    OpCode::Move => {
-                        let pty = ptx_type(op.ty);
-                        if op.flags == 0 {
-                            let src = ptx_reg(op.ty, op.b);
-                            out.push_str(&format!("    mov.{pty} {r}, {src};\n"));
-                        }
-                    }
-                    OpCode::Neg => {
-                        let pty = ptx_type(op.ty);
-                        let src = ptx_reg(op.ty, op.a);
-                        out.push_str(&format!("    neg.{pty} {r}, {src};\n"));
-                    }
-                    OpCode::Add | OpCode::Sub | OpCode::Mul | OpCode::Div => {
-                        let pty = ptx_type(op.ty);
-                        let mnem = match (op.ty, op.opcode) {
-                            (_, OpCode::Add) => format!("add.{pty}"),
-                            (_, OpCode::Sub) => format!("sub.{pty}"),
-                            (IrType::F64, OpCode::Mul) => "mul.f64".to_string(),
-                            (_, OpCode::Mul) => "mul.lo.s64".to_string(),
-                            (IrType::F64, OpCode::Div) => "div.rn.f64".to_string(),
-                            (_, OpCode::Div) => "div.s64".to_string(),
-                            _ => unreachable!(),
-                        };
-                        let lhs = ptx_reg(op.ty, op.a);
-                        let rhs = ptx_reg(op.ty, op.b);
-                        out.push_str(&format!("    {mnem} {r}, {lhs}, {rhs};\n"));
-                    }
-                    OpCode::Ret => {
-                        if !f.is_shader && f.ret_ty != IrType::Void {
-                            let pty = ptx_type(f.ret_ty);
-                            let rv = ptx_reg(f.ret_ty, op.a);
-                            out.push_str(&format!("    st.param.{pty} [%ret_val], {rv};\n"));
-                        }
-                        out.push_str("    ret;\n");
-                    }
-                    OpCode::RetVoid => out.push_str("    ret;\n"),
-                    _ => {}
-                }
+    for g in &fns {
+        if g.is_kernel {
+            let mut ps: Vec<String> = (0..g.param_tys.len()).map(|i| format!(".param .u64 {}_in{i}", g.name)).collect();
+            if g.ret_ty != IrType::Void {
+                ps.push(format!(".param .u64 {}_out", g.name));
             }
-        }
-        out.push_str("}\n\n");
-    }
-    out
-}
-
-fn ptx_type(ty: IrType) -> &'static str {
-    match ty {
-        IrType::F64 => "f64",
-        IrType::Bool => "pred",
-        _ => "s64",
-    }
-}
-
-fn ptx_reg(ty: IrType, id: u32) -> String {
-    match ty {
-        IrType::F64 => format!("%fd{id}"),
-        IrType::Bool => format!("%pr{id}"),
-        _ => format!("%rd{id}"),
-    }
-}
-
-/// Emits Apple Silicon `Metal Shading Language` (`MSL`) compute kernels directly from `ApsisIR`.
-pub fn emit_apple_metal(module: &IrModule) -> String {
-    let mut out = String::from(
-        "// Generated by Apsis Zero-LLVM Apple Metal Backend (https://apsislang.org)\n\
-         #include <metal_stdlib>\n\
-         using namespace metal;\n\n",
-    );
-
-    for f in &module.functions {
-        if f.is_shader {
-            let mut params = f
-                .params
+            out.push_str(&format!(".visible .entry {}(\n    {}\n)\n{{\n", g.name, ps.join(",\n    ")));
+            out.push_str("    .reg .b32 %tx, %bx, %bd, %gid;\n    .reg .b64 %off, %ptr;\n");
+        } else {
+            let ret = if g.ret_ty != IrType::Void {
+                format!("(.param .{} {}_ret) ", ptx_ty(g.ret_ty), g.name)
+            } else {
+                String::new()
+            };
+            let ps = g
+                .param_tys
                 .iter()
                 .enumerate()
-                .map(|(i, (name, ty, _))| {
-                    format!("device {}* {name} [[buffer({i})]]", msl_type(*ty))
-                })
-                .collect::<Vec<_>>();
-            params.push("uint tid [[thread_position_in_grid]]".to_string());
-            out.push_str(&format!(
-                "kernel void {}({}) {{\n",
-                f.name,
-                params.join(", ")
-            ));
-            emit_msl_body(&mut out, f, true);
-            out.push_str("}\n\n");
-        } else {
-            let params = f
-                .params
-                .iter()
-                .map(|(name, ty, _)| format!("{} {name}", msl_type(*ty)))
+                .map(|(i, t)| format!(".param .{} {}_p{i}", ptx_ty(*t), g.name))
                 .collect::<Vec<_>>()
                 .join(", ");
-            out.push_str(&format!(
-                "inline {} {}({params}) {{\n",
-                msl_type(f.ret_ty),
-                f.name
-            ));
-            emit_msl_body(&mut out, f, false);
-            out.push_str("}\n\n");
+            out.push_str(&format!(".func {ret}{}({ps})\n{{\n", g.name));
         }
-    }
-    out
-}
 
-fn emit_msl_body(out: &mut String, f: &IrFunction, is_kernel: bool) {
-    for &vid in &f.blocks[0].insts {
-        let op = f.ops[vid as usize];
-        let cty = msl_type(op.ty);
-        match op.opcode {
-            OpCode::Param => {
-                let pname = &f.params[op.a as usize].0;
-                if is_kernel {
-                    out.push_str(&format!("    {cty} v{vid} = {pname}[tid];\n"));
-                } else {
-                    out.push_str(&format!("    {cty} v{vid} = {pname};\n"));
+        for (i, t) in g.param_tys.iter().enumerate() {
+            out.push_str(&format!("    .reg .{} %a{i};\n", ptx_ty(*t)));
+        }
+        for inst in &g.body {
+            out.push_str(&format!("    .reg .{} %v{};\n", ptx_ty(inst.ty), inst.dst));
+        }
+
+        if g.is_kernel {
+            out.push_str(
+                "    mov.u32 %tx, %tid.x;\n    mov.u32 %bx, %ctaid.x;\n    mov.u32 %bd, %ntid.x;\n    mad.lo.s32 %gid, %bx, %bd, %tx;\n    mul.wide.s32 %off, %gid, 8;\n",
+            );
+            for (i, t) in g.param_tys.iter().enumerate() {
+                out.push_str(&format!(
+                    "    ld.param.u64 %ptr, [{}_in{i}];\n    cvta.to.global.u64 %ptr, %ptr;\n    add.s64 %ptr, %ptr, %off;\n    ld.global.{} %a{i}, [%ptr];\n",
+                    g.name,
+                    ptx_ty(*t)
+                ));
+            }
+        } else {
+            for (i, t) in g.param_tys.iter().enumerate() {
+                out.push_str(&format!("    ld.param.{} %a{i}, [{}_p{i}];\n", ptx_ty(*t), g.name));
+            }
+        }
+
+        for inst in &g.body {
+            let t = inst.ty;
+            let ty = ptx_ty(t);
+            match &inst.kind {
+                GKind::Neg(a) => {
+                    out.push_str(&format!("    neg.{ty} %v{}, {};\n", inst.dst, ptx_operand(g, *a, t)?));
+                }
+                GKind::Bin(k, a, b) => {
+                    let mnem = match (k, t == IrType::F64) {
+                        (BinKind::Add, _) => format!("add.{ty}"),
+                        (BinKind::Sub, _) => format!("sub.{ty}"),
+                        (BinKind::Mul, true) => "mul.rn.f64".to_string(),
+                        (BinKind::Mul, false) => "mul.lo.s64".to_string(),
+                        (BinKind::Div, true) => "div.rn.f64".to_string(),
+                        (BinKind::Div, false) => "div.s64".to_string(),
+                    };
+                    out.push_str(&format!(
+                        "    {mnem} %v{}, {}, {};\n",
+                        inst.dst,
+                        ptx_operand(g, *a, t)?,
+                        ptx_operand(g, *b, t)?
+                    ));
+                }
+                GKind::Call(callee, args) => {
+                    let ptys = param_tys[callee.as_str()];
+                    let rty = ret_tys[callee.as_str()];
+                    out.push_str("    {\n");
+                    let mut arg_names = Vec::new();
+                    for (i, a) in args.iter().enumerate() {
+                        let pt = ptys[i];
+                        out.push_str(&format!(
+                            "        .param .{0} _c{1}_a{i};\n        st.param.{0} [_c{1}_a{i}], {2};\n",
+                            ptx_ty(pt),
+                            inst.dst,
+                            ptx_operand(g, *a, pt)?
+                        ));
+                        arg_names.push(format!("_c{}_a{i}", inst.dst));
+                    }
+                    out.push_str(&format!("        .param .{} _c{}_r;\n", ptx_ty(rty), inst.dst));
+                    out.push_str(&format!(
+                        "        call.uni (_c{0}_r), {callee}, ({1});\n        ld.param.{2} %v{0}, [_c{0}_r];\n    }}\n",
+                        inst.dst,
+                        arg_names.join(", "),
+                        ptx_ty(rty)
+                    ));
                 }
             }
-            OpCode::ConstInt => {
-                out.push_str(&format!("    long v{vid} = {}L;\n", f.int_pool[op.a as usize]));
+        }
+
+        match (g.is_kernel, g.ret) {
+            (true, Some(r)) if g.ret_ty != IrType::Void => {
+                out.push_str(&format!(
+                    "    ld.param.u64 %ptr, [{0}_out];\n    cvta.to.global.u64 %ptr, %ptr;\n    add.s64 %ptr, %ptr, %off;\n    st.global.{1} [%ptr], {2};\n",
+                    g.name,
+                    ptx_ty(g.ret_ty),
+                    ptx_operand(g, r, g.ret_ty)?
+                ));
             }
-            OpCode::ConstFloat => {
-                out.push_str(&format!("    float v{vid} = {:.8}f;\n", f.float_pool[op.a as usize]));
+            (false, Some(r)) if g.ret_ty != IrType::Void => {
+                out.push_str(&format!(
+                    "    st.param.{} [{}_ret], {};\n",
+                    ptx_ty(g.ret_ty),
+                    g.name,
+                    ptx_operand(g, r, g.ret_ty)?
+                ));
             }
-            OpCode::Move if op.flags == 0 => {
-                out.push_str(&format!("    {cty} v{vid} = v{};\n", op.b));
-            }
-            OpCode::Neg => {
-                out.push_str(&format!("    {cty} v{vid} = -v{};\n", op.a));
-            }
-            OpCode::Add | OpCode::Sub | OpCode::Mul | OpCode::Div => {
-                let sym = match op.opcode {
-                    OpCode::Add => "+",
-                    OpCode::Sub => "-",
-                    OpCode::Mul => "*",
-                    OpCode::Div => "/",
-                    _ => "+",
-                };
-                out.push_str(&format!("    {cty} v{vid} = v{} {sym} v{};\n", op.a, op.b));
-            }
-            OpCode::Ret => {
-                if is_kernel && !f.params.is_empty() {
-                    let out_buf = &f.params[0].0;
-                    out.push_str(&format!("    {out_buf}[tid] = v{};\n    return;\n", op.a));
-                } else {
-                    out.push_str(&format!("    return v{};\n", op.a));
-                }
-            }
-            OpCode::RetVoid => out.push_str("    return;\n"),
             _ => {}
         }
+        out.push_str("    ret;\n}\n\n");
+    }
+    Ok(out)
+}
+
+// --------------------------------------------------------------- SPIR-V ----
+
+struct SpvBuilder {
+    next_id: u32,
+}
+
+impl SpvBuilder {
+    fn id(&mut self) -> u32 {
+        let i = self.next_id;
+        self.next_id += 1;
+        i
     }
 }
 
-fn msl_type(ty: IrType) -> &'static str {
-    match ty {
-        IrType::Void => "void",
-        IrType::F64 => "float",
-        IrType::Bool => "bool",
-        _ => "long",
-    }
+fn spv_inst(words: &mut Vec<u32>, opcode: u16, operands: &[u32]) {
+    words.push((((1 + operands.len()) as u32) << 16) | u32::from(opcode));
+    words.extend_from_slice(operands);
 }
 
-/// Emits Khronos `SPIR-V` 1.6 binary 32-bit words directly from `ApsisIR` (zero `glslang`/`shaderc`).
-pub fn emit_vulkan_spirv(module: &IrModule) -> Vec<u8> {
-    let mut words: Vec<u32> = Vec::new();
-    // SPIR-V Header (5 words): Magic, Version 1.6 (0x00010600), Generator ('APSI'), Bound, Schema(0)
-    words.push(0x0723_0203);
-    words.push(0x0001_0600);
-    words.push(0x4150_5349);
-    let bound_idx = words.len();
-    words.push(0); // patched bound
-    words.push(0);
-
-    // OpCapability Shader (17, 1), OpCapability Float64 (17, 10), OpCapability Int64 (17, 11)
-    push_spv(&mut words, 17, &[1]);
-    push_spv(&mut words, 17, &[10]);
-    push_spv(&mut words, 17, &[11]);
-    // OpMemoryModel Logical(0) GLSL450(1) -> Op 14
-    push_spv(&mut words, 14, &[0, 1]);
-
-    // Pre-allocate core type IDs: 1=void, 2=i64, 3=f64, 4=bool
-    push_spv(&mut words, 19, &[1]);         // %1 = OpTypeVoid
-    push_spv(&mut words, 21, &[2, 64, 1]);  // %2 = OpTypeInt 64 1
-    push_spv(&mut words, 22, &[3, 64]);     // %3 = OpTypeFloat 64
-    push_spv(&mut words, 20, &[4]);         // %4 = OpTypeBool
-
-    let mut next_id: u32 = 5;
-    let map_ty = |t: IrType| -> u32 {
-        match t {
-            IrType::Void => 1,
-            IrType::F64 => 3,
-            IrType::Bool => 4,
-            _ => 2,
-        }
-    };
-
-    for f in &module.functions {
-        let fn_ty_id = next_id;
-        next_id += 1;
-        let mut ftype_operands = vec![fn_ty_id, map_ty(f.ret_ty)];
-        for (_, pty, _) in &f.params {
-            ftype_operands.push(map_ty(*pty));
-        }
-        push_spv(&mut words, 33, &ftype_operands); // OpTypeFunction
-
-        // Emit constants in pool before function body
-        let mut int_const_ids = Vec::with_capacity(f.int_pool.len());
-        for &iv in &f.int_pool {
-            let cid = next_id;
-            next_id += 1;
-            let lo = (iv as u64 & 0xFFFF_FFFF) as u32;
-            let hi = ((iv as u64) >> 32) as u32;
-            push_spv(&mut words, 43, &[2, cid, lo, hi]); // OpConstant i64
-            int_const_ids.push(cid);
-        }
-        let mut flt_const_ids = Vec::with_capacity(f.float_pool.len());
-        for &fv in &f.float_pool {
-            let cid = next_id;
-            next_id += 1;
-            let bits = fv.to_bits();
-            let lo = (bits & 0xFFFF_FFFF) as u32;
-            let hi = (bits >> 32) as u32;
-            push_spv(&mut words, 43, &[3, cid, lo, hi]); // OpConstant f64
-            flt_const_ids.push(cid);
-        }
-
-        let fn_id = next_id;
-        next_id += 1;
-        // OpFunction %ret_ty %fn_id None(0) %fn_ty_id -> Op 54
-        push_spv(&mut words, 54, &[map_ty(f.ret_ty), fn_id, 0, fn_ty_id]);
-
-        let mut param_spv_ids = Vec::with_capacity(f.params.len());
-        for (_, pty, _) in &f.params {
-            let pid = next_id;
-            next_id += 1;
-            push_spv(&mut words, 55, &[map_ty(*pty), pid]); // OpFunctionParameter
-            param_spv_ids.push(pid);
-        }
-
-        let entry_lbl = next_id;
-        next_id += 1;
-        push_spv(&mut words, 248, &[entry_lbl]); // OpLabel
-
-        let mut ssa_map = vec![0u32; f.ops.len()];
-        let mut slot_map = vec![0u32; f.num_locals as usize];
-        let mut terminated = false;
-
-        for &vid in &f.blocks[0].insts {
-            if terminated {
-                break;
-            }
-            let op = f.ops[vid as usize];
-            match op.opcode {
-                OpCode::Param => ssa_map[vid as usize] = param_spv_ids[op.a as usize],
-                OpCode::ConstInt => ssa_map[vid as usize] = int_const_ids[op.a as usize],
-                OpCode::ConstFloat => ssa_map[vid as usize] = flt_const_ids[op.a as usize],
-                OpCode::Move => {
-                    if op.flags == 0 {
-                        let v = ssa_map[op.b as usize];
-                        slot_map[op.a as usize] = v;
-                        ssa_map[vid as usize] = v;
-                    } else {
-                        ssa_map[vid as usize] = slot_map[op.a as usize];
-                    }
-                }
-                OpCode::Neg => {
-                    let dst = next_id;
-                    next_id += 1;
-                    let spv_op = if op.ty == IrType::F64 { 127 } else { 126 }; // OpFNegate / OpSNegate
-                    push_spv(&mut words, spv_op, &[map_ty(op.ty), dst, ssa_map[op.a as usize]]);
-                    ssa_map[vid as usize] = dst;
-                }
-                OpCode::Add | OpCode::Sub | OpCode::Mul | OpCode::Div => {
-                    let dst = next_id;
-                    next_id += 1;
-                    let spv_op = match (op.ty, op.opcode) {
-                        (IrType::F64, OpCode::Add) => 129, // OpFAdd
-                        (IrType::F64, OpCode::Sub) => 131, // OpFSub
-                        (IrType::F64, OpCode::Mul) => 133, // OpFMul
-                        (IrType::F64, OpCode::Div) => 136, // OpFDiv
-                        (_, OpCode::Add) => 128,           // OpIAdd
-                        (_, OpCode::Sub) => 130,           // OpISub
-                        (_, OpCode::Mul) => 132,           // OpIMul
-                        (_, OpCode::Div) => 135,           // OpSDiv
-                        _ => 128,
-                    };
-                    push_spv(
-                        &mut words,
-                        spv_op,
-                        &[
-                            map_ty(op.ty),
-                            dst,
-                            ssa_map[op.a as usize],
-                            ssa_map[op.b as usize],
-                        ],
-                    );
-                    ssa_map[vid as usize] = dst;
-                }
-                OpCode::Ret => {
-                    push_spv(&mut words, 254, &[ssa_map[op.a as usize]]); // OpReturnValue
-                    terminated = true;
-                }
-                OpCode::RetVoid => {
-                    push_spv(&mut words, 253, &[]); // OpReturn
-                    terminated = true;
-                }
-                _ => {}
-            }
-        }
-        if !terminated {
-            push_spv(&mut words, 253, &[]); // OpReturn fallback
-        }
-        push_spv(&mut words, 56, &[]); // OpFunctionEnd
-    }
-
-    words[bound_idx] = next_id;
-
-    let mut bytes = Vec::with_capacity(words.len() * 4);
-    for w in words {
-        bytes.extend_from_slice(&w.to_le_bytes());
+fn spv_string(s: &str) -> Vec<u32> {
+    let mut bytes = s.as_bytes().to_vec();
+    bytes.push(0);
+    while !bytes.len().is_multiple_of(4) {
+        bytes.push(0);
     }
     bytes
+        .chunks_exact(4)
+        .map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+        .collect()
 }
 
-fn push_spv(words: &mut Vec<u32>, opcode: u16, operands: &[u32]) {
-    let word_count = (1 + operands.len()) as u32;
-    words.push((word_count << 16) | u32::from(opcode));
-    words.extend_from_slice(operands);
+/// Emits a SPIR-V 1.6 `Linkage` library module exporting each GPU-eligible function.
+pub fn emit_vulkan_spirv(module: &IrModule) -> Result<Vec<u8>, String> {
+    let fns = analyze_gpu_module(module)?;
+    let mut b = SpvBuilder { next_id: 1 };
+
+    let t_void = b.id();
+    let t_i64 = b.id();
+    let t_f64 = b.id();
+    let ty_id = |t: IrType| if t == IrType::F64 { t_f64 } else if t == IrType::Void { t_void } else { t_i64 };
+
+    // Pre-assign function ids, function types and constants (all hoisted into the global section).
+    let mut fn_ids: BTreeMap<String, u32> = BTreeMap::new();
+    for g in &fns {
+        fn_ids.insert(g.name.clone(), b.id());
+    }
+    let mut fn_types: BTreeMap<(u32, Vec<u32>), u32> = BTreeMap::new();
+    let mut consts: BTreeMap<(u32, u64), u32> = BTreeMap::new();
+
+    let mut const_of = |b: &mut SpvBuilder, t: IrType, o: Operand| -> Option<u32> {
+        let (tid, bits) = match (t, o) {
+            (IrType::F64, Operand::ConstF(v)) => (t_f64, v.to_bits()),
+            (IrType::F64, Operand::ConstI(v)) => (t_f64, (v as f64).to_bits()),
+            (_, Operand::ConstI(v)) => (t_i64, v as u64),
+            _ => return None,
+        };
+        Some(*consts.entry((tid, bits)).or_insert_with(|| b.id()))
+    };
+
+    // Pass 1: discover function types & constants; record per-fn operand id resolution.
+    let mut fn_type_of: Vec<u32> = Vec::new();
+    for g in &fns {
+        let key = (ty_id(g.ret_ty), g.param_tys.iter().map(|t| ty_id(*t)).collect::<Vec<_>>());
+        let next = fn_types.len();
+        let _ = next;
+        let id = match fn_types.get(&key) {
+            Some(&id) => id,
+            None => {
+                let id = b.id();
+                fn_types.insert(key, id);
+                id
+            }
+        };
+        fn_type_of.push(id);
+        for inst in &g.body {
+            let ops: Vec<Operand> = match &inst.kind {
+                GKind::Neg(a) => vec![*a],
+                GKind::Bin(_, a, c) => vec![*a, *c],
+                GKind::Call(_, args) => args.clone(),
+            };
+            for (idx, o) in ops.into_iter().enumerate() {
+                let want = match &inst.kind {
+                    GKind::Call(callee, _) => fns.iter().find(|x| &x.name == callee).map(|x| x.param_tys[idx]).unwrap_or(IrType::I64),
+                    _ => inst.ty,
+                };
+                let _ = const_of(&mut b, want, o);
+            }
+        }
+        if let Some(r) = g.ret {
+            let _ = const_of(&mut b, g.ret_ty, r);
+        }
+    }
+
+    // Pass 2: emit function bodies (needs ids for params/temps).
+    let mut body_words: Vec<u32> = Vec::new();
+    for (gi, g) in fns.iter().enumerate() {
+        let fid = fn_ids[&g.name];
+        spv_inst(&mut body_words, 54, &[ty_id(g.ret_ty), fid, 0, fn_type_of[gi]]);
+        let mut param_ids = Vec::new();
+        for t in &g.param_tys {
+            let pid = b.id();
+            spv_inst(&mut body_words, 55, &[ty_id(*t), pid]);
+            param_ids.push(pid);
+        }
+        let label = b.id();
+        spv_inst(&mut body_words, 248, &[label]);
+
+        let mut temp_ids: BTreeMap<ValueId, u32> = BTreeMap::new();
+        let resolve = |o: Operand, want: IrType, temp_ids: &BTreeMap<ValueId, u32>| -> Result<u32, String> {
+            match o {
+                Operand::Param(i) => {
+                    if g.param_tys[i as usize] != want {
+                        return Err(format!("implicit int/float conversion in `{}` not supported in SPIR-V", g.name));
+                    }
+                    Ok(param_ids[i as usize])
+                }
+                Operand::Temp(v) => {
+                    if g.operand_ty(o) != want {
+                        return Err(format!("implicit int/float conversion in `{}` not supported in SPIR-V", g.name));
+                    }
+                    temp_ids.get(&v).copied().ok_or_else(|| format!("SPIR-V: %{v} undefined in `{}`", g.name))
+                }
+                Operand::ConstF(v) if want == IrType::F64 => Ok(consts[&(t_f64, v.to_bits())]),
+                Operand::ConstI(v) if want == IrType::F64 => Ok(consts[&(t_f64, (v as f64).to_bits())]),
+                Operand::ConstI(v) => Ok(consts[&(t_i64, v as u64)]),
+                Operand::ConstF(_) => Err(format!("float constant in integer SPIR-V op in `{}`", g.name)),
+            }
+        };
+
+        for inst in &g.body {
+            let rid = b.id();
+            let rt = ty_id(inst.ty);
+            match &inst.kind {
+                GKind::Neg(a) => {
+                    let op = if inst.ty == IrType::F64 { 127 } else { 126 };
+                    let av = resolve(*a, inst.ty, &temp_ids)?;
+                    spv_inst(&mut body_words, op, &[rt, rid, av]);
+                }
+                GKind::Bin(k, a, c) => {
+                    let f = inst.ty == IrType::F64;
+                    let op = match (k, f) {
+                        (BinKind::Add, true) => 129,
+                        (BinKind::Add, false) => 128,
+                        (BinKind::Sub, true) => 131,
+                        (BinKind::Sub, false) => 130,
+                        (BinKind::Mul, true) => 133,
+                        (BinKind::Mul, false) => 132,
+                        (BinKind::Div, true) => 136,
+                        (BinKind::Div, false) => 135,
+                    };
+                    let av = resolve(*a, inst.ty, &temp_ids)?;
+                    let cv = resolve(*c, inst.ty, &temp_ids)?;
+                    spv_inst(&mut body_words, op, &[rt, rid, av, cv]);
+                }
+                GKind::Call(callee, args) => {
+                    let callee_fn = fns.iter().find(|x| &x.name == callee).ok_or("unknown callee")?;
+                    let mut ops = vec![rt, rid, fn_ids[callee]];
+                    for (i, a) in args.iter().enumerate() {
+                        ops.push(resolve(*a, callee_fn.param_tys[i], &temp_ids)?);
+                    }
+                    spv_inst(&mut body_words, 57, &ops);
+                }
+            }
+            temp_ids.insert(inst.dst, rid);
+        }
+
+        match g.ret {
+            Some(r) if g.ret_ty != IrType::Void => {
+                let rv = resolve(r, g.ret_ty, &temp_ids)?;
+                spv_inst(&mut body_words, 254, &[rv]);
+            }
+            _ => spv_inst(&mut body_words, 253, &[]),
+        }
+        spv_inst(&mut body_words, 56, &[]);
+    }
+
+    // Assemble in the logical layout mandated by the SPIR-V spec (section 2.4).
+    let mut w: Vec<u32> = vec![0x0723_0203, 0x0001_0600, 0, 0, 0];
+    spv_inst(&mut w, 17, &[1]); // Capability Shader
+    spv_inst(&mut w, 17, &[5]); // Capability Linkage
+    spv_inst(&mut w, 17, &[10]); // Capability Float64
+    spv_inst(&mut w, 17, &[11]); // Capability Int64
+    spv_inst(&mut w, 14, &[0, 1]); // MemoryModel Logical GLSL450
+    for g in &fns {
+        let mut ops = vec![fn_ids[&g.name]];
+        ops.extend(spv_string(&g.name));
+        spv_inst(&mut w, 5, &ops); // OpName
+    }
+    for g in &fns {
+        let mut ops = vec![fn_ids[&g.name], 41]; // Decorate LinkageAttributes
+        ops.extend(spv_string(&g.name));
+        ops.push(0); // Export
+        spv_inst(&mut w, 71, &ops);
+    }
+    spv_inst(&mut w, 19, &[t_void]);
+    spv_inst(&mut w, 21, &[t_i64, 64, 1]);
+    spv_inst(&mut w, 22, &[t_f64, 64]);
+    for ((ret, params), id) in &fn_types {
+        let mut ops = vec![*id, *ret];
+        ops.extend(params);
+        spv_inst(&mut w, 33, &ops);
+    }
+    for ((tid, bits), id) in &consts {
+        spv_inst(&mut w, 43, &[*tid, *id, (*bits & 0xFFFF_FFFF) as u32, (*bits >> 32) as u32]);
+    }
+    w.extend(body_words);
+    w[3] = b.next_id; // bound
+
+    Ok(w.iter().flat_map(|x| x.to_le_bytes()).collect())
 }
