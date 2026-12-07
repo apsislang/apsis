@@ -1593,6 +1593,16 @@ fn lower_expr(b: &mut FnBuilder<'_>, expr: &Expr) -> (ValueId, IrType) {
             let mut arg_vals = Vec::new();
             let mut inout_slots = Vec::new();
             for (idx, a) in args.iter().enumerate() {
+                if idx == 0 && matches!(callee_name.as_str(), "task_spawn" | "task_par_sum") {
+                    if let Expr::Path { segments, .. } = &a.expr {
+                        if segments.len() == 1 {
+                            let sidx = b.intern_str(&segments[0]);
+                            let sv = b.emit(OpCode::ConstStr, IrType::Str, 0, sidx, 0);
+                            arg_vals.push(sv);
+                            continue;
+                        }
+                    }
+                }
                 if a.mode == ArgMode::Inout {
                     if let Expr::Path { segments, .. } = &a.expr {
                         if segments.len() == 1 {

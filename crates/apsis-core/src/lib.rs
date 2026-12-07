@@ -453,6 +453,44 @@ mod tests {
     }
 
     #[test]
+    fn enforces_structured_concurrency_task_join_and_purity() {
+        // 1. Unjoined `~Task` violates structured concurrency (linear leak E0302).
+        let unjoined = r#"
+            fn work(x: i64) -> i64 { return x * 2 }
+            fn bad() -> i64 {
+                _t := task_spawn(work, 21)
+                return 0
+            }
+        "#;
+        let errs = check_source(unjoined).unwrap_err();
+        assert!(errs.iter().any(|e| e.kind == "E0302"), "got: {errs:?}");
+
+        // 2. Impure worker in `task_par_sum` is rejected with E0405.
+        let impure_par = r#"
+            fn noisy(x: i64) -> i64 with !IO {
+                print_i64(x)
+                return x
+            }
+            fn bad() -> i64 with !IO {
+                return task_par_sum(noisy, 0, 10)
+            }
+        "#;
+        let errs2 = check_source(impure_par).unwrap_err();
+        assert!(errs2.iter().any(|e| e.kind == "E0405"), "got: {errs2:?}");
+
+        // 3. Unclosed `~Chan` is rejected with E0302.
+        let leaked_chan = r#"
+            fn bad() -> i64 {
+                c := chan_new()
+                chan_send(inout c, 7)
+                return chan_recv(inout c)
+            }
+        "#;
+        let errs3 = check_source(leaked_chan).unwrap_err();
+        assert!(errs3.iter().any(|e| e.kind == "E0302"), "got: {errs3:?}");
+    }
+
+    #[test]
     fn verifies_all_golden_examples() {
         for file in [
             "../../examples/01_uart_mmio.apsis",

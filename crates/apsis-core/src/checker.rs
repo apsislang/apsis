@@ -1058,6 +1058,73 @@ impl Checker {
                     "arena_set" | "arena_reset" | "arena_free" => {
                         return Ty::UnitVoid;
                     }
+                    // Structured concurrency (`~Task`) & ownership-transfer channels (`~Chan`)
+                    "task_spawn" if !args.is_empty() => {
+                        if let Expr::Path { segments, .. } = &args[0].expr {
+                            if segments.len() == 1 {
+                                if let Some(sig) = self.fns.get(&segments[0]) {
+                                    let unsafe_eff = sig.effects.iter().any(|e| {
+                                        matches!(e.as_str(), "Actuator" | "MMIO" | "Unsafe")
+                                    });
+                                    if unsafe_eff {
+                                        self.diagnostics.push(Diagnostic::error(
+                                            "E0405",
+                                            format!(
+                                                "cannot spawn `{}` with non-thread-safe effects {:?}",
+                                                segments[0], sig.effects
+                                            ),
+                                            args[0].span,
+                                        ));
+                                    }
+                                }
+                            }
+                        }
+                        return Ty::Linear {
+                            name: "Task".to_string(),
+                        };
+                    }
+                    "task_join" if arg_tys.len() == 1 => {
+                        return Ty::Scalar {
+                            base: "i64".to_string(),
+                            unit: BTreeMap::new(),
+                        };
+                    }
+                    "task_par_sum" if args.len() == 3 => {
+                        if let Expr::Path { segments, .. } = &args[0].expr {
+                            if segments.len() == 1 {
+                                if let Some(sig) = self.fns.get(&segments[0]) {
+                                    if !sig.effects.is_empty() {
+                                        self.diagnostics.push(Diagnostic::error(
+                                            "E0405",
+                                            format!(
+                                                "`task_par_sum` worker `{}` must be pure (found effects {:?})",
+                                                segments[0], sig.effects
+                                            ),
+                                            args[0].span,
+                                        ));
+                                    }
+                                }
+                            }
+                        }
+                        return Ty::Scalar {
+                            base: "i64".to_string(),
+                            unit: BTreeMap::new(),
+                        };
+                    }
+                    "chan_new" if args.is_empty() => {
+                        return Ty::Linear {
+                            name: "Chan".to_string(),
+                        };
+                    }
+                    "chan_recv" if arg_tys.len() == 1 => {
+                        return Ty::Scalar {
+                            base: "i64".to_string(),
+                            unit: BTreeMap::new(),
+                        };
+                    }
+                    "chan_send" | "chan_close" => {
+                        return Ty::UnitVoid;
+                    }
                     _ => {}
                 }
 

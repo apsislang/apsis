@@ -133,7 +133,9 @@ pub fn builtin_std_module(path: &[String]) -> Option<&'static str> {
             }
             "#,
         ),
-        "std.arena" | "std.core" | "std.io" | "std.bio" | "std.world" | "std.db" => Some(""),
+        "std.sync" | "std.arena" | "std.core" | "std.io" | "std.bio" | "std.world" | "std.db" => {
+            Some("")
+        }
         _ => None,
     }
 }

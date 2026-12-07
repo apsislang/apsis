@@ -1,6 +1,8 @@
 //! Zero-GC `ApsisIR` Virtual Machine, 2D Tensor Engine, `@crystallize` Runtime & `Timeline` Replay.
 
 use std::collections::BTreeMap;
+use std::sync::{mpsc, Arc, Mutex};
+use std::thread;
 use crate::crystallize::CrystallizeTable;
 use crate::ir::*;
 use crate::quantum::QuantumSimulator;
@@ -177,6 +179,9 @@ struct ActiveHandlerArm {
     captures: Vec<Val>,
 }
 
+type SharedChanEntry = (mpsc::Sender<Val>, Arc<Mutex<mpsc::Receiver<Val>>>);
+type SharedChannels = Arc<Mutex<Vec<Option<SharedChanEntry>>>>;
+
 pub struct Vm<'a> {
     module: &'a IrModule,
     pub timeline: Timeline,
@@ -184,11 +189,17 @@ pub struct Vm<'a> {
     pub qsim: QuantumSimulator,
     handler_stack: Vec<Vec<ActiveHandlerArm>>,
     arenas: Vec<Option<RegionArena>>,
+    tasks: Vec<Option<thread::JoinHandle<Result<Val, String>>>>,
+    channels: SharedChannels,
     step_counter: u64,
 }
 
 impl<'a> Vm<'a> {
     pub fn new(module: &'a IrModule, timeline: Timeline) -> Self {
+        Self::with_channels(module, timeline, Arc::new(Mutex::new(Vec::new())))
+    }
+
+    fn with_channels(module: &'a IrModule, timeline: Timeline, channels: SharedChannels) -> Self {
         let mut crystal = CrystallizeTable::new();
         for f in &module.functions {
             if let Some(min_t) = f.crystallize_min_traces {
@@ -202,6 +213,8 @@ impl<'a> Vm<'a> {
             qsim: QuantumSimulator::new(),
             handler_stack: Vec::new(),
             arenas: Vec::new(),
+            tasks: Vec::new(),
+            channels,
             step_counter: 0,
         }
     }
@@ -935,6 +948,137 @@ impl<'a> Vm<'a> {
                     .ok_or_else(|| format!("invalid Arena handle {id}"))?;
                 if slot.is_none() {
                     return Err(format!("double free of Arena handle {id}"));
+                }
+                *slot = None;
+                Ok(Some(Val::Void))
+            }
+            "task_spawn" if !args.is_empty() => {
+                let callee = match &args[0] {
+                    Val::Str(s) => s.clone(),
+                    _ => {
+                        return Err("`task_spawn` first argument must be a function name".into())
+                    }
+                };
+                let task_args: Vec<Val> = args[1..].to_vec();
+                let mod_clone = self.module.clone();
+                let ch_clone = Arc::clone(&self.channels);
+                let handle = thread::spawn(move || {
+                    let mut child = Vm::with_channels(&mod_clone, Timeline::new_live(), ch_clone);
+                    let (v, _) = child.call_fn(&callee, task_args)?;
+                    Ok(v)
+                });
+                let id = self.tasks.len() as i64;
+                self.tasks.push(Some(handle));
+                Ok(Some(Val::Int(id)))
+            }
+            "task_join" if args.len() == 1 => {
+                let id = args[0].as_i64() as usize;
+                let slot = self
+                    .tasks
+                    .get_mut(id)
+                    .ok_or_else(|| format!("invalid Task handle {id}"))?;
+                let handle = slot
+                    .take()
+                    .ok_or_else(|| format!("Task handle {id} was already joined"))?;
+                let res = handle
+                    .join()
+                    .map_err(|_| format!("spawned task {id} panicked"))??;
+                Ok(Some(res))
+            }
+            "task_par_sum" if args.len() == 3 => {
+                let callee = match &args[0] {
+                    Val::Str(s) => s.clone(),
+                    _ => {
+                        return Err(
+                            "`task_par_sum` first argument must be a pure function name".into()
+                        )
+                    }
+                };
+                let start = args[1].as_i64();
+                let end = args[2].as_i64();
+                if end <= start {
+                    return Ok(Some(Val::Int(0)));
+                }
+                let total = (end - start) as usize;
+                let workers = total.clamp(1, 4);
+                let chunk = total.div_ceil(workers);
+                let module_ref = self.module;
+                let mut total_sum: i64 = 0;
+                thread::scope(|s| -> Result<(), String> {
+                    let mut handles = Vec::with_capacity(workers);
+                    for w in 0..workers {
+                        let lo = start + (w * chunk) as i64;
+                        let hi = (lo + chunk as i64).min(end);
+                        if lo >= hi {
+                            continue;
+                        }
+                        let cname = callee.as_str();
+                        handles.push(s.spawn(move || -> Result<i64, String> {
+                            let mut sub_vm = Vm::new(module_ref, Timeline::new_live());
+                            let mut acc: i64 = 0;
+                            for i in lo..hi {
+                                let (v, _) = sub_vm.call_fn(cname, vec![Val::Int(i)])?;
+                                acc += v.as_i64();
+                            }
+                            Ok(acc)
+                        }));
+                    }
+                    for h in handles {
+                        let part = h
+                            .join()
+                            .map_err(|_| "parallel worker thread panicked".to_string())??;
+                        total_sum += part;
+                    }
+                    Ok(())
+                })?;
+                Ok(Some(Val::Int(total_sum)))
+            }
+            "chan_new" if args.is_empty() => {
+                let (tx, rx) = mpsc::channel();
+                let mut guard = self.channels.lock().map_err(|_| "channel lock poisoned")?;
+                let id = guard.len() as i64;
+                guard.push(Some((tx, Arc::new(Mutex::new(rx)))));
+                Ok(Some(Val::Int(id)))
+            }
+            "chan_send" if args.len() == 2 => {
+                let id = args[0].as_i64() as usize;
+                let val = args[1].clone();
+                let tx = {
+                    let guard = self.channels.lock().map_err(|_| "channel lock poisoned")?;
+                    guard
+                        .get(id)
+                        .and_then(|s| s.as_ref())
+                        .map(|(tx, _)| tx.clone())
+                        .ok_or_else(|| format!("send on closed or invalid Chan {id}"))?
+                };
+                tx.send(val)
+                    .map_err(|_| format!("channel {id} receiver dropped"))?;
+                Ok(Some(Val::Void))
+            }
+            "chan_recv" if args.len() == 1 => {
+                let id = args[0].as_i64() as usize;
+                let rx_arc = {
+                    let guard = self.channels.lock().map_err(|_| "channel lock poisoned")?;
+                    guard
+                        .get(id)
+                        .and_then(|s| s.as_ref())
+                        .map(|(_, rx)| Arc::clone(rx))
+                        .ok_or_else(|| format!("recv on closed or invalid Chan {id}"))?
+                };
+                let rx = rx_arc.lock().map_err(|_| "channel rx lock poisoned")?;
+                let val = rx
+                    .recv()
+                    .map_err(|_| format!("channel {id} closed before recv"))?;
+                Ok(Some(val))
+            }
+            "chan_close" if args.len() == 1 => {
+                let id = args[0].as_i64() as usize;
+                let mut guard = self.channels.lock().map_err(|_| "channel lock poisoned")?;
+                let slot = guard
+                    .get_mut(id)
+                    .ok_or_else(|| format!("invalid Chan handle {id}"))?;
+                if slot.is_none() {
+                    return Err(format!("double close of Chan {id}"));
                 }
                 *slot = None;
                 Ok(Some(Val::Void))

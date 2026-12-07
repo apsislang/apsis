@@ -306,4 +306,48 @@ mod tests {
         let err = ovm.call_fn("main", vec![]).unwrap_err();
         assert!(err.contains("capacity exceeded"), "got: {err}");
     }
+
+    #[test]
+    fn executes_parallel_os_threads_structured_scope_and_channels() {
+        let src = r#"
+            import std.sync
+
+            fn square(n: i64) -> i64 {
+                return n * n
+            }
+
+            fn producer(ch: i64, base: i64) -> i64 {
+                chan_send(ch, base + 10)
+                chan_send(ch, base + 20)
+                return 2
+            }
+
+            fn main() -> i64 {
+                // 1. Parallel fork-join across real OS threads
+                t1 := task_spawn(square, 12)
+                t2 := task_spawn(square, 13)
+                a := task_join(take t1)
+                b := task_join(take t2)
+
+                // 2. Scoped parallel reduction (`std::thread::scope`) over 1..=10: sum(i^2) = 385
+                par := task_par_sum(square, 1, 11)
+
+                // 3. Cross-thread channel handoff
+                ch := chan_new()
+                tp := task_spawn(producer, ch, 100)
+                m1 := chan_recv(inout ch)
+                m2 := chan_recv(inout ch)
+                sent := task_join(take tp)
+                chan_close(take ch)
+
+                // a=144, b=169 => 313; par=385; m1+m2+sent = 110+120+2 = 232 => total = 930
+                return a + b + par + m1 + m2 + sent
+            }
+        "#;
+        let (ast, _) = check_source(src).expect("check ok");
+        let ir = lower_module(&ast);
+        let mut vm = Vm::new(&ir, Timeline::new_live());
+        let (res, _) = vm.call_fn("main", vec![]).expect("parallel run ok");
+        assert_eq!(res, Val::Int(930));
+    }
 }
