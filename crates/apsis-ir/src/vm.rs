@@ -382,6 +382,22 @@ impl<'a> Vm<'a> {
                     OpCode::Or => {
                         Val::Bool(regs[op.a as usize].as_bool() || regs[op.b as usize].as_bool())
                     }
+                    OpCode::BitAnd => Val::Int(
+                        ((regs[op.a as usize].as_i64() as u64)
+                            & (regs[op.b as usize].as_i64() as u64)) as i64,
+                    ),
+                    OpCode::BitOr => Val::Int(
+                        ((regs[op.a as usize].as_i64() as u64)
+                            | (regs[op.b as usize].as_i64() as u64)) as i64,
+                    ),
+                    OpCode::Shl => Val::Int(
+                        ((regs[op.a as usize].as_i64() as u64)
+                            << ((regs[op.b as usize].as_i64() as u64) & 63)) as i64,
+                    ),
+                    OpCode::Shr => Val::Int(
+                        ((regs[op.a as usize].as_i64() as u64)
+                            >> ((regs[op.b as usize].as_i64() as u64) & 63)) as i64,
+                    ),
                     OpCode::ClaimWrap => Val::Claim(Box::new(regs[op.a as usize].clone())),
                     OpCode::VerifyOr => {
                         let v = &func.verifies[op.a as usize];

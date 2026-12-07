@@ -257,11 +257,15 @@ fn compile_fn_x86_64(
                     }
                     store_rax(code, dst);
                 }
-                OpCode::And | OpCode::Or => {
+                OpCode::And | OpCode::Or | OpCode::BitAnd | OpCode::BitOr | OpCode::Shl | OpCode::Shr => {
                     load_rax(code, val_disp(op.a));
                     load_rcx(code, val_disp(op.b));
-                    let opc = if op.opcode == OpCode::And { 0x21 } else { 0x09 };
-                    code.extend_from_slice(&[0x48, opc, 0xC8]);
+                    match op.opcode {
+                        OpCode::And | OpCode::BitAnd => code.extend_from_slice(&[0x48, 0x21, 0xC8]),
+                        OpCode::Or | OpCode::BitOr => code.extend_from_slice(&[0x48, 0x09, 0xC8]),
+                        OpCode::Shl => code.extend_from_slice(&[0x48, 0xD3, 0xE0]), // shl rax, cl
+                        _ => code.extend_from_slice(&[0x48, 0xD3, 0xE8]),           // shr rax, cl
+                    }
                     store_rax(code, dst);
                 }
                 OpCode::Eq | OpCode::NotEq | OpCode::Lt | OpCode::LtEq | OpCode::Gt | OpCode::GtEq => {

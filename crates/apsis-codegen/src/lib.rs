@@ -163,8 +163,14 @@ mod tests {
 
     /// Executes emitted `.wasm` in Node's V8 engine when `node` is available (skips otherwise).
     fn run_wasm_in_node(wasm: &[u8], js_body: &str) -> Option<String> {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        static COUNTER: AtomicUsize = AtomicUsize::new(0);
         let node = find_node()?;
-        let path = std::env::temp_dir().join(format!("apsis_wasm_test_{}.wasm", std::process::id()));
+        let seq = COUNTER.fetch_add(1, Ordering::Relaxed);
+        let path = std::env::temp_dir().join(format!(
+            "apsis_wasm_test_{}_{seq}.wasm",
+            std::process::id()
+        ));
         std::fs::write(&path, wasm).ok()?;
         let script = format!(
             "const fs=require('fs');WebAssembly.instantiate(fs.readFileSync({:?}),{{}}).then(({{instance}})=>{{const e=instance.exports;{js_body}}}).catch(err=>{{console.log('ERR:'+err.message);}});",
@@ -631,6 +637,121 @@ mod tests {
             }
         "#;
         assert_eq!(compile_and_emulate_rv64(rv_src).unwrap(), 4123);
+    }
+
+    #[test]
+    fn executes_bit_exact_layout_mmio_packing_across_all_targets() {
+        use std::os::unix::fs::PermissionsExt;
+
+        // Packs a 32-bit hardware UART register with exact bit ranges:
+        //   enable=1 @ 0..1      -> 0x0000_0001
+        //   baud_div=11520 @ 1..17 -> 11520 << 1 = 0x0000_5A00
+        //   parity=2 @ 17..19    -> 2 << 17     = 0x0004_0000
+        //   reserved=0 @ 19..32  -> default 0
+        // Total packed 32-bit word = 0x0004_5A01 = 285185.
+        // Also tests bitmask truncation (enable=3 masks to 1) and unpacking via a typed helper fn!
+        let src = r#"
+            @layout(bits: 32, endian: Little, align: 4)
+            type UartControlReg = {
+                enable:   u1  @ 0..1,
+                baud_div: u16 @ 1..17,
+                parity:   u2  @ 17..19,
+                reserved: u13 @ 19..32 = 0,
+            }
+
+            fn make_reg(baud: i64, par: i64) -> UartControlReg {
+                return UartControlReg {
+                    enable: 3,
+                    baud_div: baud,
+                    parity: par,
+                }
+            }
+
+            fn decode_sum(r: UartControlReg) -> i64 {
+                return r.enable + r.baud_div * 10 + r.parity * 1000000
+            }
+
+            fn compute_all() -> i64 {
+                reg := make_reg(11520, 2)
+                // reg.bits == 285185, decode_sum == 1 + 115200 + 2000000 = 2115201
+                return reg.bits * 10000000 + decode_sum(reg)
+            }
+
+            fn main() -> i64 with !IO {
+                reg := make_reg(11520, 2)
+                print_i64(reg.bits)
+                print_i64(reg.enable)
+                print_i64(reg.baud_div)
+                print_i64(reg.parity)
+                print_i64(decode_sum(reg))
+                return 0
+            }
+        "#;
+        let (ast, _) = check_source(src).expect("check ok");
+        let ir = lower_module(&ast);
+        let expected = "285185\n1\n11520\n2\n2115201\n";
+
+        // 1. VM
+        let mut vm = apsis_ir::Vm::new(&ir, apsis_ir::Timeline::new_live());
+        let (ret, _) = vm.call_fn("main", vec![]).expect("vm run");
+        assert_eq!(ret, apsis_ir::Val::Int(0));
+        assert_eq!(vm.timeline.stdout_log.join("\n") + "\n", expected);
+
+        // 2. macOS ARM64 native
+        #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+        {
+            let macho = emit_target_binary(&ir, Target::MacosArm64).expect("macho emit");
+            let bin = std::env::temp_dir().join(format!("apsis_layout_mac_{}", std::process::id()));
+            std::fs::write(&bin, &macho).unwrap();
+            std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+            let out = std::process::Command::new(&bin).output().expect("run macos-arm64");
+            let _ = std::fs::remove_file(&bin);
+            assert_eq!(out.status.code(), Some(0));
+            assert_eq!(String::from_utf8_lossy(&out.stdout), expected);
+        }
+
+        // 3. Linux ARM64 + Linux x86_64 via Colima
+        let colima_ok = std::process::Command::new("colima")
+            .args(["ssh", "--", "true"])
+            .output()
+            .is_ok_and(|o| o.status.success());
+        if colima_ok {
+            let dir = workspace_root().join("target/lnx");
+            let _ = std::fs::create_dir_all(&dir);
+            for (name, target) in [
+                ("linux_arm64", Target::LinuxArm64),
+                ("linux_x86_64", Target::LinuxX86_64),
+            ] {
+                let elf = emit_target_binary(&ir, target).expect("elf emit");
+                let bin = dir.join(format!("layout_{name}_{}", std::process::id()));
+                std::fs::write(&bin, &elf).unwrap();
+                std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+                let out = std::process::Command::new("colima")
+                    .args(["ssh", "--"])
+                    .arg(&bin)
+                    .output()
+                    .expect("run linux elf via colima");
+                let _ = std::fs::remove_file(&bin);
+                assert_eq!(out.status.code(), Some(0), "{name} non-zero exit");
+                assert_eq!(String::from_utf8_lossy(&out.stdout), expected);
+            }
+        }
+
+        // 4. WebAssembly (V8) & 5. RISC-V RV64IM emulator (pure `main`)
+        let pure_src = src.replace(
+            "fn main() -> i64 with !IO {\n                reg := make_reg(11520, 2)\n                print_i64(reg.bits)\n                print_i64(reg.enable)\n                print_i64(reg.baud_div)\n                print_i64(reg.parity)\n                print_i64(decode_sum(reg))\n                return 0\n            }",
+            "fn main() -> i64 { return compute_all() }",
+        );
+        let (past, _) = check_source(&pure_src).expect("pure check ok");
+        let pir = lower_module(&past);
+        let wasm = emit_target_binary(&pir, Target::Wasm32).expect("wasm emit");
+        if let Some(out) = run_wasm_in_node(&wasm, "console.log(e.main().toString());") {
+            assert_eq!(out, "2851852115201", "Wasm V8 @layout mismatch");
+        }
+        assert_eq!(
+            compile_and_emulate_rv64(&pure_src).unwrap(),
+            2_851_852_115_201
+        );
     }
 
     #[test]

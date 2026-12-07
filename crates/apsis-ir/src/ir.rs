@@ -59,6 +59,10 @@ pub enum OpCode {
     ArrayGet = 34,
     PushHandler = 35,
     PopHandler = 36,
+    BitAnd = 37,
+    BitOr = 38,
+    Shl = 39,
+    Shr = 40,
 }
 
 /// Packed 16-byte IR instruction record (`size_of::<IrOp>() == 16`).
@@ -266,20 +270,99 @@ fn format_op(f: &IrFunction, op: IrOp) -> String {
         OpCode::RetVoid => "ret.void".to_string(),
         OpCode::PushHandler => format!("push_handler h{}", op.a),
         OpCode::PopHandler => "pop_handler".to_string(),
+        OpCode::BitAnd => format!("bitand %{}, %{}", op.a, op.b),
+        OpCode::BitOr => format!("bitor %{}, %{}", op.a, op.b),
+        OpCode::Shl => format!("shl %{}, %{}", op.a, op.b),
+        OpCode::Shr => format!("shr %{}, %{}", op.a, op.b),
     }
 }
 
+#[derive(Debug, Clone)]
+struct LayoutField {
+    name: String,
+    lo: u32,
+    mask: u64,
+    default_val: i64,
+}
+
+#[derive(Debug, Clone)]
+struct LayoutInfo {
+    fields: Vec<LayoutField>,
+}
+
+fn collect_layout_types(ast: &Module) -> BTreeMap<String, LayoutInfo> {
+    let mut out = BTreeMap::new();
+    for item in &ast.items {
+        if let Item::TypeDecl {
+            attrs,
+            name,
+            body: TypeDefBody::Struct(fields),
+            ..
+        } = item
+        {
+            let has_layout = attrs.iter().any(|a| a.name == "layout");
+            if !has_layout {
+                continue;
+            }
+            let mut lfields = Vec::new();
+            let mut cursor: u32 = 0;
+            for f in fields {
+                let (lo, hi) = if let Some((l, h)) = f.bit_range {
+                    (l.max(0) as u32, h.max(0) as u32)
+                } else {
+                    let w = match f.ty.name.as_str() {
+                        "u1" => 1,
+                        "u2" => 2,
+                        "u4" => 4,
+                        "u8" | "i8" => 8,
+                        "u16" | "i16" => 16,
+                        "u32" | "i32" => 32,
+                        _ => 64,
+                    };
+                    (cursor, cursor + w)
+                };
+                let width = hi.saturating_sub(lo).min(64);
+                let mask = if width >= 64 {
+                    u64::MAX
+                } else {
+                    (1u64 << width) - 1
+                };
+                let default_val = match &f.default {
+                    Some(Expr::IntLit { value, .. }) => *value,
+                    _ => 0,
+                };
+                cursor = hi;
+                lfields.push(LayoutField {
+                    name: f.name.clone(),
+                    lo,
+                    mask,
+                    default_val,
+                });
+            }
+            out.insert(name.clone(), LayoutInfo { fields: lfields });
+        }
+    }
+    out
+}
+
 pub fn lower_module(ast: &Module) -> IrModule {
+    let layout_types = collect_layout_types(ast);
     let mut fn_ret_types = BTreeMap::new();
+    let mut fn_ret_layouts = BTreeMap::new();
     let mut unit_variants = Vec::new();
 
     for item in &ast.items {
         match item {
             Item::FnDecl(f) => {
+                if let Some(rt) = &f.ret_ty {
+                    if layout_types.contains_key(&rt.name) {
+                        fn_ret_layouts.insert(f.name.clone(), rt.name.clone());
+                    }
+                }
                 let rty = f
                     .ret_ty
                     .as_ref()
-                    .map(lower_ast_type)
+                    .map(|t| lower_ast_type_with_layouts(t, &layout_types))
                     .unwrap_or(IrType::Void);
                 fn_ret_types.insert(f.name.clone(), rty);
             }
@@ -303,13 +386,20 @@ pub fn lower_module(ast: &Module) -> IrModule {
         .collect();
     let mut lift_counter = 0usize;
     while let Some(f) = (!pending.is_empty()).then(|| pending.remove(0)) {
-        let (func, lifted, errs) = lower_fn(&f, &fn_ret_types, &unit_variants, &mut lift_counter);
+        let (func, lifted, errs) = lower_fn(
+            &f,
+            &fn_ret_types,
+            &fn_ret_layouts,
+            &layout_types,
+            &unit_variants,
+            &mut lift_counter,
+        );
         functions.push(func);
         for lf in &lifted {
             let lret = lf
                 .ret_ty
                 .as_ref()
-                .map(lower_ast_type)
+                .map(|t| lower_ast_type_with_layouts(t, &layout_types))
                 .unwrap_or(IrType::Void);
             fn_ret_types.insert(lf.name.clone(), lret);
         }
@@ -645,6 +735,16 @@ fn collect_grad_requests(fns: &[IrFunction]) -> Vec<String> {
     out
 }
 
+fn lower_ast_type_with_layouts(
+    te: &TypeExpr,
+    layout_types: &BTreeMap<String, LayoutInfo>,
+) -> IrType {
+    if layout_types.contains_key(&te.name) {
+        return IrType::I64;
+    }
+    lower_ast_type(te)
+}
+
 pub fn lower_ast_type(te: &TypeExpr) -> IrType {
     // `Claim[T]` / `Untrusted[T]` are static trust markers: same runtime representation as `T`.
     if matches!(te.name.as_str(), "Claim" | "Untrusted") {
@@ -668,8 +768,11 @@ struct FnBuilder<'a> {
     func: IrFunction,
     cur_bb: BlockId,
     locals: BTreeMap<String, (u32, IrType)>,
+    local_layouts: BTreeMap<String, String>,
     slot_values: BTreeMap<u32, ValueId>,
     fn_ret_types: &'a BTreeMap<String, IrType>,
+    fn_ret_layouts: &'a BTreeMap<String, String>,
+    layout_types: &'a BTreeMap<String, LayoutInfo>,
     unit_variants: &'a [String],
     lifted: Vec<FnDecl>,
     errors: Vec<String>,
@@ -784,13 +887,15 @@ fn parse_fn_ir_attrs(attrs: &[Attribute]) -> (bool, bool, Option<usize>) {
 fn lower_fn(
     f: &FnDecl,
     fn_ret_types: &BTreeMap<String, IrType>,
+    fn_ret_layouts: &BTreeMap<String, String>,
+    layout_types: &BTreeMap<String, LayoutInfo>,
     unit_variants: &[String],
     lift_counter: &mut usize,
 ) -> (IrFunction, Vec<FnDecl>, Vec<String>) {
     let ret_ty = f
         .ret_ty
         .as_ref()
-        .map(lower_ast_type)
+        .map(|t| lower_ast_type_with_layouts(t, layout_types))
         .unwrap_or(IrType::Void);
     let (is_shader, is_test, crystallize_min_traces) = parse_fn_ir_attrs(&f.attrs);
 
@@ -823,8 +928,11 @@ fn lower_fn(
         func,
         cur_bb: 0,
         locals: BTreeMap::new(),
+        local_layouts: BTreeMap::new(),
         slot_values: BTreeMap::new(),
         fn_ret_types,
+        fn_ret_layouts,
+        layout_types,
         unit_variants,
         lifted: Vec::new(),
         errors: Vec::new(),
@@ -832,7 +940,10 @@ fn lower_fn(
     };
 
     for (idx, p) in f.params.iter().enumerate() {
-        let pty = lower_ast_type(&p.ty);
+        let pty = lower_ast_type_with_layouts(&p.ty, layout_types);
+        if layout_types.contains_key(&p.ty.name) {
+            b.local_layouts.insert(p.name.clone(), p.ty.name.clone());
+        }
         let is_inout = p.mode == ParamMode::Inout;
         b.func.params.push((p.name.clone(), pty, is_inout));
         let pv = b.emit(OpCode::Param, pty, 0, idx as u32, 0);
@@ -867,8 +978,11 @@ fn lower_stmts(b: &mut FnBuilder<'_>, stmts: &[Stmt]) {
                 let (val, inferred_ty) = lower_expr(b, init);
                 let final_ty = ty
                     .as_ref()
-                    .map(|t| lower_ast_type(t))
+                    .map(|t| lower_ast_type_with_layouts(t, b.layout_types))
                     .unwrap_or(inferred_ty);
+                if let Some(lname) = infer_expr_layout(b, ty.as_deref(), init) {
+                    b.local_layouts.insert(name.clone(), lname);
+                }
                 b.alloc_slot(name, final_ty, val);
             }
             Stmt::Assign {
@@ -1046,6 +1160,57 @@ fn reload_slots(b: &mut FnBuilder<'_>) {
     }
 }
 
+fn infer_expr_layout(
+    b: &FnBuilder<'_>,
+    ann_ty: Option<&TypeExpr>,
+    expr: &Expr,
+) -> Option<String> {
+    if let Some(t) = ann_ty {
+        if b.layout_types.contains_key(&t.name) {
+            return Some(t.name.clone());
+        }
+    }
+    match expr {
+        Expr::StructInit { path, .. } => {
+            let tag = path.join(".");
+            b.layout_types.contains_key(&tag).then_some(tag)
+        }
+        Expr::Path { segments, .. } if segments.len() == 1 => {
+            b.local_layouts.get(&segments[0]).cloned()
+        }
+        Expr::Call { callee, .. } => {
+            if let Expr::Path { segments, .. } = callee.as_ref() {
+                let name = segments.join(".");
+                b.fn_ret_layouts.get(&name).cloned()
+            } else {
+                None
+            }
+        }
+        _ => None,
+    }
+}
+
+fn lower_layout_field_get(
+    b: &mut FnBuilder<'_>,
+    rv: ValueId,
+    layout_name: &str,
+    field: &str,
+) -> Option<ValueId> {
+    if field == "bits" {
+        return Some(rv);
+    }
+    let layout = b.layout_types.get(layout_name)?.clone();
+    let lf = layout.fields.iter().find(|f| f.name == field)?;
+    let shifted = if lf.lo == 0 {
+        rv
+    } else {
+        let sh = b.const_int(i64::from(lf.lo));
+        b.emit(OpCode::Shr, IrType::I64, 0, rv, sh)
+    };
+    let mask_v = b.const_int(lf.mask as i64);
+    Some(b.emit(OpCode::BitAnd, IrType::I64, 0, shifted, mask_v))
+}
+
 fn lower_expr(b: &mut FnBuilder<'_>, expr: &Expr) -> (ValueId, IrType) {
     match expr {
         Expr::IntLit { value, .. } => (b.const_int(*value), IrType::I64),
@@ -1124,6 +1289,26 @@ fn lower_expr(b: &mut FnBuilder<'_>, expr: &Expr) -> (ValueId, IrType) {
         }
         Expr::StructInit { path, fields, .. } => {
             let tag = path.join(".");
+            if let Some(layout) = b.layout_types.get(&tag).cloned() {
+                let mut acc = b.const_int(0);
+                for lf in &layout.fields {
+                    let fval = if let Some((_, fexpr)) = fields.iter().find(|(n, _)| n == &lf.name) {
+                        lower_expr(b, fexpr).0
+                    } else {
+                        b.const_int(lf.default_val)
+                    };
+                    let mask_v = b.const_int(lf.mask as i64);
+                    let masked = b.emit(OpCode::BitAnd, IrType::I64, 0, fval, mask_v);
+                    let positioned = if lf.lo == 0 {
+                        masked
+                    } else {
+                        let sh = b.const_int(i64::from(lf.lo));
+                        b.emit(OpCode::Shl, IrType::I64, 0, masked, sh)
+                    };
+                    acc = b.emit(OpCode::BitOr, IrType::I64, 0, acc, positioned);
+                }
+                return (acc, IrType::I64);
+            }
             let mut lowered_fields = Vec::with_capacity(fields.len());
             for (fname, fexpr) in fields {
                 let (fv, _) = lower_expr(b, fexpr);
@@ -1143,6 +1328,11 @@ fn lower_expr(b: &mut FnBuilder<'_>, expr: &Expr) -> (ValueId, IrType) {
             receiver, field, ..
         } => {
             let (rv, _) = lower_expr(b, receiver);
+            if let Some(lname) = infer_expr_layout(b, None, receiver) {
+                if let Some(v) = lower_layout_field_get(b, rv, &lname, field) {
+                    return (v, IrType::I64);
+                }
+            }
             let fidx = b.intern_str(field);
             (
                 b.emit(OpCode::FieldGet, IrType::F64, 0, rv, fidx),
@@ -1168,6 +1358,11 @@ fn lower_expr(b: &mut FnBuilder<'_>, expr: &Expr) -> (ValueId, IrType) {
                 // `record.field` access when parser parsed `a.b` as a 2-segment Path!
                 if segments.len() == 2 && b.locals.contains_key(&segments[0]) {
                     let (rv, _) = b.read_var(&segments[0]);
+                    if let Some(lname) = b.local_layouts.get(&segments[0]).cloned() {
+                        if let Some(v) = lower_layout_field_get(b, rv, &lname, &segments[1]) {
+                            return (v, IrType::I64);
+                        }
+                    }
                     let fidx = b.intern_str(&segments[1]);
                     return (
                         b.emit(OpCode::FieldGet, IrType::F64, 0, rv, fidx),

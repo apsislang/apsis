@@ -58,7 +58,11 @@ pub fn optimize_fn(f: &mut IrFunction) -> OptStats {
             | OpCode::Gt
             | OpCode::GtEq
             | OpCode::And
-            | OpCode::Or => {
+            | OpCode::Or
+            | OpCode::BitAnd
+            | OpCode::BitOr
+            | OpCode::Shl
+            | OpCode::Shr => {
                 op.a = resolve(op.a, &alias_of);
                 op.b = resolve(op.b, &alias_of);
             }
@@ -148,6 +152,10 @@ pub fn optimize_fn(f: &mut IrFunction) -> OptStats {
                     OpCode::Sub => Some(va.wrapping_sub(vb)),
                     OpCode::Mul => Some(va.wrapping_mul(vb)),
                     OpCode::Div if vb != 0 => Some(va / vb),
+                    OpCode::BitAnd => Some(((va as u64) & (vb as u64)) as i64),
+                    OpCode::BitOr => Some(((va as u64) | (vb as u64)) as i64),
+                    OpCode::Shl => Some(((va as u64) << ((vb as u64) & 63)) as i64),
+                    OpCode::Shr => Some(((va as u64) >> ((vb as u64) & 63)) as i64),
                     _ => None,
                 };
                 if let Some(res) = folded {
@@ -229,6 +237,10 @@ pub fn optimize_fn(f: &mut IrFunction) -> OptStats {
             | OpCode::GtEq
             | OpCode::And
             | OpCode::Or
+            | OpCode::BitAnd
+            | OpCode::BitOr
+            | OpCode::Shl
+            | OpCode::Shr
             | OpCode::ArrayGet => {
                 mark(op.a);
                 mark(op.b);

@@ -79,8 +79,10 @@ impl Rv64Emu {
                     let v = match (funct7, funct3) {
                         (0x00, 0) => a.wrapping_add(b),
                         (0x20, 0) => a.wrapping_sub(b),
+                        (0x00, 1) => a << (b & 63),
                         (0x00, 2) => u64::from(sa < sb),
                         (0x00, 3) => u64::from(a < b),
+                        (0x00, 5) => a >> (b & 63),
                         (0x00, 6) => a | b,
                         (0x00, 7) => a & b,
                         (0x01, 0) => sa.wrapping_mul(sb) as u64,

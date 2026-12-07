@@ -235,10 +235,15 @@ fn compile_fn_rv64(
                     words.push(0x0012_B293); // seqz t0, t0
                     words.push(enc_sd(5, 2, val_off(vid)));
                 }
-                OpCode::And | OpCode::Or => {
+                OpCode::And | OpCode::Or | OpCode::BitAnd | OpCode::BitOr | OpCode::Shl | OpCode::Shr => {
                     words.push(enc_ld(5, 2, val_off(op.a)));
                     words.push(enc_ld(6, 2, val_off(op.b)));
-                    let f3 = if op.opcode == OpCode::And { 7 } else { 6 };
+                    let f3 = match op.opcode {
+                        OpCode::And | OpCode::BitAnd => 7, // and
+                        OpCode::Or | OpCode::BitOr => 6,   // or
+                        OpCode::Shl => 1,                  // sll
+                        _ => 5,                            // srl
+                    };
                     words.push(enc_r(0x00, 6, 5, f3, 5, 0x33));
                     words.push(enc_sd(5, 2, val_off(vid)));
                 }
