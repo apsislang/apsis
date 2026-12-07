@@ -616,6 +616,18 @@ mod tests {
         let errs4 = check_source(bad_leak).unwrap_err();
         assert!(errs4.iter().any(|e| e.kind == "E0406"), "got: {errs4:?}");
 
+        // 4b. Secret-dependent `~Arena` / `~Place` indexing is rejected with E0406.
+        let bad_arena_idx = r#"
+            fn arena_cache_leak(k: Secret[i64]) -> i64 {
+                a := arena_new(8)
+                v := arena_get(inout a, k)
+                arena_free(take a)
+                return v
+            }
+        "#;
+        let errs4b = check_source(bad_arena_idx).unwrap_err();
+        assert!(errs4b.iter().any(|e| e.kind == "E0406"), "got: {errs4b:?}");
+
         // 5. Constant-time branchless `std.crypto` operations + explicit `.declassify()` pass!
         let good = r#"
             import std.crypto
@@ -691,6 +703,7 @@ mod tests {
             "../../examples/10_selfhost_compiler_seed.apsis",
             "../../examples/11_selfhost_bytecode_compiler.apsis",
             "../../examples/12_sovereign_runtime.apsis",
+            "../../examples/13_constant_time_crypto.apsis",
         ] {
             let src = std::fs::read_to_string(
                 std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(file),

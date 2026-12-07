@@ -1136,12 +1136,26 @@ impl Checker {
                         };
                     }
                     "arena_push" | "arena_get" | "arena_len" | "arena_cap" => {
+                        if callee_name == "arena_get" && arg_tys.len() >= 2 && arg_tys[1].1.is_secret() {
+                            self.diagnostics.push(Diagnostic::error(
+                                "E0406",
+                                "Constant-Time violation: cannot index `~Arena` with `Secret` offset (cache-timing leak)",
+                                arg_tys[1].0,
+                            ));
+                        }
                         return Ty::Scalar {
                             base: "i64".to_string(),
                             unit: BTreeMap::new(),
                         };
                     }
                     "arena_set" | "arena_reset" | "arena_free" => {
+                        if callee_name == "arena_set" && arg_tys.len() >= 2 && arg_tys[1].1.is_secret() {
+                            self.diagnostics.push(Diagnostic::error(
+                                "E0406",
+                                "Constant-Time violation: cannot index `~Arena` with `Secret` offset (cache-timing leak)",
+                                arg_tys[1].0,
+                            ));
+                        }
                         return Ty::UnitVoid;
                     }
                     // Linear hardware-tier `~Place` DMA regions (SRAM / DRAM)
@@ -1151,12 +1165,26 @@ impl Checker {
                         };
                     }
                     "place_push" | "place_get" | "place_len" | "place_cap" | "place_dma_copy" => {
+                        if callee_name == "place_get" && arg_tys.len() >= 2 && arg_tys[1].1.is_secret() {
+                            self.diagnostics.push(Diagnostic::error(
+                                "E0406",
+                                "Constant-Time violation: cannot index `~Place` with `Secret` offset (cache-timing leak)",
+                                arg_tys[1].0,
+                            ));
+                        }
                         return Ty::Scalar {
                             base: "i64".to_string(),
                             unit: BTreeMap::new(),
                         };
                     }
                     "place_set" | "place_reset" | "place_free" => {
+                        if callee_name == "place_set" && arg_tys.len() >= 2 && arg_tys[1].1.is_secret() {
+                            self.diagnostics.push(Diagnostic::error(
+                                "E0406",
+                                "Constant-Time violation: cannot index `~Place` with `Secret` offset (cache-timing leak)",
+                                arg_tys[1].0,
+                            ));
+                        }
                         return Ty::UnitVoid;
                     }
                     // Structured concurrency (`~Task`) & ownership-transfer channels (`~Chan`)

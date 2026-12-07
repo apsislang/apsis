@@ -1,0 +1,34 @@
+// Apsis Example 13: Static Constant-Time Cryptography (`Secret[T]` + `std.crypto`)
+//
+// The compiler statically rejects any secret-dependent branch, memory/arena index,
+// variable-time division/modulo, or un-declassified leak to `!IO`/`!Net`.
+import std.crypto
+
+fn ct_keyed_tag(key: Secret[i64], msg: Secret[i64]) -> Secret[i64] {
+    r1 := rotl64_secret(key ^ msg, 13)
+    r2 := rotr64_secret(r1 + secret(2654435761), 7)
+    return r2 ^ key
+}
+
+fn verify_tag_ct(key: Secret[i64], msg: Secret[i64], tag: Secret[i64]) -> i64 {
+    expected := ct_keyed_tag(key, msg)
+    eq_mask := ct_eq_mask_secret(expected, tag)
+    accepted := ct_select_secret(eq_mask, secret(1), secret(0))
+    return accepted.declassify()
+}
+
+@test
+fn test_constant_time_crypto() -> i64 {
+    k := secret(987654321)
+    m := secret(123456789)
+    good_tag := ct_keyed_tag(k, m)
+    bad_tag := good_tag ^ secret(1)
+    ok := verify_tag_ct(k, m, good_tag)
+    rej := verify_tag_ct(k, m, bad_tag)
+    // Expect ok == 1, rej == 0 -> 10
+    return ok * 10 + rej
+}
+
+fn main() -> i64 {
+    return test_constant_time_crypto()
+}

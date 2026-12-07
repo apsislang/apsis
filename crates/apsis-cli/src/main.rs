@@ -10,7 +10,7 @@ use std::time::Instant;
 use apsis_codegen::{emit_target_binary, Target};
 use apsis_core::{
     c_import::import_c_header, check_file, fmt::format_source, lexer, lockfile::Lockfile,
-    parse_source, semdiff,
+    parse_source, semdiff, sha256,
 };
 use apsis_ir::{lower_module, Timeline, Val, Vm};
 
@@ -42,12 +42,14 @@ fn print_usage() {
          \x20 apsis init <project_dir>                                  Scaffold a new Apsis workspace (`apsis.toml` + `src/`)\n\
          \x20 apsis fmt [file | dir]... [--check]                       Format .apsis source files deterministically\n\
          \x20 apsis run <file.apsis> [--record <trace.apsislog>]        Compile to ApsisIR (with autodiff & @crystallize) and run `main`\n\
-         \x20 apsis replay <trace.apsislog> <file.apsis>                Deterministically replay recorded effects bit-for-bit\n\
+         \x20 apsis replay <trace.apsislog> <file.apsis>                Deterministically replay & verify hash-chained flight log\n\
+         \x20 apsis replay --verify <trace.apsislog>                    Verify SHA-256 hash chain integrity of a flight log standalone\n\
          \x20 apsis build <file.apsis> [-o <out>] [--target <target>]   Emit Zero-LLVM binary (`macos-arm64`, `linux-arm64`, `linux-x86_64`, `linux-riscv64`, `freestanding-arm64`, `freestanding-riscv64`, `wasm32`, `ptx`, `metal`, `spirv`, `qasm3`)\n\
          \x20 apsis bindgen <header.h> [-o <out.apsis>]                 Import C11 header declarations without Clang (`@import_c`)\n\
          \x20 apsis diff <old.apsis> <new.apsis>                        Semantic AST/contract/effect diff (ignores whitespace & comments)\n\
-         \x20 apsis snap <file.apsis> [-o <out.apsissnap>]              Emit content-addressed semantic proof snapshot\n\
-         \x20 apsis snap verify <file.apsissnap> <file.apsis>           Verify semantic equivalence against a proof snapshot\n\
+         \x20 apsis snap <file.apsis> [-o <out.apsissnap>]              Emit Merkle-tree semantic proof snapshot\n\
+         \x20 apsis snap verify <file.apsissnap> <file.apsis>           Verify semantic equivalence & Merkle root against a snapshot\n\
+         \x20 apsis snap prove <file.apsissnap> <kind:name>             Generate & verify O(log N) Merkle inclusion proof for one item\n\
          \x20 apsis lsp                                                 Start stdio JSON-RPC 2.0 Language Server (`apsis-lsp`)\n\
          \x20 apsis playground [-o <dir>]                               Generate self-contained Wasm playground (`index.html` + `apsis.wasm`)\n\
          \x20 apsis ir <file.apsis>                                     Dump 16-byte packed SoA ApsisIR SSA & synthesized `@grad_*`\n\
@@ -314,9 +316,10 @@ fn cmd_run(args: &[String]) -> ExitCode {
                     return ExitCode::FAILURE;
                 }
                 println!(
-                    "\x1b[36mRecorded {} effect event(s)\x1b[0m ({} bytes) -> {rec}",
+                    "\x1b[36mRecorded {} effect event(s)\x1b[0m ({} bytes, chain tip {}) -> {rec}",
                     vm.timeline.events.len(),
-                    bytes.len()
+                    bytes.len(),
+                    &vm.timeline.chain_tip_hex()[..16]
                 );
             }
             ExitCode::SUCCESS
@@ -329,6 +332,33 @@ fn cmd_run(args: &[String]) -> ExitCode {
 }
 
 fn cmd_replay(args: &[String]) -> ExitCode {
+    if args.first().map(String::as_str) == Some("--verify") {
+        let Some(log_path) = args.get(1) else {
+            eprintln!("usage: apsis replay --verify <trace.apsislog>");
+            return ExitCode::FAILURE;
+        };
+        let log_bytes = match fs::read(log_path) {
+            Ok(b) => b,
+            Err(e) => {
+                eprintln!("error: cannot read flight log `{log_path}`: {e}");
+                return ExitCode::FAILURE;
+            }
+        };
+        match Timeline::from_replay_bytes(&log_bytes) {
+            Ok(tl) => {
+                println!(
+                    "\x1b[1;32m✓ Flight log verified:\x1b[0m `{log_path}` ({} event(s), SHA-256 chain tip {})",
+                    tl.events.len(),
+                    tl.chain_tip_hex()
+                );
+                return ExitCode::SUCCESS;
+            }
+            Err(e) => {
+                eprintln!("\x1b[1;31m✗ Flight log verification failed:\x1b[0m `{log_path}`: {e}");
+                return ExitCode::FAILURE;
+            }
+        }
+    }
     if args.len() < 2 {
         print_usage();
         return ExitCode::FAILURE;
@@ -351,6 +381,7 @@ fn cmd_replay(args: &[String]) -> ExitCode {
         }
     };
     let num_events = timeline.events.len();
+    let chain_tip = timeline.chain_tip_hex();
 
     let src = match fs::read_to_string(src_path) {
         Ok(s) => s,
@@ -376,7 +407,8 @@ fn cmd_replay(args: &[String]) -> ExitCode {
         Ok((val, _)) => {
             let ms = t0.elapsed().as_secs_f64() * 1000.0;
             println!(
-                "\x1b[1;36m↺ Replayed {num_events} causal event(s)\x1b[0m -> {val:?} ({ms:.2} ms)"
+                "\x1b[1;36m↺ Replayed {num_events} causal event(s)\x1b[0m (chain tip {}) -> {val:?} ({ms:.2} ms)",
+                &chain_tip[..16]
             );
             ExitCode::SUCCESS
         }
@@ -783,6 +815,42 @@ fn cmd_diff(args: &[String]) -> ExitCode {
 }
 
 fn cmd_snap(args: &[String]) -> ExitCode {
+    if args.first().map(String::as_str) == Some("prove") {
+        if args.len() < 3 {
+            eprintln!("usage: apsis snap prove <file.apsissnap> <kind:name>");
+            return ExitCode::FAILURE;
+        }
+        let Ok(snap_txt) = fs::read_to_string(&args[1]) else {
+            eprintln!("error: cannot read snapshot `{}`", args[1]);
+            return ExitCode::FAILURE;
+        };
+        let snap = semdiff::parse_snapshot(&snap_txt);
+        let key = &args[2];
+        let Some(fp) = snap.items.get(key) else {
+            eprintln!("error: item `{key}` not found in `{}`", args[1]);
+            return ExitCode::FAILURE;
+        };
+        let Some((leaf, proof)) = semdiff::prove_item_inclusion(&snap, key) else {
+            eprintln!("error: failed to construct Merkle inclusion proof for `{key}`");
+            return ExitCode::FAILURE;
+        };
+        let ok = semdiff::verify_item_inclusion(key, &fp.full_hash, &proof, &snap.root_hash);
+        if !ok {
+            eprintln!("✗ Merkle inclusion self-check failed for `{key}` (snapshot root mismatch)");
+            return ExitCode::FAILURE;
+        }
+        println!(
+            "✓ Merkle inclusion proof verified for `{key}` ({} sibling step(s))",
+            proof.len()
+        );
+        println!("  root = {}", snap.root_hash);
+        println!("  leaf = {}", sha256::hex_encode(&leaf));
+        for (i, step) in proof.iter().enumerate() {
+            let side = if step.sibling_is_right { "R" } else { "L" };
+            println!("  step[{i}] ({side}) = {}", sha256::hex_encode(&step.sibling));
+        }
+        return ExitCode::SUCCESS;
+    }
     if args.first().map(String::as_str) == Some("verify") {
         if args.len() < 3 {
             eprintln!("usage: apsis snap verify <file.apsissnap> <file.apsis>");

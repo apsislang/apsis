@@ -392,4 +392,24 @@ mod tests {
         let truncated = &bytes[..bytes.len() - 1];
         assert!(Timeline::from_replay_bytes(truncated).is_err());
     }
+
+    #[test]
+    fn optimizer_folds_rem_and_avoids_i64_min_div_overflow_panic() {
+        let src = r#"
+            fn main() -> i64 {
+                r := 29 % 6
+                // Ensure i64::MIN / -1 does not panic during constant folding
+                min_like := (0 - 9223372036854775807) - 1
+                if r == 999 {
+                    return min_like / (0 - 1)
+                }
+                return r
+            }
+        "#;
+        let (ast, _) = check_source(src).expect("check ok");
+        let ir = lower_module(&ast);
+        let mut vm = Vm::new(&ir, Timeline::new_live());
+        let (res, _) = vm.call_fn("main", vec![]).expect("vm ok");
+        assert_eq!(res, Val::Int(5));
+    }
 }

@@ -40,7 +40,7 @@ pub fn optimize_fn(f: &mut IrFunction) -> OptStats {
     for vid in 0..f.ops.len() {
         let mut op = f.ops[vid];
         match op.opcode {
-            OpCode::Neg | OpCode::Not | OpCode::ClaimWrap | OpCode::Ret => {
+            OpCode::Neg | OpCode::Not | OpCode::ClaimWrap | OpCode::FieldGet | OpCode::VariantTagEq | OpCode::Ret => {
                 op.a = resolve(op.a, &alias_of);
             }
             OpCode::Move if op.flags == 0 => {
@@ -63,7 +63,8 @@ pub fn optimize_fn(f: &mut IrFunction) -> OptStats {
             | OpCode::BitOr
             | OpCode::BitXor
             | OpCode::Shl
-            | OpCode::Shr => {
+            | OpCode::Shr
+            | OpCode::ArrayGet => {
                 op.a = resolve(op.a, &alias_of);
                 op.b = resolve(op.b, &alias_of);
             }
@@ -76,6 +77,31 @@ pub fn optimize_fn(f: &mut IrFunction) -> OptStats {
             OpCode::BranchIf => {
                 let bidx = op.a as usize;
                 f.branches[bidx].cond = resolve(f.branches[bidx].cond, &alias_of);
+            }
+            OpCode::VerifyOr => {
+                let v = &mut f.verifies[op.a as usize];
+                v.claim = resolve(v.claim, &alias_of);
+                for c in &mut v.captures {
+                    *c = resolve(*c, &alias_of);
+                }
+                v.fallback = resolve(v.fallback, &alias_of);
+            }
+            OpCode::PushHandler => {
+                for arm in &mut f.handlers[op.a as usize].arms {
+                    for c in &mut arm.captures {
+                        *c = resolve(*c, &alias_of);
+                    }
+                }
+            }
+            OpCode::StructInit => {
+                for (_, fv) in &mut f.structs[op.a as usize].fields {
+                    *fv = resolve(*fv, &alias_of);
+                }
+            }
+            OpCode::ArrayLit => {
+                for ev in &mut f.arrays[op.a as usize] {
+                    *ev = resolve(*ev, &alias_of);
+                }
             }
             _ => {}
         }
@@ -152,7 +178,12 @@ pub fn optimize_fn(f: &mut IrFunction) -> OptStats {
                     OpCode::Add => Some(va.wrapping_add(vb)),
                     OpCode::Sub => Some(va.wrapping_sub(vb)),
                     OpCode::Mul => Some(va.wrapping_mul(vb)),
-                    OpCode::Div if vb != 0 => Some(va / vb),
+                    OpCode::Div if vb != 0 && !(va == i64::MIN && vb == -1) => {
+                        Some(va.wrapping_div(vb))
+                    }
+                    OpCode::Rem if vb != 0 && !(va == i64::MIN && vb == -1) => {
+                        Some(va.wrapping_rem(vb))
+                    }
                     OpCode::BitAnd => Some(((va as u64) & (vb as u64)) as i64),
                     OpCode::BitOr => Some(((va as u64) | (vb as u64)) as i64),
                     OpCode::BitXor => Some(((va as u64) ^ (vb as u64)) as i64),
