@@ -1061,6 +1061,70 @@ mod tests {
     }
 
     #[test]
+    fn executes_multi_block_branch_and_loop_autodiff_across_cpu_wasm_and_gpu() {
+        let src = r#"
+            fn leaky_relu(x: f64, alpha: f64) -> f64 {
+                if x > 0.0 {
+                    return x * x
+                } else {
+                    return alpha * x
+                }
+            }
+
+            fn pow_loop(x: f64, n: i64) -> f64 {
+                mut acc := 1.0
+                mut i := 0
+                while i < n {
+                    acc = acc * x
+                    i = i + 1
+                }
+                return acc
+            }
+
+            @shader
+            fn grad_kernel(x: f64, n: i64) -> f64 {
+                return grad_leaky_relu(x, 0.25) + grad_pow_loop(x, n)
+            }
+
+            fn main() -> i64 {
+                // d/dx [x^2] at x=4 => 8.0 ; d/dx [0.25*x] at x=-3 => 0.25
+                // d/dx [x^3] via while-loop at x=4 => 3*16 = 48.0
+                // Scaled by 100: (8.0 + 0.25 + 48.0) * 100 = 5625
+                g1 := grad_leaky_relu(4.0, 0.25)
+                g2 := grad_leaky_relu(-3.0, 0.25)
+                g3 := grad_pow_loop(4.0, 3)
+                return f64_to_i64((g1 + g2 + g3) * 100.0)
+            }
+        "#;
+        let (ast, _) = check_source(src).expect("multi-block AD check ok");
+        let ir = lower_module(&ast);
+
+        // 1. VM
+        let mut vm = apsis_ir::Vm::new(&ir, apsis_ir::Timeline::new_live());
+        let (ret, _) = vm.call_fn("main", vec![]).expect("vm run");
+        assert_eq!(ret, apsis_ir::Val::Int(5625));
+
+        // 2. Wasm V8
+        let wasm = emit_target_binary(&ir, Target::Wasm32).expect("wasm emit");
+        if let Some(out) = run_wasm_in_node(&wasm, "console.log(e.main().toString());") {
+            assert_eq!(out, "5625", "Wasm V8 multi-block AD mismatch");
+        }
+
+        // 3. RV64IMFD emulator
+        assert_eq!(compile_and_emulate_rv64(src).unwrap(), 5625);
+
+        // 4. Apple Metal, NVIDIA PTX, Vulkan 1.3 SPIR-V vendor validation
+        let msl = gpu::emit_apple_metal(&ir).expect("metal emit");
+        validate_metal_source(&msl, "ad_cfg");
+
+        let ptx = gpu::emit_nvidia_ptx(&ir).expect("ptx emit");
+        validate_ptx_source(&ptx, "ad_cfg");
+
+        let spv = gpu::emit_vulkan_spirv(&ir).expect("spirv emit");
+        validate_spirv_bytes(&spv, "ad_cfg");
+    }
+
+    #[test]
     fn sha256_matches_nist_vector() {
         let digest = sha256::sha256(b"abc");
         let hex: String = digest.iter().map(|b| format!("{b:02x}")).collect();

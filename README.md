@@ -84,7 +84,7 @@ specification is still design, not implementation.
 
 | Subsystem | Status | Notes |
 | :--- | :---: | :--- |
-| `ApsisIR` + optimizer + effect specialization + `@layout` + `grad_*` | ✅ | Autodiff covers single-block scalar `f64` functions (`+ - * /`, neg); `handle ... with { ... }` regions are statically specialized into direct calls; `@layout(bits: N)` structs pack/unpack bit-exact register words across all CPU & Wasm backends. |
+| `ApsisIR` + optimizer + effect specialization + `@layout` + `grad_*` | ✅ | Autodiff covers scalar `f64` functions including `if/else` branches and `while` loops (`+ - * /`, neg) across CPU, Wasm & GPU; `handle ... with { ... }` regions specialize into direct calls; `@layout(bits: N)` structs pack/unpack bit-exact register words. |
 | Interpreter VM, `.apsislog` replay, `~Arena`, `~Task`/`~Chan` & handlers | ✅ | Deterministic replay of `!Clock`/`!Sensor`/`!Infer`, dynamic `handle ... with { ... }`, linear `~Arena` bump/reset regions, and real OS-thread structured concurrency (`task_spawn`/`task_join`, scoped `task_par_sum`, `~Chan` `mpsc` handoff). |
 | 2D tensors, SE(3) poses, drone rollout | 🟡 | Built-in VM primitives, not a general tensor library. |
 | Quantum state-vector simulator, OpenQASM 3 | 🟡 | Exact simulator is real; QASM emitter only handles simple circuits and inlines subcircuits heuristically. |

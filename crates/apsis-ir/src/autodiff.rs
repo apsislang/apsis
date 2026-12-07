@@ -7,8 +7,11 @@ use std::collections::BTreeMap;
 use crate::ir::*;
 
 pub fn synthesize_grad_fn(primal: &IrFunction) -> Option<IrFunction> {
-    if primal.blocks.len() != 1 || primal.params.is_empty() {
+    if primal.blocks.is_empty() || primal.params.is_empty() {
         return None;
+    }
+    if primal.blocks.len() > 1 {
+        return synthesize_cfg_grad_fn(primal);
     }
 
     let mut out = primal.clone();
@@ -174,4 +177,212 @@ fn accum(
         emit_bin(func, OpCode::Add, prev, delta)
     };
     adj.insert(target, next);
+}
+
+/// Differentiates multi-block scalar `f64` functions (supporting `if/else`, `while` loops,
+/// early returns, and mutable slots) via zero-tape tangent/dual-number propagation (`d(out)/dp0`).
+fn synthesize_cfg_grad_fn(primal: &IrFunction) -> Option<IrFunction> {
+    let mut out = primal.clone();
+    out.name = format!("grad_{}", primal.name);
+    out.ret_ty = IrType::F64;
+
+    let orig_num_locals = out.num_locals;
+    // Allocate a shadow derivative slot `s + orig_num_locals` for every mutable local slot `s`,
+    // plus a shadow derivative slot for every original SSA value so cross-block tangents work.
+    let orig_num_ops = out.ops.len() as u32;
+    let val_dslot_base = orig_num_locals * 2;
+    out.num_locals = val_dslot_base + orig_num_ops;
+
+    let emit_op = |func: &mut IrFunction, bb: usize, op: IrOp| -> ValueId {
+        let id = func.ops.len() as ValueId;
+        func.ops.push(op);
+        func.blocks[bb].insts.push(id);
+        id
+    };
+    let emit_f64_bb = |func: &mut IrFunction, bb: usize, val: f64| -> ValueId {
+        let idx = func.float_pool.len() as u32;
+        func.float_pool.push(val);
+        emit_op(
+            func,
+            bb,
+            IrOp {
+                opcode: OpCode::ConstFloat,
+                ty: IrType::F64,
+                flags: 0,
+                a: idx,
+                b: 0,
+            },
+        )
+    };
+    let emit_store = |func: &mut IrFunction, bb: usize, slot: u32, val: ValueId| -> ValueId {
+        emit_op(
+            func,
+            bb,
+            IrOp {
+                opcode: OpCode::Move,
+                ty: IrType::F64,
+                flags: 0,
+                a: slot,
+                b: val,
+            },
+        )
+    };
+    let emit_load = |func: &mut IrFunction, bb: usize, slot: u32| -> ValueId {
+        emit_op(
+            func,
+            bb,
+            IrOp {
+                opcode: OpCode::Move,
+                ty: IrType::F64,
+                flags: 1,
+                a: slot,
+                b: 0,
+            },
+        )
+    };
+    let emit_bin_bb =
+        |func: &mut IrFunction, bb: usize, opcode: OpCode, a: ValueId, b: ValueId| -> ValueId {
+            emit_op(
+                func,
+                bb,
+                IrOp {
+                    opcode,
+                    ty: IrType::F64,
+                    flags: 0,
+                    a,
+                    b,
+                },
+            )
+        };
+
+    let orig_blocks: Vec<Vec<ValueId>> = out.blocks.iter().map(|b| b.insts.clone()).collect();
+    for b in &mut out.blocks {
+        b.insts.clear();
+    }
+
+    // Initialize shadow derivative slots to 0.0 at entry.
+    let zero0 = emit_f64_bb(&mut out, 0, 0.0);
+    for s in 0..orig_num_locals {
+        emit_store(&mut out, 0, orig_num_locals + s, zero0);
+    }
+
+    for (bi, insts) in orig_blocks.iter().enumerate() {
+        let mut local_d: BTreeMap<ValueId, ValueId> = BTreeMap::new();
+
+        let get_d = |func: &mut IrFunction,
+                     local_d: &BTreeMap<ValueId, ValueId>,
+                     v: ValueId|
+         -> ValueId {
+            if let Some(&dv) = local_d.get(&v) {
+                dv
+            } else if v < orig_num_ops {
+                emit_load(func, bi, val_dslot_base + v)
+            } else {
+                emit_f64_bb(func, bi, 0.0)
+            }
+        };
+
+        for &vid in insts {
+            let op = out.ops[vid as usize];
+            match op.opcode {
+                OpCode::Ret => {
+                    let da = get_d(&mut out, &local_d, op.a);
+                    emit_op(
+                        &mut out,
+                        bi,
+                        IrOp {
+                            opcode: OpCode::Ret,
+                            ty: IrType::F64,
+                            flags: 0,
+                            a: da,
+                            b: 0,
+                        },
+                    );
+                }
+                OpCode::RetVoid => {
+                    let z = emit_f64_bb(&mut out, bi, 0.0);
+                    emit_op(
+                        &mut out,
+                        bi,
+                        IrOp {
+                            opcode: OpCode::Ret,
+                            ty: IrType::F64,
+                            flags: 0,
+                            a: z,
+                            b: 0,
+                        },
+                    );
+                }
+                _ => {
+                    // Emit original primal instruction first.
+                    out.blocks[bi].insts.push(vid);
+
+                    // Emit tangent propagation for `vid`.
+                    let dv: Option<ValueId> = match op.opcode {
+                        OpCode::Param => {
+                            let seed = if op.a == 0 { 1.0 } else { 0.0 };
+                            Some(emit_f64_bb(&mut out, bi, seed))
+                        }
+                        OpCode::ConstFloat | OpCode::ConstInt | OpCode::ConstBool => {
+                            Some(emit_f64_bb(&mut out, bi, 0.0))
+                        }
+                        OpCode::Move if op.flags == 0 => {
+                            let db = get_d(&mut out, &local_d, op.b);
+                            emit_store(&mut out, bi, orig_num_locals + op.a, db);
+                            Some(db)
+                        }
+                        OpCode::Move => Some(emit_load(&mut out, bi, orig_num_locals + op.a)),
+                        OpCode::Neg if op.ty == IrType::F64 => {
+                            let da = get_d(&mut out, &local_d, op.a);
+                            Some(emit_op(
+                                &mut out,
+                                bi,
+                                IrOp {
+                                    opcode: OpCode::Neg,
+                                    ty: IrType::F64,
+                                    flags: 0,
+                                    a: da,
+                                    b: 0,
+                                },
+                            ))
+                        }
+                        OpCode::Add if op.ty == IrType::F64 => {
+                            let da = get_d(&mut out, &local_d, op.a);
+                            let db = get_d(&mut out, &local_d, op.b);
+                            Some(emit_bin_bb(&mut out, bi, OpCode::Add, da, db))
+                        }
+                        OpCode::Sub if op.ty == IrType::F64 => {
+                            let da = get_d(&mut out, &local_d, op.a);
+                            let db = get_d(&mut out, &local_d, op.b);
+                            Some(emit_bin_bb(&mut out, bi, OpCode::Sub, da, db))
+                        }
+                        OpCode::Mul if op.ty == IrType::F64 => {
+                            let da = get_d(&mut out, &local_d, op.a);
+                            let db = get_d(&mut out, &local_d, op.b);
+                            let t1 = emit_bin_bb(&mut out, bi, OpCode::Mul, da, op.b);
+                            let t2 = emit_bin_bb(&mut out, bi, OpCode::Mul, op.a, db);
+                            Some(emit_bin_bb(&mut out, bi, OpCode::Add, t1, t2))
+                        }
+                        OpCode::Div if op.ty == IrType::F64 => {
+                            let da = get_d(&mut out, &local_d, op.a);
+                            let db = get_d(&mut out, &local_d, op.b);
+                            let t1 = emit_bin_bb(&mut out, bi, OpCode::Mul, da, op.b);
+                            let t2 = emit_bin_bb(&mut out, bi, OpCode::Mul, op.a, db);
+                            let num = emit_bin_bb(&mut out, bi, OpCode::Sub, t1, t2);
+                            let den = emit_bin_bb(&mut out, bi, OpCode::Mul, op.b, op.b);
+                            Some(emit_bin_bb(&mut out, bi, OpCode::Div, num, den))
+                        }
+                        _ => None,
+                    };
+
+                    if let Some(dval) = dv {
+                        local_d.insert(vid, dval);
+                        emit_store(&mut out, bi, val_dslot_base + vid, dval);
+                    }
+                }
+            }
+        }
+    }
+
+    Some(out)
 }
