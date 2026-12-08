@@ -87,7 +87,7 @@ specification is still design, not implementation.
 | `ApsisIR` + optimizer + effect specialization + `@layout` + `grad_*` | ✅ | Autodiff covers scalar `f64` functions including `if/else` branches and `while` loops (`+ - * /`, neg) across CPU, Wasm & GPU; `handle ... with { ... }` regions specialize into direct calls; `@layout(bits: N)` structs pack/unpack bit-exact register words. |
 | Interpreter VM, `.apsislog` replay, `~Arena`, `~Task`/`~Chan` & handlers | ✅ | Tamper-evident SHA-256 hash-chained `.apsislog` deterministic replay of `!Clock`/`!Sensor`/`!Infer`, dynamic `handle ... with { ... }`, linear `~Arena` bump/reset regions, and real OS-thread structured concurrency (`task_spawn`/`task_join`, scoped `task_par_sum`, `~Chan` `mpsc` handoff). |
 | 2D tensors, SE(3) poses, drone rollout | 🟡 | Built-in VM primitives, not a general tensor library. |
-| Quantum state-vector simulator, OpenQASM 3 | 🟡 | Exact simulator is real; QASM emitter only handles simple circuits and inlines subcircuits heuristically. |
+| Quantum state-vector simulator, OpenQASM 3 | ✅ (core) | Exact $2^n$ state-vector simulator with ancilla disentanglement trapping; OpenQASM 3.0 emitter supports `h`/`x`/`y`/`z`/`s`/`t`/`rx`/`ry`/`rz`/`cx`/`cz` gates, computed constant angles, and true recursive subcircuit inlining. |
 | `@crystallize` | 🟡 | Demonstration: fits a 1-D linear model with a range-based OOD guard. |
 
 ### Code generation — verification level per target

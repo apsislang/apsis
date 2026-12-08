@@ -1666,4 +1666,36 @@ mod tests {
             assert_eq!(out, "4572011", "Wasm V8 ML-KEM NTT mismatch");
         }
     }
+
+    #[test]
+    fn emits_real_recursive_openqasm3_subcircuits_with_computed_angles() {
+        let src = r#"
+            fn bell_rotate(theta: f64, inout q0: ~Qubit, inout q1: ~Qubit) {
+                h_gate(inout q0)
+                cnot_gate(inout q0, inout q1)
+                rz_gate(theta * 2.0, inout q1)
+                cz_gate(inout q0, inout q1)
+            }
+            fn main() -> f64 {
+                q0 := alloc_zero_qubit()
+                q1 := alloc_zero_qubit()
+                bell_rotate(0.75, inout q0, inout q1)
+                e := measure_z_expectation(take q0)
+                _e2 := measure_z_expectation(take q1)
+                return e
+            }
+        "#;
+        let (ast, _) = check_source(src).expect("qasm check ok");
+        let ir = lower_module(&ast);
+        let qasm_bytes = emit_target_binary(&ir, Target::OpenQasm3).expect("qasm emit ok");
+        let qasm = String::from_utf8(qasm_bytes).expect("utf8");
+        assert!(qasm.contains("OPENQASM 3.0;"), "got:\n{qasm}");
+        assert!(qasm.contains("qubit[2] q;"), "got:\n{qasm}");
+        assert!(qasm.contains("h q[0];"), "got:\n{qasm}");
+        assert!(qasm.contains("cx q[0], q[1];"), "got:\n{qasm}");
+        assert!(qasm.contains("rz(1.50000000) q[1];"), "got:\n{qasm}");
+        assert!(qasm.contains("cz q[0], q[1];"), "got:\n{qasm}");
+        assert!(qasm.contains("c[0] = measure q[0];"), "got:\n{qasm}");
+        assert!(qasm.contains("c[1] = measure q[1];"), "got:\n{qasm}");
+    }
 }

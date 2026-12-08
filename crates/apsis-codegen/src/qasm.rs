@@ -1,11 +1,15 @@
 //! Direct OpenQASM 3.0 Hardware Quantum Circuit Emitter (`--target qasm3`).
 //!
 //! Lowers Apsis `@quantum` / `std.quantum` `ApsisIR` operations (`alloc_zero_qubit`,
-//! `h_gate`, `x_gate`, `ry_gate`, `rz_gate`, `cnot_gate`, `uncompute_zero_qubit`,
-//! `measure_z_expectation`) directly to OpenQASM 3.0 for IBM, IonQ, and Quantinuum QPUs.
+//! `h_gate`, `x_gate`, `y_gate`, `z_gate`, `s_gate`, `t_gate`, `rx_gate`, `ry_gate`,
+//! `rz_gate`, `cnot_gate`, `cz_gate`, `uncompute_zero_qubit`, `measure_z_expectation`)
+//! directly to OpenQASM 3.0 with real recursive subcircuit inlining and constant-angle
+//! evaluation for IBM, IonQ, and Quantinuum QPUs.
 
 use std::collections::BTreeMap;
 use apsis_ir::{IrFunction, IrModule, OpCode, ValueId};
+
+const MAX_INLINE_DEPTH: usize = 16;
 
 pub fn emit_openqasm3(module: &IrModule) -> String {
     let mut out = String::from(
@@ -14,7 +18,6 @@ pub fn emit_openqasm3(module: &IrModule) -> String {
          include \"stdgates.inc\";\n\n",
     );
 
-    // Emit the last quantum-active function (typically `main` or `@quantum` entry)
     let target_fn = module
         .functions
         .iter()
@@ -26,9 +29,15 @@ pub fn emit_openqasm3(module: &IrModule) -> String {
                     "alloc_zero_qubit"
                         | "h_gate"
                         | "x_gate"
+                        | "y_gate"
+                        | "z_gate"
+                        | "s_gate"
+                        | "t_gate"
+                        | "rx_gate"
                         | "ry_gate"
                         | "rz_gate"
                         | "cnot_gate"
+                        | "cz_gate"
                         | "measure_z_expectation"
                 )
             })
@@ -39,24 +48,80 @@ pub fn emit_openqasm3(module: &IrModule) -> String {
         return out;
     };
 
-    emit_fn_qasm(&mut out, f, module);
+    let mut ctx = QasmCtx::default();
+    emit_fn_qasm(&mut ctx, f, module, &[], &[], 0);
+
+    let nq = ctx.next_wire.max(1);
+    let nc = ctx.measured_wires.len().max(1);
+    out.push_str(&format!("qubit[{nq}] q;\nbit[{nc}] c;\n\n"));
+    for line in ctx.body_lines {
+        out.push_str(&line);
+        out.push('\n');
+    }
     out
 }
 
-fn emit_fn_qasm(out: &mut String, f: &IrFunction, module: &IrModule) {
+#[derive(Default)]
+struct QasmCtx {
+    next_wire: usize,
+    body_lines: Vec<String>,
+    measured_wires: Vec<usize>,
+}
+
+fn emit_fn_qasm(
+    ctx: &mut QasmCtx,
+    f: &IrFunction,
+    module: &IrModule,
+    param_wires: &[Option<usize>],
+    param_floats: &[Option<f64>],
+    depth: usize,
+) {
+    if depth > MAX_INLINE_DEPTH {
+        ctx.body_lines
+            .push(format!("// skipped recursive subcircuit @{} (depth limit)", f.name));
+        return;
+    }
+
     let mut wire_of_val: BTreeMap<ValueId, usize> = BTreeMap::new();
     let mut wire_of_slot: BTreeMap<u32, usize> = BTreeMap::new();
     let mut const_f64: BTreeMap<ValueId, f64> = BTreeMap::new();
-    let mut next_wire = 0usize;
-    let mut body_lines = Vec::new();
-    let mut measured_wires = Vec::new();
+    let mut float_of_slot: BTreeMap<u32, f64> = BTreeMap::new();
 
     for bb in &f.blocks {
         for &vid in &bb.insts {
             let op = f.ops[vid as usize];
             match op.opcode {
+                OpCode::Param => {
+                    let idx = op.a as usize;
+                    if let Some(Some(w)) = param_wires.get(idx) {
+                        wire_of_val.insert(vid, *w);
+                    }
+                    if let Some(Some(fv)) = param_floats.get(idx) {
+                        const_f64.insert(vid, *fv);
+                    }
+                }
                 OpCode::ConstFloat => {
                     const_f64.insert(vid, f.float_pool[op.a as usize]);
+                }
+                OpCode::ConstInt => {
+                    const_f64.insert(vid, f.int_pool[op.a as usize] as f64);
+                }
+                OpCode::Neg => {
+                    if let Some(&v) = const_f64.get(&op.a) {
+                        const_f64.insert(vid, -v);
+                    }
+                }
+                OpCode::Add | OpCode::Sub | OpCode::Mul | OpCode::Div => {
+                    if let (Some(&a), Some(&b)) = (const_f64.get(&op.a), const_f64.get(&op.b)) {
+                        let res = match op.opcode {
+                            OpCode::Add => a + b,
+                            OpCode::Sub => a - b,
+                            OpCode::Mul => a * b,
+                            OpCode::Div if b.abs() > 1e-15 => a / b,
+                            _ => a,
+                        };
+                        const_f64.insert(vid, res);
+                    }
                 }
                 OpCode::Move => {
                     if op.flags == 0 {
@@ -65,87 +130,113 @@ fn emit_fn_qasm(out: &mut String, f: &IrFunction, module: &IrModule) {
                             wire_of_val.insert(vid, w);
                         }
                         if let Some(&fv) = const_f64.get(&op.b) {
+                            float_of_slot.insert(op.a, fv);
                             const_f64.insert(vid, fv);
                         }
-                    } else if let Some(&w) = wire_of_slot.get(&op.a) {
-                        wire_of_val.insert(vid, w);
+                    } else {
+                        if let Some(&w) = wire_of_slot.get(&op.a) {
+                            wire_of_val.insert(vid, w);
+                        }
+                        if let Some(&fv) = float_of_slot.get(&op.a) {
+                            const_f64.insert(vid, fv);
+                        }
                     }
                 }
                 OpCode::Call | OpCode::EffectCall => {
                     let c = &f.calls[op.a as usize];
                     match c.callee.as_str() {
                         "alloc_zero_qubit" => {
-                            let w = next_wire;
-                            next_wire += 1;
+                            let w = ctx.next_wire;
+                            ctx.next_wire += 1;
                             wire_of_val.insert(vid, w);
-                            body_lines.push(format!("reset q[{w}];"));
+                            ctx.body_lines.push(format!("reset q[{w}];"));
                         }
                         "h_gate" if !c.args.is_empty() => {
                             if let Some(&w) = wire_of_val.get(&c.args[0]) {
-                                body_lines.push(format!("h q[{w}];"));
+                                ctx.body_lines.push(format!("h q[{w}];"));
                             }
                         }
                         "x_gate" if !c.args.is_empty() => {
                             if let Some(&w) = wire_of_val.get(&c.args[0]) {
-                                body_lines.push(format!("x q[{w}];"));
+                                ctx.body_lines.push(format!("x q[{w}];"));
+                            }
+                        }
+                        "y_gate" if !c.args.is_empty() => {
+                            if let Some(&w) = wire_of_val.get(&c.args[0]) {
+                                ctx.body_lines.push(format!("y q[{w}];"));
+                            }
+                        }
+                        "z_gate" if !c.args.is_empty() => {
+                            if let Some(&w) = wire_of_val.get(&c.args[0]) {
+                                ctx.body_lines.push(format!("z q[{w}];"));
+                            }
+                        }
+                        "s_gate" if !c.args.is_empty() => {
+                            if let Some(&w) = wire_of_val.get(&c.args[0]) {
+                                ctx.body_lines.push(format!("s q[{w}];"));
+                            }
+                        }
+                        "t_gate" if !c.args.is_empty() => {
+                            if let Some(&w) = wire_of_val.get(&c.args[0]) {
+                                ctx.body_lines.push(format!("t q[{w}];"));
+                            }
+                        }
+                        "rx_gate" if c.args.len() == 2 => {
+                            let theta = const_f64.get(&c.args[0]).copied().unwrap_or(0.0);
+                            if let Some(&w) = wire_of_val.get(&c.args[1]) {
+                                ctx.body_lines.push(format!("rx({theta:.8}) q[{w}];"));
                             }
                         }
                         "ry_gate" if c.args.len() == 2 => {
                             let theta = const_f64.get(&c.args[0]).copied().unwrap_or(0.0);
                             if let Some(&w) = wire_of_val.get(&c.args[1]) {
-                                body_lines.push(format!("ry({theta:.8}) q[{w}];"));
+                                ctx.body_lines.push(format!("ry({theta:.8}) q[{w}];"));
                             }
                         }
                         "rz_gate" if c.args.len() == 2 => {
                             let theta = const_f64.get(&c.args[0]).copied().unwrap_or(0.0);
                             if let Some(&w) = wire_of_val.get(&c.args[1]) {
-                                body_lines.push(format!("rz({theta:.8}) q[{w}];"));
+                                ctx.body_lines.push(format!("rz({theta:.8}) q[{w}];"));
                             }
                         }
                         "cnot_gate" if c.args.len() == 2 => {
                             if let (Some(&cw), Some(&tw)) =
                                 (wire_of_val.get(&c.args[0]), wire_of_val.get(&c.args[1]))
                             {
-                                body_lines.push(format!("cx q[{cw}], q[{tw}];"));
+                                ctx.body_lines.push(format!("cx q[{cw}], q[{tw}];"));
+                            }
+                        }
+                        "cz_gate" if c.args.len() == 2 => {
+                            if let (Some(&cw), Some(&tw)) =
+                                (wire_of_val.get(&c.args[0]), wire_of_val.get(&c.args[1]))
+                            {
+                                ctx.body_lines.push(format!("cz q[{cw}], q[{tw}];"));
                             }
                         }
                         "uncompute_zero_qubit" if !c.args.is_empty() => {
                             if let Some(&w) = wire_of_val.get(&c.args[0]) {
-                                body_lines.push(format!(
+                                ctx.body_lines.push(format!(
                                     "// ~Qubit q[{w}] verified disentangled back to |0>"
                                 ));
                             }
                         }
                         "measure_z_expectation" if !c.args.is_empty() => {
                             if let Some(&w) = wire_of_val.get(&c.args[0]) {
-                                let midx = measured_wires.len();
-                                measured_wires.push(w);
-                                body_lines.push(format!("c[{midx}] = measure q[{w}];"));
+                                let midx = ctx.measured_wires.len();
+                                ctx.measured_wires.push(w);
+                                ctx.body_lines.push(format!("c[{midx}] = measure q[{w}];"));
                             }
                         }
                         other => {
-                            // Inline helper `@quantum` subcircuit calls (e.g. `entangle_step(theta, inout q0)`)
                             if let Some(sub) = module.find_fn(other) {
-                                body_lines.push(format!("// begin subcircuit @{other}"));
-                                let sub_theta = c
-                                    .args
-                                    .first()
-                                    .and_then(|a| const_f64.get(a).copied())
-                                    .unwrap_or(0.5);
-                                let target_wire = c
-                                    .args
-                                    .get(1)
-                                    .and_then(|a| wire_of_val.get(a).copied())
-                                    .unwrap_or(0);
-                                let anc_wire = next_wire;
-                                if sub.calls.iter().any(|sc| sc.callee == "alloc_zero_qubit") {
-                                    next_wire += 1;
-                                    body_lines.push(format!("reset q[{anc_wire}];"));
-                                    body_lines.push(format!("ry({sub_theta:.8}) q[{target_wire}];"));
-                                    body_lines.push(format!("cx q[{target_wire}], q[{anc_wire}];"));
-                                    body_lines.push(format!("cx q[{target_wire}], q[{anc_wire}]; // adjoint uncompute"));
-                                }
-                                body_lines.push(format!("// end subcircuit @{other}"));
+                                let sub_wires: Vec<Option<usize>> =
+                                    c.args.iter().map(|a| wire_of_val.get(a).copied()).collect();
+                                let sub_floats: Vec<Option<f64>> =
+                                    c.args.iter().map(|a| const_f64.get(a).copied()).collect();
+                                ctx.body_lines
+                                    .push(format!("// begin subcircuit @{other}"));
+                                emit_fn_qasm(ctx, sub, module, &sub_wires, &sub_floats, depth + 1);
+                                ctx.body_lines.push(format!("// end subcircuit @{other}"));
                             }
                         }
                     }
@@ -153,13 +244,5 @@ fn emit_fn_qasm(out: &mut String, f: &IrFunction, module: &IrModule) {
                 _ => {}
             }
         }
-    }
-
-    let nq = next_wire.max(1);
-    let nc = measured_wires.len().max(1);
-    out.push_str(&format!("qubit[{nq}] q;\nbit[{nc}] c;\n\n"));
-    for line in body_lines {
-        out.push_str(&line);
-        out.push('\n');
     }
 }
