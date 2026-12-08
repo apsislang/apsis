@@ -838,6 +838,27 @@ impl<'a> Vm<'a> {
                 self.qsim.apply_x(args[0].as_i64().max(0) as usize);
                 Ok(Some(Val::Void))
             }
+            "y_gate" if !args.is_empty() => {
+                self.qsim.apply_y(args[0].as_i64().max(0) as usize);
+                Ok(Some(Val::Void))
+            }
+            "z_gate" if !args.is_empty() => {
+                self.qsim.apply_z(args[0].as_i64().max(0) as usize);
+                Ok(Some(Val::Void))
+            }
+            "s_gate" if !args.is_empty() => {
+                self.qsim.apply_s(args[0].as_i64().max(0) as usize);
+                Ok(Some(Val::Void))
+            }
+            "t_gate" if !args.is_empty() => {
+                self.qsim.apply_t(args[0].as_i64().max(0) as usize);
+                Ok(Some(Val::Void))
+            }
+            "rx_gate" if args.len() == 2 => {
+                self.qsim
+                    .apply_rx(args[0].as_f64(), args[1].as_i64().max(0) as usize);
+                Ok(Some(Val::Void))
+            }
             "ry_gate" if args.len() == 2 => {
                 self.qsim
                     .apply_ry(args[0].as_f64(), args[1].as_i64().max(0) as usize);
@@ -850,6 +871,13 @@ impl<'a> Vm<'a> {
             }
             "cnot_gate" if args.len() == 2 => {
                 self.qsim.apply_cnot(
+                    args[0].as_i64().max(0) as usize,
+                    args[1].as_i64().max(0) as usize,
+                );
+                Ok(Some(Val::Void))
+            }
+            "cz_gate" if args.len() == 2 => {
+                self.qsim.apply_cz(
                     args[0].as_i64().max(0) as usize,
                     args[1].as_i64().max(0) as usize,
                 );

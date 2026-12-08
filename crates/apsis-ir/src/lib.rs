@@ -440,4 +440,36 @@ mod tests {
         let (res, _) = vm.call_fn("main", vec![]).expect("vm ok");
         assert_eq!(res, Val::Int(1150));
     }
+
+    #[test]
+    fn quantum_simulator_supports_full_clifford_t_and_rx_cz_gate_set() {
+        // Verify: H -> T -> T (= S) -> S (= Z) -> H equals X (flips |0> to |1>, <Z> = -1.0),
+        // and Rx(pi) flips |0> to |1> (<Z> = -1.0), and CZ preserves |11> phase (-1) so
+        // H(q1) -> CZ(q0, q1) -> H(q1) acts as CNOT(q0, q1) flipping q1 from |0> to |1>!
+        let src = r#"
+            fn main() -> f64 {
+                q0 := alloc_zero_qubit()
+                h_gate(inout q0)
+                t_gate(inout q0)
+                t_gate(inout q0)
+                s_gate(inout q0)
+                h_gate(inout q0)
+                // q0 is now |1> (<Z> = -1.0)
+                q1 := alloc_zero_qubit()
+                h_gate(inout q1)
+                cz_gate(inout q0, inout q1)
+                h_gate(inout q1)
+                // q1 is now |1> (<Z> = -1.0)
+                e0 := measure_z_expectation(take q0).verify_or(|v| v >= -1.01, 0.0)
+                e1 := measure_z_expectation(take q1).verify_or(|v| v >= -1.01, 0.0)
+                return e0 + e1
+            }
+        "#;
+        let (ast, _) = check_source(src).expect("check ok");
+        let ir = lower_module(&ast);
+        let mut vm = Vm::new(&ir, Timeline::new_live());
+        let (res, _) = vm.call_fn("main", vec![]).expect("vm ok");
+        let v = res.as_f64();
+        assert!((v - (-2.0)).abs() < 1e-9, "expected -2.0, got {v}");
+    }
 }

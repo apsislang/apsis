@@ -94,6 +94,59 @@ impl QuantumSimulator {
         );
     }
 
+    pub fn apply_y(&mut self, q: usize) {
+        self.apply_1q(
+            q,
+            [
+                [Complex::ZERO, Complex { re: 0.0, im: -1.0 }],
+                [Complex { re: 0.0, im: 1.0 }, Complex::ZERO],
+            ],
+        );
+    }
+
+    pub fn apply_z(&mut self, q: usize) {
+        self.apply_1q(
+            q,
+            [
+                [Complex::ONE, Complex::ZERO],
+                [Complex::ZERO, Complex { re: -1.0, im: 0.0 }],
+            ],
+        );
+    }
+
+    pub fn apply_s(&mut self, q: usize) {
+        self.apply_1q(
+            q,
+            [
+                [Complex::ONE, Complex::ZERO],
+                [Complex::ZERO, Complex { re: 0.0, im: 1.0 }],
+            ],
+        );
+    }
+
+    pub fn apply_t(&mut self, q: usize) {
+        let s = std::f64::consts::FRAC_1_SQRT_2;
+        self.apply_1q(
+            q,
+            [
+                [Complex::ONE, Complex::ZERO],
+                [Complex::ZERO, Complex { re: s, im: s }],
+            ],
+        );
+    }
+
+    pub fn apply_rx(&mut self, theta: f64, q: usize) {
+        let c = (theta * 0.5).cos();
+        let s = (theta * 0.5).sin();
+        self.apply_1q(
+            q,
+            [
+                [Complex { re: c, im: 0.0 }, Complex { re: 0.0, im: -s }],
+                [Complex { re: 0.0, im: -s }, Complex { re: c, im: 0.0 }],
+            ],
+        );
+    }
+
     pub fn apply_ry(&mut self, theta: f64, q: usize) {
         let c = (theta * 0.5).cos();
         let s = (theta * 0.5).sin();
@@ -128,6 +181,19 @@ impl QuantumSimulator {
             if (basis & ctrl_mask) != 0 && (basis & tgt_mask) == 0 {
                 let partner = basis | tgt_mask;
                 self.amps.swap(basis, partner);
+            }
+        }
+    }
+
+    pub fn apply_cz(&mut self, ctrl: usize, target: usize) {
+        if ctrl == target || ctrl >= self.num_qubits || target >= self.num_qubits {
+            return;
+        }
+        let both = (1usize << ctrl) | (1usize << target);
+        for (basis, amp) in self.amps.iter_mut().enumerate() {
+            if (basis & both) == both {
+                amp.re = -amp.re;
+                amp.im = -amp.im;
             }
         }
     }
