@@ -487,12 +487,17 @@ fn fmt_stmt(st: &Stmt, out: &mut String) {
         }
         Stmt::While {
             cond,
+            invariant,
             decreases,
             body,
             ..
         } => {
             out.push_str("while(");
             fmt_expr(cond, out);
+            if let Some(inv) = invariant {
+                out.push_str(" inv ");
+                fmt_expr(inv, out);
+            }
             if let Some(d) = decreases {
                 out.push_str(" dec ");
                 fmt_expr(d, out);
@@ -545,10 +550,22 @@ fn fmt_stmt(st: &Stmt, out: &mut String) {
             fmt_expr(scrutinee, out);
             out.push_str("){");
             for a in arms {
-                out.push_str(&format!("{:?}=>", a.pattern));
+                out.push_str(&format!("{:?}", a.pattern));
+                if let Some(g) = &a.guard {
+                    out.push_str(" if ");
+                    fmt_expr(g, out);
+                }
+                out.push_str("=>");
                 for s in &a.body {
                     fmt_stmt(s, out);
                 }
+            }
+            out.push('}');
+        }
+        Stmt::GhostBlock { body, .. } => {
+            out.push_str("ghost{");
+            for s in body {
+                fmt_stmt(s, out);
             }
             out.push('}');
         }
@@ -702,6 +719,10 @@ fn fmt_expr(e: &Expr, out: &mut String) {
                             out.push('}');
                         }
                     }
+                }
+                if let Some(g) = &arm.guard {
+                    out.push_str(" if ");
+                    fmt_expr(g, out);
                 }
                 out.push_str("=>{");
                 for st in &arm.body {

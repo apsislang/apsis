@@ -951,6 +951,15 @@ impl Checker {
                     let rhs_ty = self.check_expr(value, scope, ctx);
                     if let Some((root, field)) = target.split_once('.') {
                         if let Some(b) = scope.get(root).cloned() {
+                            if ctx.in_ghost && !b.is_ghost {
+                                self.diagnostics.push(Diagnostic::error(
+                                    "E0505",
+                                    format!(
+                                        "Ghost isolation violation: cannot mutate runtime binding `{target}` inside a `ghost` block or `ghost fn`"
+                                    ),
+                                    *span,
+                                ));
+                            }
                             if !b.is_mutable {
                                 self.diagnostics.push(Diagnostic::error(
                                     "E0305",
@@ -978,6 +987,15 @@ impl Checker {
                             ));
                         }
                     } else if let Some(b) = scope.get(target).cloned() {
+                        if ctx.in_ghost && !b.is_ghost {
+                            self.diagnostics.push(Diagnostic::error(
+                                "E0505",
+                                format!(
+                                    "Ghost isolation violation: cannot mutate runtime binding `{target}` inside a `ghost` block or `ghost fn`"
+                                ),
+                                *span,
+                            ));
+                        }
                         if !b.is_mutable {
                             self.diagnostics.push(Diagnostic::error(
                                 "E0305",
@@ -1109,6 +1127,7 @@ impl Checker {
                 }
                 Stmt::While {
                     cond,
+                    invariant,
                     decreases,
                     body,
                     span,
@@ -1130,6 +1149,10 @@ impl Checker {
                             "Constant-Time violation: cannot loop on `Secret` condition (control-flow timing leak)",
                             *span,
                         ));
+                    }
+                    if let Some(inv) = invariant {
+                        let inv_ty = self.check_expr(inv, scope, ctx);
+                        self.verify_assignable(&Ty::Named { name: "bool".to_string() }, &inv_ty, inv.span());
                     }
                     if let Some(dec) = decreases {
                         let _ = self.check_expr(dec, scope, ctx);
@@ -1162,11 +1185,15 @@ impl Checker {
                     for arm in arms {
                         match &arm.pattern {
                             Pattern::Wildcard(_) | Pattern::Ident(_, _) => {
-                                has_wildcard = true;
+                                if arm.guard.is_none() {
+                                    has_wildcard = true;
+                                }
                             }
                             Pattern::Variant { path, .. } => {
-                                if let Some(vname) = path.last() {
-                                    covered.insert(vname.clone());
+                                if arm.guard.is_none() {
+                                    if let Some(vname) = path.last() {
+                                        covered.insert(vname.clone());
+                                    }
                                 }
                                 if inferred_enum.is_none()
                                     && path.len() >= 2
@@ -1283,6 +1310,17 @@ impl Checker {
                                 },
                             );
                         }
+                        if let Some(guard) = &arm.guard {
+                            let gty = self.check_expr(guard, &mut arm_scope, ctx);
+                            if gty.is_secret() {
+                                self.diagnostics.push(Diagnostic::error(
+                                    "E0406",
+                                    "Constant-Time violation: cannot branch on `Secret` `match` guard (control-flow timing leak)",
+                                    guard.span(),
+                                ));
+                            }
+                            self.verify_assignable(&Ty::Named { name: "bool".to_string() }, &gty, guard.span());
+                        }
                         self.check_stmts(&arm.body, &mut arm_scope, ctx);
                     }
                 }
@@ -1313,6 +1351,13 @@ impl Checker {
                             *span,
                         ));
                     }
+                }
+                Stmt::GhostBlock { body, .. } => {
+                    let mut ghost_scope = scope.clone();
+                    let mut ghost_ctx = ctx.clone();
+                    ghost_ctx.in_ghost = true;
+                    ghost_ctx.caller_effects.clear();
+                    self.check_stmts(body, &mut ghost_scope, &ghost_ctx);
                 }
                 Stmt::Expr { expr, .. } => {
                     self.check_expr(expr, scope, ctx);
@@ -1708,10 +1753,16 @@ impl Checker {
                 };
                 for arm in arms {
                     match &arm.pattern {
-                        Pattern::Wildcard(_) | Pattern::Ident(_, _) => has_wildcard = true,
+                        Pattern::Wildcard(_) | Pattern::Ident(_, _) => {
+                            if arm.guard.is_none() {
+                                has_wildcard = true;
+                            }
+                        }
                         Pattern::Variant { path, .. } => {
-                            if let Some(last) = path.last() {
-                                covered.insert(last.clone());
+                            if arm.guard.is_none() {
+                                if let Some(last) = path.last() {
+                                    covered.insert(last.clone());
+                                }
                             }
                             if inferred_enum.is_none()
                                 && path.len() >= 2
@@ -1806,6 +1857,17 @@ impl Checker {
                                 decl_span: *pspan,
                             },
                         );
+                    }
+                    if let Some(guard) = &arm.guard {
+                        let gty = self.check_expr(guard, &mut arm_scope, ctx);
+                        if gty.is_secret() {
+                            self.diagnostics.push(Diagnostic::error(
+                                "E0406",
+                                "Constant-Time violation: cannot branch on `Secret` `match` guard (control-flow timing leak)",
+                                guard.span(),
+                            ));
+                        }
+                        self.verify_assignable(&Ty::Named { name: "bool".to_string() }, &gty, guard.span());
                     }
                     if let Some((last, init_stmts)) = arm.body.split_last() {
                         self.check_stmts(init_stmts, &mut arm_scope, ctx);

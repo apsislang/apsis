@@ -1545,4 +1545,98 @@ mod tests {
         assert!(md.contains("`ghost fn inv_ok(x: i64) -> bool`"));
         assert!(md.contains("`fn step(x: i64) -> i64`"));
     }
+
+    #[test]
+    fn enforces_match_guards_loop_invariants_and_ghost_blocks() {
+        // 1. Guarded match without unguarded fallback must fail exhaustiveness (E0310)
+        let non_exhaustive_guard = r#"
+            enum Mode { A, B }
+            fn f(m: Mode, x: i64) -> i64 {
+                return match m {
+                    Mode.A if x > 0 => 1,
+                    Mode.B => 2,
+                }
+            }
+        "#;
+        let diags = check_source(non_exhaustive_guard)
+            .expect_err("guarded arm alone does not cover Mode.A");
+        assert!(diags.iter().any(|d| d.kind == "E0310"), "got {diags:?}");
+
+        // 2. Guarded match expression with interval-proved postcondition passes
+        let guarded_abs = r#"
+            fn abs_val(x: i64) -> i64
+                ensures |r| r >= 0
+            {
+                return match x {
+                    v if v >= 0 => v,
+                    v => -v,
+                }
+            }
+        "#;
+        check_source(guarded_abs).expect("guarded abs ensures r >= 0 should verify");
+
+        // 3. Valid `while ... invariant` passes; violated entry or inductive invariant fails (E0506)
+        let valid_loop_inv = r#"
+            fn sum_to(n: i64) -> i64
+                requires n >= 0
+                requires n <= 20
+            {
+                mut acc: i64 = 0
+                mut i: i64 = 0
+                while i < n invariant acc >= 0 && i <= n {
+                    i += 1
+                    acc += i
+                }
+                return acc
+            }
+        "#;
+        check_source(valid_loop_inv).expect("valid loop invariant must pass");
+
+        let bad_entry_inv = r#"
+            fn bad_entry(n: i64) -> i64
+                requires n >= 0
+            {
+                mut acc: i64 = -5
+                mut i: i64 = 0
+                while i < n invariant acc >= 0 {
+                    i += 1
+                    acc += 1
+                }
+                return acc
+            }
+        "#;
+        let diags = check_source(bad_entry_inv).expect_err("entry violation must fail");
+        assert!(diags.iter().any(|d| d.kind == "E0506"), "got {diags:?}");
+
+        let bad_step_inv = r#"
+            fn bad_step(n: i64) -> i64
+                requires n >= 1
+                requires n <= 10
+            {
+                mut acc: i64 = 0
+                mut i: i64 = 0
+                while i < n invariant acc >= 0 {
+                    i += 1
+                    acc -= 1
+                }
+                return acc
+            }
+        "#;
+        let diags = check_source(bad_step_inv).expect_err("inductive step violation must fail");
+        assert!(diags.iter().any(|d| d.kind == "E0506"), "got {diags:?}");
+
+        // 4. `ghost { ... }` block rejects mutating runtime variables (E0505)
+        let bad_ghost_block = r#"
+            fn f() -> i64 {
+                mut x: i64 = 1
+                ghost {
+                    x = 2
+                }
+                return x
+            }
+        "#;
+        let diags = check_source(bad_ghost_block)
+            .expect_err("ghost block must not mutate runtime variable");
+        assert!(diags.iter().any(|d| d.kind == "E0505"), "got {diags:?}");
+    }
 }

@@ -797,14 +797,21 @@ impl Parser {
 
         if self.eat(&TokenKind::While) {
             let cond = Box::new(self.parse_expr_no_struct()?);
-            let decreases = if self.eat(&TokenKind::Decreases) {
-                Some(Box::new(self.parse_expr_no_struct()?))
-            } else {
-                None
-            };
+            let mut invariant = None;
+            let mut decreases = None;
+            loop {
+                if invariant.is_none() && self.eat(&TokenKind::Invariant) {
+                    invariant = Some(Box::new(self.parse_expr_no_struct()?));
+                } else if decreases.is_none() && self.eat(&TokenKind::Decreases) {
+                    decreases = Some(Box::new(self.parse_expr_no_struct()?));
+                } else {
+                    break;
+                }
+            }
             let body = self.parse_block_stmts()?;
             return Ok(Stmt::While {
                 cond,
+                invariant,
                 decreases,
                 body,
                 span: start,
@@ -840,6 +847,11 @@ impl Parser {
             while !matches!(self.peek().kind, TokenKind::RBrace | TokenKind::Eof) {
                 let astart = self.peek().span;
                 let pattern = self.parse_pattern()?;
+                let guard = if self.eat(&TokenKind::If) {
+                    Some(Box::new(self.parse_expr_no_struct()?))
+                } else {
+                    None
+                };
                 self.expect(&TokenKind::FatArrow, "`=>` in match arm")?;
                 let body = if matches!(self.peek().kind, TokenKind::LBrace) {
                     self.parse_block_stmts()?
@@ -854,6 +866,7 @@ impl Parser {
                 self.eat(&TokenKind::Comma);
                 arms.push(MatchArm {
                     pattern,
+                    guard,
                     body,
                     span: astart,
                 });
@@ -864,6 +877,15 @@ impl Parser {
                 arms,
                 span: start,
             });
+        }
+
+        // Ghost proof block: `ghost { ... }` (100% zero-op erased from IR/codegen)
+        if matches!(self.peek().kind, TokenKind::Ghost)
+            && matches!(self.peek_n(1).kind, TokenKind::LBrace)
+        {
+            self.bump();
+            let body = self.parse_block_stmts()?;
+            return Ok(Stmt::GhostBlock { body, span: start });
         }
 
         // Let binding: `ghost x := ...`, `mut x := ...`, `x := ...`, `mut x: T = ...`, `x: T = ...`
@@ -1559,6 +1581,11 @@ impl Parser {
                 while !matches!(self.peek().kind, TokenKind::RBrace | TokenKind::Eof) {
                     let astart = self.peek().span;
                     let pattern = self.parse_pattern()?;
+                    let guard = if self.eat(&TokenKind::If) {
+                        Some(Box::new(self.parse_expr_no_struct()?))
+                    } else {
+                        None
+                    };
                     self.expect(&TokenKind::FatArrow, "`=>` in match arm")?;
                     let body = if matches!(self.peek().kind, TokenKind::LBrace) {
                         self.parse_block_stmts()?
@@ -1573,6 +1600,7 @@ impl Parser {
                     self.eat(&TokenKind::Comma);
                     arms.push(MatchArm {
                         pattern,
+                        guard,
                         body,
                         span: astart,
                     });

@@ -1,0 +1,69 @@
+// Golden Example 40: Guarded `match` Arms, Verified `while ... invariant`,
+// Zero-Op `ghost { ... }` Proof Blocks & Constant-Folded CFG Branches
+
+const ENABLE_TURBO: bool = true
+
+enum Reading {
+    OkSample { v: i64 },
+    Fault { code: i64 },
+}
+
+// Guarded `match` expression: interval SMT proves `ensures |r| r >= 0`
+fn classify_reading(r: Reading) -> i64
+    ensures |out| out >= 0
+{
+    return match r {
+        Reading.OkSample { v } if v >= 100 => 3,
+        Reading.OkSample { v } if v >= 10 => 2,
+        Reading.OkSample { v } if v >= 0 => 1,
+        Reading.OkSample { .. } => 0,
+        Reading.Fault { .. } => 0,
+    }
+}
+
+// Verified `while ... invariant ... decreases ...` loop with zero-op `ghost { ... }` block
+fn triangular_sum(n: i64) -> i64
+    requires n >= 0
+    requires n <= 20
+{
+    mut acc: i64 = 0
+    mut i: i64 = 0
+    ghost {
+        ghost expected_start := 0
+        ghost_assert(acc == expected_start)
+    }
+    while i < n invariant acc >= 0 && i >= 0 && i <= n decreases n - i {
+        i += 1
+        acc += i
+    }
+    ghost {
+        ghost_assert(acc >= 0)
+    }
+    return acc
+}
+
+fn guarded_abs(x: i64) -> i64
+    ensures |r| r >= 0
+{
+    return match x {
+        v if v >= 0 => v,
+        v => -v,
+    }
+}
+
+fn main() -> i64 {
+    s1 := classify_reading(Reading.OkSample { v: 120 })
+    s2 := classify_reading(Reading.OkSample { v: 42 })
+    s3 := classify_reading(Reading.OkSample { v: -5 })
+    s4 := classify_reading(Reading.Fault { code: 9 })
+    tri := triangular_sum(10)
+    a := guarded_abs(-17)
+    bonus := if ENABLE_TURBO { 5 } else { 999 }
+    // 3 + 2 + 0 + 0 + 55 + 17 + 5 = 82
+    return s1 + s2 + s3 + s4 + tri + a + bonus
+}
+
+@test
+fn test_guards_invariants_and_ghost_blocks() -> bool {
+    return main() == 82
+}

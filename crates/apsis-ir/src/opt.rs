@@ -11,6 +11,7 @@ pub struct OptStats {
     pub folded_constants: usize,
     pub algebraic_rewrites: usize,
     pub cse_eliminated: usize,
+    pub folded_branches: usize,
     pub eliminated_dead_ops: usize,
 }
 
@@ -21,6 +22,7 @@ pub fn optimize_module(module: &mut IrModule) -> OptStats {
         total.folded_constants += s.folded_constants;
         total.algebraic_rewrites += s.algebraic_rewrites;
         total.cse_eliminated += s.cse_eliminated;
+        total.folded_branches += s.folded_branches;
         total.eliminated_dead_ops += s.eliminated_dead_ops;
     }
     total
@@ -420,38 +422,162 @@ pub fn optimize_fn(f: &mut IrFunction) -> OptStats {
         }
     }
 
-    // Re-resolve any trailing `Ret` / `Call` / `Move` operands after full alias table construction
+        // Re-resolve any trailing `Ret` / `Call` / `Move` / `BranchIf` operands after full alias table construction
     for vid in 0..f.ops.len() {
         let mut op = f.ops[vid];
         if op.opcode == OpCode::Ret {
             op.a = resolve(op.a, &alias_of);
         } else if op.opcode == OpCode::Move && op.flags == 0 {
             op.b = resolve(op.b, &alias_of);
+        } else if op.opcode == OpCode::Not {
+            op.a = resolve(op.a, &alias_of);
+            if let Some(bv) = const_bool_of(f, op.a) {
+                op = IrOp {
+                    opcode: OpCode::ConstBool,
+                    ty: IrType::Bool,
+                    flags: 0,
+                    a: if bv { 0 } else { 1 },
+                    b: 0,
+                };
+                stats.folded_constants += 1;
+            }
+        } else if matches!(
+            op.opcode,
+            OpCode::Eq | OpCode::NotEq | OpCode::Lt | OpCode::LtEq | OpCode::Gt | OpCode::GtEq
+        ) {
+            op.a = resolve(op.a, &alias_of);
+            op.b = resolve(op.b, &alias_of);
+            let cmp = if let (Some(va), Some(vb)) = (const_i64_of(f, op.a), const_i64_of(f, op.b)) {
+                Some(match op.opcode {
+                    OpCode::Eq => va == vb,
+                    OpCode::NotEq => va != vb,
+                    OpCode::Lt => va < vb,
+                    OpCode::LtEq => va <= vb,
+                    OpCode::Gt => va > vb,
+                    OpCode::GtEq => va >= vb,
+                    _ => unreachable!(),
+                })
+            } else if let (Some(va), Some(vb)) = (const_f64_of(f, op.a), const_f64_of(f, op.b)) {
+                Some(match op.opcode {
+                    OpCode::Eq => va == vb,
+                    OpCode::NotEq => va != vb,
+                    OpCode::Lt => va < vb,
+                    OpCode::LtEq => va <= vb,
+                    OpCode::Gt => va > vb,
+                    OpCode::GtEq => va >= vb,
+                    _ => unreachable!(),
+                })
+            } else {
+                None
+            };
+            if let Some(res) = cmp {
+                op = IrOp {
+                    opcode: OpCode::ConstBool,
+                    ty: IrType::Bool,
+                    flags: 0,
+                    a: u32::from(res),
+                    b: 0,
+                };
+                stats.folded_constants += 1;
+            }
+        } else if matches!(op.opcode, OpCode::And | OpCode::Or) {
+            op.a = resolve(op.a, &alias_of);
+            op.b = resolve(op.b, &alias_of);
+            if let (Some(va), Some(vb)) = (const_bool_of(f, op.a), const_bool_of(f, op.b)) {
+                let res = if op.opcode == OpCode::And {
+                    va && vb
+                } else {
+                    va || vb
+                };
+                op = IrOp {
+                    opcode: OpCode::ConstBool,
+                    ty: IrType::Bool,
+                    flags: 0,
+                    a: u32::from(res),
+                    b: 0,
+                };
+                stats.folded_constants += 1;
+            }
+        } else if op.opcode == OpCode::BranchIf {
+            let bidx = op.a as usize;
+            let cond = resolve(f.branches[bidx].cond, &alias_of);
+            f.branches[bidx].cond = cond;
+            if let Some(cv) = const_bool_of(f, cond) {
+                let target_bb = if cv {
+                    f.branches[bidx].then_bb
+                } else {
+                    f.branches[bidx].else_bb
+                };
+                op = IrOp {
+                    opcode: OpCode::Jump,
+                    ty: IrType::Void,
+                    flags: 0,
+                    a: target_bb,
+                    b: 0,
+                };
+                stats.folded_branches += 1;
+            }
         }
         f.ops[vid] = op;
     }
 
-    // Pass 3: Dead-Instruction Elimination (DCE) on pure side-effect-free `ValueId`s
+    // Pass 3: CFG reachability + Dead-Instruction Elimination (DCE) on pure side-effect-free `ValueId`s
+    let mut reachable_bbs: BTreeSet<usize> = BTreeSet::new();
+    if !f.blocks.is_empty() {
+        let mut bb_queue = vec![0usize];
+        reachable_bbs.insert(0);
+        while let Some(bi) = bb_queue.pop() {
+            if let Some(bb) = f.blocks.get(bi) {
+                for &vid in &bb.insts {
+                    let op = f.ops[vid as usize];
+                    match op.opcode {
+                        OpCode::Jump => {
+                            let dst = op.a as usize;
+                            if dst < f.blocks.len() && reachable_bbs.insert(dst) {
+                                bb_queue.push(dst);
+                            }
+                        }
+                        OpCode::BranchIf => {
+                            let br = &f.branches[op.a as usize];
+                            for dst in [br.then_bb as usize, br.else_bb as usize] {
+                                if dst < f.blocks.len() && reachable_bbs.insert(dst) {
+                                    bb_queue.push(dst);
+                                }
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
+    }
+
     let mut live: BTreeSet<ValueId> = BTreeSet::new();
     let mut worklist: Vec<ValueId> = Vec::new();
 
-    // Seed roots: terminators, calls, slot writes, parameters
-    for bb in &f.blocks {
+    // Seed roots: terminators, calls, slot writes, parameters in reachable blocks
+    // (For unreachable blocks, keep only their terminator so all CFG blocks remain well-formed for GPU/CPU emitters.)
+    for (bi, bb) in f.blocks.iter().enumerate() {
+        let is_reachable = reachable_bbs.contains(&bi);
         for &vid in &bb.insts {
             let op = f.ops[vid as usize];
-            let is_root = matches!(
-                op.opcode,
-                OpCode::Param
-                    | OpCode::Move
-                    | OpCode::Call
-                    | OpCode::EffectCall
-                    | OpCode::PushHandler
-                    | OpCode::PopHandler
-                    | OpCode::Jump
-                    | OpCode::BranchIf
-                    | OpCode::Ret
-                    | OpCode::RetVoid
-            );
+            let is_root = if is_reachable {
+                matches!(
+                    op.opcode,
+                    OpCode::Param
+                        | OpCode::Move
+                        | OpCode::Call
+                        | OpCode::EffectCall
+                        | OpCode::PushHandler
+                        | OpCode::PopHandler
+                        | OpCode::Jump
+                        | OpCode::BranchIf
+                        | OpCode::Ret
+                        | OpCode::RetVoid
+                )
+            } else {
+                matches!(op.opcode, OpCode::Jump | OpCode::Ret | OpCode::RetVoid)
+            };
             if is_root && live.insert(vid) {
                 worklist.push(vid);
             }
@@ -549,6 +675,15 @@ fn const_i64_of(f: &IrFunction, vid: ValueId) -> Option<i64> {
     let op = *f.ops.get(vid as usize)?;
     if op.opcode == OpCode::ConstInt {
         f.int_pool.get(op.a as usize).copied()
+    } else {
+        None
+    }
+}
+
+fn const_bool_of(f: &IrFunction, vid: ValueId) -> Option<bool> {
+    let op = *f.ops.get(vid as usize)?;
+    if op.opcode == OpCode::ConstBool {
+        Some(op.a != 0)
     } else {
         None
     }

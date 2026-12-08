@@ -940,6 +940,9 @@ fn collect_free_vars(
         Expr::MatchExpr { scrutinee, arms, .. } => {
             rec(scrutinee, out);
             for arm in arms {
+                if let Some(g) = &arm.guard {
+                    rec(g, out);
+                }
                 for st in &arm.body {
                     if let Stmt::Expr { expr, .. } = st {
                         rec(expr, out);
@@ -1889,6 +1892,19 @@ fn lower_stmts(b: &mut FnBuilder<'_>, stmts: &[Stmt]) {
                         _ => {}
                     }
 
+                    if let Some(guard) = &arm.guard {
+                        let body_bb = b.new_block(format!("match_guard_ok_{idx}"));
+                        let (gcond, _) = lower_expr(b, guard);
+                        let br_idx = b.func.branches.len() as u32;
+                        b.func.branches.push(BranchExtra {
+                            cond: gcond,
+                            then_bb: body_bb,
+                            else_bb: next_bb,
+                        });
+                        b.emit(OpCode::BranchIf, IrType::Void, 0, br_idx, 0);
+                        b.cur_bb = body_bb;
+                    }
+
                     lower_stmts(b, &arm.body);
                     if !b.is_terminated(b.cur_bb) {
                         b.emit(OpCode::Jump, IrType::Void, 0, merge_bb, 0);
@@ -1975,6 +1991,9 @@ fn lower_stmts(b: &mut FnBuilder<'_>, stmts: &[Stmt]) {
                     }
                     b.emit(OpCode::Jump, IrType::Void, 0, cont_bb, 0);
                 }
+            }
+            Stmt::GhostBlock { .. } => {
+                // 100% zero-op erased from ApsisIR, VM, native, Wasm, and GPU codegen!
             }
             Stmt::Expr { expr, .. } => {
                 if let Expr::Call { callee, .. } = expr.as_ref() {
@@ -2934,6 +2953,19 @@ fn lower_expr(b: &mut FnBuilder<'_>, expr: &Expr) -> (ValueId, IrType) {
                         }
                     }
                     _ => {}
+                }
+
+                if let Some(guard) = &arm.guard {
+                    let body_bb = b.new_block(format!("match_expr_guard_ok_{idx}"));
+                    let (gcond, _) = lower_expr(b, guard);
+                    let br_idx = b.func.branches.len() as u32;
+                    b.func.branches.push(BranchExtra {
+                        cond: gcond,
+                        then_bb: body_bb,
+                        else_bb: next_bb,
+                    });
+                    b.emit(OpCode::BranchIf, IrType::Void, 0, br_idx, 0);
+                    b.cur_bb = body_bb;
                 }
 
                 if let Some((last, init_stmts)) = arm.body.split_last() {

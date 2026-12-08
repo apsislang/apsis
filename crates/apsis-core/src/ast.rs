@@ -158,6 +158,7 @@ pub enum AssignOp {
 #[derive(Debug, Clone, PartialEq)]
 pub struct MatchArm {
     pub pattern: Pattern,
+    pub guard: Option<Box<Expr>>,
     pub body: Vec<Stmt>,
     pub span: Span,
 }
@@ -206,6 +207,7 @@ pub enum Stmt {
     },
     While {
         cond: Box<Expr>,
+        invariant: Option<Box<Expr>>,
         decreases: Option<Box<Expr>>,
         body: Vec<Stmt>,
         span: Span,
@@ -235,6 +237,10 @@ pub enum Stmt {
         span: Span,
     },
     Continue {
+        span: Span,
+    },
+    GhostBlock {
+        body: Vec<Stmt>,
         span: Span,
     },
     Expr {

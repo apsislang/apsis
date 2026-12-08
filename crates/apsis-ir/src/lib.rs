@@ -599,4 +599,60 @@ mod tests {
         let (res, _) = vm.call_fn("main", vec![]).expect("vm ok");
         assert_eq!(res, Val::Int(70));
     }
+
+    #[test]
+    fn optimizer_folds_constant_branches_and_erases_ghost_blocks() {
+        let src = r#"
+            const FAST_MODE: bool = true
+
+            fn compute(x: i64) -> i64 {
+                ghost {
+                    ghost check_val := x * 999
+                    ghost_assert(check_val == x * 999)
+                }
+                mut out: i64 = 0
+                if FAST_MODE {
+                    out = x + 10
+                } else {
+                    out = x * 12345
+                }
+                return out
+            }
+
+            fn main() -> i64 {
+                return compute(32)
+            }
+        "#;
+        let ast = apsis_core::parse_source(src).expect("parse ok");
+        let ir = lower_module(&ast);
+        let cf = ir.functions.iter().find(|f| f.name == "compute").unwrap();
+        let has_branch_if = cf
+            .blocks
+            .iter()
+            .flat_map(|bb| bb.insts.iter())
+            .any(|&vid| cf.ops[vid as usize].opcode == OpCode::BranchIf);
+        assert!(
+            !has_branch_if,
+            "constant `if FAST_MODE` must fold completely to Jump with zero BranchIf remaining"
+        );
+        let has_jump = cf
+            .blocks
+            .iter()
+            .flat_map(|bb| bb.insts.iter())
+            .any(|&vid| cf.ops[vid as usize].opcode == OpCode::Jump);
+        assert!(has_jump, "expected folded Jump terminator in compute");
+        // Ghost block multiplication (999) and dead else multiplication (12345) must both be gone!
+        let has_mul = cf
+            .blocks
+            .iter()
+            .flat_map(|bb| bb.insts.iter())
+            .any(|&vid| cf.ops[vid as usize].opcode == OpCode::Mul);
+        assert!(
+            !has_mul,
+            "ghost block ops and dead-branch Mul must be completely eliminated"
+        );
+        let mut vm = Vm::new(&ir, Timeline::new_live());
+        let (res, _) = vm.call_fn("main", vec![]).expect("vm ok");
+        assert_eq!(res, Val::Int(42));
+    }
 }

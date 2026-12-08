@@ -12,6 +12,7 @@ mod rv64_emu;
 pub mod sha256;
 pub mod wasm;
 pub mod x86_64;
+pub mod x86_64_emu;
 
 use apsis_ir::IrModule;
 
@@ -3136,5 +3137,89 @@ mod tests {
         .unwrap();
         assert_eq!(run_arm64(&s39), 113);
         assert_eq!(compile_and_emulate_rv64(&s39).unwrap(), 113);
+    }
+
+    #[test]
+    fn executes_linux_and_windows_x86_64_in_emulator_with_guards_invariants_and_sse2() {
+        let run_linux_x64 = |src: &str| -> x86_64_emu::X86RunResult {
+            let (ast, _) = apsis_core::check_source(src).expect("check ok");
+            let mut ir = apsis_ir::lower_module(&ast);
+            apsis_ir::opt::optimize_module(&mut ir);
+            let elf = emit_target_binary(&ir, Target::LinuxX86_64).expect("linux-x86_64 emit");
+            x86_64_emu::run_linux_x86_64_elf(&elf, 500_000).expect("linux-x86_64 emu ok")
+        };
+        let run_win_x64 = |src: &str| -> i64 {
+            let (ast, _) = apsis_core::check_source(src).expect("check ok");
+            let mut ir = apsis_ir::lower_module(&ast);
+            apsis_ir::opt::optimize_module(&mut ir);
+            let pe = emit_target_binary(&ir, Target::WindowsX86_64).expect("windows-x86_64 emit");
+            x86_64_emu::run_windows_x86_64_pe(&pe, 500_000)
+                .expect("windows-x86_64 emu ok")
+                .exit_code
+        };
+
+        // 1. Golden example 40: guarded match, while invariant, ghost { ... } block, constant-folded CFG
+        //    Verified identically across VM, Linux x86_64 ELF64, Windows x86_64 PE32+,
+        //    Freestanding ARM64, and Freestanding RV64IMFD!
+        let s40 = std::fs::read_to_string(
+            workspace_root().join("examples/40_match_guards_loop_invariants_ghost_blocks.apsis"),
+        )
+        .unwrap();
+        let (ast40, _) = apsis_core::check_source(&s40).expect("example 40 check");
+        let mut ir40 = apsis_ir::lower_module(&ast40);
+        apsis_ir::opt::optimize_module(&mut ir40);
+        let mut vm = apsis_ir::vm::Vm::new(&ir40, apsis_ir::vm::Timeline::new_live());
+        let (vm_val, _) = vm.call_fn("main", vec![]).expect("vm ok");
+        assert_eq!(vm_val, apsis_ir::vm::Val::Int(82));
+        assert_eq!(run_linux_x64(&s40).exit_code, 82);
+        assert_eq!(run_win_x64(&s40), 82);
+        assert_eq!(compile_and_emulate_rv64(&s40).unwrap(), 82);
+        let arm64_img = emit_target_binary(&ir40, Target::FreestandingArm64).unwrap();
+        assert_eq!(arm64_emu::execute_freestanding_arm64(&arm64_img, 200_000).unwrap(), 82);
+
+        // 2. SSE2 IEEE-754 f64 autodiff + NaN-safe comparison on both Linux x86_64 & Windows PE32+
+        let fp_src = r#"
+            fn poly(x: f64) -> f64 {
+                return x * x * 3.0 + 2.0 * x + 1.0
+            }
+            fn main() -> i64 {
+                g := grad_poly(5.0)
+                nan := 0.0 / 0.0
+                mut ok: i64 = 0
+                if !(nan == nan) && (nan != nan) && !(nan < 1.0) && !(nan > 1.0) {
+                    ok = 1
+                }
+                return f64_to_i64(g) * 10 + ok
+            }
+        "#;
+        // poly'(5) = 6*5 + 2 = 32 -> 32 * 10 + 1 = 321
+        assert_eq!(run_linux_x64(fp_src).exit_code, 321);
+        assert_eq!(run_win_x64(fp_src), 321);
+
+        // 3. Linux x86_64 ELF64 stdout (`print_str` + `print_i64` via SYS_write) + ~Arena + ~Budget
+        let io_src = r#"
+            fn main() -> i64 {
+                a := arena_new(4)
+                arena_push(inout a, 19)
+                arena_push(inout a, 23)
+                s := arena_get(a, 0) + arena_get(a, 1)
+                arena_free(take a)
+                print_str("apsis-x64")
+                print_i64(s)
+                print_i64(-7)
+                return s
+            }
+        "#;
+        let res = run_linux_x64(io_src);
+        assert_eq!(res.exit_code, 42);
+        assert_eq!(res.stdout, "apsis-x64\n42\n-7\n");
+
+        // 4. Windows PE32+ execution of golden example 33 (satellite orbit + CCSDS + CRC-16)
+        let s33 = std::fs::read_to_string(
+            workspace_root().join("examples/33_satellite_orbit_ccsds.apsis"),
+        )
+        .unwrap();
+        assert_eq!(run_win_x64(&s33), 18585);
+        assert_eq!(run_linux_x64(&s33).exit_code, 18585);
     }
 }

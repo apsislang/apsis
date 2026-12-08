@@ -115,6 +115,9 @@ pub fn verify_fn_contracts_with_ctx(
     // Verify static refinement subtypes (`T in lo..=hi` and refinement type aliases, `E0503`)
     verify_refinement_subtypes(f, ctx, diagnostics);
 
+    // Verify `while ... invariant <expr>` loop invariants (`E0506`)
+    verify_loop_invariants(f, diagnostics);
+
     if f.ensures.is_empty() {
         return;
     }
@@ -174,6 +177,10 @@ fn sample_domain(ty: &TypeExpr) -> Option<Vec<f64>> {
 
     if ty.name.starts_with('u') {
         Some(vec![0.0, 1.0, 2.0, 10.0, 50.0, 100.0, 1000.0])
+    } else if ty.name.starts_with('i') {
+        Some(vec![
+            -1000.0, -100.0, -50.0, -10.0, -1.0, 0.0, 1.0, 10.0, 50.0, 100.0, 500.0, 1000.0,
+        ])
     } else {
         Some(vec![
             -1000.0, -100.0, -50.0, -10.0, -1.0, 0.0, 1.0, 10.0, 10.001, 50.0, 100.0, 500.0,
@@ -296,7 +303,10 @@ fn eval_stmts(stmts: &[Stmt], env: &mut BTreeMap<String, f64>) -> Option<f64> {
             Stmt::Expr { expr, .. } => {
                 let _ = eval_expr(expr, env)?;
             }
-            Stmt::Defer { .. } | Stmt::Break { .. } | Stmt::Continue { .. } => {}
+            Stmt::Defer { .. }
+            | Stmt::Break { .. }
+            | Stmt::Continue { .. }
+            | Stmt::GhostBlock { .. } => {}
             Stmt::While { .. }
             | Stmt::ForRange { .. }
             | Stmt::IndexAssign { .. }
@@ -347,6 +357,11 @@ fn eval_expr(expr: &Expr, env: &BTreeMap<String, f64>) -> Option<f64> {
                     let mut arm_env = env.clone();
                     if let Pattern::Ident(name, _) = &arm.pattern {
                         arm_env.insert(name.clone(), sv);
+                    }
+                    if let Some(guard) = &arm.guard {
+                        if eval_expr(guard, &arm_env)? <= 0.5 {
+                            continue;
+                        }
                     }
                     if let Some((last, init_stmts)) = arm.body.split_last() {
                         if let Some(r) = eval_stmts(init_stmts, &mut arm_env) {
@@ -880,7 +895,8 @@ fn eval_stmts_interval(stmts: &[Stmt], env: &mut BTreeMap<String, Interval>) -> 
             Stmt::Expr { .. }
             | Stmt::Defer { .. }
             | Stmt::Break { .. }
-            | Stmt::Continue { .. } => {}
+            | Stmt::Continue { .. }
+            | Stmt::GhostBlock { .. } => {}
             Stmt::While { .. }
             | Stmt::ForRange { .. }
             | Stmt::IndexAssign { .. }
@@ -923,6 +939,9 @@ fn eval_expr_interval(expr: &Expr, env: &BTreeMap<String, Interval>) -> Option<I
                 let mut arm_env = env.clone();
                 if let Pattern::Ident(name, _) = &arm.pattern {
                     arm_env.insert(name.clone(), siv);
+                }
+                if let Some(guard) = &arm.guard {
+                    refine_interval_env(guard, true, &mut arm_env);
                 }
                 if let Some((last, init_stmts)) = arm.body.split_last() {
                     let _ = eval_stmts_interval(init_stmts, &mut arm_env);
@@ -1390,7 +1409,7 @@ fn verify_refinement_stmts(
             Stmt::Defer { expr, .. } | Stmt::Expr { expr, .. } => {
                 check_expr_call_refinements(expr, env, ctx, diagnostics);
             }
-            Stmt::Break { .. } | Stmt::Continue { .. } => {}
+            Stmt::Break { .. } | Stmt::Continue { .. } | Stmt::GhostBlock { .. } => {}
             Stmt::Match { scrutinee, arms, .. } => {
                 check_expr_call_refinements(scrutinee, env, ctx, diagnostics);
                 for arm in arms {
@@ -1407,6 +1426,192 @@ fn verify_refinement_stmts(
                     );
                 }
             }
+        }
+    }
+    false
+}
+
+fn has_loop_invariant(stmts: &[Stmt]) -> bool {
+    for s in stmts {
+        match s {
+            Stmt::While {
+                invariant: Some(_), ..
+            } => return true,
+            Stmt::While { body, .. } | Stmt::ForRange { body, .. } => {
+                if has_loop_invariant(body) {
+                    return true;
+                }
+            }
+            Stmt::If {
+                then_body,
+                else_body,
+                ..
+            } => {
+                if has_loop_invariant(then_body) || has_loop_invariant(else_body) {
+                    return true;
+                }
+            }
+            Stmt::Match { arms, .. } if arms.iter().any(|a| has_loop_invariant(&a.body)) => {
+                return true;
+            }
+            _ => {}
+        }
+    }
+    false
+}
+
+/// Verifies `while cond invariant inv { ... }` base-case (entry) and inductive-step
+/// (per-iteration preservation) invariants across sampled inputs satisfying `requires` (`E0506`).
+fn verify_loop_invariants(f: &FnDecl, diagnostics: &mut Vec<Diagnostic>) {
+    if !has_loop_invariant(&f.body) || f.params.len() > 3 {
+        return;
+    }
+    let mut domains: Vec<(String, Vec<f64>)> = Vec::new();
+    for p in &f.params {
+        if let Some(samples) = sample_domain(&p.ty) {
+            domains.push((p.name.clone(), samples));
+        } else {
+            return;
+        }
+    }
+    let mut env = BTreeMap::new();
+    let _ = search_loop_invariant_counterexample(f, &domains, 0, &mut env, diagnostics);
+}
+
+fn search_loop_invariant_counterexample(
+    f: &FnDecl,
+    domains: &[(String, Vec<f64>)],
+    idx: usize,
+    env: &mut BTreeMap<String, f64>,
+    diagnostics: &mut Vec<Diagnostic>,
+) -> bool {
+    if idx == domains.len() {
+        for req in &f.requires {
+            match eval_expr(req, env) {
+                Some(v) if v > 0.5 => {}
+                _ => return false,
+            }
+        }
+        let mut run_env = env.clone();
+        return check_stmts_loop_invariants(&f.name, &f.body, &mut run_env, diagnostics);
+    }
+    let (name, values) = &domains[idx];
+    for &v in values {
+        env.insert(name.clone(), v);
+        if search_loop_invariant_counterexample(f, domains, idx + 1, env, diagnostics) {
+            return true;
+        }
+    }
+    false
+}
+
+fn check_stmts_loop_invariants(
+    fn_name: &str,
+    stmts: &[Stmt],
+    env: &mut BTreeMap<String, f64>,
+    diagnostics: &mut Vec<Diagnostic>,
+) -> bool {
+    for stmt in stmts {
+        match stmt {
+            Stmt::Let { name, init, .. } => {
+                if let Some(v) = eval_expr(init, env) {
+                    env.insert(name.clone(), v);
+                } else {
+                    return false;
+                }
+            }
+            Stmt::Assign {
+                target, op, value, ..
+            } => {
+                if let Some(v) = eval_expr(value, env) {
+                    let cur = env.get(target).copied().unwrap_or(0.0);
+                    let next = match op {
+                        AssignOp::Assign => v,
+                        AssignOp::AddAssign => cur + v,
+                        AssignOp::SubAssign => cur - v,
+                        AssignOp::MulAssign => cur * v,
+                        AssignOp::DivAssign => {
+                            if v.abs() > 1e-12 {
+                                cur / v
+                            } else {
+                                return false;
+                            }
+                        }
+                    };
+                    env.insert(target.clone(), next);
+                } else {
+                    return false;
+                }
+            }
+            Stmt::If {
+                cond,
+                then_body,
+                else_body,
+                ..
+            } => {
+                if let Some(cv) = eval_expr(cond, env) {
+                    let branch = if cv > 0.5 { then_body } else { else_body };
+                    if check_stmts_loop_invariants(fn_name, branch, env, diagnostics) {
+                        return true;
+                    }
+                } else {
+                    return false;
+                }
+            }
+            Stmt::While {
+                cond,
+                invariant,
+                body,
+                span,
+                ..
+            } => {
+                if let Some(inv) = invariant {
+                    match eval_expr(inv, env) {
+                        Some(v) if v <= 0.5 => {
+                            diagnostics.push(Diagnostic::error(
+                                "E0506",
+                                format!(
+                                    "loop `invariant` in `{fn_name}` violated on entry under state `{env:?}`"
+                                ),
+                                inv.span(),
+                            ));
+                            return true;
+                        }
+                        None => return false,
+                        _ => {}
+                    }
+                }
+                let mut iter = 0usize;
+                while iter < 512 {
+                    match eval_expr(cond, env) {
+                        Some(v) if v > 0.5 => {}
+                        _ => break,
+                    }
+                    if check_stmts_loop_invariants(fn_name, body, env, diagnostics) {
+                        return true;
+                    }
+                    iter += 1;
+                    if let Some(inv) = invariant {
+                        match eval_expr(inv, env) {
+                            Some(v) if v <= 0.5 => {
+                                diagnostics.push(Diagnostic::error(
+                                    "E0506",
+                                    format!(
+                                        "loop `invariant` in `{fn_name}` violated after iteration {iter} under state `{env:?}`"
+                                    ),
+                                    *span,
+                                ));
+                                return true;
+                            }
+                            None => return false,
+                            _ => {}
+                        }
+                    }
+                }
+            }
+            Stmt::Return { .. } | Stmt::Break { .. } | Stmt::Continue { .. } => return false,
+            Stmt::Defer { .. } | Stmt::Expr { .. } | Stmt::GhostBlock { .. } => {}
+            Stmt::ForRange { .. } | Stmt::IndexAssign { .. } | Stmt::Match { .. } => return false,
         }
     }
     false

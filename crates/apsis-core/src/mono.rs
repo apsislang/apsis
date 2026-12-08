@@ -304,11 +304,15 @@ impl Monomorphizer {
             }
             Stmt::While {
                 cond,
+                invariant,
                 decreases,
                 body,
                 ..
             } => {
                 self.rewrite_expr(cond);
+                if let Some(inv) = invariant {
+                    self.rewrite_expr(inv);
+                }
                 if let Some(d) = decreases {
                     self.rewrite_expr(d);
                 }
@@ -330,9 +334,17 @@ impl Monomorphizer {
             } => {
                 self.rewrite_expr(scrutinee);
                 for arm in arms {
+                    if let Some(g) = &mut arm.guard {
+                        self.rewrite_expr(g);
+                    }
                     for s in &mut arm.body {
                         self.rewrite_stmt(s);
                     }
+                }
+            }
+            Stmt::GhostBlock { body, .. } => {
+                for s in body {
+                    self.rewrite_stmt(s);
                 }
             }
             Stmt::Return { expr, .. } => {
@@ -431,6 +443,9 @@ impl Monomorphizer {
             } => {
                 self.rewrite_expr(scrutinee);
                 for arm in arms {
+                    if let Some(g) = &mut arm.guard {
+                        self.rewrite_expr(g);
+                    }
                     for st in &mut arm.body {
                         self.rewrite_stmt(st);
                     }
@@ -506,11 +521,15 @@ fn subst_stmt(stmt: &mut Stmt, subst: &BTreeMap<String, TypeExpr>) {
         }
         Stmt::While {
             cond,
+            invariant,
             decreases,
             body,
             ..
         } => {
             subst_expr(cond, subst);
+            if let Some(inv) = invariant {
+                subst_expr(inv, subst);
+            }
             if let Some(d) = decreases {
                 subst_expr(d, subst);
             }
@@ -532,9 +551,17 @@ fn subst_stmt(stmt: &mut Stmt, subst: &BTreeMap<String, TypeExpr>) {
         } => {
             subst_expr(scrutinee, subst);
             for arm in arms {
+                if let Some(g) = &mut arm.guard {
+                    subst_expr(g, subst);
+                }
                 for s in &mut arm.body {
                     subst_stmt(s, subst);
                 }
+            }
+        }
+        Stmt::GhostBlock { body, .. } => {
+            for s in body {
+                subst_stmt(s, subst);
             }
         }
         Stmt::Return { expr, .. } => {
@@ -608,6 +635,9 @@ fn subst_expr(expr: &mut Expr, subst: &BTreeMap<String, TypeExpr>) {
         } => {
             subst_expr(scrutinee, subst);
             for arm in arms {
+                if let Some(g) = &mut arm.guard {
+                    subst_expr(g, subst);
+                }
                 for st in &mut arm.body {
                     subst_stmt(st, subst);
                 }
