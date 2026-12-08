@@ -1,5 +1,6 @@
 mod lsp;
 mod playground;
+mod repl;
 
 use std::env;
 use std::fs;
@@ -51,6 +52,7 @@ fn print_usage() {
          \x20 apsis snap verify <file.apsissnap> <file.apsis>           Verify semantic equivalence & Merkle root against a snapshot\n\
          \x20 apsis snap prove <file.apsissnap> <kind:name>             Generate & verify O(log N) Merkle inclusion proof for one item\n\
          \x20 apsis lsp                                                 Start stdio JSON-RPC 2.0 Language Server (`apsis-lsp`)\n\
+         \x20 apsis repl                                                Start interactive zero-dependency Apsis REPL\n\
          \x20 apsis playground [-o <dir>]                               Generate self-contained Wasm playground (`index.html` + `apsis.wasm`)\n\
          \x20 apsis ir <file.apsis>                                     Dump 16-byte packed SoA ApsisIR SSA & synthesized `@grad_*`\n\
          \x20 apsis ast <file.apsis>                                    Dump parsed AST\n\
@@ -80,6 +82,13 @@ fn main() -> ExitCode {
             Ok(()) => ExitCode::SUCCESS,
             Err(e) => {
                 eprintln!("lsp error: {e}");
+                ExitCode::FAILURE
+            }
+        },
+        "repl" => match repl::run_interactive_repl() {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(e) => {
+                eprintln!("repl error: {e}");
                 ExitCode::FAILURE
             }
         },
