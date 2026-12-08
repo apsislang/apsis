@@ -1566,4 +1566,104 @@ mod tests {
             "Apsis RV64 Linux Ready\n71\n0\n-42\n"
         );
     }
+
+    #[test]
+    fn executes_pqc_mlkem_ntt_and_secret_buf_zeroize_across_all_six_targets() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let src = r#"
+            import std.crypto
+            fn mlkem_demo() -> i64 {
+                sb := secret_buf_new(4)
+                _0 := secret_buf_push(inout sb, secret(1234))
+                _1 := secret_buf_push(inout sb, secret(2500))
+                a := secret_buf_get(sb, 0)
+                b := secret_buf_get(sb, 1)
+                // ML-KEM q=3329 Cooley-Tukey NTT butterfly with zeta=17
+                lo := mlkem_ntt_butterfly_lo(a, b, 17)
+                hi := mlkem_ntt_butterfly_hi(a, b, 17)
+                secret_buf_zeroize(take sb)
+                // lo = (1234 + 2500*17) mod 3329 = 457
+                // hi = (1234 - 2500*17) mod 3329 = 2011
+                return lo.declassify() * 10000 + hi.declassify()
+            }
+            fn main() -> i64 with !IO {
+                print_i64(mlkem_demo())
+                return 0
+            }
+        "#;
+        let mut visited = std::collections::BTreeSet::new();
+        let ast = apsis_core::loader::resolve_source_with_imports(src, None, &mut visited)
+            .expect("resolve std.crypto");
+        let mut checker = apsis_core::checker::Checker::new();
+        checker.check_module(&ast).expect("pqc check ok");
+        let ir = lower_module(&ast);
+        let expected = "4572011\n";
+
+        // 1. VM
+        let mut vm = apsis_ir::Vm::new(&ir, apsis_ir::Timeline::new_live());
+        let (ret, _) = vm.call_fn("main", vec![]).expect("vm run");
+        assert_eq!(ret, apsis_ir::Val::Int(0));
+        assert_eq!(vm.timeline.stdout_log.join("\n") + "\n", expected);
+
+        // 2. macOS ARM64 native
+        #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+        {
+            let macho = emit_target_binary(&ir, Target::MacosArm64).expect("macho emit");
+            let bin = std::env::temp_dir().join(format!("apsis_pqc_mac_{}", std::process::id()));
+            std::fs::write(&bin, &macho).unwrap();
+            std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+            let out = std::process::Command::new(&bin).output().expect("run macos-arm64");
+            let _ = std::fs::remove_file(&bin);
+            assert_eq!(out.status.code(), Some(0));
+            assert_eq!(String::from_utf8_lossy(&out.stdout), expected);
+        }
+
+        // 3 & 4. Linux ARM64 + Linux x86_64 via Colima
+        let colima_ok = std::process::Command::new("colima")
+            .args(["ssh", "--", "true"])
+            .output()
+            .is_ok_and(|o| o.status.success());
+        if colima_ok {
+            let dir = workspace_root().join("target/lnx");
+            let _ = std::fs::create_dir_all(&dir);
+            for (name, target) in [
+                ("linux_arm64", Target::LinuxArm64),
+                ("linux_x86_64", Target::LinuxX86_64),
+            ] {
+                let elf = emit_target_binary(&ir, target).expect("elf emit");
+                let bin = dir.join(format!("pqc_{name}_{}", std::process::id()));
+                std::fs::write(&bin, &elf).unwrap();
+                std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+                let out = std::process::Command::new("colima")
+                    .args(["ssh", "--"])
+                    .arg(&bin)
+                    .output()
+                    .expect("run linux elf via colima");
+                let _ = std::fs::remove_file(&bin);
+                assert_eq!(out.status.code(), Some(0), "{name} non-zero exit");
+                assert_eq!(String::from_utf8_lossy(&out.stdout), expected);
+            }
+        }
+
+        // 5. Linux RISC-V 64 ELF64 (with SYS_write stdout!)
+        let rv_elf = emit_target_binary(&ir, Target::LinuxRiscv64).expect("rv64 elf emit");
+        let mut rv_emu = rv64_emu::Rv64Emu::from_elf(&rv_elf, 1 << 20).expect("load rv64 elf");
+        assert_eq!(rv_emu.run(5_000_000).expect("run rv64 elf"), 0);
+        assert_eq!(String::from_utf8_lossy(&rv_emu.stdout), expected);
+
+        // 6. WebAssembly (V8)
+        let pure_src = src.replace(
+            "fn main() -> i64 with !IO {\n                print_i64(mlkem_demo())\n                return 0\n            }",
+            "fn main() -> i64 { return mlkem_demo() }",
+        );
+        let mut pv = std::collections::BTreeSet::new();
+        let past = apsis_core::loader::resolve_source_with_imports(&pure_src, None, &mut pv)
+            .expect("resolve pure");
+        let pir = lower_module(&past);
+        let wasm = emit_target_binary(&pir, Target::Wasm32).expect("wasm emit");
+        if let Some(out) = run_wasm_in_node(&wasm, "console.log(e.main().toString());") {
+            assert_eq!(out, "4572011", "Wasm V8 ML-KEM NTT mismatch");
+        }
+    }
 }

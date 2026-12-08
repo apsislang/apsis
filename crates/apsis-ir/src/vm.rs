@@ -941,7 +941,7 @@ impl<'a> Vm<'a> {
                 }
                 Ok(Some(Val::Claim(Box::new(Val::Float(best_thrust)))))
             }
-            "arena_new" | "place_sram" | "place_dram" if args.len() == 1 => {
+            "arena_new" | "place_sram" | "place_dram" | "secret_buf_new" if args.len() == 1 => {
                 let cap = args[0].as_i64().max(0) as usize;
                 let id = self.arenas.len() as i64;
                 self.arenas.push(Some(RegionArena {
@@ -951,7 +951,7 @@ impl<'a> Vm<'a> {
                 }));
                 Ok(Some(Val::Int(id)))
             }
-            "arena_push" | "place_push" if args.len() == 2 => {
+            "arena_push" | "place_push" | "secret_buf_push" if args.len() == 2 => {
                 let id = args[0].as_i64() as usize;
                 let val = args[1].as_i64();
                 let arena = self
@@ -970,7 +970,7 @@ impl<'a> Vm<'a> {
                 arena.len += 1;
                 Ok(Some(Val::Int(idx as i64)))
             }
-            "arena_get" | "place_get" if args.len() == 2 => {
+            "arena_get" | "place_get" | "secret_buf_get" if args.len() == 2 => {
                 let id = args[0].as_i64() as usize;
                 let idx = args[1].as_i64();
                 let arena = self
@@ -1004,7 +1004,7 @@ impl<'a> Vm<'a> {
                 arena.data[idx as usize] = val;
                 Ok(Some(Val::Void))
             }
-            "arena_len" | "place_len" if args.len() == 1 => {
+            "arena_len" | "place_len" | "secret_buf_len" if args.len() == 1 => {
                 let id = args[0].as_i64() as usize;
                 let arena = self
                     .arenas
@@ -1052,6 +1052,23 @@ impl<'a> Vm<'a> {
                 dst.data[..count].copy_from_slice(&src_snapshot[..count]);
                 dst.len = count;
                 Ok(Some(Val::Int(count as i64)))
+            }
+            "secret_buf_zeroize" if args.len() == 1 => {
+                let id = args[0].as_i64() as usize;
+                let slot = self
+                    .arenas
+                    .get_mut(id)
+                    .ok_or_else(|| format!("invalid SecretBuf handle {id}"))?;
+                let Some(buf) = slot.as_mut() else {
+                    return Err(format!("double zeroize of SecretBuf handle {id}"));
+                };
+                for word in &mut buf.data {
+                    // Volatile zeroize so secret material does not linger in memory
+                    unsafe { std::ptr::write_volatile(word, 0) };
+                }
+                buf.len = 0;
+                *slot = None;
+                Ok(Some(Val::Void))
             }
             "arena_free" | "place_free" if args.len() == 1 => {
                 let id = args[0].as_i64() as usize;

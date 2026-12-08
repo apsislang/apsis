@@ -10,6 +10,7 @@ pub mod lockfile;
 pub mod parser;
 pub mod semdiff;
 pub mod sha256;
+pub mod sha3;
 pub mod smt;
 
 use std::collections::BTreeSet;
@@ -788,6 +789,67 @@ mod tests {
             }
         "#;
         check_source(branched_abs).expect("branch-refined interval should prove my_abs >= 0");
+    }
+
+    #[test]
+    fn sha3_and_shake256_match_nist_fips_202_vectors() {
+        assert_eq!(
+            sha3::sha3_256_hex(b""),
+            "a7ffc6f8bf1ed76651c14756a061d662f580ff4de43b49fa82d80a4b80f8434a"
+        );
+        assert_eq!(
+            sha3::sha3_256_hex(b"abc"),
+            "3a985da74fe225b2045c172d6bd390bd855f086e3e9d525b46bfe24511431532"
+        );
+        assert_eq!(
+            sha3::shake256_hex(b"", 32),
+            "46b9dd2b0ba88d13233b3feb743eeb243fcd52ea62b81b82b50c27646ed5762f"
+        );
+        assert_eq!(
+            sha3::shake256_hex(b"abc", 32),
+            "483366601360a8771c6863080cc4114d8db44530f8f1e1ee4f94ea37e78b5739"
+        );
+    }
+
+    #[test]
+    fn secret_buf_enforces_linearity_and_constant_time_pqc_rules() {
+        // 1. Dropping `~SecretBuf` without `secret_buf_zeroize(take sb)` -> E0302
+        let leaked = r#"
+            fn leak() -> i64 {
+                sb := secret_buf_new(4)
+                _0 := secret_buf_push(inout sb, secret(42))
+                return 0
+            }
+        "#;
+        let errs1 = check_source(leaked).unwrap_err();
+        assert!(errs1.iter().any(|e| e.kind == "E0302"), "got: {errs1:?}");
+
+        // 2. Cloning `~SecretBuf` -> E0301
+        let cloned = r#"
+            fn clone_key() -> i64 {
+                sb := secret_buf_new(4)
+                sb2 := sb
+                secret_buf_zeroize(take sb)
+                secret_buf_zeroize(take sb2)
+                return 0
+            }
+        "#;
+        let errs2 = check_source(cloned).unwrap_err();
+        assert!(errs2.iter().any(|e| e.kind == "E0301"), "got: {errs2:?}");
+
+        // 3. Branching on `secret_buf_get(sb, 0)` without `.declassify()` -> E0406
+        let branch_leak = r#"
+            fn bad_branch() -> i64 {
+                sb := secret_buf_new(2)
+                _0 := secret_buf_push(inout sb, secret(1234))
+                v := secret_buf_get(sb, 0)
+                secret_buf_zeroize(take sb)
+                if v == secret(1234) { return 1 }
+                return 0
+            }
+        "#;
+        let errs3 = check_source(branch_leak).unwrap_err();
+        assert!(errs3.iter().any(|e| e.kind == "E0406"), "got: {errs3:?}");
     }
 
     #[test]

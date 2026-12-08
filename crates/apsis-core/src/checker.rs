@@ -1210,6 +1210,34 @@ impl Checker {
                         }
                         return Ty::UnitVoid;
                     }
+                    // Linear zeroize-on-consume PQC secret buffer (`~SecretBuf`)
+                    "secret_buf_new" if arg_tys.len() == 1 => {
+                        return Ty::Linear {
+                            name: "SecretBuf".to_string(),
+                        };
+                    }
+                    "secret_buf_push" | "secret_buf_len" => {
+                        return Ty::Scalar {
+                            base: "i64".to_string(),
+                            unit: BTreeMap::new(),
+                        };
+                    }
+                    "secret_buf_get" if arg_tys.len() == 2 => {
+                        if arg_tys[1].1.is_secret() {
+                            self.diagnostics.push(Diagnostic::error(
+                                "E0406",
+                                "Constant-Time violation: cannot index `~SecretBuf` with `Secret` offset (cache-timing leak)",
+                                arg_tys[1].0,
+                            ));
+                        }
+                        return Ty::Secret(Box::new(Ty::Scalar {
+                            base: "i64".to_string(),
+                            unit: BTreeMap::new(),
+                        }));
+                    }
+                    "secret_buf_zeroize" if arg_tys.len() == 1 => {
+                        return Ty::UnitVoid;
+                    }
                     // Structured concurrency (`~Task`) & ownership-transfer channels (`~Chan`)
                     "task_spawn" if !args.is_empty() => {
                         if let Expr::Path { segments, .. } = &args[0].expr {

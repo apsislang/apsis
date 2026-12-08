@@ -26,6 +26,11 @@ fn uses_structured_concurrency(module: &IrModule) -> bool {
                     | "chan_send"
                     | "chan_recv"
                     | "chan_close"
+                    | "secret_buf_new"
+                    | "secret_buf_push"
+                    | "secret_buf_get"
+                    | "secret_buf_len"
+                    | "secret_buf_zeroize"
             )
         })
     })
@@ -40,6 +45,7 @@ pub fn lower_structured_concurrency(module: &IrModule) -> Result<IrModule, Strin
     let mut out = module.clone();
     let mut par_sum_workers: BTreeSet<String> = BTreeSet::new();
     let mut needs_chan_recv = false;
+    let mut needs_secret_zeroize = false;
 
     for f in &mut out.functions {
         // Rewrite each block's instruction stream in place while keeping existing ValueIds stable.
@@ -143,6 +149,32 @@ pub fn lower_structured_concurrency(module: &IrModule) -> Result<IrModule, Strin
                         f.calls[cidx].inout_slots.clear();
                         new_insts.push(vid);
                     }
+                    "secret_buf_new" if args.len() == 1 => {
+                        f.calls[cidx].callee = "arena_new".to_string();
+                        f.calls[cidx].inout_slots.clear();
+                        new_insts.push(vid);
+                    }
+                    "secret_buf_push" if args.len() == 2 => {
+                        f.calls[cidx].callee = "arena_push".to_string();
+                        f.calls[cidx].inout_slots.clear();
+                        new_insts.push(vid);
+                    }
+                    "secret_buf_get" if args.len() == 2 => {
+                        f.calls[cidx].callee = "arena_get".to_string();
+                        f.calls[cidx].inout_slots.clear();
+                        new_insts.push(vid);
+                    }
+                    "secret_buf_len" if args.len() == 1 => {
+                        f.calls[cidx].callee = "arena_len".to_string();
+                        f.calls[cidx].inout_slots.clear();
+                        new_insts.push(vid);
+                    }
+                    "secret_buf_zeroize" if args.len() == 1 => {
+                        needs_secret_zeroize = true;
+                        f.calls[cidx].callee = "__apsis_secret_zeroize".to_string();
+                        f.calls[cidx].inout_slots.clear();
+                        new_insts.push(vid);
+                    }
                     _ => {
                         new_insts.push(vid);
                     }
@@ -163,6 +195,9 @@ pub fn lower_structured_concurrency(module: &IrModule) -> Result<IrModule, Strin
     }
     if needs_chan_recv {
         out.functions.push(build_chan_recv_helper());
+    }
+    if needs_secret_zeroize {
+        out.functions.push(build_secret_zeroize_helper());
     }
 
     Ok(out)
@@ -566,6 +601,213 @@ fn build_chan_recv_helper() -> IrFunction {
             ty: IrType::I64,
             flags: 0,
             a: val,
+            b: 0,
+        },
+    );
+
+    f
+}
+
+/// Overwrites every word in a `~SecretBuf` (`arena_len` words) with `0` before resetting.
+fn build_secret_zeroize_helper() -> IrFunction {
+    let mut f = empty_fn(
+        "__apsis_secret_zeroize".into(),
+        vec![("sb".into(), IrType::I64, false)],
+        1,
+    );
+    for (id, name) in [(0, "entry"), (1, "zero_hdr"), (2, "zero_body"), (3, "zero_done")] {
+        f.blocks.push(IrBlock {
+            id,
+            name: name.into(),
+            insts: Vec::new(),
+        });
+    }
+
+    let sb = emit_op(
+        &mut f,
+        0,
+        IrOp {
+            opcode: OpCode::Param,
+            ty: IrType::I64,
+            flags: 0,
+            a: 0,
+            b: 0,
+        },
+    );
+    let z = push_const_i64(&mut f, 0);
+    f.blocks[0].insts.push(z);
+    let one = push_const_i64(&mut f, 1);
+    f.blocks[0].insts.push(one);
+    let c_len = f.calls.len() as u32;
+    f.calls.push(CallExtra {
+        callee: "arena_len".into(),
+        args: vec![sb],
+        inout_slots: Vec::new(),
+    });
+    let len = emit_op(
+        &mut f,
+        0,
+        IrOp {
+            opcode: OpCode::Call,
+            ty: IrType::I64,
+            flags: 0,
+            a: c_len,
+            b: 0,
+        },
+    );
+    emit_op(
+        &mut f,
+        0,
+        IrOp {
+            opcode: OpCode::Move,
+            ty: IrType::I64,
+            flags: 0,
+            a: 0,
+            b: z,
+        },
+    );
+    emit_op(
+        &mut f,
+        0,
+        IrOp {
+            opcode: OpCode::Jump,
+            ty: IrType::Void,
+            flags: 0,
+            a: 1,
+            b: 0,
+        },
+    );
+
+    // bb1: header
+    let iv = emit_op(
+        &mut f,
+        1,
+        IrOp {
+            opcode: OpCode::Move,
+            ty: IrType::I64,
+            flags: 1,
+            a: 0,
+            b: 0,
+        },
+    );
+    let cond = emit_op(
+        &mut f,
+        1,
+        IrOp {
+            opcode: OpCode::Lt,
+            ty: IrType::Bool,
+            flags: 0,
+            a: iv,
+            b: len,
+        },
+    );
+    let bidx = f.branches.len() as u32;
+    f.branches.push(BranchExtra {
+        cond,
+        then_bb: 2,
+        else_bb: 3,
+    });
+    emit_op(
+        &mut f,
+        1,
+        IrOp {
+            opcode: OpCode::BranchIf,
+            ty: IrType::Void,
+            flags: 0,
+            a: bidx,
+            b: 0,
+        },
+    );
+
+    // bb2: body (`arena_set(sb, i, 0); i += 1`)
+    let iv2 = emit_op(
+        &mut f,
+        2,
+        IrOp {
+            opcode: OpCode::Move,
+            ty: IrType::I64,
+            flags: 1,
+            a: 0,
+            b: 0,
+        },
+    );
+    let c_set = f.calls.len() as u32;
+    f.calls.push(CallExtra {
+        callee: "arena_set".into(),
+        args: vec![sb, iv2, z],
+        inout_slots: Vec::new(),
+    });
+    emit_op(
+        &mut f,
+        2,
+        IrOp {
+            opcode: OpCode::Call,
+            ty: IrType::Void,
+            flags: 0,
+            a: c_set,
+            b: 0,
+        },
+    );
+    let iv3 = emit_op(
+        &mut f,
+        2,
+        IrOp {
+            opcode: OpCode::Add,
+            ty: IrType::I64,
+            flags: 0,
+            a: iv2,
+            b: one,
+        },
+    );
+    emit_op(
+        &mut f,
+        2,
+        IrOp {
+            opcode: OpCode::Move,
+            ty: IrType::I64,
+            flags: 0,
+            a: 0,
+            b: iv3,
+        },
+    );
+    emit_op(
+        &mut f,
+        2,
+        IrOp {
+            opcode: OpCode::Jump,
+            ty: IrType::Void,
+            flags: 0,
+            a: 1,
+            b: 0,
+        },
+    );
+
+    // bb3: reset & return 0
+    let c_rst = f.calls.len() as u32;
+    f.calls.push(CallExtra {
+        callee: "arena_reset".into(),
+        args: vec![sb],
+        inout_slots: Vec::new(),
+    });
+    emit_op(
+        &mut f,
+        3,
+        IrOp {
+            opcode: OpCode::Call,
+            ty: IrType::Void,
+            flags: 0,
+            a: c_rst,
+            b: 0,
+        },
+    );
+    emit_op(
+        &mut f,
+        3,
+        IrOp {
+            opcode: OpCode::Ret,
+            ty: IrType::I64,
+            flags: 0,
+            a: z,
             b: 0,
         },
     );

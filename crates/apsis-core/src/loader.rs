@@ -226,6 +226,35 @@ pub fn builtin_std_module(path: &[String]) -> Option<&'static str> {
             fn rotr64_secret(x: Secret[i64], r: i64) -> Secret[i64] {
                 return (x >> r) | (x << (64 - r))
             }
+            // NIST FIPS 203 (ML-KEM) constant-time modular arithmetic over q = 3329
+            // Zero branches, zero `/` or `%`, verified by Apsis `Secret[T]` isolation.
+            fn mlkem_barrett_reduce(a: Secret[i64]) -> Secret[i64] {
+                t := (a * secret(20158)) >> 26
+                r := a - t * secret(3329)
+                d := r - secret(3329)
+                sel := secret(0) - (d >> 63)
+                return ct_select_secret(sel, r, d)
+            }
+            fn mlkem_add_q(a: Secret[i64], b: Secret[i64]) -> Secret[i64] {
+                s := a + b
+                d := s - secret(3329)
+                sel := secret(0) - (d >> 63)
+                return ct_select_secret(sel, s, d)
+            }
+            fn mlkem_sub_q(a: Secret[i64], b: Secret[i64]) -> Secret[i64] {
+                return mlkem_add_q(a + secret(3329) - b, secret(0))
+            }
+            fn mlkem_mul_q(a: Secret[i64], b: Secret[i64]) -> Secret[i64] {
+                return mlkem_barrett_reduce(a * b)
+            }
+            fn mlkem_ntt_butterfly_lo(a: Secret[i64], b: Secret[i64], zeta: i64) -> Secret[i64] {
+                t := mlkem_mul_q(b, secret(zeta))
+                return mlkem_add_q(a, t)
+            }
+            fn mlkem_ntt_butterfly_hi(a: Secret[i64], b: Secret[i64], zeta: i64) -> Secret[i64] {
+                t := mlkem_mul_q(b, secret(zeta))
+                return mlkem_sub_q(a, t)
+            }
             "#,
         ),
         "std.sync" | "std.arena" | "std.core" | "std.io" | "std.bio" | "std.world" | "std.db" => {
