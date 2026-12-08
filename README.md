@@ -28,7 +28,7 @@ Apsis binds both extremes under one conserved mathematical type system—and com
 Built in 100% pure Rust (`std` only—**zero external crates, zero LLVM, zero `ld`, zero `clang`, zero `nvcc`**):
 
 ```bash
-# 1. Verify all 12 golden .apsis examples + run `@test` suite (~2 ms)
+# 1. Verify all 14 golden .apsis examples + run `@test` suite (~2 ms)
 cargo run -p apsis-cli -- check examples --lock
 cargo run -p apsis-cli -- test examples
 
@@ -77,7 +77,7 @@ specification is still design, not implementation.
 | `Claim[T]` / `Untrusted[T]` / `Secret[T]` & `handle ... with` | ✅ | Blocks unverified values from `!Actuator`/`!DB`/`!Net`/`!MMIO` and trusted assignments; propagates `Untrusted[T]` and `Secret[T]`; enforces constant-time `Secret[T]` isolation (rejects secret branches, memory indexing, variable-time `/` `%`, and non-secret leaks without `.declassify()`); discharges `!Effect` rows in `handle ... with`. |
 | `@envelope(...)` & `@rate(hz)` | ✅ (static) | Enforces `wcet` (acyclic call graph, `decreases`, no `dyn`), `max_heap: 0_B`, monotonic call-graph bounds for `watts`, `joules`, `max_temp`, `max_stack` (including `~Arena` frames), `max_tokens`, `@rate(hz)` loop periods (`E0414`), and `determinism: strict` (`E0415`). No cycle-accurate hardware WCET estimator. |
 | Contract checking (`requires`/`ensures`) | 🟡 | Symbolic difference-logic prover + sound interval abstract interpretation (including branch refinement & unbounded domains) + bounded counterexample sampler (`E0501`). Not a full general SMT solver (no non-linear/quantifier reasoning). |
-| `@literal` (`dna`, `rna`, `sql`, `ip`, `hex`), `apsis bindgen`, `apsis.lock` | ✅ (basic) | Validation/packing is shallow (e.g. SQL checks keyword + balanced parens only). C importer handles `#define`, `typedef struct`, prototypes. |
+| `@literal` (`dna`, `rna`, `sql`, `ip`/`ipv6`, `hex`, `uuid`, `json`, `semver`), `apsis bindgen`, `apsis.lock` | ✅ | Packs 2-bit DNA/RNA, 16-byte UUID, IPv4/IPv6 CIDR, hex bytes, and validates RFC 8259 JSON, SemVer 2.0, and SQL syntax at compile time; C importer handles `#define`, `typedef struct`, prototypes. |
 | `std.*` imports, `apsis test`, `apsis diff`, `apsis snap`, `apsis lsp` | ✅ | Embedded `std.units`, `std.space`, `std.math`, `std.bits`, `std.crypto` (constant-time `ct_select`/`ct_eq_mask`/`rotl64`/`rotr64`, NIST FIPS 203 ML-KEM $q=3329$ Barrett & NTT butterfly, linear `~SecretBuf` zeroize), `std.nn`, `std.arena`, `std.sync`, `std.quantum`; SHA-256 & FIPS 202 SHA3-256/SHAKE-256, Merkle-tree AST proof snapshots (`apsis snap` / `apsis diff`); `apsis-lsp` provides diagnostics, symbol-aware hover, go-to-definition, document symbols, completions, and formatting. |
 
 ### Execution & runtime

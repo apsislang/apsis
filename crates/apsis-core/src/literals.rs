@@ -22,7 +22,10 @@ pub fn validate_and_pack_literal(
         "rna" => pack_rna(value, span),
         "hex" => pack_hex(value, span),
         "sql" => validate_sql(value, span),
-        "ip" => validate_ipv4(value, span),
+        "ip" => validate_ip(value, span),
+        "uuid" => pack_uuid(value, span),
+        "json" => validate_json(value, span),
+        "semver" => validate_semver(value, span),
         other => Err(Diagnostic::error(
             "E0601",
             format!("unknown compile-time `@literal` prefix `{other}\"...\"`"),
@@ -190,7 +193,37 @@ fn validate_sql(query: &str, span: Span) -> Result<PackedLiteral, Diagnostic> {
     })
 }
 
-fn validate_ipv4(ip: &str, span: Span) -> Result<PackedLiteral, Diagnostic> {
+fn validate_ip(ip: &str, span: Span) -> Result<PackedLiteral, Diagnostic> {
+    if ip.contains(':') {
+        let (addr_part, cidr) = match ip.split_once('/') {
+            Some((a, c)) => {
+                let prefix_len: u8 = c.parse().map_err(|_| {
+                    Diagnostic::error("E0605", format!("invalid IPv6 CIDR prefix `/{c}`"), span)
+                })?;
+                if prefix_len > 128 {
+                    return Err(Diagnostic::error(
+                        "E0605",
+                        format!("IPv6 CIDR prefix `/{prefix_len}` exceeds 128"),
+                        span,
+                    ));
+                }
+                (a, Some(prefix_len))
+            }
+            None => (ip, None),
+        };
+        let v6: std::net::Ipv6Addr = addr_part.parse().map_err(|_| {
+            Diagnostic::error("E0605", format!("invalid IPv6 literal `ip\"{ip}\"`"), span)
+        })?;
+        let mut packed = v6.octets().to_vec();
+        if let Some(c) = cidr {
+            packed.push(c);
+        }
+        return Ok(PackedLiteral {
+            kind: "Ipv6Net".to_string(),
+            packed_bytes: packed,
+            logical_len: 16,
+        });
+    }
     let (addr_part, cidr) = match ip.split_once('/') {
         Some((a, c)) => {
             let prefix_len: u8 = c.parse().map_err(|_| {
@@ -234,4 +267,191 @@ fn validate_ipv4(ip: &str, span: Span) -> Result<PackedLiteral, Diagnostic> {
         packed_bytes: packed,
         logical_len: 4,
     })
+}
+
+fn pack_uuid(s: &str, span: Span) -> Result<PackedLiteral, Diagnostic> {
+    let parts: Vec<&str> = s.split('-').collect();
+    if parts.len() != 5
+        || parts[0].len() != 8
+        || parts[1].len() != 4
+        || parts[2].len() != 4
+        || parts[3].len() != 4
+        || parts[4].len() != 12
+    {
+        return Err(Diagnostic::error(
+            "E0606",
+            format!("invalid UUID literal `uuid\"{s}\"` (expected 8-4-4-4-12 hex format)"),
+            span,
+        ));
+    }
+    let hex: String = parts.concat();
+    let mut bytes = Vec::with_capacity(16);
+    for i in (0..32).step_by(2) {
+        let b = u8::from_str_radix(&hex[i..i + 2], 16).map_err(|_| {
+            Diagnostic::error("E0606", format!("invalid hex in `uuid\"{s}\"`"), span)
+        })?;
+        bytes.push(b);
+    }
+    Ok(PackedLiteral {
+        kind: "Uuid128".to_string(),
+        packed_bytes: bytes,
+        logical_len: 16,
+    })
+}
+
+fn validate_semver(s: &str, span: Span) -> Result<PackedLiteral, Diagnostic> {
+    let core = s.split(['-', '+']).next().unwrap_or("");
+    let nums: Vec<&str> = core.split('.').collect();
+    if nums.len() != 3 || nums.iter().any(|n| n.is_empty() || n.parse::<u32>().is_err()) {
+        return Err(Diagnostic::error(
+            "E0607",
+            format!("invalid SemVer literal `semver\"{s}\"` (expected MAJOR.MINOR.PATCH)"),
+            span,
+        ));
+    }
+    Ok(PackedLiteral {
+        kind: "SemVer".to_string(),
+        packed_bytes: s.as_bytes().to_vec(),
+        logical_len: s.len(),
+    })
+}
+
+fn validate_json(s: &str, span: Span) -> Result<PackedLiteral, Diagnostic> {
+    let bytes = s.as_bytes();
+    let mut pos = 0usize;
+    parse_json_value(bytes, &mut pos, span)?;
+    skip_json_ws(bytes, &mut pos);
+    if pos != bytes.len() {
+        return Err(Diagnostic::error(
+            "E0608",
+            "trailing characters after JSON value in `json\"...\"` literal",
+            span,
+        ));
+    }
+    Ok(PackedLiteral {
+        kind: "VerifiedJson".to_string(),
+        packed_bytes: bytes.to_vec(),
+        logical_len: bytes.len(),
+    })
+}
+
+fn skip_json_ws(b: &[u8], pos: &mut usize) {
+    while *pos < b.len() && matches!(b[*pos], b' ' | b'\t' | b'\r' | b'\n') {
+        *pos += 1;
+    }
+}
+
+fn parse_json_value(b: &[u8], pos: &mut usize, span: Span) -> Result<(), Diagnostic> {
+    skip_json_ws(b, pos);
+    if *pos >= b.len() {
+        return Err(Diagnostic::error("E0608", "unexpected end of `json\"...\"` literal", span));
+    }
+    match b[*pos] {
+        b'{' => {
+            *pos += 1;
+            skip_json_ws(b, pos);
+            if *pos < b.len() && b[*pos] == b'}' {
+                *pos += 1;
+                return Ok(());
+            }
+            loop {
+                skip_json_ws(b, pos);
+                parse_json_string(b, pos, span)?;
+                skip_json_ws(b, pos);
+                if *pos >= b.len() || b[*pos] != b':' {
+                    return Err(Diagnostic::error("E0608", "expected `:` in JSON object", span));
+                }
+                *pos += 1;
+                parse_json_value(b, pos, span)?;
+                skip_json_ws(b, pos);
+                if *pos < b.len() && b[*pos] == b',' {
+                    *pos += 1;
+                    continue;
+                }
+                if *pos < b.len() && b[*pos] == b'}' {
+                    *pos += 1;
+                    return Ok(());
+                }
+                return Err(Diagnostic::error("E0608", "expected `,` or `}` in JSON object", span));
+            }
+        }
+        b'[' => {
+            *pos += 1;
+            skip_json_ws(b, pos);
+            if *pos < b.len() && b[*pos] == b']' {
+                *pos += 1;
+                return Ok(());
+            }
+            loop {
+                parse_json_value(b, pos, span)?;
+                skip_json_ws(b, pos);
+                if *pos < b.len() && b[*pos] == b',' {
+                    *pos += 1;
+                    continue;
+                }
+                if *pos < b.len() && b[*pos] == b']' {
+                    *pos += 1;
+                    return Ok(());
+                }
+                return Err(Diagnostic::error("E0608", "expected `,` or `]` in JSON array", span));
+            }
+        }
+        b'"' => parse_json_string(b, pos, span),
+        b't' if b[*pos..].starts_with(b"true") => {
+            *pos += 4;
+            Ok(())
+        }
+        b'f' if b[*pos..].starts_with(b"false") => {
+            *pos += 5;
+            Ok(())
+        }
+        b'n' if b[*pos..].starts_with(b"null") => {
+            *pos += 4;
+            Ok(())
+        }
+        b'-' | b'0'..=b'9' => {
+            if b[*pos] == b'-' {
+                *pos += 1;
+            }
+            let start = *pos;
+            while *pos < b.len() && b[*pos].is_ascii_digit() {
+                *pos += 1;
+            }
+            if *pos == start {
+                return Err(Diagnostic::error("E0608", "invalid JSON number", span));
+            }
+            if *pos < b.len() && b[*pos] == b'.' {
+                *pos += 1;
+                let frac_start = *pos;
+                while *pos < b.len() && b[*pos].is_ascii_digit() {
+                    *pos += 1;
+                }
+                if *pos == frac_start {
+                    return Err(Diagnostic::error("E0608", "invalid JSON fraction", span));
+                }
+            }
+            Ok(())
+        }
+        _ => Err(Diagnostic::error("E0608", "invalid token in `json\"...\"` literal", span)),
+    }
+}
+
+fn parse_json_string(b: &[u8], pos: &mut usize, span: Span) -> Result<(), Diagnostic> {
+    if *pos >= b.len() || b[*pos] != b'"' {
+        return Err(Diagnostic::error("E0608", "expected JSON string", span));
+    }
+    *pos += 1;
+    while *pos < b.len() {
+        match b[*pos] {
+            b'"' => {
+                *pos += 1;
+                return Ok(());
+            }
+            b'\\' => {
+                *pos += 2;
+            }
+            _ => *pos += 1,
+        }
+    }
+    Err(Diagnostic::error("E0608", "unterminated JSON string literal", span))
 }

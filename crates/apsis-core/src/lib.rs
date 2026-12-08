@@ -930,6 +930,29 @@ mod tests {
     }
 
     #[test]
+    fn validates_uuid_json_semver_and_ipv6_compile_time_literals() {
+        let ok = r#"
+            fn cfg() -> i64 {
+                _u := uuid"550e8400-e29b-41d4-a716-446655440000"
+                _j := json"{\"ok\": true, \"n\": [1, 2.5, null]}"
+                _v := semver"1.2.3-rc.1+build42"
+                _ip6 := ip"2001:db8::1/64"
+                return 0
+            }
+        "#;
+        check_source(ok).expect("valid uuid/json/semver/ipv6 literals should pass");
+
+        let bad_uuid = r#"fn f() { _u := uuid"not-a-uuid" }"#;
+        assert!(check_source(bad_uuid).unwrap_err().iter().any(|d| d.kind == "E0606"));
+
+        let bad_semver = r#"fn f() { _v := semver"1.2" }"#;
+        assert!(check_source(bad_semver).unwrap_err().iter().any(|d| d.kind == "E0607"));
+
+        let bad_json = r#"fn f() { _j := json"{\"a\": [1, 2, }" }"#;
+        assert!(check_source(bad_json).unwrap_err().iter().any(|d| d.kind == "E0608"));
+    }
+
+    #[test]
     fn verifies_all_golden_examples() {
         for file in [
             "../../examples/01_uart_mmio.apsis",
@@ -945,6 +968,7 @@ mod tests {
             "../../examples/11_selfhost_bytecode_compiler.apsis",
             "../../examples/12_sovereign_runtime.apsis",
             "../../examples/13_constant_time_crypto.apsis",
+            "../../examples/14_pqc_and_envelopes.apsis",
         ] {
             let src = std::fs::read_to_string(
                 std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(file),

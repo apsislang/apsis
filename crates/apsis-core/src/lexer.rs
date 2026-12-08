@@ -140,15 +140,32 @@ pub fn tokenize(src: &str) -> Result<Vec<Token>, Diagnostic> {
             if i < bytes.len() && bytes[i] == b'"' {
                 i += 1;
                 col += 1;
-                let str_start = i;
+                let mut val = String::new();
                 while i < bytes.len() && bytes[i] != b'"' {
-                    if bytes[i] == b'\n' {
-                        line += 1;
-                        col = 1;
-                    } else {
+                    if bytes[i] == b'\\' && i + 1 < bytes.len() {
+                        i += 1;
                         col += 1;
+                        match bytes[i] as char {
+                            'n' => val.push('\n'),
+                            't' => val.push('\t'),
+                            '"' => val.push('"'),
+                            '\\' => val.push('\\'),
+                            other => {
+                                val.push('\\');
+                                val.push(other);
+                            }
+                        }
+                    } else {
+                        if bytes[i] == b'\n' {
+                            line += 1;
+                            col = 1;
+                        } else {
+                            col += 1;
+                        }
+                        val.push(bytes[i] as char);
                     }
                     i += 1;
+                    col += 1;
                 }
                 if i >= bytes.len() {
                     return Err(Diagnostic::error(
@@ -157,7 +174,6 @@ pub fn tokenize(src: &str) -> Result<Vec<Token>, Diagnostic> {
                         Span::new(start, i, line, start_col),
                     ));
                 }
-                let val = src[str_start..i].to_string();
                 i += 1;
                 col += 1;
                 tokens.push(Token {

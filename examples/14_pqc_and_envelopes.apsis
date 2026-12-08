@@ -1,0 +1,30 @@
+// Apsis Example 14: Post-Quantum ML-KEM NTT + Linear `~SecretBuf` Zeroize + Physical `@envelope`
+import std.crypto
+
+@envelope(wcet: 200_us, watts: 5_W, joules: 1_J, max_temp: 320_K, max_stack: 128_B, determinism: strict)
+fn pqc_butterfly_round(x: Secret[i64], y: Secret[i64]) -> i64 {
+    sb := secret_buf_new(4)
+    _0 := secret_buf_push(inout sb, x)
+    _1 := secret_buf_push(inout sb, y)
+    a := secret_buf_get(sb, 0)
+    b := secret_buf_get(sb, 1)
+    lo := mlkem_ntt_butterfly_lo(a, b, 17)
+    hi := mlkem_ntt_butterfly_hi(a, b, 17)
+    secret_buf_zeroize(take sb)
+    return lo.declassify() * 10000 + hi.declassify()
+}
+
+@rate(hz: 1000)
+@envelope(watts: 15_W, joules: 2_J, max_temp: 330_K, max_stack: 256_B, determinism: strict)
+@test
+fn test_pqc_and_physical_envelopes() -> i64 {
+    _id := uuid"550e8400-e29b-41d4-a716-446655440000"
+    _cfg := json"{\"mode\": \"mlkem768\", \"rate_hz\": 1000}"
+    _net := ip"2001:db8::1/64"
+    _ver := semver"0.1.0-alpha.1"
+    return pqc_butterfly_round(secret(1234), secret(2500))
+}
+
+fn main() -> i64 {
+    return test_pqc_and_physical_envelopes()
+}
