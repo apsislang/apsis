@@ -767,6 +767,14 @@ impl Parser {
                 span: start,
             });
         }
+
+        if self.eat(&TokenKind::Break) {
+            return Ok(Stmt::Break { span: start });
+        }
+
+        if self.eat(&TokenKind::Continue) {
+            return Ok(Stmt::Continue { span: start });
+        }
         if self.eat(&TokenKind::Return) {
             let expr = if !matches!(self.peek().kind, TokenKind::Semi | TokenKind::RBrace) {
                 Some(Box::new(self.parse_expr()?))

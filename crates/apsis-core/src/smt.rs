@@ -296,7 +296,7 @@ fn eval_stmts(stmts: &[Stmt], env: &mut BTreeMap<String, f64>) -> Option<f64> {
             Stmt::Expr { expr, .. } => {
                 let _ = eval_expr(expr, env)?;
             }
-            Stmt::Defer { .. } => {}
+            Stmt::Defer { .. } | Stmt::Break { .. } | Stmt::Continue { .. } => {}
             Stmt::While { .. }
             | Stmt::ForRange { .. }
             | Stmt::IndexAssign { .. }
@@ -849,7 +849,10 @@ fn eval_stmts_interval(stmts: &[Stmt], env: &mut BTreeMap<String, Interval>) -> 
                     None => r,
                 });
             }
-            Stmt::Expr { .. } | Stmt::Defer { .. } => {}
+            Stmt::Expr { .. }
+            | Stmt::Defer { .. }
+            | Stmt::Break { .. }
+            | Stmt::Continue { .. } => {}
             Stmt::While { .. }
             | Stmt::ForRange { .. }
             | Stmt::IndexAssign { .. }
@@ -1334,6 +1337,7 @@ fn verify_refinement_stmts(
             Stmt::Defer { expr, .. } | Stmt::Expr { expr, .. } => {
                 check_expr_call_refinements(expr, env, ctx, diagnostics);
             }
+            Stmt::Break { .. } | Stmt::Continue { .. } => {}
             Stmt::Match { scrutinee, arms, .. } => {
                 check_expr_call_refinements(scrutinee, env, ctx, diagnostics);
                 for arm in arms {

@@ -1184,6 +1184,7 @@ struct FnBuilder<'a> {
     errors: Vec<String>,
     lift_counter: &'a mut usize,
     defer_stack: Vec<Vec<Expr>>,
+    loop_stack: Vec<(BlockId, BlockId, usize)>,
     inline_ret: Option<(BlockId, Option<u32>, usize)>,
     inline_ret_struct: Option<InlineStructRet>,
     inline_depth: usize,
@@ -1370,6 +1371,7 @@ fn lower_fn(
         errors: Vec::new(),
         lift_counter,
         defer_stack: Vec::new(),
+        loop_stack: Vec::new(),
         inline_ret: None,
         inline_ret_struct: None,
         inline_depth: 0,
@@ -1634,6 +1636,7 @@ fn lower_stmts(b: &mut FnBuilder<'_>, stmts: &[Stmt]) {
 
                 let header_bb = b.new_block("for_header");
                 let body_bb = b.new_block("for_body");
+                let step_bb = b.new_block("for_step");
                 let exit_bb = b.new_block("for_exit");
                 b.emit(OpCode::Jump, IrType::Void, 0, header_bb, 0);
 
@@ -1652,17 +1655,24 @@ fn lower_stmts(b: &mut FnBuilder<'_>, stmts: &[Stmt]) {
                 b.emit(OpCode::BranchIf, IrType::Void, 0, br_idx, 0);
 
                 b.cur_bb = body_bb;
+                let loop_defer_base = b.defer_stack.len();
+                b.loop_stack.push((step_bb, exit_bb, loop_defer_base));
                 lower_stmts(b, body);
+                b.loop_stack.pop();
                 if !b.is_terminated(b.cur_bb) {
-                    let (ci, _) = b.read_var(var);
-                    let one = b.const_int(1);
-                    let next_i = b.emit(OpCode::Add, IrType::I64, 0, ci, one);
-                    if let Some(&(slot, _)) = b.locals.get(var) {
-                        b.emit(OpCode::Move, IrType::I64, 0, slot, next_i);
-                        b.slot_values.insert(slot, next_i);
-                    }
-                    b.emit(OpCode::Jump, IrType::Void, 0, header_bb, 0);
+                    b.emit(OpCode::Jump, IrType::Void, 0, step_bb, 0);
                 }
+
+                b.cur_bb = step_bb;
+                reload_slots(b);
+                let (ci, _) = b.read_var(var);
+                let one = b.const_int(1);
+                let next_i = b.emit(OpCode::Add, IrType::I64, 0, ci, one);
+                if let Some(&(slot, _)) = b.locals.get(var) {
+                    b.emit(OpCode::Move, IrType::I64, 0, slot, next_i);
+                    b.slot_values.insert(slot, next_i);
+                }
+                b.emit(OpCode::Jump, IrType::Void, 0, header_bb, 0);
 
                 b.cur_bb = exit_bb;
                 if let Some(prev) = saved_var {
@@ -1727,7 +1737,10 @@ fn lower_stmts(b: &mut FnBuilder<'_>, stmts: &[Stmt]) {
                 b.emit(OpCode::BranchIf, IrType::Void, 0, br_idx, 0);
 
                 b.cur_bb = body_bb;
+                let loop_defer_base = b.defer_stack.len();
+                b.loop_stack.push((header_bb, exit_bb, loop_defer_base));
                 lower_stmts(b, body);
+                b.loop_stack.pop();
                 if !b.is_terminated(b.cur_bb) {
                     b.emit(OpCode::Jump, IrType::Void, 0, header_bb, 0);
                 }
@@ -1870,6 +1883,32 @@ fn lower_stmts(b: &mut FnBuilder<'_>, stmts: &[Stmt]) {
             Stmt::Defer { expr, .. } => {
                 if let Some(top) = b.defer_stack.last_mut() {
                     top.push((**expr).clone());
+                }
+            }
+            Stmt::Break { .. } => {
+                if let Some(&(_, break_bb, defer_base)) = b.loop_stack.last() {
+                    let active_defers: Vec<Expr> = b.defer_stack[defer_base..]
+                        .iter()
+                        .rev()
+                        .flat_map(|scope| scope.iter().rev().cloned())
+                        .collect();
+                    for de in active_defers {
+                        let _ = lower_expr(b, &de);
+                    }
+                    b.emit(OpCode::Jump, IrType::Void, 0, break_bb, 0);
+                }
+            }
+            Stmt::Continue { .. } => {
+                if let Some(&(cont_bb, _, defer_base)) = b.loop_stack.last() {
+                    let active_defers: Vec<Expr> = b.defer_stack[defer_base..]
+                        .iter()
+                        .rev()
+                        .flat_map(|scope| scope.iter().rev().cloned())
+                        .collect();
+                    for de in active_defers {
+                        let _ = lower_expr(b, &de);
+                    }
+                    b.emit(OpCode::Jump, IrType::Void, 0, cont_bb, 0);
                 }
             }
             Stmt::Expr { expr, .. } => {

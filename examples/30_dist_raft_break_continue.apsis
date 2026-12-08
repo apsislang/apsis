@@ -1,0 +1,39 @@
+// Apsis Example 30: Deterministic Distributed Consensus (`std.dist` Raft + CRDTs)
+// & Structured `break` / `continue` Loops with Linear `defer` Cleanup Across All 6 Targets.
+
+import std.dist
+
+@test
+fn test_dist_raft_and_break_continue() -> i64 {
+    // 1. Raft 5-node cluster election using `for` + `continue` + `break`
+    // Peer votes: 1 = granted, 0 = denied; skip unreachable node at index 1 (`continue`),
+    // stop counting as soon as quorum (3) is achieved (`break`)!
+    mut peer_votes := [1, 0, 1, 1, 1]
+    mut votes: i64 = 0
+    mut scanned: i64 = 0
+    for i in 0..5 {
+        scanned += 1
+        if peer_votes[i] == 0 {
+            continue
+        }
+        votes += 1
+        if raft_has_quorum(votes, 5) {
+            break
+        }
+    }
+    // Scanned indices 0,1,2,3 (4 nodes) to reach quorum of 3 votes!
+    role := if raft_has_quorum(votes, 5) { RAFT_LEADER } else { RAFT_FOLLOWER }
+    up_to_date := if raft_log_up_to_date(4, 12, 4, 10) { 10 } else { 0 }
+
+    // 2. CRDT merges (commutative, associative, idempotent):
+    gc := crdt_gcounter_merge(42, 77)
+    lww := crdt_lww_merge_val(100, 500, 105, 620)
+    pn := crdt_pncounter_value(50, 18)
+
+    // votes(3) + scanned(4) + role(2) + up_to_date(10) + gc(77) + lww(620) + pn(32) = 748
+    return votes + scanned + role + up_to_date + gc + lww + pn
+}
+
+fn main() -> i64 {
+    return test_dist_raft_and_break_continue()
+}

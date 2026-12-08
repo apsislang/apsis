@@ -1333,6 +1333,17 @@ mod tests {
     }
 
     #[test]
+    fn rejects_break_and_continue_outside_loops_e0311() {
+        let bad_break = "fn f() -> i64 { break\n return 0 }";
+        let e1 = check_source(bad_break).unwrap_err();
+        assert!(e1.iter().any(|d| d.kind == "E0311"), "expected E0311, got: {e1:?}");
+
+        let bad_cont = "fn f() -> i64 { continue\n return 0 }";
+        let e2 = check_source(bad_cont).unwrap_err();
+        assert!(e2.iter().any(|d| d.kind == "E0311"), "expected E0311, got: {e2:?}");
+    }
+
+    #[test]
     fn verifies_all_golden_examples() {
         for file in [
             "../../examples/01_uart_mmio.apsis",
@@ -1364,6 +1375,7 @@ mod tests {
             "../../examples/27_reversible_adjoint.apsis",
             "../../examples/28_second_order_autodiff.apsis",
             "../../examples/29_privacy_and_rewrites.apsis",
+            "../../examples/30_dist_raft_break_continue.apsis",
         ] {
             let src = std::fs::read_to_string(
                 std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(file),

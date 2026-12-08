@@ -47,6 +47,7 @@ fn print_usage() {
          \x20 apsis replay --verify <trace.apsislog>                    Verify SHA-256 hash chain integrity of a flight log standalone\n\
          \x20 apsis build <file.apsis> [-o <out>] [--target <target>] [--cert] Emit Zero-LLVM binary (`macos-arm64`, `linux-arm64`, `linux-x86_64`, `linux-riscv64`, `freestanding-arm64`, `freestanding-riscv64`, `wasm32`, `ptx`, `metal`, `spirv`, `wgsl`, `qasm3`, `r1cs`) + optional `.apsiscert`\n\
          \x20 apsis verify-cert <binary> <file.apsiscert>               Verify SHA3-256 Proof-Carrying Binary certificate offline\n\
+         \x20 apsis audit [file | dir]... [--json]                      Run static security, constant-time, enclave & envelope audit\n\
          \x20 apsis bindgen <header.h> [-o <out.apsis>]                 Import C11 header declarations without Clang (`@import_c`)\n\
          \x20 apsis diff <old.apsis> <new.apsis>                        Semantic AST/contract/effect diff (ignores whitespace & comments)\n\
          \x20 apsis snap <file.apsis> [-o <out.apsissnap>]              Emit Merkle-tree semantic proof snapshot\n\
@@ -78,6 +79,7 @@ fn main() -> ExitCode {
         "replay" => cmd_replay(&args[1..]),
         "build" => cmd_build(&args[1..]),
         "verify-cert" => cmd_verify_cert(&args[1..]),
+        "audit" => cmd_audit(&args[1..]),
         "bindgen" => cmd_bindgen(&args[1..]),
         "diff" => cmd_diff(&args[1..]),
         "snap" => cmd_snap(&args[1..]),
@@ -677,6 +679,133 @@ fn cmd_verify_cert(args: &[String]) -> ExitCode {
             eprintln!("\x1b[1;31m✗ Certificate verification FAILED:\x1b[0m {e}");
             ExitCode::FAILURE
         }
+    }
+}
+
+fn cmd_audit(args: &[String]) -> ExitCode {
+    let mut json_mode = false;
+    let mut targets = Vec::new();
+    for a in args {
+        if a == "--json" {
+            json_mode = true;
+        } else {
+            targets.push(PathBuf::from(a));
+        }
+    }
+    if targets.is_empty() {
+        targets.push(PathBuf::from("."));
+    }
+    let mut files = Vec::new();
+    for t in &targets {
+        if let Err(e) = collect_apsis_files(t, &mut files) {
+            eprintln!("error: {e}");
+            return ExitCode::FAILURE;
+        }
+    }
+    files.sort();
+    if files.is_empty() {
+        eprintln!("error: no `.apsis` files found");
+        return ExitCode::FAILURE;
+    }
+
+    let mut failed = 0usize;
+    let mut json_entries = Vec::new();
+    if !json_mode {
+        println!("\x1b[1;36mApsis Security, Constant-Time & Safety-Envelope Audit\x1b[0m");
+        println!("{:-<92}", "");
+    }
+
+    for f in &files {
+        let display = f.display().to_string();
+        match check_file(f) {
+            Ok((_, ast, summary)) => {
+                let snap = apsis_core::semdiff::fingerprint_module(&ast);
+                let mut profiles = std::collections::BTreeSet::new();
+                let mut enclaves = 0usize;
+                let mut envelopes = 0usize;
+                let mut secret_fns = 0usize;
+                for a in &ast.attrs {
+                    if a.name == "profile" {
+                        for (_, v) in &a.args {
+                            if let apsis_core::ast::Expr::Path { segments, .. } = v {
+                                if let Some(p) = segments.first() {
+                                    profiles.insert(p.clone());
+                                }
+                            }
+                        }
+                    }
+                }
+                for item in &ast.items {
+                    if let apsis_core::ast::Item::FnDecl(fd) = item {
+                        for a in &fd.attrs {
+                            if a.name == "enclave" {
+                                enclaves += 1;
+                            } else if a.name == "envelope" || a.name == "rate" || a.name == "isr" {
+                                envelopes += 1;
+                            } else if a.name == "profile" {
+                                for (_, v) in &a.args {
+                                    if let apsis_core::ast::Expr::Path { segments, .. } = v {
+                                        if let Some(p) = segments.first() {
+                                            profiles.insert(p.clone());
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        if fd.params.iter().any(|p| p.ty.name == "Secret")
+                            || fd.ret_ty.as_ref().is_some_and(|r| r.name == "Secret")
+                        {
+                            secret_fns += 1;
+                        }
+                    }
+                }
+                let prof_s = if profiles.is_empty() {
+                    "standard".to_string()
+                } else {
+                    profiles.into_iter().collect::<Vec<_>>().join(",")
+                };
+                if json_mode {
+                    json_entries.push(format!(
+                        "  {{\"file\": \"{display}\", \"status\": \"pass\", \"profiles\": \"{prof_s}\", \"enclaves\": {enclaves}, \"envelopes\": {envelopes}, \"secret_fns\": {secret_fns}, \"contracts\": {}, \"merkle_root\": \"{}\"}}",
+                        summary.contracts_verified, snap.root_hash
+                    ));
+                } else {
+                    println!(
+                        "  \x1b[1;32mPASS\x1b[0m {:<40} profile={:<12} enclave={} env={} ct={} root={}",
+                        display,
+                        prof_s,
+                        enclaves,
+                        envelopes,
+                        secret_fns,
+                        &snap.root_hash[..12]
+                    );
+                }
+            }
+            Err(diags) => {
+                failed += 1;
+                if json_mode {
+                    json_entries.push(format!(
+                        "  {{\"file\": \"{display}\", \"status\": \"fail\", \"errors\": {}}}",
+                        diags.len()
+                    ));
+                } else {
+                    println!("  \x1b[1;31mFAIL\x1b[0m {:<40} ({} diagnostic(s))", display, diags.len());
+                }
+            }
+        }
+    }
+
+    if json_mode {
+        println!("{{\n  \"files\": {},\n  \"failed\": {failed},\n  \"results\": [\n{}\n  ]\n}}", files.len(), json_entries.join(",\n"));
+    } else {
+        println!("{:-<92}", "");
+        println!("Audited {} file(s): {} passed, {} failed.", files.len(), files.len() - failed, failed);
+    }
+
+    if failed == 0 {
+        ExitCode::SUCCESS
+    } else {
+        ExitCode::FAILURE
     }
 }
 

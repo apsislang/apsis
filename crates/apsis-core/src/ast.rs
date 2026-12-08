@@ -229,6 +229,12 @@ pub enum Stmt {
         expr: Box<Expr>,
         span: Span,
     },
+    Break {
+        span: Span,
+    },
+    Continue {
+        span: Span,
+    },
     Expr {
         expr: Box<Expr>,
         span: Span,

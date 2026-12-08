@@ -210,6 +210,7 @@ impl Checker {
                     caller_effects: BTreeSet::new(),
                     has_wcet: false,
                     has_zero_heap: true,
+                    in_loop: false,
                     envelope: EnvelopeSpec::default(),
                 };
                 let val_ty = self.check_expr(value, &mut empty_scope, &const_ctx);
@@ -728,6 +729,7 @@ impl Checker {
             caller_effects,
             has_wcet: envelope.has_wcet,
             has_zero_heap: envelope.has_zero_heap,
+            in_loop: false,
             envelope,
         };
         self.check_stmts(&f.body, &mut scope, &ctx);
@@ -927,7 +929,9 @@ impl Checker {
                             decl_span: *span,
                         },
                     );
-                    self.check_stmts(body, &mut loop_scope, ctx);
+                    let mut loop_ctx = ctx.clone();
+                    loop_ctx.in_loop = true;
+                    self.check_stmts(body, &mut loop_scope, &loop_ctx);
                 }
                 Stmt::If {
                     cond,
@@ -998,7 +1002,9 @@ impl Checker {
                         let _ = self.check_expr(dec, scope, ctx);
                     }
                     let mut loop_scope = scope.clone();
-                    self.check_stmts(body, &mut loop_scope, ctx);
+                    let mut loop_ctx = ctx.clone();
+                    loop_ctx.in_loop = true;
+                    self.check_stmts(body, &mut loop_scope, &loop_ctx);
                 }
                 Stmt::Match {
                     scrutinee,
@@ -1154,6 +1160,24 @@ impl Checker {
                 }
                 Stmt::Defer { expr, .. } => {
                     deferred.push(expr.as_ref());
+                }
+                Stmt::Break { span } => {
+                    if !ctx.in_loop {
+                        self.diagnostics.push(Diagnostic::error(
+                            "E0311",
+                            "`break` statement is only allowed inside a `while` or `for` loop",
+                            *span,
+                        ));
+                    }
+                }
+                Stmt::Continue { span } => {
+                    if !ctx.in_loop {
+                        self.diagnostics.push(Diagnostic::error(
+                            "E0311",
+                            "`continue` statement is only allowed inside a `while` or `for` loop",
+                            *span,
+                        ));
+                    }
                 }
                 Stmt::Expr { expr, .. } => {
                     self.check_expr(expr, scope, ctx);
@@ -2777,6 +2801,7 @@ struct FnCheckCtx {
     caller_effects: BTreeSet<String>,
     has_wcet: bool,
     has_zero_heap: bool,
+    in_loop: bool,
     envelope: EnvelopeSpec,
 }
 

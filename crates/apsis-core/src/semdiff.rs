@@ -454,6 +454,8 @@ fn fmt_stmt(st: &Stmt, out: &mut String) {
             fmt_expr(expr, out);
             out.push(';');
         }
+        Stmt::Break { .. } => out.push_str("break;"),
+        Stmt::Continue { .. } => out.push_str("continue;"),
         Stmt::Return { expr, .. } => {
             out.push_str("ret ");
             if let Some(e) = expr {

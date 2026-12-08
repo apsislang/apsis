@@ -341,6 +341,7 @@ impl Monomorphizer {
                 }
             }
             Stmt::Defer { expr, .. } | Stmt::Expr { expr, .. } => self.rewrite_expr(expr),
+            Stmt::Break { .. } | Stmt::Continue { .. } => {}
         }
     }
 
@@ -532,6 +533,7 @@ fn subst_stmt(stmt: &mut Stmt, subst: &BTreeMap<String, TypeExpr>) {
             }
         }
         Stmt::Defer { expr, .. } | Stmt::Expr { expr, .. } => subst_expr(expr, subst),
+        Stmt::Break { .. } | Stmt::Continue { .. } => {}
     }
 }
 

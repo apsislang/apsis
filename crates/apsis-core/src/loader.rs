@@ -346,6 +346,46 @@ pub fn builtin_std_module(path: &[String]) -> Option<&'static str> {
             }
             "#,
         ),
+        "std.dist" => Some(
+            r#"
+            const RAFT_FOLLOWER: i64 = 0
+            const RAFT_CANDIDATE: i64 = 1
+            const RAFT_LEADER: i64 = 2
+            fn raft_quorum(cluster_size: i64) -> i64 {
+                return (cluster_size / 2) + 1
+            }
+            fn raft_has_quorum(votes: i64, cluster_size: i64) -> bool {
+                return votes >= raft_quorum(cluster_size)
+            }
+            fn raft_log_up_to_date(cand_term: i64, cand_idx: i64, my_term: i64, my_idx: i64) -> bool {
+                if cand_term != my_term {
+                    return cand_term > my_term
+                }
+                return cand_idx >= my_idx
+            }
+            fn crdt_gcounter_merge(a: i64, b: i64) -> i64 {
+                if a >= b {
+                    return a
+                }
+                return b
+            }
+            fn crdt_pncounter_value(pos: i64, neg: i64) -> i64 {
+                return pos - neg
+            }
+            fn crdt_lww_merge_val(ts_a: i64, val_a: i64, ts_b: i64, val_b: i64) -> i64 {
+                if ts_b > ts_a {
+                    return val_b
+                }
+                if ts_a > ts_b {
+                    return val_a
+                }
+                if val_b >= val_a {
+                    return val_b
+                }
+                return val_a
+            }
+            "#,
+        ),
         "std.sync" | "std.arena" | "std.core" | "std.io" | "std.world" | "std.db" => {
             Some("")
         }
