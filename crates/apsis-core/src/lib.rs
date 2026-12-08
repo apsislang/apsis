@@ -11,6 +11,7 @@ pub mod loader;
 pub mod lockfile;
 pub mod mono;
 pub mod parser;
+pub mod repair;
 pub mod semdiff;
 pub mod sha256;
 pub mod sha3;
@@ -1382,6 +1383,7 @@ mod tests {
             "../../examples/33_satellite_orbit_ccsds.apsis",
             "../../examples/34_ghost_proofs_and_adts.apsis",
             "../../examples/35_os_optim_world.apsis",
+            "../../examples/36_match_expr_soa_shard_db.apsis",
         ] {
             let src = std::fs::read_to_string(
                 std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(file),
@@ -1430,5 +1432,56 @@ mod tests {
             }
         "#;
         check_source(ok_src).expect("valid ghost usage should pass");
+    }
+
+    #[test]
+    fn enforces_soa_shard_match_expr_and_verifies_contract_repair() {
+        // 1. @soa rejects non-scalar field (E0423)
+        let bad_soa = r#"
+            @soa(align: 64)
+            type BadLane = { x: f64, label: Str }
+        "#;
+        let diags = check_source(bad_soa).expect_err("@soa with Str must fail");
+        assert!(diags.iter().any(|d| d.kind == "E0423"));
+
+        // 2. @shard rejects non-power-of-two tp and non-divisible tensor dim (E0424)
+        let bad_shard = r#"
+            @shard(tp: 3)
+            fn f(x: Tensor[bf16, [4, 16]]) -> Tensor[bf16, [4, 16]] { return x }
+        "#;
+        let diags = check_source(bad_shard).expect_err("@shard(tp: 3) must fail");
+        assert!(diags.iter().any(|d| d.kind == "E0424"));
+
+        let bad_div = r#"
+            @shard(tp: 8)
+            fn f(x: Tensor[bf16, [4, 12]]) -> Tensor[bf16, [4, 12]] { return x }
+        "#;
+        let diags = check_source(bad_div).expect_err("@shard non-divisible dim must fail");
+        assert!(diags.iter().any(|d| d.kind == "E0424"));
+
+        // 3. Non-exhaustive match expression rejected (E0310)
+        let bad_match = r#"
+            enum Mode { A, B }
+            fn f(m: Mode) -> i64 {
+                x := match m { Mode.A => 1 }
+                return x
+            }
+        "#;
+        let diags = check_source(bad_match).expect_err("non-exhaustive match expr must fail");
+        assert!(diags.iter().any(|d| d.kind == "E0310"));
+
+        // 4. Counterexample-guided `apsis repair` repairs failing `ensures` and proves 0 diagnostics
+        let broken_contract = r#"
+            fn safe_throttle(x: i64) -> i64
+                ensures |r| r >= 0 && r <= 100
+            {
+                return x * 2
+            }
+        "#;
+        assert!(check_source(broken_contract).is_err());
+        let rep = repair::repair_source(broken_contract).expect("repair runs");
+        assert_eq!(rep.patches.len(), 1);
+        assert!(rep.patches[0].after.contains("clamp_i64"));
+        assert!(rep.verified, "repaired source must pass full static verification");
     }
 }

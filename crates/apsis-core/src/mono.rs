@@ -426,6 +426,16 @@ impl Monomorphizer {
                 self.rewrite_expr(then_expr);
                 self.rewrite_expr(else_expr);
             }
+            Expr::MatchExpr {
+                scrutinee, arms, ..
+            } => {
+                self.rewrite_expr(scrutinee);
+                for arm in arms {
+                    for st in &mut arm.body {
+                        self.rewrite_stmt(st);
+                    }
+                }
+            }
             Expr::ArrayLit { elements, .. } => {
                 for el in elements {
                     self.rewrite_expr(el);
@@ -592,6 +602,16 @@ fn subst_expr(expr: &mut Expr, subst: &BTreeMap<String, TypeExpr>) {
             subst_expr(cond, subst);
             subst_expr(then_expr, subst);
             subst_expr(else_expr, subst);
+        }
+        Expr::MatchExpr {
+            scrutinee, arms, ..
+        } => {
+            subst_expr(scrutinee, subst);
+            for arm in arms {
+                for st in &mut arm.body {
+                    subst_stmt(st, subst);
+                }
+            }
         }
         Expr::ArrayLit { elements, .. } => {
             for el in elements {

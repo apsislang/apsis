@@ -1,0 +1,64 @@
+// 36_match_expr_soa_shard_db.apsis — First-class `match` expressions, `@soa` SIMD
+// struct verification, `@shard` SPMD tensor-mesh checking, and `std.db` + `std.arrow`!
+
+import std.db
+import std.arrow
+
+@soa(align: 64)
+type ParticleLane = {
+    px: f64,
+    py: f64,
+    mass: f64,
+}
+
+enum QueryOp {
+    Scan,
+    PointLookup { key: i64 },
+    RangeCount { span: i64 },
+}
+
+@shard(tp: 4, dp: 8)
+fn sharded_proj(x: Tensor[bf16, [8, 16]]) -> Tensor[bf16, [8, 16]] {
+    return x
+}
+
+fn eval_query_cost(op: QueryOp) -> i64 {
+    cost := match op {
+        QueryOp.Scan => 1000,
+        QueryOp.PointLookup { key } => {
+            bucket := bloom_bit_index(key, 17, 64)
+            10 + (bucket & 7)
+        },
+        QueryOp.RangeCount { span } => span * 4,
+    }
+    return cost
+}
+
+@test
+fn test_match_expr_and_db_arrow() -> bool {
+    c_scan := eval_query_cost(QueryOp.Scan)
+    c_range := eval_query_cost(QueryOp.RangeCount { span: 12 })
+    keys_per_page := btree_max_keys(DB_PAGE_BYTES, 64, 32)
+    vis := mvcc_is_visible(10, 5, 0)
+    invis := mvcc_is_visible(10, 5, 8)
+    hdr := wal_header_pack(42, 512, 3)
+    padded := arrow_padded_len_64(65)
+    bm := arrow_set_valid(0, 5)
+    is_v := arrow_is_valid(bm, 5)
+    return c_scan == 1000
+        && c_range == 48
+        && keys_per_page == 254
+        && vis == 1
+        && invis == 0
+        && wal_header_lsn(hdr) == 42
+        && wal_header_len(hdr) == 512
+        && padded == 128
+        && is_v == 1
+}
+
+fn main() -> i64 {
+    c := eval_query_cost(QueryOp.RangeCount { span: 12 })
+    hdr := wal_header_pack(42, 512, 3)
+    padded := arrow_padded_len_64(65)
+    return c + wal_header_lsn(hdr) + padded
+}

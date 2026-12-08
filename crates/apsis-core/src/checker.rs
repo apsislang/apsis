@@ -471,6 +471,50 @@ impl Checker {
             .as_ref()
             .map(|t| self.lower_type(t))
             .unwrap_or(Ty::UnitVoid);
+        for attr in &f.attrs {
+            if attr.name == "shard" {
+                let mut tp_factor: Option<i64> = None;
+                for (k, v) in &attr.args {
+                    if let Expr::IntLit { value, span, .. } = v {
+                        if *value <= 0 || (*value & (*value - 1)) != 0 {
+                            self.diagnostics.push(Diagnostic::error(
+                                "E0424",
+                                format!(
+                                    "`@shard` mesh axis `{}` on `{}` must be a positive power of two (got `{value}`)",
+                                    k.as_deref().unwrap_or("mesh"),
+                                    f.name
+                                ),
+                                *span,
+                            ));
+                        } else if k.as_deref() == Some("tp") {
+                            tp_factor = Some(*value);
+                        }
+                    }
+                }
+                if let Some(tp) = tp_factor {
+                    if tp > 1 {
+                        for (p, (_, pty)) in f.params.iter().zip(params.iter()) {
+                            if let Ty::Tensor { shape, .. } = pty {
+                                if let Some(last_dim) =
+                                    shape.last().and_then(|d| d.parse::<i64>().ok())
+                                {
+                                    if last_dim % tp != 0 {
+                                        self.diagnostics.push(Diagnostic::error(
+                                            "E0424",
+                                            format!(
+                                                "`@shard(tp: {tp})` violation on `{}`: parameter `{}` last tensor dimension `{last_dim}` is not divisible by `tp={tp}`",
+                                                f.name, p.name
+                                            ),
+                                            p.span,
+                                        ));
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
         let effects = f.effects.iter().cloned().collect();
         self.fns.insert(
             f.name.clone(),
@@ -511,6 +555,65 @@ impl Checker {
     }
 
     fn check_layout_attrs(&mut self, attrs: &[Attribute], fields: &[FieldDecl], span: Span) {
+        for attr in attrs {
+            if attr.name == "soa" {
+                if fields.is_empty() {
+                    self.diagnostics.push(Diagnostic::error(
+                        "E0423",
+                        "`@soa` struct must declare at least one fixed-size scalar field",
+                        span,
+                    ));
+                }
+                for (k, v) in &attr.args {
+                    if k.as_deref() == Some("align") {
+                        if let Expr::IntLit { value, span: vspan, .. } = v {
+                            if *value <= 0 || (*value & (*value - 1)) != 0 {
+                                self.diagnostics.push(Diagnostic::error(
+                                    "E0423",
+                                    format!("`@soa(align: {value})` alignment must be a positive power of two"),
+                                    *vspan,
+                                ));
+                            }
+                        }
+                    }
+                }
+                for field in fields {
+                    let is_scalar_lane = !field.ty.is_linear
+                        && matches!(
+                            field.ty.name.as_str(),
+                            "i8" | "i16"
+                                | "i32"
+                                | "i64"
+                                | "u1"
+                                | "u2"
+                                | "u4"
+                                | "u8"
+                                | "u16"
+                                | "u32"
+                                | "u64"
+                                | "usize"
+                                | "isize"
+                                | "f16"
+                                | "bf16"
+                                | "f32"
+                                | "f64"
+                                | "fp8_e4m3"
+                                | "fp8_e5m2"
+                                | "bool"
+                        );
+                    if !is_scalar_lane {
+                        self.diagnostics.push(Diagnostic::error(
+                            "E0423",
+                            format!(
+                                "`@soa` field `{}` has non-vectorizable type `{}` (all `@soa` lanes must be fixed-size scalar/numeric types)",
+                                field.name, field.ty.name
+                            ),
+                            field.span,
+                        ));
+                    }
+                }
+            }
+        }
         let mut total_bits: Option<i64> = None;
         for attr in attrs {
             if attr.name == "layout" {
@@ -1583,6 +1686,144 @@ impl Checker {
                 let rt = self.check_expr(else_expr, scope, ctx);
                 self.verify_assignable(&lt, &rt, *span);
                 lt
+            }
+            Expr::MatchExpr {
+                scrutinee,
+                arms,
+                span,
+            } => {
+                let scrut_ty = self.check_expr(scrutinee, scope, ctx);
+                if scrut_ty.is_secret() {
+                    self.diagnostics.push(Diagnostic::error(
+                        "E0406",
+                        "Constant-Time violation: cannot `match` on `Secret` value (control-flow timing leak)",
+                        *span,
+                    ));
+                }
+                let mut has_wildcard = false;
+                let mut covered: BTreeSet<String> = BTreeSet::new();
+                let mut inferred_enum: Option<String> = match &scrut_ty {
+                    Ty::Named { name } if self.enums.contains_key(name) => Some(name.clone()),
+                    _ => None,
+                };
+                for arm in arms {
+                    match &arm.pattern {
+                        Pattern::Wildcard(_) | Pattern::Ident(_, _) => has_wildcard = true,
+                        Pattern::Variant { path, .. } => {
+                            if let Some(last) = path.last() {
+                                covered.insert(last.clone());
+                            }
+                            if inferred_enum.is_none()
+                                && path.len() >= 2
+                                && self.enums.contains_key(&path[0])
+                            {
+                                inferred_enum = Some(path[0].clone());
+                            }
+                        }
+                        Pattern::IntLit(_, _) => {}
+                    }
+                }
+                if !has_wildcard {
+                    match &scrut_ty {
+                        Ty::Result(_, _) => {
+                            if !covered.contains("Ok") || !covered.contains("Err") {
+                                self.diagnostics.push(Diagnostic::error(
+                                    "E0310",
+                                    "non-exhaustive `match` expression on `Result`: must cover both `Ok` and `Err` (or `_`)",
+                                    *span,
+                                ));
+                            }
+                        }
+                        Ty::Option(_) => {
+                            if !covered.contains("Some") || !covered.contains("None") {
+                                self.diagnostics.push(Diagnostic::error(
+                                    "E0310",
+                                    "non-exhaustive `match` expression on `Option`: must cover both `Some` and `None` (or `_`)",
+                                    *span,
+                                ));
+                            }
+                        }
+                        _ => {
+                            if let Some(enum_name) = inferred_enum {
+                                if let Some(all_variants) = self.enums.get(&enum_name) {
+                                    let missing: Vec<&str> = all_variants
+                                        .iter()
+                                        .filter(|v| !covered.contains(v.as_str()))
+                                        .map(String::as_str)
+                                        .collect();
+                                    if !missing.is_empty() {
+                                        self.diagnostics.push(Diagnostic::error(
+                                            "E0310",
+                                            format!(
+                                                "non-exhaustive `match` expression on enum `{enum_name}`: missing variant(s) {}",
+                                                missing
+                                                    .iter()
+                                                    .map(|v| format!("`{enum_name}.{v}`"))
+                                                    .collect::<Vec<_>>()
+                                                    .join(", ")
+                                            ),
+                                            *span,
+                                        ));
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                let mut result_ty = Ty::Unknown;
+                for arm in arms {
+                    let mut arm_scope = scope.clone();
+                    if let Pattern::Variant { path, bindings, .. } = &arm.pattern {
+                        let tag = path.last().map(String::as_str).unwrap_or("");
+                        let payload_ty = match (&scrut_ty, tag) {
+                            (Ty::Result(ok_ty, _), "Ok") => ok_ty.as_ref().clone(),
+                            (Ty::Result(_, err_ty), "Err") => err_ty.as_ref().clone(),
+                            (Ty::Option(inner), "Some") => inner.as_ref().clone(),
+                            _ => Ty::Unknown,
+                        };
+                        for b in bindings {
+                            arm_scope.insert(
+                                b.clone(),
+                                VarBinding {
+                                    ty: payload_ty.clone(),
+                                    is_mutable: false,
+                                    is_ghost: ctx.in_ghost,
+                                    owned_linear: false,
+                                    consumed_at: None,
+                                    decl_span: arm.span,
+                                },
+                            );
+                        }
+                    } else if let Pattern::Ident(b, pspan) = &arm.pattern {
+                        arm_scope.insert(
+                            b.clone(),
+                            VarBinding {
+                                ty: scrut_ty.clone(),
+                                is_mutable: false,
+                                is_ghost: ctx.in_ghost,
+                                owned_linear: false,
+                                consumed_at: None,
+                                decl_span: *pspan,
+                            },
+                        );
+                    }
+                    if let Some((last, init_stmts)) = arm.body.split_last() {
+                        self.check_stmts(init_stmts, &mut arm_scope, ctx);
+                        let arm_ty = match last {
+                            Stmt::Expr { expr, .. } => self.check_expr(expr, &mut arm_scope, ctx),
+                            _ => {
+                                self.check_stmts(std::slice::from_ref(last), &mut arm_scope, ctx);
+                                Ty::Unknown
+                            }
+                        };
+                        if matches!(result_ty, Ty::Unknown) {
+                            result_ty = arm_ty;
+                        } else if !matches!(arm_ty, Ty::Unknown) {
+                            self.verify_assignable(&result_ty, &arm_ty, arm.span);
+                        }
+                    }
+                }
+                result_ty
             }
             Expr::Handle {
                 expr,

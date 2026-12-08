@@ -12,8 +12,8 @@ use apsis_codegen::{emit_target_binary, Target};
 use apsis_core::{
     c_import::import_c_header,
     c_lift::{eval_c_fn, lift_c_to_apsis, CProgram, CTy, CVal},
-    check_file, docgen, fmt::format_source, lexer, lockfile::Lockfile, parse_source, semdiff,
-    sha256,
+    check_file, docgen, fmt::format_source, lexer, lockfile::Lockfile, parse_source,
+    repair::repair_source, semdiff, sha256,
 };
 use apsis_ir::{lower_module, Timeline, Val, Vm};
 
@@ -52,6 +52,7 @@ fn print_usage() {
          \x20 apsis audit [file | dir]... [--json]                      Run static security, constant-time, enclave & envelope audit\n\
          \x20 apsis bindgen <header.h> [-o <out.apsis>]                 Import C11 header declarations without Clang (`@import_c`)\n\
          \x20 apsis lift <file.c> [-o <out.apsis>] [--verify]           Lift C11 functions to `.apsis` & prove equivalence against ApsisIR\n\
+         \x20 apsis repair <file.apsis> [--apply]                       Counterexample-guided contract repair & `@synthesize` (auditable diff)\n\
          \x20 apsis diff <old.apsis> <new.apsis>                        Semantic AST/contract/effect diff (ignores whitespace & comments)\n\
          \x20 apsis snap <file.apsis> [-o <out.apsissnap>]              Emit Merkle-tree semantic proof snapshot\n\
          \x20 apsis snap verify <file.apsissnap> <file.apsis>           Verify semantic equivalence & Merkle root against a snapshot\n\
@@ -85,6 +86,7 @@ fn main() -> ExitCode {
         "audit" => cmd_audit(&args[1..]),
         "bindgen" => cmd_bindgen(&args[1..]),
         "lift" => cmd_lift(&args[1..]),
+        "repair" => cmd_repair(&args[1..]),
         "diff" => cmd_diff(&args[1..]),
         "snap" => cmd_snap(&args[1..]),
         "lsp" => match lsp::run_stdio_lsp() {
@@ -1487,6 +1489,64 @@ fn cmd_lift(args: &[String]) -> ExitCode {
         );
     } else {
         print!("{apsis_src}");
+    }
+    ExitCode::SUCCESS
+}
+
+fn cmd_repair(args: &[String]) -> ExitCode {
+    let mut input: Option<String> = None;
+    let mut apply = false;
+    for a in args {
+        if a == "--apply" {
+            apply = true;
+        } else {
+            input = Some(a.clone());
+        }
+    }
+    let Some(path) = input else {
+        eprintln!("usage: apsis repair <file.apsis> [--apply]");
+        return ExitCode::FAILURE;
+    };
+    let src = match fs::read_to_string(&path) {
+        Ok(s) => s,
+        Err(e) => {
+            eprintln!("error: cannot read `{path}`: {e}");
+            return ExitCode::FAILURE;
+        }
+    };
+    let res = match repair_source(&src) {
+        Ok(r) => r,
+        Err(e) => {
+            eprintln!("repair error: {e}");
+            return ExitCode::FAILURE;
+        }
+    };
+    if res.patches.is_empty() {
+        println!("no contract repairs needed for `{path}`");
+        return ExitCode::SUCCESS;
+    }
+    for p in &res.patches {
+        println!("patch `{}` ({}):", p.fn_name, p.reason);
+        println!("  - {}", p.before);
+        println!("  + {}", p.after);
+    }
+    if res.verified {
+        println!(
+            "VERIFIED: {} patch(es) discharged all contracts with 0 diagnostics.",
+            res.patches.len()
+        );
+    } else {
+        eprintln!("WARNING: candidate patch(es) did not fully discharge all diagnostics.");
+        return ExitCode::FAILURE;
+    }
+    if apply {
+        if let Err(e) = fs::write(&path, &res.patched_source) {
+            eprintln!("error: cannot write `{path}`: {e}");
+            return ExitCode::FAILURE;
+        }
+        println!("applied verified repair to `{path}`.");
+    } else {
+        println!("run with `--apply` to write the verified repair to `{path}`.");
     }
     ExitCode::SUCCESS
 }

@@ -683,6 +683,34 @@ fn fmt_expr(e: &Expr, out: &mut String) {
             fmt_expr(else_expr, out);
             out.push('}');
         }
+        Expr::MatchExpr {
+            scrutinee, arms, ..
+        } => {
+            out.push_str("match(");
+            fmt_expr(scrutinee, out);
+            out.push_str("){");
+            for arm in arms {
+                match &arm.pattern {
+                    Pattern::Wildcard(_) => out.push('_'),
+                    Pattern::Ident(s, _) => out.push_str(s),
+                    Pattern::IntLit(v, _) => out.push_str(&v.to_string()),
+                    Pattern::Variant { path, bindings, .. } => {
+                        out.push_str(&path.join("."));
+                        if !bindings.is_empty() {
+                            out.push('{');
+                            out.push_str(&bindings.join(","));
+                            out.push('}');
+                        }
+                    }
+                }
+                out.push_str("=>{");
+                for st in &arm.body {
+                    fmt_stmt(st, out);
+                }
+                out.push('}');
+            }
+            out.push('}');
+        }
         Expr::Handle {
             expr,
             arms,

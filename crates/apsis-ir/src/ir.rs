@@ -937,6 +937,16 @@ fn collect_free_vars(
             rec(then_expr, out);
             rec(else_expr, out);
         }
+        Expr::MatchExpr { scrutinee, arms, .. } => {
+            rec(scrutinee, out);
+            for arm in arms {
+                for st in &arm.body {
+                    if let Stmt::Expr { expr, .. } = st {
+                        rec(expr, out);
+                    }
+                }
+            }
+        }
         Expr::ArrayLit { elements, .. } => {
             for el in elements {
                 rec(el, out);
@@ -2833,6 +2843,132 @@ fn lower_expr(b: &mut FnBuilder<'_>, expr: &Expr) -> (ValueId, IrType) {
             b.cur_bb = merge_bb;
             let out = b.emit(OpCode::Move, tty, 1, res_slot, 0);
             (out, tty)
+        }
+        Expr::MatchExpr {
+            scrutinee, arms, ..
+        } => {
+            let (scrut_v, scrut_ty) = lower_expr(b, scrutinee);
+            let res_slot = b.func.num_locals;
+            b.func.num_locals += 1;
+            let merge_bb = b.new_block("match_expr_merge");
+            let mut res_ty = IrType::I64;
+
+            for (idx, arm) in arms.iter().enumerate() {
+                let arm_bb = b.new_block(format!("match_expr_arm_{idx}"));
+                let next_bb = b.new_block(format!("match_expr_next_{idx}"));
+
+                match &arm.pattern {
+                    Pattern::Wildcard(_) | Pattern::Ident(_, _) => {
+                        b.emit(OpCode::Jump, IrType::Void, 0, arm_bb, 0);
+                    }
+                    Pattern::IntLit(v, _) => {
+                        let cv = b.const_int(*v);
+                        let cond = b.emit(OpCode::Eq, IrType::Bool, 0, scrut_v, cv);
+                        let br_idx = b.func.branches.len() as u32;
+                        b.func.branches.push(BranchExtra {
+                            cond,
+                            then_bb: arm_bb,
+                            else_bb: next_bb,
+                        });
+                        b.emit(OpCode::BranchIf, IrType::Void, 0, br_idx, 0);
+                    }
+                    Pattern::Variant { path, .. } => {
+                        let tag_name = path.join(".");
+                        let cond = if matches!(tag_name.as_str(), "Ok" | "Some") {
+                            tagged_is_ok(b, scrut_v)
+                        } else if matches!(tag_name.as_str(), "Err" | "None") {
+                            let ok = tagged_is_ok(b, scrut_v);
+                            b.emit(OpCode::Not, IrType::Bool, 0, ok, 0)
+                        } else if let Some(&(tag_id, _)) = b.tagged_enum_variants.get(&tag_name) {
+                            let mask = b.const_int(0xFF);
+                            let got_tag = b.emit(OpCode::BitAnd, IrType::I64, 0, scrut_v, mask);
+                            let cv = b.const_int(tag_id);
+                            b.emit(OpCode::Eq, IrType::Bool, 0, got_tag, cv)
+                        } else if let Some(&tag_id) = b.unit_enum_tags.get(&tag_name) {
+                            let cv = b.const_int(tag_id);
+                            b.emit(OpCode::Eq, IrType::Bool, 0, scrut_v, cv)
+                        } else {
+                            let sidx = b.intern_str(&tag_name);
+                            b.emit(OpCode::VariantTagEq, IrType::Bool, 0, scrut_v, sidx)
+                        };
+                        let br_idx = b.func.branches.len() as u32;
+                        b.func.branches.push(BranchExtra {
+                            cond,
+                            then_bb: arm_bb,
+                            else_bb: next_bb,
+                        });
+                        b.emit(OpCode::BranchIf, IrType::Void, 0, br_idx, 0);
+                    }
+                }
+
+                let saved_locals = b.locals.clone();
+                let saved_slots = b.slot_values.clone();
+                b.cur_bb = arm_bb;
+
+                match &arm.pattern {
+                    Pattern::Ident(bind_name, _) => {
+                        b.alloc_slot(bind_name, scrut_ty, scrut_v);
+                    }
+                    Pattern::Variant { path, bindings, .. } => {
+                        let tag_name = path.join(".");
+                        if matches!(tag_name.as_str(), "Ok" | "Err" | "Some") {
+                            if let Some(bind_name) = bindings.first() {
+                                let payload = unpack_tagged_signed(b, scrut_v);
+                                b.alloc_slot(bind_name, IrType::I64, payload);
+                            }
+                        } else if let Some(&(_, has_payload)) =
+                            b.tagged_enum_variants.get(&tag_name)
+                        {
+                            if has_payload {
+                                if let Some(bind_name) = bindings.first() {
+                                    let payload = unpack_enum_payload_signed(b, scrut_v);
+                                    b.alloc_slot(bind_name, IrType::I64, payload);
+                                }
+                            }
+                        } else if tag_name != "None" && !b.unit_enum_tags.contains_key(&tag_name) {
+                            for field_name in bindings {
+                                let fidx = b.intern_str(field_name);
+                                let fv = b.emit(OpCode::FieldGet, IrType::F64, 0, scrut_v, fidx);
+                                b.alloc_slot(field_name, IrType::F64, fv);
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+
+                if let Some((last, init_stmts)) = arm.body.split_last() {
+                    if !init_stmts.is_empty() {
+                        lower_stmts(b, init_stmts);
+                    }
+                    if !b.is_terminated(b.cur_bb) {
+                        match last {
+                            Stmt::Expr { expr, .. } => {
+                                let (av, aty) = lower_expr(b, expr);
+                                res_ty = aty;
+                                b.emit(OpCode::Move, aty, 0, res_slot, av);
+                            }
+                            _ => lower_stmts(b, std::slice::from_ref(last)),
+                        }
+                    }
+                }
+                if !b.is_terminated(b.cur_bb) {
+                    b.emit(OpCode::Jump, IrType::Void, 0, merge_bb, 0);
+                }
+
+                b.locals = saved_locals;
+                b.slot_values = saved_slots;
+                b.cur_bb = next_bb;
+            }
+
+            if !b.is_terminated(b.cur_bb) {
+                let zero = b.const_int(0);
+                b.emit(OpCode::Move, res_ty, 0, res_slot, zero);
+                b.emit(OpCode::Jump, IrType::Void, 0, merge_bb, 0);
+            }
+            b.cur_bb = merge_bb;
+            reload_slots(b);
+            let out = b.emit(OpCode::Move, res_ty, 1, res_slot, 0);
+            (out, res_ty)
         }
         Expr::MethodCall {
             receiver,

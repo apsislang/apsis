@@ -1551,6 +1551,39 @@ impl Parser {
                     span: Span::new(start.start, end.end, start.line, start.col),
                 })
             }
+            TokenKind::Match => {
+                let start = self.bump().span;
+                let scrutinee = Box::new(self.parse_expr_no_struct()?);
+                self.expect(&TokenKind::LBrace, "`{` in match expression")?;
+                let mut arms = Vec::new();
+                while !matches!(self.peek().kind, TokenKind::RBrace | TokenKind::Eof) {
+                    let astart = self.peek().span;
+                    let pattern = self.parse_pattern()?;
+                    self.expect(&TokenKind::FatArrow, "`=>` in match arm")?;
+                    let body = if matches!(self.peek().kind, TokenKind::LBrace) {
+                        self.parse_block_stmts()?
+                    } else {
+                        let e = self.parse_expr()?;
+                        let es = e.span();
+                        vec![Stmt::Expr {
+                            expr: Box::new(e),
+                            span: es,
+                        }]
+                    };
+                    self.eat(&TokenKind::Comma);
+                    arms.push(MatchArm {
+                        pattern,
+                        body,
+                        span: astart,
+                    });
+                }
+                let end = self.expect(&TokenKind::RBrace, "`}` closing match expression")?;
+                Ok(Expr::MatchExpr {
+                    scrutinee,
+                    arms,
+                    span: Span::new(start.start, end.end, start.line, start.col),
+                })
+            }
             TokenKind::Handle => {
                 let start = self.bump().span;
                 let expr = self.parse_expr()?;

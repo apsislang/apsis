@@ -376,6 +376,11 @@ pub enum Expr {
         else_expr: Box<Expr>,
         span: Span,
     },
+    MatchExpr {
+        scrutinee: Box<Expr>,
+        arms: Vec<MatchArm>,
+        span: Span,
+    },
     Handle {
         expr: Box<Expr>,
         arms: Vec<EffectArm>,
@@ -404,6 +409,7 @@ impl Expr {
             | Expr::Binary { span, .. }
             | Expr::Closure { span, .. }
             | Expr::IfExpr { span, .. }
+            | Expr::MatchExpr { span, .. }
             | Expr::Handle { span, .. } => *span,
         }
     }

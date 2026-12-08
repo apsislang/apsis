@@ -730,7 +730,88 @@ pub fn builtin_std_module(path: &[String]) -> Option<&'static str> {
             }
             "#,
         ),
-        "std.sync" | "std.arena" | "std.core" | "std.io" | "std.db" => {
+        "std.db" => Some(
+            r#"
+            const DB_PAGE_BYTES: i64 = 8192
+            fn db_hash_i64(key: i64) -> i64 {
+                // SplitMix64-inspired zero-heap 64-bit integer mixer for hash tables & indexes
+                mut x := key ^ 2166136261
+                x = (x ^ (x >> 16)) * 73244475
+                x = (x ^ (x >> 16)) * 73244475
+                return (x ^ (x >> 16)) & 9223372036854775807
+            }
+            fn db_hash_combine(h1: i64, h2: i64) -> i64 {
+                return (h1 * 31 + h2) & 9223372036854775807
+            }
+            fn btree_max_keys(page_bytes: i64, header_bytes: i64, entry_bytes: i64) -> i64 {
+                if entry_bytes <= 0 || page_bytes <= header_bytes {
+                    return 0
+                }
+                return (page_bytes - header_bytes) / entry_bytes
+            }
+            fn mvcc_is_visible(tx_id: i64, xmin: i64, xmax: i64) -> i64 {
+                if xmin > tx_id {
+                    return 0
+                }
+                if xmax != 0 && xmax <= tx_id {
+                    return 0
+                }
+                return 1
+            }
+            fn wal_header_pack(lsn: i64, payload_len: i64, kind: i64) -> i64 {
+                return ((lsn & 4294967295) << 24) | ((payload_len & 65535) << 8) | (kind & 255)
+            }
+            fn wal_header_lsn(hdr: i64) -> i64 {
+                return (hdr >> 24) & 4294967295
+            }
+            fn wal_header_len(hdr: i64) -> i64 {
+                return (hdr >> 8) & 65535
+            }
+            fn bloom_bit_index(key: i64, seed: i64, num_bits: i64) -> i64 {
+                if num_bits <= 0 {
+                    return 0
+                }
+                h := db_hash_i64(key ^ seed)
+                return h % num_bits
+            }
+            "#,
+        ),
+        "std.arrow" => Some(
+            r#"
+            const ARROW_ALIGNMENT: i64 = 64
+            fn arrow_padded_len_64(bytes: i64) -> i64 {
+                if bytes <= 0 {
+                    return 0
+                }
+                rem := bytes % 64
+                if rem == 0 {
+                    return bytes
+                }
+                return bytes + (64 - rem)
+            }
+            fn arrow_bitmap_bytes(num_rows: i64) -> i64 {
+                if num_rows <= 0 {
+                    return 0
+                }
+                return (num_rows + 7) / 8
+            }
+            fn arrow_is_valid(bitmap_word: i64, idx: i64) -> i64 {
+                bit := idx & 63
+                return (bitmap_word >> bit) & 1
+            }
+            fn arrow_set_valid(bitmap_word: i64, idx: i64) -> i64 {
+                bit := idx & 63
+                return bitmap_word | (1 << bit)
+            }
+            fn arrow_slice_len(offset_start: i64, offset_end: i64) -> i64 {
+                if offset_end <= offset_start {
+                    return 0
+                }
+                return offset_end - offset_start
+            }
+            "#,
+        ),
+        "std.sync" | "std.arena" | "std.core" | "std.io" => {
             Some("")
         }
         _ => None,

@@ -2995,5 +2995,21 @@ mod tests {
         if let Some(out) = run_wasm_in_node(&wasm35, "console.log(e.main().toString());") {
             assert_eq!(out, "8196", "Wasm V8 std.os mismatch");
         }
+
+        // 4. First-class `match` expressions + `std.db` + `std.arrow` on VM, RV64IMFD, and Wasm32
+        let s36 = std::fs::read_to_string(
+            workspace_root().join("examples/36_match_expr_soa_shard_db.apsis"),
+        )
+        .expect("read example 36");
+        let (ast36, _) = check_source(&s36).expect("check ex36");
+        let ir36 = lower_module(&ast36);
+        let mut vm36 = apsis_ir::Vm::new(&ir36, apsis_ir::Timeline::new_live());
+        let (ret36, _) = vm36.call_fn("main", vec![]).expect("vm ex36");
+        assert_eq!(ret36, apsis_ir::Val::Int(218));
+        assert_eq!(compile_and_emulate_rv64(&s36).unwrap(), 218);
+        let wasm36 = emit_target_binary(&ir36, Target::Wasm32).expect("wasm ex36");
+        if let Some(out) = run_wasm_in_node(&wasm36, "console.log(e.main().toString());") {
+            assert_eq!(out, "218", "Wasm V8 match expr + std.db/arrow mismatch");
+        }
     }
 }
