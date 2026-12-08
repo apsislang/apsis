@@ -1,0 +1,50 @@
+// Apsis Example 33: Spacecraft / Satellite Flight Software (`@profile(ecss_cat_b)` & `@profile(nasa_class_a)`)
+// Exercises: Hohmann transfer orbital mechanics (`std.orbit`), B-dot magnetic detumbling,
+// eclipse power interlock, CCSDS 133.0-B-2 Space Packet framing + CRC-16-CCITT, and TMR voting!
+
+import std.orbit
+import std.safety
+
+@profile(ecss_cat_b)
+fn hohmann_leo_to_geo_v2_periapsis() -> f64 {
+    // LEO 400 km (r_p = 6778.137 km) -> GEO 35786 km (r_a = 42164.137 km)
+    r_p := EARTH_RADIUS_KM + 400.0
+    r_a := EARTH_RADIUS_KM + 35786.0
+    a := hohmann_semi_major(r_p, r_a)
+    return vis_viva_speed_sq(EARTH_MU_KM3_S2, r_p, a)
+}
+
+@profile(nasa_class_a)
+fn pack_ccsds_telemetry_frame(apid: i64, seq: i64, payload_byte: i64) -> i64 {
+    id_word := ccsds_pack_id_word(CCSDS_TYPE_TM, 1, apid)
+    seq_word := ccsds_pack_seq_word(3, seq)
+    c0 := crc16_ccitt_step(65535, (id_word >> 8) & 255)
+    c1 := crc16_ccitt_step(c0, id_word & 255)
+    c2 := crc16_ccitt_step(c1, payload_byte)
+    return id_word + (seq_word & 255) + (if c2 > 0 { 1 } else { 0 })
+}
+
+@test
+fn test_satellite_orbit_and_ccsds() -> i64 {
+    // 1. Orbital vis-viva v^2 at LEO periapsis for GTO transfer (101.32 km^2/s^2 -> *100 = 10132)
+    v2_scaled := f64_to_i64(hohmann_leo_to_geo_v2_periapsis() * 100.0)
+
+    // 2. B-dot magnetic detumbling torque: B drops 50 -> 45 in 1s, gain 2.0 => +10.0 -> 10
+    torque := f64_to_i64(detumble_bdot_torque(50.0, 45.0, 1.0, 2.0))
+
+    // 3. Eclipse power budget interlock (solar gen=0mW, load=1500mW, batt=65% >= 30% -> OK)
+    pwr_ok := if solar_power_budget_ok(0, 1500, 65, 30) { 100 } else { 0 }
+
+    // 4. CCSDS 133.0-B-2 telemetry packet (APID=42, seq=7): id_word = 2048 + 42 = 2090, seq=7, crc=1 => 2098
+    pkt := pack_ccsds_telemetry_frame(42, 7, 170)
+
+    // 5. Space radiation TMR vote on star-tracker attitude word
+    att := tmr_vote_i64(6245, 6245, 6000)
+
+    // 10132 + 10 + 100 + 2098 + 6245 = 18585
+    return v2_scaled + torque + pwr_ok + pkt + att
+}
+
+fn main() -> i64 {
+    return test_satellite_orbit_and_ccsds()
+}

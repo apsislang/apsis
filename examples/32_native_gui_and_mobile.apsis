@@ -1,0 +1,35 @@
+// Apsis Example 32: Zero-GC Native OS GUI Layout, RGBA Blending & GPU SDF Shader
+// Compiles to macOS ARM64, iOS ARM64 (`--target ios-arm64`), Android ARM64 (`--target android-arm64`),
+// Linux/Wasm, AND Apple Metal / Vulkan SPIR-V / WebGPU WGSL + C11/Swift/JNI header (`--emit-header`)!
+
+import std.ui
+
+@shader
+fn sdf_button_kernel(px: f64, py: f64, cx: f64, cy: f64, radius: f64) -> f64 {
+    return sdf_circle_sq_f64(px, py, cx, cy, radius)
+}
+
+@test
+fn test_native_gui_and_mobile() -> i64 {
+    // 1. Horizontal button toolbar layout (`ui_hstack_x`): origin=16, width=100, gap=12
+    btn0_x := ui_hstack_x(16, 0, 100, 12)
+    btn1_x := ui_hstack_x(16, 1, 100, 12)
+    btn2_x := ui_hstack_x(16, 2, 100, 12)
+    // btn0_x = 16, btn1_x = 128, btn2_x = 240
+
+    // 2. Hit-testing pointer (150, 40) against btn1 rect (128, 20, 100, 44) -> true!
+    hit1 := if ui_hit_rect(150, 40, btn1_x, 20, 100, 44) { 1 } else { 0 }
+    hit0 := if ui_hit_rect(150, 40, btn0_x, 20, 100, 44) { 1 } else { 0 }
+
+    // 3. Zero-GC RGBA8888 color packing & alpha blending
+    col := rgba_pack(200, 100, 50, 255)
+    blended_r := rgba_blend_channel(rgba_r(col), 0, 128)
+    // (200 * 128) / 255 = 25600 / 255 = 100
+
+    // 16 + 128 + 240 + 1 + 0 + 100 = 485
+    return btn0_x + btn1_x + btn2_x + hit1 + hit0 + blended_r
+}
+
+fn main() -> i64 {
+    return test_native_gui_and_mobile()
+}

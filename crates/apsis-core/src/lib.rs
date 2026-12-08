@@ -1376,6 +1376,9 @@ mod tests {
             "../../examples/28_second_order_autodiff.apsis",
             "../../examples/29_privacy_and_rewrites.apsis",
             "../../examples/30_dist_raft_break_continue.apsis",
+            "../../examples/31_safety_medical_rail_space.apsis",
+            "../../examples/32_native_gui_and_mobile.apsis",
+            "../../examples/33_satellite_orbit_ccsds.apsis",
         ] {
             let src = std::fs::read_to_string(
                 std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(file),

@@ -326,13 +326,18 @@ impl Checker {
         profiles.extend(collect_profiles(&f.attrs));
         let is_enclave = f.attrs.iter().any(|a| a.name == "enclave");
         let is_freestanding = profiles.contains("freestanding");
-        let safety_profile = if profiles.contains("do178c_a") {
-            Some("do178c_a".to_string())
-        } else if profiles.contains("iso26262_d") {
-            Some("iso26262_d".to_string())
-        } else {
-            None
-        };
+        let safety_profile = [
+            "do178c_a",      // Aerospace & Space (DO-178C DAL-A)
+            "ecss_cat_b",    // ESA Satellites & Spacecraft (ECSS-E-ST-40C Cat B)
+            "nasa_class_a",  // NASA Human-Rated / Flagship Missions (NPR 7150.2 Class A)
+            "iso26262_d",    // Automotive (ISO 26262 ASIL-D)
+            "iec62304_c",    // Medical Devices (IEC 62304 Class C)
+            "en50128_sil4",  // Rail & Trains (CENELEC EN 50128 SIL-4)
+            "iec61508_sil4", // Industrial / Factories / Labs (IEC 61508 SIL-4)
+        ]
+        .into_iter()
+        .find(|p| profiles.contains(*p))
+        .map(str::to_string);
 
         if is_freestanding || safety_profile.is_some() || is_enclave {
             envelope.has_zero_heap = true;

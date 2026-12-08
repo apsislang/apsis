@@ -17,8 +17,11 @@ use apsis_ir::IrModule;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Target {
     MacosArm64,
+    IosArm64,
+    AndroidArm64,
     LinuxArm64,
     LinuxX86_64,
+    WindowsX86_64,
     LinuxRiscv64,
     FreestandingArm64,
     FreestandingRiscv64,
@@ -35,8 +38,11 @@ impl Target {
     pub fn parse(s: &str) -> Option<Self> {
         match s {
             "macos-arm64" | "aarch64-apple-darwin" | "native" => Some(Self::MacosArm64),
+            "ios-arm64" | "aarch64-apple-ios" | "ios" => Some(Self::IosArm64),
+            "android-arm64" | "aarch64-linux-android" | "android" => Some(Self::AndroidArm64),
             "linux-arm64" | "aarch64-unknown-linux" | "elf-arm64" => Some(Self::LinuxArm64),
             "linux-x86_64" | "x86_64-unknown-linux" | "elf-x86_64" => Some(Self::LinuxX86_64),
+            "windows-x86_64" | "x86_64-pc-windows" | "win64" | "pe" => Some(Self::WindowsX86_64),
             "linux-riscv64" | "riscv64-unknown-linux" | "elf-riscv64" => Some(Self::LinuxRiscv64),
             "freestanding-arm64" | "aarch64-none" => Some(Self::FreestandingArm64),
             "freestanding-riscv64" | "riscv64-none" => Some(Self::FreestandingRiscv64),
@@ -65,7 +71,13 @@ impl Target {
 
     pub fn default_extension(self) -> &'static str {
         match self {
-            Self::MacosArm64 | Self::LinuxArm64 | Self::LinuxX86_64 | Self::LinuxRiscv64 => "",
+            Self::MacosArm64
+            | Self::IosArm64
+            | Self::AndroidArm64
+            | Self::LinuxArm64
+            | Self::LinuxX86_64
+            | Self::LinuxRiscv64 => "",
+            Self::WindowsX86_64 => "exe",
             Self::FreestandingArm64 | Self::FreestandingRiscv64 => "bin",
             Self::Wasm32 => "wasm",
             Self::NvidiaPtx => "ptx",
@@ -80,7 +92,12 @@ impl Target {
     pub fn is_host_executable(self) -> bool {
         matches!(
             self,
-            Self::MacosArm64 | Self::LinuxArm64 | Self::LinuxX86_64 | Self::LinuxRiscv64
+            Self::MacosArm64
+                | Self::IosArm64
+                | Self::AndroidArm64
+                | Self::LinuxArm64
+                | Self::LinuxX86_64
+                | Self::LinuxRiscv64
         )
     }
 }
@@ -94,13 +111,21 @@ pub fn emit_target_binary(module: &IrModule, target: Target) -> Result<Vec<u8>, 
             let m = concurrency::lower_structured_concurrency(module)?;
             macho::emit_macos_arm64_macho(&m)
         }
-        Target::LinuxArm64 => {
+        Target::IosArm64 => {
+            let m = concurrency::lower_structured_concurrency(module)?;
+            macho::emit_ios_arm64_macho(&m)
+        }
+        Target::AndroidArm64 | Target::LinuxArm64 => {
             let m = concurrency::lower_structured_concurrency(module)?;
             elf::emit_linux_arm64_elf(&m)
         }
         Target::LinuxX86_64 => {
             let m = concurrency::lower_structured_concurrency(module)?;
             x86_64::emit_linux_x86_64_elf(&m)
+        }
+        Target::WindowsX86_64 => {
+            let m = concurrency::lower_structured_concurrency(module)?;
+            x86_64::emit_windows_x86_64_pe(&m)
         }
         Target::LinuxRiscv64 => {
             let m = concurrency::lower_structured_concurrency(module)?;
@@ -2837,5 +2862,106 @@ mod tests {
         if let Some(out) = run_wasm_in_node(&wasm, "console.log(e.main().toString());") {
             assert_eq!(out, "748", "Wasm V8 dist/break/continue mismatch");
         }
+    }
+
+    #[test]
+    fn executes_safety_medical_rail_space_and_mobile_gui_targets() {
+        use std::os::unix::fs::PermissionsExt;
+
+        // 1. Example 31 (Medical IEC 62304, Rail EN 50128, Industrial IEC 61508, Space TMR+ECC)
+        let s31 = std::fs::read_to_string(
+            workspace_root().join("examples/31_safety_medical_rail_space.apsis"),
+        )
+        .expect("read example 31");
+        let s31_io = s31.replace(
+            "fn main() -> i64 {\n    return test_safety_medical_rail_space()\n}",
+            "fn main() -> i64 with !IO {\n    print_i64(test_safety_medical_rail_space())\n    return 0\n}",
+        );
+        let (ast31, _) = check_source(&s31_io).expect("check ex31");
+        let ir31 = lower_module(&ast31);
+        let mut vm = apsis_ir::Vm::new(&ir31, apsis_ir::Timeline::new_live());
+        let (ret, _) = vm.call_fn("main", vec![]).expect("vm ex31");
+        assert_eq!(ret, apsis_ir::Val::Int(0));
+        assert_eq!(vm.timeline.stdout_log.join("\n") + "\n", "1402\n");
+
+        #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+        {
+            let macho = emit_target_binary(&ir31, Target::MacosArm64).expect("macho ex31");
+            let bin = std::env::temp_dir().join(format!("apsis_s31_mac_{}", std::process::id()));
+            std::fs::write(&bin, &macho).unwrap();
+            std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+            let out = std::process::Command::new(&bin).output().expect("run ex31 mac");
+            let _ = std::fs::remove_file(&bin);
+            assert_eq!(out.status.code(), Some(0));
+            assert_eq!(String::from_utf8_lossy(&out.stdout), "1402\n");
+        }
+
+        let rv31 = emit_target_binary(&ir31, Target::LinuxRiscv64).expect("rv64 ex31");
+        let mut rv_emu = rv64_emu::Rv64Emu::from_elf(&rv31, 1 << 20).expect("load rv64 ex31");
+        assert_eq!(rv_emu.run(5_000_000).expect("run rv64 ex31"), 0);
+        assert_eq!(String::from_utf8_lossy(&rv_emu.stdout), "1402\n");
+
+        // 2. Example 32 (Native OS GUI + iOS ARM64 Mach-O + Android ARM64 ELF64 + WGSL/Metal SDF)
+        let s32 = std::fs::read_to_string(
+            workspace_root().join("examples/32_native_gui_and_mobile.apsis"),
+        )
+        .expect("read example 32");
+        let (ast32, _) = check_source(&s32).expect("check ex32");
+        let ir32 = lower_module(&ast32);
+
+        // Verify iOS ARM64 Mach-O magic (`0xFEEDFACF`) and `LC_BUILD_VERSION` `PLATFORM_IOS = 2`
+        let ios_bin = emit_target_binary(&ir32, Target::IosArm64).expect("ios-arm64 emit");
+        assert_eq!(&ios_bin[0..4], &0xFEED_FACFu32.to_le_bytes());
+        // Search for LC_BUILD_VERSION (0x32, 24, platform=2)
+        let has_ios_platform = ios_bin
+            .windows(12)
+            .any(|w| w == [0x32, 0, 0, 0, 24, 0, 0, 0, 2, 0, 0, 0]);
+        assert!(has_ios_platform, "expected LC_BUILD_VERSION PLATFORM_IOS=2 in ios-arm64 Mach-O");
+
+        // Verify Android ARM64 ELF64 (`\x7fELF`, EM_AARCH64 = 183)
+        let and_bin = emit_target_binary(&ir32, Target::AndroidArm64).expect("android-arm64 emit");
+        assert_eq!(&and_bin[0..4], b"\x7fELF");
+        assert_eq!(u16::from_le_bytes([and_bin[18], and_bin[19]]), 183);
+
+        // Verify WebGPU WGSL & Apple Metal SDF shader output
+        let wgsl = String::from_utf8(emit_target_binary(&ir32, Target::WebGpuWgsl).expect("wgsl ex32")).unwrap();
+        assert!(wgsl.contains("fn sdf_button_kernel"));
+        let metal = String::from_utf8(emit_target_binary(&ir32, Target::AppleMetal).expect("metal ex32")).unwrap();
+        assert!(metal.contains("kernel void sdf_button_kernel"));
+
+        // Verify Wasm32 execution of GUI layout + RGBA blending
+        let wasm32 = emit_target_binary(&ir32, Target::Wasm32).expect("wasm ex32");
+        if let Some(out) = run_wasm_in_node(&wasm32, "console.log(e.main().toString());") {
+            assert_eq!(out, "485", "Wasm V8 GUI layout/RGBA mismatch");
+        }
+    }
+
+    #[test]
+    fn executes_satellite_ccsds_orbit_and_emits_windows_pe64() {
+        let s33 = std::fs::read_to_string(
+            workspace_root().join("examples/33_satellite_orbit_ccsds.apsis"),
+        )
+        .expect("read example 33");
+        let (ast33, _) = check_source(&s33).expect("check ex33");
+        let ir33 = lower_module(&ast33);
+
+        // 1. VM execution
+        let mut vm = apsis_ir::Vm::new(&ir33, apsis_ir::Timeline::new_live());
+        let (ret, _) = vm.call_fn("main", vec![]).expect("vm ex33");
+        assert_eq!(ret, apsis_ir::Val::Int(18585));
+
+        // 2. Wasm32 V8 execution
+        let wasm33 = emit_target_binary(&ir33, Target::Wasm32).expect("wasm ex33");
+        if let Some(out) = run_wasm_in_node(&wasm33, "console.log(e.main().toString());") {
+            assert_eq!(out, "18585", "Wasm V8 satellite mismatch");
+        }
+
+        // 3. Windows PE32+ x86_64 executable header verification
+        let pe = emit_target_binary(&ir33, Target::WindowsX86_64).expect("pe64 emit");
+        assert_eq!(&pe[0..2], b"MZ");
+        let pe_off = u32::from_le_bytes([pe[0x3C], pe[0x3D], pe[0x3E], pe[0x3F]]) as usize;
+        assert_eq!(&pe[pe_off..pe_off + 4], b"PE\0\0");
+        assert_eq!(u16::from_le_bytes([pe[pe_off + 4], pe[pe_off + 5]]), 0x8664); // AMD64
+        assert_eq!(u16::from_le_bytes([pe[pe_off + 24], pe[pe_off + 25]]), 0x020B); // PE32+
     }
 }

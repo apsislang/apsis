@@ -346,6 +346,189 @@ pub fn builtin_std_module(path: &[String]) -> Option<&'static str> {
             }
             "#,
         ),
+        "std.orbit" => Some(
+            r#"
+            // Satellites, Spacecraft, CCSDS 133.0-B-2 Framing & Orbital Mechanics (`apsis`)
+            const EARTH_MU_KM3_S2: f64 = 398600.4418
+            const EARTH_RADIUS_KM: f64 = 6378.137
+            const CCSDS_TYPE_TM: i64 = 0
+            const CCSDS_TYPE_TC: i64 = 1
+            fn hohmann_semi_major(r_periapsis: f64, r_apoapsis: f64) -> f64 {
+                return (r_periapsis + r_apoapsis) * 0.5
+            }
+            fn orbit_eccentricity(r_periapsis: f64, r_apoapsis: f64) -> f64 {
+                return (r_apoapsis - r_periapsis) / (r_apoapsis + r_periapsis)
+            }
+            fn vis_viva_speed_sq(mu: f64, r: f64, a: f64) -> f64 {
+                return mu * ((2.0 / r) - (1.0 / a))
+            }
+            fn orbital_period_sq(a: f64, mu: f64) -> f64 {
+                // 4 * pi^2 = 39.47841760435743
+                return (39.47841760435743 * a * a * a) / mu
+            }
+            fn detumble_bdot_torque(b_prev: f64, b_now: f64, dt: f64, k_gain: f64) -> f64 {
+                // Standard B-dot magnetic detumbling law: m = -k * (dB/dt)
+                b_dot := (b_now - b_prev) / dt
+                return (0.0 - k_gain) * b_dot
+            }
+            fn solar_power_budget_ok(gen_mw: i64, load_mw: i64, batt_pct: i64, min_batt_pct: i64) -> bool {
+                if gen_mw >= load_mw {
+                    return true
+                }
+                return batt_pct >= min_batt_pct
+            }
+            fn crc16_ccitt_step(crc: i64, byte_val: i64) -> i64 {
+                // CCSDS Space Packet CRC-16-CCITT FALSE (poly 0x1021 = 4129, init 0xFFFF = 65535)
+                mut c: i64 = (crc ^ ((byte_val & 255) << 8)) & 65535
+                for _i in 0..8 {
+                    if (c & 32768) != 0 {
+                        c = ((c << 1) ^ 4129) & 65535
+                    } else {
+                        c = (c << 1) & 65535
+                    }
+                }
+                return c
+            }
+            fn ccsds_pack_id_word(pkt_type: i64, sec_hdr: i64, apid: i64) -> i64 {
+                // CCSDS 133.0-B-2 Packet ID (16 bits): [ver:3=0 | type:1 | shf:1 | apid:11]
+                return ((pkt_type & 1) << 12) | ((sec_hdr & 1) << 11) | (apid & 2047)
+            }
+            fn ccsds_pack_seq_word(seq_flags: i64, seq_count: i64) -> i64 {
+                // CCSDS 133.0-B-2 Sequence Control (16 bits): [flags:2 | count:14]
+                return ((seq_flags & 3) << 14) | (seq_count & 16383)
+            }
+            "#,
+        ),
+        "std.safety" => Some(
+            r#"
+            // Space / Avionics / Medical / Rail / Industrial Fault-Tolerance Primitives
+            const TMR_FAULT: i64 = -1
+            fn tmr_vote_i64(a: i64, b: i64, c: i64) -> i64 {
+                // Bitwise Triple Modular Redundancy (TMR) majority voter:
+                // tolerates any single-event upset (SEU) bit flip in space/avionics!
+                return (a & b) | (b & c) | (a & c)
+            }
+            fn tmr_disagreement_mask(a: i64, b: i64, c: i64) -> i64 {
+                return (a ^ b) | (b ^ c)
+            }
+            fn watchdog_ok(now_ms: i64, last_kick_ms: i64, timeout_ms: i64) -> bool {
+                return (now_ms - last_kick_ms) <= timeout_ms
+            }
+            fn crc16_modbus_step(crc: i64, byte_val: i64) -> i64 {
+                mut c: i64 = (crc ^ (byte_val & 255)) & 65535
+                for _i in 0..8 {
+                    if (c & 1) != 0 {
+                        c = ((c >> 1) ^ 40961) & 65535
+                    } else {
+                        c = (c >> 1) & 65535
+                    }
+                }
+                return c
+            }
+            fn ecc_hamming74_encode(d4: i64) -> i64 {
+                // Hamming(7,4) single-bit error-correcting codeword for 4-bit payload
+                d0 := d4 & 1
+                d1 := (d4 >> 1) & 1
+                d2 := (d4 >> 2) & 1
+                d3 := (d4 >> 3) & 1
+                p1 := d0 ^ d1 ^ d3
+                p2 := d0 ^ d2 ^ d3
+                p4 := d1 ^ d2 ^ d3
+                return p1 | (p2 << 1) | (d0 << 2) | (p4 << 3) | (d1 << 4) | (d2 << 5) | (d3 << 6)
+            }
+            fn ecc_hamming74_decode(code: i64) -> i64 {
+                // Corrects any single-bit radiation/bus flip and extracts 4-bit payload
+                b1 := code & 1
+                b2 := (code >> 1) & 1
+                b3 := (code >> 2) & 1
+                b4 := (code >> 3) & 1
+                b5 := (code >> 4) & 1
+                b6 := (code >> 5) & 1
+                b7 := (code >> 6) & 1
+                s1 := b1 ^ b3 ^ b5 ^ b7
+                s2 := b2 ^ b3 ^ b6 ^ b7
+                s4 := b4 ^ b5 ^ b6 ^ b7
+                syn := s1 | (s2 << 1) | (s4 << 2)
+                mut fixed: i64 = code
+                if syn != 0 {
+                    fixed = fixed ^ (1 << (syn - 1))
+                }
+                d0 := (fixed >> 2) & 1
+                d1 := (fixed >> 4) & 1
+                d2 := (fixed >> 5) & 1
+                d3 := (fixed >> 6) & 1
+                return d0 | (d1 << 1) | (d2 << 2) | (d3 << 3)
+            }
+            "#,
+        ),
+        "std.control" => Some(
+            r#"
+            // Deterministic Real-Time Control (Cars, Robots, Factories, Trains, Space)
+            fn pid_step_f64(
+                err: f64,
+                prev_err: f64,
+                integral: f64,
+                kp: f64,
+                ki: f64,
+                kd: f64,
+                dt: f64,
+            ) -> f64 {
+                deriv := (err - prev_err) / dt
+                return kp * err + ki * integral + kd * deriv
+            }
+            fn rate_limit_i64(prev: i64, target: i64, max_step: i64) -> i64 {
+                delta := target - prev
+                if delta > max_step {
+                    return prev + max_step
+                }
+                if delta < (0 - max_step) {
+                    return prev - max_step
+                }
+                return target
+            }
+            fn deadband_i64(val: i64, threshold: i64) -> i64 {
+                if val > (0 - threshold) && val < threshold {
+                    return 0
+                }
+                return val
+            }
+            fn hysteresis_bool(val: i64, low: i64, high: i64, prev_on: bool) -> bool {
+                if prev_on {
+                    return val >= low
+                }
+                return val >= high
+            }
+            "#,
+        ),
+        "std.ui" => Some(
+            r#"
+            // Zero-GC Native OS & Spatial GUI Primitives (Desktop, Mobile, Embedded, GPU Shaders)
+            fn ui_hit_rect(px: i64, py: i64, rx: i64, ry: i64, rw: i64, rh: i64) -> bool {
+                return px >= rx && px < (rx + rw) && py >= ry && py < (ry + rh)
+            }
+            fn ui_hstack_x(origin_x: i64, idx: i64, item_w: i64, gap: i64) -> i64 {
+                return origin_x + idx * (item_w + gap)
+            }
+            fn ui_vstack_y(origin_y: i64, idx: i64, item_h: i64, gap: i64) -> i64 {
+                return origin_y + idx * (item_h + gap)
+            }
+            fn rgba_pack(r: i64, g: i64, b: i64, a: i64) -> i64 {
+                return ((r & 255) << 24) | ((g & 255) << 16) | ((b & 255) << 8) | (a & 255)
+            }
+            fn rgba_r(c: i64) -> i64 { return (c >> 24) & 255 }
+            fn rgba_g(c: i64) -> i64 { return (c >> 16) & 255 }
+            fn rgba_b(c: i64) -> i64 { return (c >> 8) & 255 }
+            fn rgba_a(c: i64) -> i64 { return c & 255 }
+            fn rgba_blend_channel(fg: i64, bg: i64, alpha: i64) -> i64 {
+                return ((fg * alpha) + (bg * (255 - alpha))) / 255
+            }
+            fn sdf_circle_sq_f64(px: f64, py: f64, cx: f64, cy: f64, r: f64) -> f64 {
+                dx := px - cx
+                dy := py - cy
+                return (dx * dx + dy * dy) - (r * r)
+            }
+            "#,
+        ),
         "std.dist" => Some(
             r#"
             const RAFT_FOLLOWER: i64 = 0

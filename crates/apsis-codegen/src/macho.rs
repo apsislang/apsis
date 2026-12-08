@@ -10,6 +10,18 @@ const PAGE_SIZE_ARM64: usize = 0x4000; // 16 KB VM page alignment on Apple Silic
 const TEXT_OFFSET: usize = 0x800;      // Machine code offset inside `__TEXT`
 
 pub fn emit_macos_arm64_macho(module: &IrModule) -> Result<Vec<u8>, String> {
+    emit_apple_arm64_macho(module, 1, 0x000E_0000) // PLATFORM_MACOS = 1, macOS 14.0
+}
+
+pub fn emit_ios_arm64_macho(module: &IrModule) -> Result<Vec<u8>, String> {
+    emit_apple_arm64_macho(module, 2, 0x0011_0000) // PLATFORM_IOS = 2, iOS 17.0
+}
+
+fn emit_apple_arm64_macho(
+    module: &IrModule,
+    platform: u32,
+    minos: u32,
+) -> Result<Vec<u8>, String> {
     // First pass determines code size so `__TEXT` scales dynamically across N x 16KB pages
     let probe = compile_module_arm64(
         module,
@@ -152,12 +164,12 @@ pub fn emit_macos_arm64_macho(module: &IrModule) -> Result<Vec<u8>, String> {
     push_str_cmd(&mut cmds, 0x0E, 12, b"/usr/lib/dyld\0", &[]);
     ncmds += 1;
 
-    // 10. LC_BUILD_VERSION
+    // 10. LC_BUILD_VERSION (PLATFORM_MACOS = 1, PLATFORM_IOS = 2)
     cmds.extend_from_slice(&0x32u32.to_le_bytes());
     cmds.extend_from_slice(&24u32.to_le_bytes());
-    cmds.extend_from_slice(&1u32.to_le_bytes());
-    cmds.extend_from_slice(&0x000E_0000u32.to_le_bytes());
-    cmds.extend_from_slice(&0x000E_0000u32.to_le_bytes());
+    cmds.extend_from_slice(&platform.to_le_bytes());
+    cmds.extend_from_slice(&minos.to_le_bytes());
+    cmds.extend_from_slice(&minos.to_le_bytes());
     cmds.extend_from_slice(&0u32.to_le_bytes());
     ncmds += 1;
 
