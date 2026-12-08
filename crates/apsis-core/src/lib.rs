@@ -853,6 +853,83 @@ mod tests {
     }
 
     #[test]
+    fn enforces_physical_and_ai_envelopes_watts_joules_temp_stack_tokens_rate_and_determinism() {
+        // 1. Power (`watts`) exceeded: 15 W caller calling 45 W callee -> E0414
+        let bad_watts = r#"
+            @envelope(watts: 45_W)
+            fn heavy_gpu() -> i64 { return 1 }
+            @envelope(watts: 15_W)
+            fn edge_drone() -> i64 { return heavy_gpu() }
+        "#;
+        let e1 = check_source(bad_watts).unwrap_err();
+        assert!(e1.iter().any(|d| d.kind == "E0414"), "got: {e1:?}");
+
+        // 2. Energy (`joules`) & thermal (`max_temp`) exceeded -> E0414
+        let bad_thermal = r#"
+            @envelope(joules: 10_J, max_temp: 360_K)
+            fn thruster_burn() -> i64 { return 1 }
+            @envelope(joules: 2_J, max_temp: 330_K)
+            fn cruise() -> i64 { return thruster_burn() }
+        "#;
+        let e2 = check_source(bad_thermal).unwrap_err();
+        assert!(e2.iter().filter(|d| d.kind == "E0414").count() >= 2, "got: {e2:?}");
+
+        // 3. Stack (`max_stack`) exceeded by `arena_new(64)` (528 B > 256 B) -> E0414
+        let bad_stack = r#"
+            @envelope(max_stack: 256_B)
+            fn tiny_isr() -> i64 {
+                a := arena_new(64)
+                arena_free(take a)
+                return 0
+            }
+        "#;
+        let e3 = check_source(bad_stack).unwrap_err();
+        assert!(e3.iter().any(|d| d.kind == "E0414"), "got: {e3:?}");
+
+        // 4. Token ceiling (`max_tokens: 0`) calling `!Infer` -> E0414
+        let bad_tokens = r#"
+            fn ask_llm() -> f64 with !Infer { return 1.0 }
+            @envelope(max_tokens: 0)
+            fn offline_ctrl() -> f64 with !Infer { return ask_llm() }
+        "#;
+        let e4 = check_source(bad_tokens).unwrap_err();
+        assert!(e4.iter().any(|d| d.kind == "E0414"), "got: {e4:?}");
+
+        // 5. Real-time `@rate(hz: 1000)` (1000 us period) calling 5 ms planner -> E0414
+        let bad_rate = r#"
+            @envelope(wcet: 5_ms)
+            fn slow_planner() -> i64 { return 1 }
+            @rate(hz: 1000)
+            fn inner_loop() -> i64 { return slow_planner() }
+        "#;
+        let e5 = check_source(bad_rate).unwrap_err();
+        assert!(e5.iter().any(|d| d.kind == "E0414"), "got: {e5:?}");
+
+        // 6. `@envelope(determinism: strict)` rejects `!Clock`, but passes when handled!
+        let bad_det = r#"
+            @envelope(determinism: strict)
+            fn sim_step() -> i64 with !Clock { return 1 }
+        "#;
+        let e6 = check_source(bad_det).unwrap_err();
+        assert!(e6.iter().any(|d| d.kind == "E0415"), "got: {e6:?}");
+
+        let ok_all = r#"
+            @envelope(wcet: 200_us, watts: 5_W, joules: 1_J, max_temp: 320_K, max_stack: 128_B)
+            fn fast_pid() -> i64 {
+                a := arena_new(8)
+                arena_free(take a)
+                return 1
+            }
+            @rate(hz: 1000)
+            @envelope(watts: 15_W, joules: 2_J, max_temp: 330_K, max_stack: 256_B, determinism: strict)
+            fn flight_tick() -> i64 {
+                return fast_pid()
+            }
+        "#;
+        check_source(ok_all).expect("valid physical & real-time envelopes should pass");
+    }
+
+    #[test]
     fn verifies_all_golden_examples() {
         for file in [
             "../../examples/01_uart_mmio.apsis",

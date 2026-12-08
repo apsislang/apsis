@@ -68,8 +68,7 @@ struct FnSigInfo {
     params: Vec<(ParamMode, Ty)>,
     ret: Ty,
     effects: BTreeSet<String>,
-    has_wcet_envelope: bool,
-    has_zero_heap_envelope: bool,
+    envelope: EnvelopeSpec,
 }
 
 #[derive(Debug, Clone)]
@@ -170,7 +169,7 @@ impl Checker {
                 if self
                     .fns
                     .get(&f.name)
-                    .map(|s| s.has_wcet_envelope)
+                    .map(|s| s.envelope.has_wcet)
                     .unwrap_or(false)
                     && self.reaches_cycle(&f.name)
                 {
@@ -201,13 +200,40 @@ impl Checker {
     }
 
     fn register_fn_sig(&mut self, f: &FnDecl) {
-        let (has_wcet_envelope, has_zero_heap_envelope) = parse_envelope_flags(&f.attrs);
+        let envelope = parse_envelope_spec(&f.attrs);
+        if let (Some(wcet), Some(period)) = (envelope.wcet_us, envelope.period_us()) {
+            if wcet > period {
+                self.diagnostics.push(Diagnostic::error(
+                    "E0414",
+                    format!(
+                        "`@rate` violation on `{}`: WCET `{wcet} us` exceeds loop period `{period:.1} us` ({} Hz)",
+                        f.name,
+                        envelope.rate_hz.unwrap_or(0.0)
+                    ),
+                    f.span,
+                ));
+            }
+        }
+        if envelope.strict_determinism {
+            for eff in &f.effects {
+                if matches!(eff.as_str(), "Clock" | "Sensor" | "Net" | "Infer") {
+                    self.diagnostics.push(Diagnostic::error(
+                        "E0415",
+                        format!(
+                            "`@envelope(determinism: strict)` function `{}` cannot declare non-deterministic effect `!{eff}`; discharge it with `handle ... with`",
+                            f.name
+                        ),
+                        f.span,
+                    ));
+                }
+            }
+        }
         let params: Vec<(ParamMode, Ty)> = f
             .params
             .iter()
             .map(|p| {
                 let ty = self.lower_type(&p.ty);
-                if has_wcet_envelope && matches!(ty, Ty::DynTrait { .. }) {
+                if envelope.has_wcet && matches!(ty, Ty::DynTrait { .. }) {
                     self.diagnostics.push(Diagnostic::error(
                         "E0411",
                         format!(
@@ -232,8 +258,7 @@ impl Checker {
                 params,
                 ret,
                 effects,
-                has_wcet_envelope,
-                has_zero_heap_envelope,
+                envelope,
             },
         );
     }
@@ -449,7 +474,7 @@ impl Checker {
             .as_ref()
             .map(|t| self.lower_type(t))
             .unwrap_or(Ty::UnitVoid);
-        let (has_wcet, has_zero_heap) = parse_envelope_flags(&f.attrs);
+        let envelope = parse_envelope_spec(&f.attrs);
 
         for p in &f.params {
             let ty = self.lower_type(&p.ty);
@@ -471,8 +496,9 @@ impl Checker {
             fn_name: f.name.clone(),
             expected_ret,
             caller_effects,
-            has_wcet,
-            has_zero_heap,
+            has_wcet: envelope.has_wcet,
+            has_zero_heap: envelope.has_zero_heap,
+            envelope,
         };
         self.check_stmts(&f.body, &mut scope, &ctx);
 
@@ -1123,9 +1149,21 @@ impl Checker {
                 }
 
                 // Built-in `infer[T](...)` returns `Claim[T]`
-                if callee_name == "infer" {
-                    if let Some(TypeArg::Type(t)) = type_args.first() {
-                        return Ty::Claim(Box::new(self.lower_type(t)));
+                if callee_name == "infer" || callee_name == "infer_f64" {
+                    if ctx.envelope.max_tokens == Some(0) {
+                        self.diagnostics.push(Diagnostic::error(
+                            "E0414",
+                            format!(
+                                "token envelope exceeded: `@envelope(max_tokens: 0)` function `{}` cannot invoke `{callee_name}`",
+                                ctx.fn_name
+                            ),
+                            *span,
+                        ));
+                    }
+                    if callee_name == "infer" {
+                        if let Some(TypeArg::Type(t)) = type_args.first() {
+                            return Ty::Claim(Box::new(self.lower_type(t)));
+                        }
                     }
                 }
                 // Built-in `claim(x)` -> `Claim[T]` and `untrusted(x)` -> `Untrusted[T]`
@@ -1154,6 +1192,21 @@ impl Checker {
                 // Deterministic linear region arenas (`~Arena`)
                 match callee_name.as_str() {
                     "arena_new" if arg_tys.len() == 1 => {
+                        if let (Some(limit), Expr::IntLit { value, .. }) =
+                            (ctx.envelope.max_stack_bytes, &args[0].expr)
+                        {
+                            let bytes = (2 + (*value).max(0)) * 8;
+                            if bytes > limit {
+                                self.diagnostics.push(Diagnostic::error(
+                                    "E0414",
+                                    format!(
+                                        "stack envelope exceeded: `arena_new({value})` needs {bytes} B > `@envelope(max_stack: {limit}_B)` on `{}`",
+                                        ctx.fn_name
+                                    ),
+                                    *span,
+                                ));
+                            }
+                        }
                         return Ty::Linear {
                             name: "Arena".to_string(),
                         };
@@ -1491,7 +1544,10 @@ impl Checker {
                 }
 
                 if let Some(sig) = self.fns.get(&callee_name).cloned() {
-                    if ctx.has_zero_heap && !sig.has_zero_heap_envelope && sig.effects.contains("Alloc") {
+                    if ctx.has_zero_heap
+                        && !sig.envelope.has_zero_heap
+                        && sig.effects.contains("Alloc")
+                    {
                         self.diagnostics.push(Diagnostic::error(
                             "E0413",
                             format!(
@@ -1501,6 +1557,7 @@ impl Checker {
                             *span,
                         ));
                     }
+                    self.check_envelope_call(&ctx.fn_name, &ctx.envelope, &callee_name, &sig, *span);
 
                     for eff in &sig.effects {
                         if !ctx.caller_effects.contains(eff) {
@@ -1810,6 +1867,120 @@ impl Checker {
             BinOp::Pipe => rt,
         }
     }
+    fn check_envelope_call(
+        &mut self,
+        caller_name: &str,
+        caller: &EnvelopeSpec,
+        callee_name: &str,
+        callee_sig: &FnSigInfo,
+        span: Span,
+    ) {
+        let callee = &callee_sig.envelope;
+        if let (Some(c), Some(k)) = (caller.watts, callee.watts) {
+            if k > c {
+                self.diagnostics.push(Diagnostic::error(
+                    "E0414",
+                    format!(
+                        "power envelope exceeded: `{caller_name}` allows `{c} W`, but `{callee_name}` requires `{k} W`"
+                    ),
+                    span,
+                ));
+            }
+        }
+        if let (Some(c), Some(k)) = (caller.joules, callee.joules) {
+            if k > c {
+                self.diagnostics.push(Diagnostic::error(
+                    "E0414",
+                    format!(
+                        "energy envelope exceeded: `{caller_name}` allows `{c} J`, but `{callee_name}` requires `{k} J`"
+                    ),
+                    span,
+                ));
+            }
+        }
+        if let (Some(c), Some(k)) = (caller.max_temp_k, callee.max_temp_k) {
+            if k > c {
+                self.diagnostics.push(Diagnostic::error(
+                    "E0414",
+                    format!(
+                        "thermal envelope exceeded: `{caller_name}` ceiling is `{c} K`, but `{callee_name}` requires `{k} K`"
+                    ),
+                    span,
+                ));
+            }
+        }
+        if let (Some(c), Some(k)) = (caller.max_stack_bytes, callee.max_stack_bytes) {
+            if k > c {
+                self.diagnostics.push(Diagnostic::error(
+                    "E0414",
+                    format!(
+                        "stack envelope exceeded: `{caller_name}` allows `{c} B`, but `{callee_name}` requires `{k} B`"
+                    ),
+                    span,
+                ));
+            }
+        }
+        if let (Some(c), Some(k)) = (caller.max_tokens, callee.max_tokens) {
+            if k > c {
+                self.diagnostics.push(Diagnostic::error(
+                    "E0414",
+                    format!(
+                        "token envelope exceeded: `{caller_name}` allows `{c}` tokens, but `{callee_name}` requires `{k}`"
+                    ),
+                    span,
+                ));
+            }
+        }
+        if caller.max_tokens == Some(0) && callee_sig.effects.contains("Infer") {
+            self.diagnostics.push(Diagnostic::error(
+                "E0414",
+                format!(
+                    "token envelope exceeded: `@envelope(max_tokens: 0)` function `{caller_name}` cannot call `!Infer` function `{callee_name}`"
+                ),
+                span,
+            ));
+        }
+        if let (Some(limit_us), Some(k_us)) = (caller.effective_time_ceiling_us(), callee.wcet_us) {
+            if k_us > limit_us {
+                self.diagnostics.push(Diagnostic::error(
+                    "E0414",
+                    format!(
+                        "timing envelope exceeded: `{caller_name}` allows `{limit_us:.1} us`, but `{callee_name}` requires `{k_us:.1} us`"
+                    ),
+                    span,
+                ));
+            }
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default)]
+struct EnvelopeSpec {
+    has_wcet: bool,
+    wcet_us: Option<f64>,
+    has_zero_heap: bool,
+    watts: Option<f64>,
+    joules: Option<f64>,
+    max_temp_k: Option<f64>,
+    max_stack_bytes: Option<i64>,
+    max_tokens: Option<i64>,
+    strict_determinism: bool,
+    rate_hz: Option<f64>,
+}
+
+impl EnvelopeSpec {
+    fn period_us(&self) -> Option<f64> {
+        self.rate_hz.filter(|&hz| hz > 0.0).map(|hz| 1_000_000.0 / hz)
+    }
+
+    fn effective_time_ceiling_us(&self) -> Option<f64> {
+        match (self.wcet_us, self.period_us()) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (Some(a), None) => Some(a),
+            (None, Some(b)) => Some(b),
+            (None, None) => None,
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -1819,29 +1990,107 @@ struct FnCheckCtx {
     caller_effects: BTreeSet<String>,
     has_wcet: bool,
     has_zero_heap: bool,
+    envelope: EnvelopeSpec,
 }
 
-fn parse_envelope_flags(attrs: &[Attribute]) -> (bool, bool) {
-    let mut has_wcet = false;
-    let mut has_zero_heap = false;
+fn expr_to_num_and_unit(v: &Expr) -> Option<(f64, Option<&str>)> {
+    match v {
+        Expr::IntLit { value, unit, .. } => Some((*value as f64, unit.as_deref())),
+        Expr::FloatLit { value, unit, .. } => Some((*value, unit.as_deref())),
+        _ => None,
+    }
+}
+
+fn parse_envelope_spec(attrs: &[Attribute]) -> EnvelopeSpec {
+    let mut spec = EnvelopeSpec::default();
     for a in attrs {
         if a.name == "envelope" {
             for (k, v) in &a.args {
-                if k.as_deref() == Some("wcet") {
-                    has_wcet = true;
+                match k.as_deref() {
+                    Some("wcet") => {
+                        spec.has_wcet = true;
+                        if let Some((val, unit)) = expr_to_num_and_unit(v) {
+                            let us = match unit {
+                                Some("ns") => val * 1e-3,
+                                Some("ms") => val * 1_000.0,
+                                Some("s") => val * 1_000_000.0,
+                                _ => val, // default us
+                            };
+                            spec.wcet_us = Some(us);
+                        }
+                    }
+                    Some("max_heap") => {
+                        if let Expr::IntLit { value: 0, .. } = v {
+                            spec.has_zero_heap = true;
+                        }
+                    }
+                    Some("watts") => {
+                        if let Some((val, unit)) = expr_to_num_and_unit(v) {
+                            let w = match unit {
+                                Some("mW") => val * 1e-3,
+                                Some("kW") => val * 1_000.0,
+                                _ => val,
+                            };
+                            spec.watts = Some(w);
+                        }
+                    }
+                    Some("joules") => {
+                        if let Some((val, unit)) = expr_to_num_and_unit(v) {
+                            let j = match unit {
+                                Some("mJ") => val * 1e-3,
+                                Some("kJ") => val * 1_000.0,
+                                _ => val,
+                            };
+                            spec.joules = Some(j);
+                        }
+                    }
+                    Some("max_temp") => {
+                        if let Some((val, _)) = expr_to_num_and_unit(v) {
+                            spec.max_temp_k = Some(val);
+                        }
+                    }
+                    Some("max_stack") => {
+                        if let Some((val, unit)) = expr_to_num_and_unit(v) {
+                            let bytes = match unit {
+                                Some("KB") => (val * 1024.0) as i64,
+                                Some("MB") => (val * 1024.0 * 1024.0) as i64,
+                                _ => val as i64,
+                            };
+                            spec.max_stack_bytes = Some(bytes);
+                        }
+                    }
+                    Some("max_tokens") => {
+                        if let Some((val, _)) = expr_to_num_and_unit(v) {
+                            spec.max_tokens = Some(val as i64);
+                        }
+                    }
+                    Some("determinism") => {
+                        if let Expr::Path { segments, .. } = v {
+                            if segments.first().map(String::as_str) == Some("strict") {
+                                spec.strict_determinism = true;
+                            }
+                        }
+                    }
+                    _ => {}
                 }
-                if k.as_deref() == Some("max_heap") {
-                    if let Expr::IntLit { value: 0, .. } = v {
-                        has_zero_heap = true;
+            }
+        } else if a.name == "rate" {
+            for (k, v) in &a.args {
+                if k.is_none() || k.as_deref() == Some("hz") {
+                    if let Some((val, unit)) = expr_to_num_and_unit(v) {
+                        let hz = match unit {
+                            Some("kHz") => val * 1_000.0,
+                            _ => val,
+                        };
+                        spec.rate_hz = Some(hz);
                     }
                 }
             }
-        }
-        if a.name == "isr" {
-            has_zero_heap = true;
+        } else if a.name == "isr" {
+            spec.has_zero_heap = true;
         }
     }
-    (has_wcet, has_zero_heap)
+    spec
 }
 
 fn combine_units(lhs: &UnitMap, rhs: &UnitMap, rhs_sign: i32) -> UnitMap {
