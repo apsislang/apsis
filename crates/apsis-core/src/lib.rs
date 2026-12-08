@@ -745,6 +745,52 @@ mod tests {
     }
 
     #[test]
+    fn interval_abstract_interpreter_proves_and_disproves_unbounded_and_branched_contracts() {
+        // 1. 4-parameter unbounded contract (exceeds 3-param sampler) proved soundly by intervals
+        let proved_4p = r#"
+            fn sum4(a: f64, b: f64, c: f64, d: f64) -> f64
+                requires a >= 1.0
+                requires b >= 2.0
+                requires c >= 3.0
+                requires d >= 4.0
+                ensures |r| r >= 10.0
+            {
+                return a + b + c + d
+            }
+        "#;
+        check_source(proved_4p).expect("interval prover should prove 4-param contract");
+
+        // 2. 4-parameter provably impossible contract disproved soundly by intervals (`E0501`)
+        let disproved_4p = r#"
+            fn bad_sum4(a: f64, b: f64, c: f64, d: f64) -> f64
+                requires a >= 1.0
+                requires b >= 2.0
+                requires c >= 3.0
+                requires d >= 4.0
+                ensures |r| r <= 5.0
+            {
+                return a + b + c + d
+            }
+        "#;
+        let errs = check_source(disproved_4p).unwrap_err();
+        assert!(errs.iter().any(|e| e.kind == "E0501"), "got: {errs:?}");
+
+        // 3. Branch-refined `mut` assignment proves non-negative abs over all reals
+        let branched_abs = r#"
+            fn my_abs(x: f64) -> f64
+                ensures |r| r >= 0.0
+            {
+                mut y := x
+                if y < 0.0 {
+                    y = -y
+                }
+                return y
+            }
+        "#;
+        check_source(branched_abs).expect("branch-refined interval should prove my_abs >= 0");
+    }
+
+    #[test]
     fn verifies_all_golden_examples() {
         for file in [
             "../../examples/01_uart_mmio.apsis",
