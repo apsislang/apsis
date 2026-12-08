@@ -10,7 +10,7 @@ use std::time::Instant;
 
 use apsis_codegen::{emit_target_binary, Target};
 use apsis_core::{
-    c_import::import_c_header, check_file, fmt::format_source, lexer, lockfile::Lockfile,
+    c_import::import_c_header, check_file, docgen, fmt::format_source, lexer, lockfile::Lockfile,
     parse_source, semdiff, sha256,
 };
 use apsis_ir::{lower_module, Timeline, Val, Vm};
@@ -53,6 +53,7 @@ fn print_usage() {
          \x20 apsis snap prove <file.apsissnap> <kind:name>             Generate & verify O(log N) Merkle inclusion proof for one item\n\
          \x20 apsis lsp                                                 Start stdio JSON-RPC 2.0 Language Server (`apsis-lsp`)\n\
          \x20 apsis repl                                                Start interactive zero-dependency Apsis REPL\n\
+         \x20 apsis doc <file.apsis> [-o <out.md>]                      Generate Markdown API & static proof documentation\n\
          \x20 apsis playground [-o <dir>]                               Generate self-contained Wasm playground (`index.html` + `apsis.wasm`)\n\
          \x20 apsis ir <file.apsis>                                     Dump 16-byte packed SoA ApsisIR SSA & synthesized `@grad_*`\n\
          \x20 apsis ast <file.apsis>                                    Dump parsed AST\n\
@@ -92,6 +93,7 @@ fn main() -> ExitCode {
                 ExitCode::FAILURE
             }
         },
+        "doc" => cmd_doc(&args[1..]),
         "playground" => cmd_playground(&args[1..]),
         "ir" => cmd_ir(&args[1..]),
         "ast" => cmd_ast(&args[1..]),
@@ -938,6 +940,44 @@ fn cmd_snap(args: &[String]) -> ExitCode {
         );
     } else {
         print!("{rendered}");
+    }
+    ExitCode::SUCCESS
+}
+
+fn cmd_doc(args: &[String]) -> ExitCode {
+    let Some(path) = args.first() else {
+        eprintln!("usage: apsis doc <file.apsis> [-o <out.md>]");
+        return ExitCode::FAILURE;
+    };
+    let mut out_path: Option<&str> = None;
+    let mut i = 1;
+    while i < args.len() {
+        if args[i] == "-o" && i + 1 < args.len() {
+            out_path = Some(&args[i + 1]);
+            i += 2;
+        } else {
+            i += 1;
+        }
+    }
+    let (_, ast, _) = match check_file(Path::new(path)) {
+        Ok(ok) => ok,
+        Err(diags) => {
+            let src = fs::read_to_string(path).unwrap_or_default();
+            for d in diags {
+                eprint!("{}", d.render(path, &src));
+            }
+            return ExitCode::FAILURE;
+        }
+    };
+    let md = docgen::render_module_docs(path, &ast);
+    if let Some(op) = out_path {
+        if let Err(e) = fs::write(op, &md) {
+            eprintln!("error: cannot write `{op}`: {e}");
+            return ExitCode::FAILURE;
+        }
+        println!("✓ Wrote proof-aware API docs -> `{op}` ({} bytes)", md.len());
+    } else {
+        print!("{md}");
     }
     ExitCode::SUCCESS
 }

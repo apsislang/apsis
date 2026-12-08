@@ -2,6 +2,7 @@ pub mod ast;
 pub mod c_import;
 pub mod checker;
 pub mod diag;
+pub mod docgen;
 pub mod fmt;
 pub mod lexer;
 pub mod literals;
@@ -950,6 +951,30 @@ mod tests {
 
         let bad_json = r#"fn f() { _j := json"{\"a\": [1, 2, }" }"#;
         assert!(check_source(bad_json).unwrap_err().iter().any(|d| d.kind == "E0608"));
+    }
+
+    #[test]
+    fn docgen_renders_markdown_api_with_effects_envelopes_layout_and_merkle_root() {
+        let src = r#"
+            unit m
+            space World
+            @layout(bits: 8)
+            type CtrlReg = {
+                enable: u1 @ 0..1,
+                mode:   u2 @ 1..3,
+            }
+            @rate(hz: 1000)
+            @envelope(watts: 15_W, determinism: strict)
+            fn step(x: f64) -> f64 requires x >= 0.0 ensures |r| r >= 0.0 {
+                return x
+            }
+        "#;
+        let (ast, _) = check_source(src).expect("check ok");
+        let md = docgen::render_module_docs("ctrl.apsis", &ast);
+        assert!(md.contains("Merkle Root (SHA-256):"), "got:\n{md}");
+        assert!(md.contains("`type CtrlReg`") && md.contains("`@0..1`"), "got:\n{md}");
+        assert!(md.contains("`@rate(hz: 1000)`") && md.contains("watts: 15_W"), "got:\n{md}");
+        assert!(md.contains("1 req / 1 ens"), "got:\n{md}");
     }
 
     #[test]
