@@ -779,6 +779,7 @@ struct FnBuilder<'a> {
     lifted: Vec<FnDecl>,
     errors: Vec<String>,
     lift_counter: &'a mut usize,
+    defer_stack: Vec<Vec<Expr>>,
 }
 
 impl<'a> FnBuilder<'a> {
@@ -939,6 +940,7 @@ fn lower_fn(
         lifted: Vec::new(),
         errors: Vec::new(),
         lift_counter,
+        defer_stack: Vec::new(),
     };
 
     for (idx, p) in f.params.iter().enumerate() {
@@ -971,6 +973,7 @@ fn lower_fn(
 }
 
 fn lower_stmts(b: &mut FnBuilder<'_>, stmts: &[Stmt]) {
+    b.defer_stack.push(Vec::new());
     for stmt in stmts {
         if b.is_terminated(b.cur_bb) {
             break;
@@ -1140,15 +1143,37 @@ fn lower_stmts(b: &mut FnBuilder<'_>, stmts: &[Stmt]) {
                 reload_slots(b);
             }
             Stmt::Return { expr, .. } => {
-                if let Some(e) = expr {
-                    let (v, ty) = lower_expr(b, e);
+                // Evaluate return value first, then run all active `defer`s in LIFO order!
+                let ret_val = expr.as_ref().map(|e| lower_expr(b, e));
+                let active_defers: Vec<Expr> = b
+                    .defer_stack
+                    .iter()
+                    .rev()
+                    .flat_map(|scope| scope.iter().rev().cloned())
+                    .collect();
+                for de in active_defers {
+                    let _ = lower_expr(b, &de);
+                }
+                if let Some((v, ty)) = ret_val {
                     b.emit(OpCode::Ret, ty, 0, v, 0);
                 } else {
                     b.emit(OpCode::RetVoid, IrType::Void, 0, 0, 0);
                 }
             }
+            Stmt::Defer { expr, .. } => {
+                if let Some(top) = b.defer_stack.last_mut() {
+                    top.push((**expr).clone());
+                }
+            }
             Stmt::Expr { expr, .. } => {
                 let _ = lower_expr(b, expr);
+            }
+        }
+    }
+    if let Some(scope_defers) = b.defer_stack.pop() {
+        if !b.is_terminated(b.cur_bb) {
+            for de in scope_defers.into_iter().rev() {
+                let _ = lower_expr(b, &de);
             }
         }
     }
@@ -1676,33 +1701,49 @@ fn lower_expr(b: &mut FnBuilder<'_>, expr: &Expr) -> (ValueId, IrType) {
 
             (res, ret_ty)
         }
-        Expr::Binary { op, lhs, rhs, .. } => {
+        Expr::Binary { op, lhs, rhs, span } => {
             if *op == BinOp::Pipe {
-                let (lv, _) = lower_expr(b, lhs);
-                if let Expr::Call {
-                    callee,
-                    type_args,
-                    args,
-                    span,
-                } = rhs.as_ref()
-                {
-                    let mut piped_args = vec![CallArg {
-                        label: None,
-                        mode: ArgMode::Let,
-                        expr: (**lhs).clone(),
-                        span: *span,
-                    }];
-                    piped_args.extend(args.clone());
-                    let _ = lv;
-                    return lower_expr(
-                        b,
-                        &Expr::Call {
-                            callee: callee.clone(),
-                            type_args: type_args.clone(),
-                            args: piped_args,
+                match rhs.as_ref() {
+                    Expr::Call {
+                        callee,
+                        type_args,
+                        args,
+                        span: cspan,
+                    } => {
+                        let mut piped_args = vec![CallArg {
+                            label: None,
+                            mode: ArgMode::Let,
+                            expr: (**lhs).clone(),
                             span: *span,
-                        },
-                    );
+                        }];
+                        piped_args.extend(args.clone());
+                        return lower_expr(
+                            b,
+                            &Expr::Call {
+                                callee: callee.clone(),
+                                type_args: type_args.clone(),
+                                args: piped_args,
+                                span: *cspan,
+                            },
+                        );
+                    }
+                    Expr::Path { .. } => {
+                        return lower_expr(
+                            b,
+                            &Expr::Call {
+                                callee: rhs.clone(),
+                                type_args: Vec::new(),
+                                args: vec![CallArg {
+                                    label: None,
+                                    mode: ArgMode::Let,
+                                    expr: (**lhs).clone(),
+                                    span: *span,
+                                }],
+                                span: *span,
+                            },
+                        );
+                    }
+                    _ => {}
                 }
             }
             let (lv, lty) = lower_expr(b, lhs);

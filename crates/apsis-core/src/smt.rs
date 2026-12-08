@@ -199,6 +199,7 @@ fn eval_stmts(stmts: &[Stmt], env: &mut BTreeMap<String, f64>) -> Option<f64> {
             Stmt::Expr { expr, .. } => {
                 let _ = eval_expr(expr, env)?;
             }
+            Stmt::Defer { .. } => {}
             Stmt::While { .. } | Stmt::Match { .. } => return None,
         }
     }
@@ -747,7 +748,7 @@ fn eval_stmts_interval(stmts: &[Stmt], env: &mut BTreeMap<String, Interval>) -> 
                     None => r,
                 });
             }
-            Stmt::Expr { .. } => {}
+            Stmt::Expr { .. } | Stmt::Defer { .. } => {}
             Stmt::While { .. } | Stmt::Match { .. } => return None,
         }
     }

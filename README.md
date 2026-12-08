@@ -28,7 +28,7 @@ Apsis binds both extremes under one conserved mathematical type system—and com
 Built in 100% pure Rust (`std` only—**zero external crates, zero LLVM, zero `ld`, zero `clang`, zero `nvcc`**):
 
 ```bash
-# 1. Verify all 15 golden .apsis examples + run `@test` suite (~2 ms)
+# 1. Verify all 16 golden .apsis examples + run `@test` suite (~2 ms)
 cargo run -p apsis-cli -- check examples --lock
 cargo run -p apsis-cli -- test examples
 
@@ -70,7 +70,7 @@ specification is still design, not implementation.
 
 | Subsystem | Status | What actually exists |
 | :--- | :---: | :--- |
-| Lexer, parser, `apsis fmt` | ✅ | Structs, enums, traits/impls, `if/else`, `while`, `match`, closures, pipes. Formatter is indentation-based. |
+| Lexer, parser, `apsis fmt` | ✅ | Structs, enums, traits/impls, `if/else`, `while`, exhaustive `match` (`E0310`), closures, Zig-style linear-aware `defer`, and full Elixir/Gleam `|>` pipe operator (`x |> f |> g(y)`). Formatter is indentation-based. |
 | MVS `let`/`inout`/`take` & `~` linearity | ✅ | Rejects overlapping `inout` (including prefix `p` vs `p.x`, identical fields, and dynamic index aliasing `a[i]` vs `a[j]` while allowing disjoint `p.x`/`p.y` and `a[0]`/`a[1]`), use-after-`take`, `~T` copy/leak, and branch-inconsistent consumption. |
 | SI units, `Pose[A -> B]` frames | ✅ | Abelian unit exponents and frame chain checks on scalars, `Pose`, `Point3`/`Vec3`. |
 | Tensor shapes | ✅ (core) | Static shape & dtype checks across `matmul` (2D×2D, 2D×1D), `transpose`, `dot`, `elem_add`/`sub`/`mul`/`div`, `+`/`-`/`*` (including scalar scaling), `relu`/`softmax`/`gelu`/`silu`/`layer_norm`, `reduce_sum`/`mean`, and assignment/return verification. |

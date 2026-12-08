@@ -84,6 +84,7 @@ pub struct Checker {
     pub units: BTreeSet<String>,
     pub spaces: BTreeSet<String>,
     pub types: BTreeSet<String>,
+    enums: BTreeMap<String, Vec<String>>,
     fns: BTreeMap<String, FnSigInfo>,
     call_graph: BTreeMap<String, BTreeSet<String>>,
     pub diagnostics: Vec<Diagnostic>,
@@ -101,6 +102,7 @@ impl Checker {
             units: BTreeSet::new(),
             spaces: BTreeSet::new(),
             types: BTreeSet::new(),
+            enums: BTreeMap::new(),
             fns: BTreeMap::new(),
             call_graph: BTreeMap::new(),
             diagnostics: Vec::new(),
@@ -128,7 +130,14 @@ impl Checker {
                         self.check_layout_attrs(attrs, fields, *span);
                     }
                 }
-                Item::EnumDecl { name, .. } | Item::TraitDecl { name, .. } => {
+                Item::EnumDecl { name, variants, .. } => {
+                    self.types.insert(name.clone());
+                    self.enums.insert(
+                        name.clone(),
+                        variants.iter().map(|v| v.name.clone()).collect(),
+                    );
+                }
+                Item::TraitDecl { name, .. } => {
                     self.types.insert(name.clone());
                 }
                 Item::ImportDecl { .. } | Item::ConstDecl { .. } | Item::ImplDecl { .. } | Item::FnDecl(_) => {}
@@ -522,6 +531,7 @@ impl Checker {
         scope: &mut BTreeMap<String, VarBinding>,
         ctx: &FnCheckCtx,
     ) {
+        let mut deferred: Vec<&Expr> = Vec::new();
         for stmt in stmts {
             match stmt {
                 Stmt::Let {
@@ -687,6 +697,57 @@ impl Checker {
                             *span,
                         ));
                     }
+                    // Exhaustiveness check for known `enum` types (Rust/OCaml/Gleam-style E0310)
+                    let mut has_wildcard = false;
+                    let mut covered: BTreeSet<String> = BTreeSet::new();
+                    let mut inferred_enum: Option<String> = match &scrut_ty {
+                        Ty::Named { name } if self.enums.contains_key(name) => Some(name.clone()),
+                        _ => None,
+                    };
+                    for arm in arms {
+                        match &arm.pattern {
+                            Pattern::Wildcard(_) | Pattern::Ident(_, _) => {
+                                has_wildcard = true;
+                            }
+                            Pattern::Variant { path, .. } => {
+                                if let Some(vname) = path.last() {
+                                    covered.insert(vname.clone());
+                                }
+                                if inferred_enum.is_none()
+                                    && path.len() >= 2
+                                    && self.enums.contains_key(&path[0])
+                                {
+                                    inferred_enum = Some(path[0].clone());
+                                }
+                            }
+                            Pattern::IntLit(_, _) => {}
+                        }
+                    }
+                    if !has_wildcard {
+                        if let Some(enum_name) = inferred_enum {
+                            if let Some(all_variants) = self.enums.get(&enum_name) {
+                                let missing: Vec<&str> = all_variants
+                                    .iter()
+                                    .filter(|v| !covered.contains(v.as_str()))
+                                    .map(String::as_str)
+                                    .collect();
+                                if !missing.is_empty() {
+                                    self.diagnostics.push(Diagnostic::error(
+                                        "E0310",
+                                        format!(
+                                            "non-exhaustive `match` on enum `{enum_name}`: missing variant(s) {}",
+                                            missing
+                                                .iter()
+                                                .map(|v| format!("`{enum_name}.{v}`"))
+                                                .collect::<Vec<_>>()
+                                                .join(", ")
+                                        ),
+                                        *span,
+                                    ));
+                                }
+                            }
+                        }
+                    }
                     for arm in arms {
                         let mut arm_scope = scope.clone();
                         if let Pattern::Variant { bindings, .. } = &arm.pattern {
@@ -724,10 +785,17 @@ impl Checker {
                         .unwrap_or(Ty::UnitVoid);
                     self.verify_assignable(&ctx.expected_ret, &actual, *span);
                 }
+                Stmt::Defer { expr, .. } => {
+                    deferred.push(expr.as_ref());
+                }
                 Stmt::Expr { expr, .. } => {
                     self.check_expr(expr, scope, ctx);
                 }
             }
+        }
+        // Check deferred statements in LIFO order at scope exit (consumes `take` linear resources!)
+        for def_expr in deferred.into_iter().rev() {
+            self.check_expr(def_expr, scope, ctx);
         }
     }
 
@@ -1665,6 +1733,46 @@ impl Checker {
                 Ty::Unknown
             }
             Expr::Binary { op, lhs, rhs, span } => {
+                if *op == BinOp::Pipe {
+                    // Desugar Elixir/Gleam pipe `x |> f` -> `f(x)` and `x |> f(a, b)` -> `f(x, a, b)`
+                    let desugared = match rhs.as_ref() {
+                        Expr::Call {
+                            callee,
+                            type_args,
+                            args,
+                            span: cspan,
+                        } => {
+                            let mut piped = vec![CallArg {
+                                label: None,
+                                mode: ArgMode::Let,
+                                expr: (**lhs).clone(),
+                                span: *span,
+                            }];
+                            piped.extend(args.clone());
+                            Some(Expr::Call {
+                                callee: callee.clone(),
+                                type_args: type_args.clone(),
+                                args: piped,
+                                span: *cspan,
+                            })
+                        }
+                        Expr::Path { .. } => Some(Expr::Call {
+                            callee: rhs.clone(),
+                            type_args: Vec::new(),
+                            args: vec![CallArg {
+                                label: None,
+                                mode: ArgMode::Let,
+                                expr: (**lhs).clone(),
+                                span: *span,
+                            }],
+                            span: *span,
+                        }),
+                        _ => None,
+                    };
+                    if let Some(call_expr) = desugared {
+                        return self.check_expr(&call_expr, scope, ctx);
+                    }
+                }
                 let lt = self.check_expr(lhs, scope, ctx);
                 let rt = self.check_expr(rhs, scope, ctx);
                 self.check_binary(*op, lt, rt, *span)

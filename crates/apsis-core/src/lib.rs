@@ -978,6 +978,46 @@ mod tests {
     }
 
     #[test]
+    fn enforces_exhaustive_enum_match_linear_defer_and_typed_pipes() {
+        // 1. Non-exhaustive enum match missing `Mode.Turbo` -> E0310
+        let non_exhaustive = r#"
+            enum Mode { Fast, Safe, Turbo }
+            fn f(m: Mode) -> i64 {
+                match m {
+                    Mode.Fast => { return 1 }
+                    Mode.Safe => { return 2 }
+                }
+                return 0
+            }
+        "#;
+        let e1 = check_source(non_exhaustive).unwrap_err();
+        assert!(
+            e1.iter().any(|d| d.kind == "E0310" && d.message.contains("Mode.Turbo")),
+            "expected E0310 missing Mode.Turbo, got: {e1:?}"
+        );
+
+        // 2. Linear `defer arena_free(take a)` satisfies linearity across early returns
+        let defer_ok = r#"
+            fn f(early: bool) -> i64 {
+                a := arena_new(4)
+                defer arena_free(take a)
+                if early { return 1 }
+                return 2
+            }
+        "#;
+        check_source(defer_ok).expect("linear defer should satisfy linearity");
+
+        // 3. Piping `Secret[i64]` into `print_i64` is statically rejected (`E0406`)
+        let bad_pipe = r#"
+            fn leak(s: Secret[i64]) with !IO {
+                s |> print_i64
+            }
+        "#;
+        let e3 = check_source(bad_pipe).unwrap_err();
+        assert!(e3.iter().any(|d| d.kind == "E0406"), "expected E0406, got: {e3:?}");
+    }
+
+    #[test]
     fn verifies_all_golden_examples() {
         for file in [
             "../../examples/01_uart_mmio.apsis",
@@ -995,6 +1035,7 @@ mod tests {
             "../../examples/13_constant_time_crypto.apsis",
             "../../examples/14_pqc_and_envelopes.apsis",
             "../../examples/15_colorless_concurrency.apsis",
+            "../../examples/16_best_of_all_worlds.apsis",
         ] {
             let src = std::fs::read_to_string(
                 std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(file),

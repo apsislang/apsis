@@ -1805,4 +1805,98 @@ mod tests {
             assert_eq!(out, "199", "Wasm V8 bounded chan/select2 mismatch");
         }
     }
+
+    #[test]
+    fn executes_zig_defer_lifo_and_elixir_pipe_across_all_six_targets() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let src = r#"
+            fn double(x: i64) -> i64 { return x * 2 }
+            fn add_k(x: i64, k: i64) -> i64 { return x + k }
+            fn run_pipeline(seed: i64, early: bool) -> i64 {
+                a := arena_new(4)
+                defer arena_free(take a)
+                sb := secret_buf_new(2)
+                defer secret_buf_zeroize(take sb)
+                _0 := arena_push(inout a, seed)
+                _1 := secret_buf_push(inout sb, secret(seed))
+                if early {
+                    return arena_get(a, 0) |> double |> add_k(5)
+                }
+                return arena_get(a, 0) |> double |> add_k(10) |> double
+            }
+            fn main() -> i64 with !IO {
+                // 25 + 60 = 85
+                print_i64(run_pipeline(10, true) + run_pipeline(10, false))
+                return 0
+            }
+        "#;
+        let (ast, _) = check_source(src).expect("check ok");
+        let ir = lower_module(&ast);
+        let expected = "85\n";
+
+        // 1. VM
+        let mut vm = apsis_ir::Vm::new(&ir, apsis_ir::Timeline::new_live());
+        let (ret, _) = vm.call_fn("main", vec![]).expect("vm run");
+        assert_eq!(ret, apsis_ir::Val::Int(0));
+        assert_eq!(vm.timeline.stdout_log.join("\n") + "\n", expected);
+
+        // 2. macOS ARM64 native
+        #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+        {
+            let macho = emit_target_binary(&ir, Target::MacosArm64).expect("macho emit");
+            let bin = std::env::temp_dir().join(format!("apsis_defer_mac_{}", std::process::id()));
+            std::fs::write(&bin, &macho).unwrap();
+            std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+            let out = std::process::Command::new(&bin).output().expect("run macos-arm64");
+            let _ = std::fs::remove_file(&bin);
+            assert_eq!(out.status.code(), Some(0));
+            assert_eq!(String::from_utf8_lossy(&out.stdout), expected);
+        }
+
+        // 3 & 4. Linux ARM64 + Linux x86_64 via Colima
+        let colima_ok = std::process::Command::new("colima")
+            .args(["ssh", "--", "true"])
+            .output()
+            .is_ok_and(|o| o.status.success());
+        if colima_ok {
+            let dir = workspace_root().join("target/lnx");
+            let _ = std::fs::create_dir_all(&dir);
+            for (name, target) in [
+                ("linux_arm64", Target::LinuxArm64),
+                ("linux_x86_64", Target::LinuxX86_64),
+            ] {
+                let elf = emit_target_binary(&ir, target).expect("elf emit");
+                let bin = dir.join(format!("defer_{name}_{}", std::process::id()));
+                std::fs::write(&bin, &elf).unwrap();
+                std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+                let out = std::process::Command::new("colima")
+                    .args(["ssh", "--"])
+                    .arg(&bin)
+                    .output()
+                    .expect("run linux elf via colima");
+                let _ = std::fs::remove_file(&bin);
+                assert_eq!(out.status.code(), Some(0), "{name} non-zero exit");
+                assert_eq!(String::from_utf8_lossy(&out.stdout), expected);
+            }
+        }
+
+        // 5. Linux RISC-V 64 ELF64
+        let rv_elf = emit_target_binary(&ir, Target::LinuxRiscv64).expect("rv64 elf emit");
+        let mut rv_emu = rv64_emu::Rv64Emu::from_elf(&rv_elf, 1 << 20).expect("load rv64 elf");
+        assert_eq!(rv_emu.run(5_000_000).expect("run rv64 elf"), 0);
+        assert_eq!(String::from_utf8_lossy(&rv_emu.stdout), expected);
+
+        // 6. WebAssembly (V8)
+        let pure_src = src.replace(
+            "fn main() -> i64 with !IO {\n                // 25 + 60 = 85\n                print_i64(run_pipeline(10, true) + run_pipeline(10, false))\n                return 0\n            }",
+            "fn main() -> i64 { return run_pipeline(10, true) + run_pipeline(10, false) }",
+        );
+        let (past, _) = check_source(&pure_src).expect("pure check ok");
+        let pir = lower_module(&past);
+        let wasm = emit_target_binary(&pir, Target::Wasm32).expect("wasm emit");
+        if let Some(out) = run_wasm_in_node(&wasm, "console.log(e.main().toString());") {
+            assert_eq!(out, "85", "Wasm V8 defer/pipe mismatch");
+        }
+    }
 }

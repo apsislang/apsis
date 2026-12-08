@@ -747,6 +747,13 @@ impl Parser {
     fn parse_stmt(&mut self) -> Result<Stmt, Diagnostic> {
         let start = self.peek().span;
 
+        if self.eat(&TokenKind::Defer) {
+            let expr = self.parse_expr()?;
+            return Ok(Stmt::Defer {
+                expr: Box::new(expr),
+                span: start,
+            });
+        }
         if self.eat(&TokenKind::Return) {
             let expr = if !matches!(self.peek().kind, TokenKind::Semi | TokenKind::RBrace) {
                 Some(Box::new(self.parse_expr()?))

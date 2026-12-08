@@ -210,6 +210,10 @@ pub enum Stmt {
         expr: Option<Box<Expr>>,
         span: Span,
     },
+    Defer {
+        expr: Box<Expr>,
+        span: Span,
+    },
     Expr {
         expr: Box<Expr>,
         span: Span,

@@ -449,6 +449,11 @@ fn fmt_stmt(st: &Stmt, out: &mut String) {
             fmt_expr(expr, out);
             out.push(';');
         }
+        Stmt::Defer { expr, .. } => {
+            out.push_str("defer ");
+            fmt_expr(expr, out);
+            out.push(';');
+        }
         Stmt::Return { expr, .. } => {
             out.push_str("ret ");
             if let Some(e) = expr {

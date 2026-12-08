@@ -1,0 +1,50 @@
+// Apsis Example 16: "Best of All Worlds"
+// - Zig-style `defer` upgraded with linear `~T` consumption guarantees across early returns
+// - Elixir/Gleam/OCaml `|>` pipe operator (`x |> f |> g(y)`) with full effect/type checking
+// - Rust/OCaml/Gleam exhaustive `enum` `match` checking (`E0310`)
+
+enum FlightMode {
+    Hover,
+    Cruise,
+    ReturnHome,
+}
+
+fn double(x: i64) -> i64 { return x * 2 }
+fn add_k(x: i64, k: i64) -> i64 { return x + k }
+
+fn mode_gain(m: FlightMode) -> i64 {
+    match m {
+        FlightMode.Hover => { return 1 }
+        FlightMode.Cruise => { return 2 }
+        FlightMode.ReturnHome => { return 3 }
+    }
+    return 0
+}
+
+fn guarded_pipeline(seed: i64, early: bool) -> i64 {
+    // Linear arena & secret buffer are guaranteed freed/zeroized on EVERY return path!
+    a := arena_new(4)
+    defer arena_free(take a)
+    sb := secret_buf_new(2)
+    defer secret_buf_zeroize(take sb)
+
+    _0 := arena_push(inout a, seed)
+    _1 := secret_buf_push(inout sb, secret(seed))
+
+    if early {
+        return arena_get(a, 0) |> double |> add_k(5)
+    }
+    return arena_get(a, 0) |> double |> add_k(10) |> double
+}
+
+@test
+fn test_best_of_all_worlds() -> i64 {
+    // early=true:  (10 * 2) + 5 = 25
+    // early=false: ((10 * 2) + 10) * 2 = 60
+    // mode_gain(Cruise) = 2 -> total = 87
+    return guarded_pipeline(10, true) + guarded_pipeline(10, false) + mode_gain(FlightMode.Cruise)
+}
+
+fn main() -> i64 {
+    return test_best_of_all_worlds()
+}
