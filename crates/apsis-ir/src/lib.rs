@@ -555,4 +555,48 @@ mod tests {
         let (res35, _) = vm35.call_fn("main", vec![]).expect("vm ex35");
         assert_eq!(res35, Val::Int(8196));
     }
+
+    #[test]
+    fn optimizer_performs_intra_block_cse_and_bitwise_identities() {
+        let src = r#"
+            fn k(x: i64, y: i64) -> i64 {
+                a := (x + y) | 0
+                b := (y + x) ^ 0
+                c := (x ^ x) + (b << 0)
+                return a + c
+            }
+            fn main() -> i64 {
+                return k(10, 25)
+            }
+        "#;
+        let (ast, _) = check_source(src).expect("check ok");
+        let ir = lower_module(&ast);
+        let kf = ir.functions.iter().find(|f| f.name == "k").expect("fn k");
+        let live_adds = kf.blocks[0]
+            .insts
+            .iter()
+            .filter(|&&vid| kf.ops[vid as usize].opcode == OpCode::Add)
+            .count();
+        let live_bitwise = kf.blocks[0]
+            .insts
+            .iter()
+            .filter(|&&vid| {
+                matches!(
+                    kf.ops[vid as usize].opcode,
+                    OpCode::BitOr | OpCode::BitXor | OpCode::Shl
+                )
+            })
+            .count();
+        assert_eq!(
+            live_adds, 2,
+            "CSE must deduplicate commutative (x+y)/(y+x) leaving only 2 Adds (`x+y` and `a+c`), got {live_adds}"
+        );
+        assert_eq!(
+            live_bitwise, 0,
+            "bitwise identities must eliminate `| 0`, `^ 0`, `^ x`, and `<< 0`"
+        );
+        let mut vm = Vm::new(&ir, Timeline::new_live());
+        let (res, _) = vm.call_fn("main", vec![]).expect("vm ok");
+        assert_eq!(res, Val::Int(70));
+    }
 }

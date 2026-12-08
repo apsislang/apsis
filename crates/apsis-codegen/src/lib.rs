@@ -1,4 +1,5 @@
 pub mod arm64;
+pub mod arm64_emu;
 pub mod concurrency;
 pub mod elf;
 pub mod gpu;
@@ -3049,5 +3050,91 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn executes_freestanding_arm64_in_baremetal_emulator() {
+        let run_arm64 = |src: &str| -> i64 {
+            let (ast, _) = check_source(src).expect("check ok");
+            let ir = lower_module(&ast);
+            let img = emit_target_binary(&ir, Target::FreestandingArm64)
+                .expect("freestanding-arm64 emit");
+            arm64_emu::execute_freestanding_arm64(&img, 500_000).expect("arm64_emu ok")
+        };
+
+        // 1. Recursive Fibonacci on bare-metal AArch64
+        let fib_src = r#"
+            fn fib(n: i64) -> i64 {
+                if n <= 1 { return n }
+                return fib(n - 1) + fib(n - 2)
+            }
+            fn main() -> i64 { return fib(10) }
+        "#;
+        assert_eq!(run_arm64(fib_src), 55);
+
+        // 2. IEEE-754 FP64 reverse-mode autodiff + NaN-safe comparisons + i64<->f64 on bare-metal AArch64
+        let fp_src = r#"
+            fn sq_loss(w: f64, x: f64, target: f64) -> f64 {
+                err := w * x - target
+                return err * err
+            }
+            fn main() -> i64 {
+                g := grad_sq_loss(3.0, 4.0, 10.0)
+                z := 0.0
+                nan := z / z
+                n_eq := if nan == nan { 1 } else { 0 }
+                n_ne := if nan != nan { 1 } else { 0 }
+                b := i64_to_f64(5) * 2.0
+                // g=16, b=10 => 26; n_eq=0, n_ne=1 => 2601
+                return f64_to_i64(g + b) * 100 + n_eq * 10 + n_ne
+            }
+        "#;
+        assert_eq!(run_arm64(fp_src), 2601);
+
+        // 3. Zero-heap `~Arena` + `~Budget` on bare-metal AArch64
+        let res_src = r#"
+            fn main() -> i64 {
+                a := arena_new(4)
+                arena_push(inout a, 10)
+                arena_push(inout a, 32)
+                s := arena_get(a, 0) + arena_get(a, 1)
+                arena_free(take a)
+                b := budget_new(100)
+                ok := budget_try_spend(inout b, 30)
+                rem := budget_remaining(b)
+                budget_close(take b)
+                if ok { return s + rem }
+                return 0
+            }
+        "#;
+        assert_eq!(run_arm64(res_src), 112);
+
+        // 4. Real golden examples 34 (ghost + tagged ADTs), 36 (match expr + std.db/arrow),
+        //    and 38 (@profile(freestanding) + std.sync + std.arena + std.io) on bare-metal AArch64!
+        let s34 = std::fs::read_to_string(
+            workspace_root().join("examples/34_ghost_proofs_and_adts.apsis"),
+        )
+        .unwrap();
+        assert_eq!(run_arm64(&s34), 722);
+
+        let s36 = std::fs::read_to_string(
+            workspace_root().join("examples/36_match_expr_soa_shard_db.apsis"),
+        )
+        .unwrap();
+        assert_eq!(run_arm64(&s36), 218);
+
+        let s38 = std::fs::read_to_string(
+            workspace_root().join("examples/38_baremetal_arm64_sync_arena_io.apsis"),
+        )
+        .unwrap();
+        assert_eq!(run_arm64(&s38), 122);
+        assert_eq!(compile_and_emulate_rv64(&s38).unwrap(), 122);
+
+        let s39 = std::fs::read_to_string(
+            workspace_root().join("examples/39_dsp_net_and_ir_opt.apsis"),
+        )
+        .unwrap();
+        assert_eq!(run_arm64(&s39), 113);
+        assert_eq!(compile_and_emulate_rv64(&s39).unwrap(), 113);
     }
 }

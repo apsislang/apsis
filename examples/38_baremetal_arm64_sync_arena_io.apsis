@@ -1,0 +1,46 @@
+// 38_baremetal_arm64_sync_arena_io.apsis — `@profile(freestanding)` bare-metal ARM64/RV64
+// using `std.sync` (seqlock/backoff), `std.arena` (region sizing), and `std.io` (ZigZag/varint/checksum).
+
+@profile(freestanding)
+
+import std.sync
+import std.arena
+import std.io
+
+@test
+fn test_sync_arena_io_freestanding() -> bool {
+    seq_ok := seq_lock_consistent(4, 4)
+    seq_bad := seq_lock_consistent(3, 3)
+    bo := backoff_steps(3, 64)
+    bar := barrier_ready(4, 4)
+
+    fit := arena_can_fit(13, 32, 64)
+    rem := arena_remaining_bytes(48, 64)
+    util := arena_utilization_pct(48, 64)
+
+    zz := zigzag_encode(-19)
+    zz_back := zigzag_decode(zz)
+    vlen := varint_encoded_len(300)
+    csum := net_checksum_fold16(65535 + 1)
+
+    return seq_ok == 1
+        && seq_bad == 0
+        && bo == 8
+        && bar == 1
+        && fit == 1
+        && rem == 16
+        && util == 75
+        && zz == 37
+        && zz_back == -19
+        && vlen == 2
+        && csum == 65534
+}
+
+fn main() -> i64 {
+    zz := zigzag_encode(-19)
+    bo := backoff_steps(3, 64)
+    util := arena_utilization_pct(48, 64)
+    vlen := varint_encoded_len(300)
+    // 37 + 8 + 75 + 2 = 122
+    return zz + bo + util + vlen
+}

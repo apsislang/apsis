@@ -3,13 +3,14 @@
 //! Operates directly over flat 16-byte `IrOp` arrays in-place, shrinking synthesized
 //! `@grad_*` reverse-mode autodiff kernels (`1.0 * x -> x`, `0.0 + x -> x`) before codegen.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use crate::ir::*;
 
 #[derive(Debug, Clone, Copy, Default)]
 pub struct OptStats {
     pub folded_constants: usize,
     pub algebraic_rewrites: usize,
+    pub cse_eliminated: usize,
     pub eliminated_dead_ops: usize,
 }
 
@@ -19,6 +20,7 @@ pub fn optimize_module(module: &mut IrModule) -> OptStats {
         let s = optimize_fn(f);
         total.folded_constants += s.folded_constants;
         total.algebraic_rewrites += s.algebraic_rewrites;
+        total.cse_eliminated += s.cse_eliminated;
         total.eliminated_dead_ops += s.eliminated_dead_ops;
     }
     total
@@ -264,6 +266,155 @@ pub fn optimize_fn(f: &mut IrFunction) -> OptStats {
                         b: 0,
                     };
                     stats.algebraic_rewrites += 1;
+                }
+            } else if op.opcode == OpCode::Div && cb == Some(1) {
+                alias_of[vid] = op.a;
+                stats.algebraic_rewrites += 1;
+            } else if op.opcode == OpCode::BitAnd {
+                if cb == Some(0) || ca == Some(0) {
+                    let pidx = f.int_pool.len() as u32;
+                    f.int_pool.push(0);
+                    f.ops[vid] = IrOp {
+                        opcode: OpCode::ConstInt,
+                        ty: IrType::I64,
+                        flags: 0,
+                        a: pidx,
+                        b: 0,
+                    };
+                    stats.algebraic_rewrites += 1;
+                } else if op.a == op.b {
+                    alias_of[vid] = op.a;
+                    stats.algebraic_rewrites += 1;
+                }
+            } else if op.opcode == OpCode::BitOr {
+                if cb == Some(0) || op.a == op.b {
+                    alias_of[vid] = op.a;
+                    stats.algebraic_rewrites += 1;
+                } else if ca == Some(0) {
+                    alias_of[vid] = op.b;
+                    stats.algebraic_rewrites += 1;
+                }
+            } else if op.opcode == OpCode::BitXor {
+                if cb == Some(0) {
+                    alias_of[vid] = op.a;
+                    stats.algebraic_rewrites += 1;
+                } else if ca == Some(0) {
+                    alias_of[vid] = op.b;
+                    stats.algebraic_rewrites += 1;
+                } else if op.a == op.b {
+                    let pidx = f.int_pool.len() as u32;
+                    f.int_pool.push(0);
+                    f.ops[vid] = IrOp {
+                        opcode: OpCode::ConstInt,
+                        ty: IrType::I64,
+                        flags: 0,
+                        a: pidx,
+                        b: 0,
+                    };
+                    stats.algebraic_rewrites += 1;
+                }
+            } else if matches!(op.opcode, OpCode::Shl | OpCode::Shr) && cb == Some(0) {
+                alias_of[vid] = op.a;
+                stats.algebraic_rewrites += 1;
+            }
+        }
+    }
+
+    // Pass 2b: Intra-block Common Subexpression Elimination (Local Value Numbering)
+    let block_insts: Vec<Vec<ValueId>> = f.blocks.iter().map(|b| b.insts.clone()).collect();
+    for insts in &block_insts {
+        let mut vn: BTreeMap<(u8, u8, ValueId, ValueId), ValueId> = BTreeMap::new();
+        for &vid in insts {
+            let mut op = f.ops[vid as usize];
+            match op.opcode {
+                OpCode::Neg
+                | OpCode::Not
+                | OpCode::ClaimWrap
+                | OpCode::FieldGet
+                | OpCode::VariantTagEq
+                | OpCode::Ret => {
+                    op.a = resolve(op.a, &alias_of);
+                }
+                OpCode::Move if op.flags == 0 => {
+                    op.b = resolve(op.b, &alias_of);
+                }
+                OpCode::Add
+                | OpCode::Sub
+                | OpCode::Mul
+                | OpCode::Div
+                | OpCode::Rem
+                | OpCode::Eq
+                | OpCode::NotEq
+                | OpCode::Lt
+                | OpCode::LtEq
+                | OpCode::Gt
+                | OpCode::GtEq
+                | OpCode::And
+                | OpCode::Or
+                | OpCode::BitAnd
+                | OpCode::BitOr
+                | OpCode::BitXor
+                | OpCode::Shl
+                | OpCode::Shr
+                | OpCode::ArrayGet => {
+                    op.a = resolve(op.a, &alias_of);
+                    op.b = resolve(op.b, &alias_of);
+                }
+                OpCode::Call | OpCode::EffectCall => {
+                    let cidx = op.a as usize;
+                    for arg in &mut f.calls[cidx].args {
+                        *arg = resolve(*arg, &alias_of);
+                    }
+                }
+                OpCode::BranchIf => {
+                    let bidx = op.a as usize;
+                    f.branches[bidx].cond = resolve(f.branches[bidx].cond, &alias_of);
+                }
+                _ => {}
+            }
+            f.ops[vid as usize] = op;
+
+            let is_cse_pure = matches!(
+                op.opcode,
+                OpCode::Add
+                    | OpCode::Sub
+                    | OpCode::Mul
+                    | OpCode::BitAnd
+                    | OpCode::BitOr
+                    | OpCode::BitXor
+                    | OpCode::Shl
+                    | OpCode::Shr
+                    | OpCode::Eq
+                    | OpCode::NotEq
+                    | OpCode::Lt
+                    | OpCode::LtEq
+                    | OpCode::Gt
+                    | OpCode::GtEq
+                    | OpCode::Neg
+                    | OpCode::Not
+            );
+            if is_cse_pure && alias_of[vid as usize] == vid {
+                let commutative = matches!(
+                    op.opcode,
+                    OpCode::Add
+                        | OpCode::Mul
+                        | OpCode::BitAnd
+                        | OpCode::BitOr
+                        | OpCode::BitXor
+                        | OpCode::Eq
+                        | OpCode::NotEq
+                );
+                let (ka, kb) = if commutative && op.a > op.b {
+                    (op.b, op.a)
+                } else {
+                    (op.a, op.b)
+                };
+                let key = (op.opcode as u8, op.ty as u8, ka, kb);
+                if let Some(&prev) = vn.get(&key) {
+                    alias_of[vid as usize] = prev;
+                    stats.cse_eliminated += 1;
+                } else {
+                    vn.insert(key, vid);
                 }
             }
         }

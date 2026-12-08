@@ -787,6 +787,9 @@ fn cmd_audit(args: &[String]) -> ExitCode {
                 let mut enclaves = 0usize;
                 let mut envelopes = 0usize;
                 let mut secret_fns = 0usize;
+                let mut ghost_fns = 0usize;
+                let mut soa_types = 0usize;
+                let mut shard_fns = 0usize;
                 for a in &ast.attrs {
                     if a.name == "profile" {
                         for (_, v) in &a.args {
@@ -799,12 +802,22 @@ fn cmd_audit(args: &[String]) -> ExitCode {
                     }
                 }
                 for item in &ast.items {
+                    if let apsis_core::ast::Item::TypeDecl { attrs, .. } = item {
+                        if attrs.iter().any(|a| a.name == "soa") {
+                            soa_types += 1;
+                        }
+                    }
                     if let apsis_core::ast::Item::FnDecl(fd) = item {
+                        if fd.is_ghost {
+                            ghost_fns += 1;
+                        }
                         for a in &fd.attrs {
                             if a.name == "enclave" {
                                 enclaves += 1;
                             } else if a.name == "envelope" || a.name == "rate" || a.name == "isr" {
                                 envelopes += 1;
+                            } else if a.name == "shard" {
+                                shard_fns += 1;
                             } else if a.name == "profile" {
                                 for (_, v) in &a.args {
                                     if let apsis_core::ast::Expr::Path { segments, .. } = v {
@@ -829,17 +842,18 @@ fn cmd_audit(args: &[String]) -> ExitCode {
                 };
                 if json_mode {
                     json_entries.push(format!(
-                        "  {{\"file\": \"{display}\", \"status\": \"pass\", \"profiles\": \"{prof_s}\", \"enclaves\": {enclaves}, \"envelopes\": {envelopes}, \"secret_fns\": {secret_fns}, \"contracts\": {}, \"merkle_root\": \"{}\"}}",
+                        "  {{\"file\": \"{display}\", \"status\": \"pass\", \"profiles\": \"{prof_s}\", \"enclaves\": {enclaves}, \"envelopes\": {envelopes}, \"secret_fns\": {secret_fns}, \"ghost_fns\": {ghost_fns}, \"soa_types\": {soa_types}, \"shard_fns\": {shard_fns}, \"contracts\": {}, \"merkle_root\": \"{}\"}}",
                         summary.contracts_verified, snap.root_hash
                     ));
                 } else {
                     println!(
-                        "  \x1b[1;32mPASS\x1b[0m {:<40} profile={:<12} enclave={} env={} ct={} root={}",
+                        "  \x1b[1;32mPASS\x1b[0m {:<40} profile={:<12} enclave={} env={} ct={} ghost={} root={}",
                         display,
                         prof_s,
                         enclaves,
                         envelopes,
                         secret_fns,
+                        ghost_fns,
                         &snap.root_hash[..12]
                     );
                 }

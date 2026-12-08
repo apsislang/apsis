@@ -1,0 +1,51 @@
+// 39_dsp_net_and_ir_opt.apsis — Zero-heap `std.dsp` (EMA, FIR, biquad IIR) and `std.net`
+// (IPv4 CIDR subnetting, TCP flags, hton16/hton32) + ApsisIR CSE & bitwise identities!
+
+import std.dsp
+import std.net
+
+fn cse_and_bitwise_kernel(x: i64, y: i64) -> i64 {
+    // CSE deduplicates `(x + y)` and `(y + x)`; bitwise identities simplify `| 0`, `^ 0`, `<< 0`
+    a := (x + y) | 0
+    b := (y + x) ^ 0
+    c := (x ^ x) + (b << 0)
+    return a + c
+}
+
+@test
+fn test_dsp_and_net_primitives() -> bool {
+    y_ema := ema_filter(10.0, 20.0, 0.25)
+    y_fir := fir3_step(1.0, 2.0, 3.0, 0.5, 0.25, 0.25)
+    y_bq := biquad_step(2.0, 1.0, 0.0, 0.5, 0.0, 0.5, 0.25, 0.0, 0.5, 0.0)
+    zc := zero_crossing(-0.1, 0.2)
+
+    ip := ipv4_pack(10, 0, 12, 42)
+    net := ipv4_pack(10, 0, 0, 0)
+    in_sub := ipv4_in_subnet(ip, net, 16)
+    oct2 := ipv4_octet(ip, 2)
+    syn_ack := TCP_SYN | TCP_ACK
+    has_sa := tcp_flags_has(syn_ack, TCP_SYN | TCP_ACK)
+    sw16 := hton16(0x1234)
+    eph := port_is_ephemeral(50000)
+
+    return y_ema == 12.5
+        && y_fir == 1.75
+        && y_bq == 1.0
+        && zc == 1
+        && in_sub == 1
+        && oct2 == 12
+        && has_sa == 1
+        && sw16 == 0x3412
+        && eph == 1
+        && cse_and_bitwise_kernel(10, 25) == 70
+}
+
+fn main() -> i64 {
+    ip := ipv4_pack(10, 0, 12, 42)
+    net := ipv4_pack(10, 0, 0, 0)
+    in_sub := ipv4_in_subnet(ip, net, 16)
+    oct := ipv4_octet(ip, 3)
+    k := cse_and_bitwise_kernel(10, 25)
+    // 1 + 42 + 70 = 113
+    return in_sub + oct + k
+}

@@ -923,9 +923,179 @@ pub fn builtin_std_module(path: &[String]) -> Option<&'static str> {
             }
             "#,
         ),
-        "std.sync" | "std.arena" | "std.io" => {
-            Some("")
-        }
+        "std.sync" => Some(
+            r#"
+            fn seq_lock_is_writing(seq: i64) -> i64 {
+                return seq & 1
+            }
+            fn seq_lock_consistent(seq_start: i64, seq_end: i64) -> i64 {
+                if (seq_start & 1) == 0 && seq_start == seq_end {
+                    return 1
+                }
+                return 0
+            }
+            fn backoff_steps(attempt: i64, max_steps: i64) -> i64 {
+                if attempt <= 0 {
+                    return 1
+                }
+                mut s := 1 << (attempt & 15)
+                if s > max_steps {
+                    s = max_steps
+                }
+                return s
+            }
+            fn barrier_ready(arrived: i64, parties: i64) -> i64 {
+                if parties > 0 && arrived >= parties {
+                    return 1
+                }
+                return 0
+            }
+            "#,
+        ),
+        "std.arena" => Some(
+            r#"
+            fn arena_align8(n: i64) -> i64 {
+                return (n + 7) & (-8)
+            }
+            fn arena_can_fit(used: i64, req: i64, cap: i64) -> i64 {
+                if req < 0 {
+                    return 0
+                }
+                if arena_align8(used) + req <= cap {
+                    return 1
+                }
+                return 0
+            }
+            fn arena_remaining_bytes(used: i64, cap: i64) -> i64 {
+                rem := cap - used
+                if rem < 0 {
+                    return 0
+                }
+                return rem
+            }
+            fn arena_utilization_pct(used: i64, cap: i64) -> i64 {
+                if cap <= 0 {
+                    return 0
+                }
+                return (used * 100) / cap
+            }
+            "#,
+        ),
+        "std.io" => Some(
+            r#"
+            fn zigzag_encode(n: i64) -> i64 {
+                if n >= 0 {
+                    return n << 1
+                }
+                return ((0 - n) << 1) - 1
+            }
+            fn zigzag_decode(u: i64) -> i64 {
+                half := u >> 1
+                if (u & 1) == 0 {
+                    return half
+                }
+                return 0 - (half + 1)
+            }
+            fn varint_encoded_len(u: i64) -> i64 {
+                mut v := u
+                mut bytes := 1
+                for _ in 0..9 {
+                    if v < 128 {
+                        return bytes
+                    }
+                    v = v >> 7
+                    bytes += 1
+                }
+                return bytes
+            }
+            fn net_checksum_fold16(sum: i64) -> i64 {
+                mut s := sum
+                for _ in 0..4 {
+                    s = (s & 65535) + (s >> 16)
+                }
+                return (s ^ 65535) & 65535
+            }
+            "#,
+        ),
+        "std.dsp" => Some(
+            r#"
+            fn ema_filter(prev: f64, sample: f64, alpha: f64) -> f64 {
+                return alpha * sample + (1.0 - alpha) * prev
+            }
+            fn fir3_step(x0: f64, x1: f64, x2: f64, c0: f64, c1: f64, c2: f64) -> f64 {
+                return x0 * c0 + x1 * c1 + x2 * c2
+            }
+            fn biquad_step(
+                x0: f64, x1: f64, x2: f64,
+                y1: f64, y2: f64,
+                b0: f64, b1: f64, b2: f64,
+                a1: f64, a2: f64,
+            ) -> f64 {
+                return b0 * x0 + b1 * x1 + b2 * x2 - a1 * y1 - a2 * y2
+            }
+            fn zero_crossing(prev: f64, curr: f64) -> i64 {
+                if (prev < 0.0 && curr >= 0.0) || (prev >= 0.0 && curr < 0.0) {
+                    return 1
+                }
+                return 0
+            }
+            fn rms2_sq(a: f64, b: f64) -> f64 {
+                return 0.5 * (a * a + b * b)
+            }
+            "#,
+        ),
+        "std.net" => Some(
+            r#"
+            const TCP_FIN: i64 = 1
+            const TCP_SYN: i64 = 2
+            const TCP_RST: i64 = 4
+            const TCP_PSH: i64 = 8
+            const TCP_ACK: i64 = 16
+            fn ipv4_pack(a: i64, b: i64, c: i64, d: i64) -> i64 {
+                return ((a & 255) << 24) | ((b & 255) << 16) | ((c & 255) << 8) | (d & 255)
+            }
+            fn ipv4_octet(ip: i64, idx: i64) -> i64 {
+                shift := (3 - (idx & 3)) * 8
+                return (ip >> shift) & 255
+            }
+            fn ipv4_in_subnet(ip: i64, net: i64, prefix_len: i64) -> i64 {
+                if prefix_len <= 0 {
+                    return 1
+                }
+                if prefix_len >= 32 {
+                    if ip == net { return 1 }
+                    return 0
+                }
+                shift := 32 - prefix_len
+                if (ip >> shift) == (net >> shift) {
+                    return 1
+                }
+                return 0
+            }
+            fn tcp_flags_has(flags: i64, mask: i64) -> i64 {
+                if (flags & mask) == mask {
+                    return 1
+                }
+                return 0
+            }
+            fn hton16(v: i64) -> i64 {
+                return ((v & 255) << 8) | ((v >> 8) & 255)
+            }
+            fn hton32(v: i64) -> i64 {
+                b0 := (v & 255) << 24
+                b1 := ((v >> 8) & 255) << 16
+                b2 := ((v >> 16) & 255) << 8
+                b3 := (v >> 24) & 255
+                return b0 | b1 | b2 | b3
+            }
+            fn port_is_ephemeral(port: i64) -> i64 {
+                if port >= 49152 && port <= 65535 {
+                    return 1
+                }
+                return 0
+            }
+            "#,
+        ),
         _ => None,
     }
 }

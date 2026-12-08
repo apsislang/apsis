@@ -203,13 +203,14 @@ pub fn render_module_docs(title: &str, module: &Module) -> String {
                 })
                 .collect::<Vec<_>>()
                 .join(", ");
+            let kw = if f.is_ghost { "ghost fn" } else { "fn" };
             let ret = f
                 .ret_ty
                 .as_ref()
                 .map(|t| format!(" -> {}", fmt_type(t)))
                 .unwrap_or_default();
             out.push_str(&format!(
-                "| `fn {}({params}){ret}` | {effs} | {contracts} | {attrs} | {fp} |\n",
+                "| `{kw} {}({params}){ret}` | {effs} | {contracts} | {attrs} | {fp} |\n",
                 f.name
             ));
         }

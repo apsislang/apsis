@@ -236,6 +236,49 @@ pub fn tokenize(src: &str) -> Result<Vec<Token>, Diagnostic> {
         }
 
         if ch.is_ascii_digit() {
+            // Hexadecimal (`0x1234_ABCD`) and binary (`0b1010_0101`) integer literals
+            if ch == '0' && i + 1 < bytes.len() && matches!(bytes[i + 1], b'x' | b'X' | b'b' | b'B')
+            {
+                let radix = if matches!(bytes[i + 1], b'x' | b'X') {
+                    16
+                } else {
+                    2
+                };
+                i += 2;
+                col += 2;
+                let dstart = i;
+                while i < bytes.len() {
+                    let c = bytes[i] as char;
+                    let valid_digit = if radix == 16 {
+                        c.is_ascii_hexdigit()
+                    } else {
+                        matches!(c, '0' | '1')
+                    };
+                    if valid_digit || c == '_' {
+                        i += 1;
+                        col += 1;
+                    } else {
+                        break;
+                    }
+                }
+                let digits: String = src[dstart..i].chars().filter(|&c| c != '_').collect();
+                let span = Span::new(start, i, line, start_col);
+                if digits.is_empty() {
+                    return Err(Diagnostic::error(
+                        "E0002",
+                        "empty radix integer literal",
+                        span,
+                    ));
+                }
+                let value = u64::from_str_radix(&digits, radix).map_err(|_| {
+                    Diagnostic::error("E0002", format!("invalid radix integer `{digits}`"), span)
+                })? as i64;
+                tokens.push(Token {
+                    kind: TokenKind::IntLit { value, unit: None },
+                    span,
+                });
+                continue;
+            }
             let mut is_float = false;
             while i < bytes.len() {
                 let c = bytes[i] as char;

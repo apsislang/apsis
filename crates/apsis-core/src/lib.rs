@@ -1385,6 +1385,8 @@ mod tests {
             "../../examples/35_os_optim_world.apsis",
             "../../examples/36_match_expr_soa_shard_db.apsis",
             "../../examples/37_chem_regex_quant_core.apsis",
+            "../../examples/38_baremetal_arm64_sync_arena_io.apsis",
+            "../../examples/39_dsp_net_and_ir_opt.apsis",
         ] {
             let src = std::fs::read_to_string(
                 std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(file),
@@ -1532,5 +1534,15 @@ mod tests {
         "#;
         let diags = check_source(bad_match_contract).expect_err("violated match ensures must fail");
         assert!(diags.iter().any(|d| d.kind == "E0501"));
+
+        // 5. docgen renders `ghost fn` lemmas accurately
+        let ghost_doc_src = r#"
+            ghost fn inv_ok(x: i64) -> bool { return x >= 0 }
+            fn step(x: i64) -> i64 { return x + 1 }
+        "#;
+        let (gast, _) = check_source(ghost_doc_src).expect("check ok");
+        let md = docgen::render_module_docs("ghost_demo", &gast);
+        assert!(md.contains("`ghost fn inv_ok(x: i64) -> bool`"));
+        assert!(md.contains("`fn step(x: i64) -> i64`"));
     }
 }
