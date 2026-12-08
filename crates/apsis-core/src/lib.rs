@@ -1384,6 +1384,7 @@ mod tests {
             "../../examples/34_ghost_proofs_and_adts.apsis",
             "../../examples/35_os_optim_world.apsis",
             "../../examples/36_match_expr_soa_shard_db.apsis",
+            "../../examples/37_chem_regex_quant_core.apsis",
         ] {
             let src = std::fs::read_to_string(
                 std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(file),
@@ -1483,5 +1484,53 @@ mod tests {
         assert_eq!(rep.patches.len(), 1);
         assert!(rep.patches[0].after.contains("clamp_i64"));
         assert!(rep.verified, "repaired source must pass full static verification");
+    }
+
+    #[test]
+    fn validates_regex_and_smiles_literals_and_smt_match_expr() {
+        // 1. Valid regex & smiles literals pass
+        let ok_lits = r#"
+            fn f() -> i64 {
+                _r := regex"^(foo|bar)+[0-9]*$"
+                _s1 := smiles"CC(=O)Oc1ccccc1C(=O)O"
+                _s2 := smiles"ClC(Cl)Cl"
+                return 1
+            }
+        "#;
+        check_source(ok_lits).expect("valid regex & smiles literals");
+
+        // 2. Invalid regex (unclosed paren, leading quantifier, unclosed class) -> E0610
+        for bad in [
+            r#"fn f() { _r := regex"(abc" }"#,
+            r#"fn f() { _r := regex"*abc" }"#,
+            r#"fn f() { _r := regex"[abc" }"#,
+        ] {
+            let diags = check_source(bad).expect_err("invalid regex must fail");
+            assert!(diags.iter().any(|d| d.kind == "E0610"), "expected E0610 for {bad}");
+        }
+
+        // 3. Invalid smiles (unclosed ring, invalid atom) -> E0611
+        for bad in [
+            r#"fn f() { _s := smiles"c1ccccc" }"#,
+            r#"fn f() { _s := smiles"C(Q)C" }"#,
+        ] {
+            let diags = check_source(bad).expect_err("invalid smiles must fail");
+            assert!(diags.iter().any(|d| d.kind == "E0611"), "expected E0611 for {bad}");
+        }
+
+        // 4. apsis-smt proves `ensures` on `Expr::MatchExpr` and catches violations (`E0501`)
+        let bad_match_contract = r#"
+            fn bad_gain(m: i64) -> i64
+                ensures |g| g >= 1 && g <= 10
+            {
+                return match m {
+                    0 => 1,
+                    1 => 50,
+                    _ => 5,
+                }
+            }
+        "#;
+        let diags = check_source(bad_match_contract).expect_err("violated match ensures must fail");
+        assert!(diags.iter().any(|d| d.kind == "E0501"));
     }
 }

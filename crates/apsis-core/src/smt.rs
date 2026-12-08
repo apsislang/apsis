@@ -333,6 +333,34 @@ fn eval_expr(expr: &Expr, env: &BTreeMap<String, f64>) -> Option<f64> {
                 eval_expr(else_expr, env)
             }
         }
+        Expr::MatchExpr {
+            scrutinee, arms, ..
+        } => {
+            let sv = eval_expr(scrutinee, env)?;
+            for arm in arms {
+                let matched = match &arm.pattern {
+                    Pattern::Wildcard(_) | Pattern::Ident(_, _) => true,
+                    Pattern::IntLit(v, _) => (sv - (*v as f64)).abs() < 1e-9,
+                    Pattern::Variant { .. } => false,
+                };
+                if matched {
+                    let mut arm_env = env.clone();
+                    if let Pattern::Ident(name, _) = &arm.pattern {
+                        arm_env.insert(name.clone(), sv);
+                    }
+                    if let Some((last, init_stmts)) = arm.body.split_last() {
+                        if let Some(r) = eval_stmts(init_stmts, &mut arm_env) {
+                            return Some(r);
+                        }
+                        if let Stmt::Expr { expr, .. } = last {
+                            return eval_expr(expr, &arm_env);
+                        }
+                    }
+                    return None;
+                }
+            }
+            None
+        }
         Expr::Call { callee, args, .. } => {
             if let Expr::Path { segments, .. } = callee.as_ref() {
                 let name = segments.join(".");
@@ -885,6 +913,31 @@ fn eval_expr_interval(expr: &Expr, env: &BTreeMap<String, Interval>) -> Option<I
             let mut ee = env.clone();
             refine_interval_env(cond, false, &mut ee);
             Some(eval_expr_interval(then_expr, &te)?.join(eval_expr_interval(else_expr, &ee)?))
+        }
+        Expr::MatchExpr {
+            scrutinee, arms, ..
+        } => {
+            let siv = eval_expr_interval(scrutinee, env).unwrap_or_else(Interval::top);
+            let mut joined: Option<Interval> = None;
+            for arm in arms {
+                let mut arm_env = env.clone();
+                if let Pattern::Ident(name, _) = &arm.pattern {
+                    arm_env.insert(name.clone(), siv);
+                }
+                if let Some((last, init_stmts)) = arm.body.split_last() {
+                    let _ = eval_stmts_interval(init_stmts, &mut arm_env);
+                    let aiv = match last {
+                        Stmt::Expr { expr, .. } => eval_expr_interval(expr, &arm_env)?,
+                        Stmt::Return { expr: Some(e), .. } => eval_expr_interval(e, &arm_env)?,
+                        _ => return None,
+                    };
+                    joined = Some(match joined {
+                        Some(prev) => prev.join(aiv),
+                        None => aiv,
+                    });
+                }
+            }
+            joined
         }
         Expr::Call { callee, args, .. } => {
             if let Expr::Path { segments, .. } = callee.as_ref() {

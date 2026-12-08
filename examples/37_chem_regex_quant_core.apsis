@@ -1,0 +1,64 @@
+// 37_chem_regex_quant_core.apsis — Compile-time `regex"..."` & `smiles"..."` literals,
+// `apsis-smt` verified `match` expressions, `std.core`, `std.chem` (Lipinski Ro5),
+// and `std.nn` sub-byte `i4`/`i2` quantization!
+
+import std.core
+import std.chem
+import std.nn
+
+fn verified_mode_gain(mode: i64) -> i64
+    ensures |g| g >= 1 && g <= 10
+{
+    return match mode {
+        0 => 1,
+        1 => 5,
+        _ => 10,
+    }
+}
+
+fn validate_domain_literals() -> i64 {
+    _id_pat := regex"^[A-Z]+-[0-9]+$"
+    // Aspirin (C9H8O4) validated at compile time!
+    _aspirin := smiles"CC(=O)Oc1ccccc1C(=O)O"
+    return 1
+}
+
+@test
+fn test_chem_quant_and_core() -> bool {
+    _ok := validate_domain_literals()
+    // Aspirin: C9 H8 O4 -> MW ~ 180.16 g/mol, passes Lipinski Rule of 5
+    mw := mol_weight_chno(9, 8, 0, 4)
+    ro5 := lipinski_ro5_pass(mw, 1.19, 1, 4)
+
+    // Sub-byte i4 (signed -8..=7) pack/unpack round-trip
+    p4 := quant_i4_pack2(-5, 6)
+    u4_lo := quant_i4_unpack_lo(p4)
+    u4_hi := quant_i4_unpack_hi(p4)
+
+    // Sub-byte i2 (signed -2..=1) 4-lane pack/unpack round-trip
+    p2 := quant_i2_pack4(-2, -1, 0, 1)
+    q_sum := quant_i2_unpack(p2, 0) + quant_i2_unpack(p2, 1) + quant_i2_unpack(p2, 2) + quant_i2_unpack(p2, 3)
+
+    // std.core power-of-two & verified match expression
+    np2 := next_pow2_i64(19)
+    gain := verified_mode_gain(1)
+
+    return ro5 == 1
+        && mw > 180.0
+        && mw < 181.0
+        && u4_lo == -5
+        && u4_hi == 6
+        && q_sum == -2
+        && np2 == 32
+        && is_pow2_i64(np2) == 1
+        && gain == 5
+}
+
+fn main() -> i64 {
+    p4 := quant_i4_pack2(-5, 6)
+    u4_sum := abs_i64(quant_i4_unpack_lo(p4)) + quant_i4_unpack_hi(p4)
+    np2 := next_pow2_i64(19)
+    gain := verified_mode_gain(1)
+    // 11 + 32 + 5 = 48
+    return u4_sum + np2 + gain
+}

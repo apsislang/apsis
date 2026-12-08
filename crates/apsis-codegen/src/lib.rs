@@ -3011,5 +3011,43 @@ mod tests {
         if let Some(out) = run_wasm_in_node(&wasm36, "console.log(e.main().toString());") {
             assert_eq!(out, "218", "Wasm V8 match expr + std.db/arrow mismatch");
         }
+
+        // 5. Example 37 (`std.core` + `std.chem` + `std.nn` i4/i2 quantization + verified match expr)
+        //    across VM, RV64IMFD emulator, Wasm32 V8, and native macOS ARM64 hardware!
+        let s37 = std::fs::read_to_string(
+            workspace_root().join("examples/37_chem_regex_quant_core.apsis"),
+        )
+        .expect("read example 37");
+        let (ast37, _) = check_source(&s37).expect("check ex37");
+        let ir37 = lower_module(&ast37);
+        let mut vm37 = apsis_ir::Vm::new(&ir37, apsis_ir::Timeline::new_live());
+        let (ret37, _) = vm37.call_fn("main", vec![]).expect("vm ex37");
+        assert_eq!(ret37, apsis_ir::Val::Int(48));
+        assert_eq!(compile_and_emulate_rv64(&s37).unwrap(), 48);
+        let wasm37 = emit_target_binary(&ir37, Target::Wasm32).expect("wasm ex37");
+        if let Some(out) = run_wasm_in_node(&wasm37, "console.log(e.main().toString());") {
+            assert_eq!(out, "48", "Wasm V8 ex37 mismatch");
+        }
+
+        #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            for (tag, ir, expected_code) in [("ex36", &ir36, 218), ("ex37", &ir37, 48)] {
+                let macho = emit_target_binary(ir, Target::MacosArm64).expect("macho emit");
+                let bin = std::env::temp_dir()
+                    .join(format!("apsis_native_{tag}_{}", std::process::id()));
+                std::fs::write(&bin, &macho).unwrap();
+                std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+                let out = std::process::Command::new(&bin)
+                    .output()
+                    .expect("run native macos-arm64");
+                let _ = std::fs::remove_file(&bin);
+                assert_eq!(
+                    out.status.code(),
+                    Some(expected_code),
+                    "native macos-arm64 mismatch on {tag}"
+                );
+            }
+        }
     }
 }

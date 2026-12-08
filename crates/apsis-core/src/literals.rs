@@ -26,6 +26,8 @@ pub fn validate_and_pack_literal(
         "uuid" => pack_uuid(value, span),
         "json" => validate_json(value, span),
         "semver" => validate_semver(value, span),
+        "regex" => validate_regex(value, span),
+        "smiles" => validate_smiles(value, span),
         other => Err(Diagnostic::error(
             "E0601",
             format!("unknown compile-time `@literal` prefix `{other}\"...\"`"),
@@ -454,4 +456,236 @@ fn parse_json_string(b: &[u8], pos: &mut usize, span: Span) -> Result<(), Diagno
         }
     }
     Err(Diagnostic::error("E0608", "unterminated JSON string literal", span))
+}
+
+/// Validates regular expression syntax at compile time (`regex"..."`).
+/// Checks balanced `()` / `[]`, no dangling `\`, no unattached leading quantifiers `*`/`+`/`?`.
+fn validate_regex(pat: &str, span: Span) -> Result<PackedLiteral, Diagnostic> {
+    if pat.is_empty() {
+        return Err(Diagnostic::error(
+            "E0610",
+            "`regex\"...\"` pattern literal cannot be empty",
+            span,
+        ));
+    }
+    let chars: Vec<char> = pat.chars().collect();
+    let mut i = 0;
+    let mut paren_depth = 0i32;
+    let mut in_class = false;
+    let mut prev_quantifiable = false;
+    while i < chars.len() {
+        let ch = chars[i];
+        if ch == '\\' {
+            if i + 1 >= chars.len() {
+                return Err(Diagnostic::error(
+                    "E0610",
+                    "dangling trailing escape `\\` in `regex\"...\"` literal",
+                    span,
+                ));
+            }
+            i += 2;
+            prev_quantifiable = true;
+            continue;
+        }
+        if in_class {
+            if ch == ']' {
+                in_class = false;
+                prev_quantifiable = true;
+            }
+            i += 1;
+            continue;
+        }
+        match ch {
+            '[' => {
+                in_class = true;
+                prev_quantifiable = false;
+            }
+            ']' => {
+                return Err(Diagnostic::error(
+                    "E0610",
+                    "unmatched `]` in `regex\"...\"` literal",
+                    span,
+                ));
+            }
+            '(' => {
+                paren_depth += 1;
+                prev_quantifiable = false;
+            }
+            ')' => {
+                paren_depth -= 1;
+                if paren_depth < 0 {
+                    return Err(Diagnostic::error(
+                        "E0610",
+                        "unmatched `)` in `regex\"...\"` literal",
+                        span,
+                    ));
+                }
+                prev_quantifiable = true;
+            }
+            '*' | '+' | '?' => {
+                if !prev_quantifiable {
+                    return Err(Diagnostic::error(
+                        "E0610",
+                        format!("quantifier `{ch}` has nothing to repeat in `regex\"...\"` literal"),
+                        span,
+                    ));
+                }
+                prev_quantifiable = false;
+            }
+            '|' => {
+                prev_quantifiable = false;
+            }
+            _ => {
+                prev_quantifiable = true;
+            }
+        }
+        i += 1;
+    }
+    if in_class {
+        return Err(Diagnostic::error(
+            "E0610",
+            "unclosed character class `[` in `regex\"...\"` literal",
+            span,
+        ));
+    }
+    if paren_depth != 0 {
+        return Err(Diagnostic::error(
+            "E0610",
+            "unclosed group `(` in `regex\"...\"` literal",
+            span,
+        ));
+    }
+    Ok(PackedLiteral {
+        kind: "RegexPattern".to_string(),
+        packed_bytes: pat.as_bytes().to_vec(),
+        logical_len: pat.len(),
+    })
+}
+
+/// Validates chemical SMILES notation at compile time (`smiles"..."`).
+/// Checks valid organic/aromatic atoms, balanced branches `()` and brackets `[]`,
+/// and matched ring-closure digits `1`..=`9`.
+fn validate_smiles(smiles: &str, span: Span) -> Result<PackedLiteral, Diagnostic> {
+    if smiles.is_empty() {
+        return Err(Diagnostic::error(
+            "E0611",
+            "`smiles\"...\"` molecular literal cannot be empty",
+            span,
+        ));
+    }
+    let bytes = smiles.as_bytes();
+    let mut i = 0;
+    let mut paren_depth = 0i32;
+    let mut in_bracket = false;
+    let mut open_rings = [false; 10];
+    let mut atom_count = 0usize;
+
+    while i < bytes.len() {
+        let c = bytes[i] as char;
+        if in_bracket {
+            if c == ']' {
+                in_bracket = false;
+                atom_count += 1;
+            } else if !(c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '@' | 'H')) {
+                return Err(Diagnostic::error(
+                    "E0611",
+                    format!("invalid character `{c}` inside `[...]` atom in `smiles\"...\"`"),
+                    span,
+                ));
+            }
+            i += 1;
+            continue;
+        }
+        match c {
+            '[' => {
+                in_bracket = true;
+                i += 1;
+            }
+            ']' => {
+                return Err(Diagnostic::error(
+                    "E0611",
+                    "unmatched `]` in `smiles\"...\"` literal",
+                    span,
+                ));
+            }
+            '(' => {
+                paren_depth += 1;
+                i += 1;
+            }
+            ')' => {
+                paren_depth -= 1;
+                if paren_depth < 0 {
+                    return Err(Diagnostic::error(
+                        "E0611",
+                        "unmatched `)` branch in `smiles\"...\"` literal",
+                        span,
+                    ));
+                }
+                i += 1;
+            }
+            '-' | '=' | '#' | ':' | '/' | '\\' | '.' => {
+                i += 1;
+            }
+            '1'..='9' => {
+                let d = (bytes[i] - b'0') as usize;
+                open_rings[d] = !open_rings[d];
+                i += 1;
+            }
+            'C' | 'B' => {
+                // Handle two-letter halogens `Cl`, `Br`
+                if i + 1 < bytes.len()
+                    && ((c == 'C' && bytes[i + 1] == b'l') || (c == 'B' && bytes[i + 1] == b'r'))
+                {
+                    i += 2;
+                } else {
+                    i += 1;
+                }
+                atom_count += 1;
+            }
+            'N' | 'O' | 'P' | 'S' | 'F' | 'I' | 'H' | 'b' | 'c' | 'n' | 'o' | 'p' | 's' => {
+                atom_count += 1;
+                i += 1;
+            }
+            bad => {
+                return Err(Diagnostic::error(
+                    "E0611",
+                    format!("invalid atom/symbol `{bad}` in `smiles\"...\"` literal"),
+                    span,
+                ));
+            }
+        }
+    }
+    if in_bracket {
+        return Err(Diagnostic::error(
+            "E0611",
+            "unclosed `[` atom bracket in `smiles\"...\"` literal",
+            span,
+        ));
+    }
+    if paren_depth != 0 {
+        return Err(Diagnostic::error(
+            "E0611",
+            "unclosed `(` branch in `smiles\"...\"` literal",
+            span,
+        ));
+    }
+    if let Some((ring_id, _)) = open_rings.iter().enumerate().find(|(_, &open)| open) {
+        return Err(Diagnostic::error(
+            "E0611",
+            format!("unclosed ring closure `{ring_id}` in `smiles\"...\"` literal"),
+            span,
+        ));
+    }
+    if atom_count == 0 {
+        return Err(Diagnostic::error(
+            "E0611",
+            "`smiles\"...\"` literal contains no atoms",
+            span,
+        ));
+    }
+    Ok(PackedLiteral {
+        kind: "SmilesMol".to_string(),
+        packed_bytes: smiles.as_bytes().to_vec(),
+        logical_len: atom_count,
+    })
 }

@@ -167,6 +167,12 @@ fn emit_wasm_fn_body(
                     body.push(0x21);
                     push_leb_u32(&mut body, dst);
                 }
+                OpCode::ConstStr => {
+                    body.push(0x42); // i64.const (interned string handle)
+                    push_leb_i64(&mut body, i64::from(op.a));
+                    body.push(0x21);
+                    push_leb_u32(&mut body, dst);
+                }
                 OpCode::ConstFloat => {
                     body.push(0x44); // f64.const
                     body.extend_from_slice(&f.float_pool[op.a as usize].to_le_bytes());

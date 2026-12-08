@@ -82,6 +82,36 @@ pub fn builtin_std_module(path: &[String]) -> Option<&'static str> {
                 if ax < 0.0 { ax = 0.0 - ax }
                 return 0.5 * (x / (1.0 + ax) + 1.0)
             }
+            fn quant_i4_pack2(lo: i64, hi: i64) -> i64 {
+                return (lo & 15) | ((hi & 15) << 4)
+            }
+            fn quant_i4_unpack_lo(byte: i64) -> i64 {
+                raw := byte & 15
+                if raw >= 8 {
+                    return raw - 16
+                }
+                return raw
+            }
+            fn quant_i4_unpack_hi(byte: i64) -> i64 {
+                raw := (byte >> 4) & 15
+                if raw >= 8 {
+                    return raw - 16
+                }
+                return raw
+            }
+            fn quant_i2_pack4(a: i64, b: i64, c: i64, d: i64) -> i64 {
+                return (a & 3) | ((b & 3) << 2) | ((c & 3) << 4) | ((d & 3) << 6)
+            }
+            fn quant_i2_unpack(byte: i64, lane: i64) -> i64 {
+                raw := (byte >> ((lane & 3) * 2)) & 3
+                if raw >= 2 {
+                    return raw - 4
+                }
+                return raw
+            }
+            fn dequant_affine_f64(q: i64, scale: f64, zero_point: i64) -> f64 {
+                return i64_to_f64(q - zero_point) * scale
+            }
             "#,
         ),
         "std.math" => Some(
@@ -811,7 +841,89 @@ pub fn builtin_std_module(path: &[String]) -> Option<&'static str> {
             }
             "#,
         ),
-        "std.sync" | "std.arena" | "std.core" | "std.io" => {
+        "std.core" => Some(
+            r#"
+            fn min_i64(a: i64, b: i64) -> i64 {
+                if a <= b {
+                    return a
+                }
+                return b
+            }
+            fn max_i64(a: i64, b: i64) -> i64 {
+                if a >= b {
+                    return a
+                }
+                return b
+            }
+            fn abs_i64(x: i64) -> i64 {
+                if x < 0 {
+                    return 0 - x
+                }
+                return x
+            }
+            fn sign_i64(x: i64) -> i64 {
+                if x > 0 {
+                    return 1
+                }
+                if x < 0 {
+                    return -1
+                }
+                return 0
+            }
+            fn div_ceil_i64(a: i64, b: i64) -> i64 {
+                if b <= 0 {
+                    return 0
+                }
+                return (a + b - 1) / b
+            }
+            fn is_pow2_i64(x: i64) -> i64 {
+                if x > 0 && (x & (x - 1)) == 0 {
+                    return 1
+                }
+                return 0
+            }
+            fn next_pow2_i64(x: i64) -> i64 {
+                if x <= 1 {
+                    return 1
+                }
+                mut p := 1
+                for _ in 0..62 {
+                    if p >= x {
+                        return p
+                    }
+                    p = p << 1
+                }
+                return p
+            }
+            "#,
+        ),
+        "std.chem" => Some(
+            r#"
+            const GAS_CONST_R: f64 = 8.314462618
+            fn mol_weight_chno(c: i64, h: i64, n: i64, o: i64) -> f64 {
+                return i64_to_f64(c) * 12.011
+                    + i64_to_f64(h) * 1.008
+                    + i64_to_f64(n) * 14.007
+                    + i64_to_f64(o) * 15.999
+            }
+            fn lipinski_ro5_pass(mw: f64, logp: f64, hbd: i64, hba: i64) -> i64 {
+                if mw <= 500.0 && logp <= 5.0 && hbd <= 5 && hba <= 10 {
+                    return 1
+                }
+                return 0
+            }
+            fn ideal_gas_pressure(moles: f64, temp_k: f64, vol_m3: f64) -> f64 {
+                if vol_m3 <= 0.0 {
+                    return 0.0
+                }
+                return (moles * GAS_CONST_R * temp_k) / vol_m3
+            }
+            fn ph_from_poh(poh: f64) -> f64 {
+                return 14.0 - poh
+            }
+            "#,
+        ),
+        "std.sync" | "std.arena" | "std.io" => {
             Some("")
         }
         _ => None,
