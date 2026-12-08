@@ -1215,6 +1215,7 @@ struct FnBuilder<'a> {
     local_type_names: BTreeMap<String, String>,
     struct_locals: BTreeMap<String, String>,
     array_arenas: BTreeSet<String>,
+    array_lens: BTreeMap<String, (usize, IrType)>,
     slot_values: BTreeMap<u32, ValueId>,
     fn_ret_types: &'a BTreeMap<String, IrType>,
     fn_ret_layouts: &'a BTreeMap<String, String>,
@@ -1404,6 +1405,7 @@ fn lower_fn(
         local_type_names: BTreeMap::new(),
         struct_locals: BTreeMap::new(),
         array_arenas: BTreeSet::new(),
+        array_lens: BTreeMap::new(),
         slot_values: BTreeMap::new(),
         fn_ret_types,
         fn_ret_layouts,
@@ -1514,6 +1516,7 @@ fn lower_stmts(b: &mut FnBuilder<'_>, stmts: &[Stmt]) {
                             b.alloc_slot(name, IrType::I64, av);
                             let &(slot, _) = b.locals.get(name).unwrap();
                             b.array_arenas.insert(name.clone());
+                            b.array_lens.insert(name.clone(), (elements.len(), IrType::I64));
                             for el in elements {
                                 let (ev, _) = lower_expr(b, el);
                                 let (cur_a, _) = b.read_var(name);
@@ -1530,6 +1533,14 @@ fn lower_stmts(b: &mut FnBuilder<'_>, stmts: &[Stmt]) {
                             continue;
                         }
                     }
+                }
+                if let Expr::ArrayLit { elements, .. } = init.as_ref() {
+                    let elem_ty = if elements.iter().any(|e| matches!(e, Expr::FloatLit { .. })) {
+                        IrType::F64
+                    } else {
+                        IrType::I64
+                    };
+                    b.array_lens.insert(name.clone(), (elements.len(), elem_ty));
                 }
                 // Zero-overhead struct scalarization (SROA) for flat scalar structs!
                 if let Expr::StructInit { path, fields, .. } = init.as_ref() {
@@ -1735,6 +1746,130 @@ fn lower_stmts(b: &mut FnBuilder<'_>, stmts: &[Stmt]) {
                     b.locals.remove(var);
                 }
                 b.locals.remove(&end_slot_name);
+                reload_slots(b);
+            }
+            Stmt::ForIn {
+                var, iter, body, ..
+            } => {
+                let (is_arena, arr_v, len_v, elem_ty) = if let Expr::Path { segments, .. } = iter.as_ref() {
+                    if segments.len() == 1 && b.array_arenas.contains(&segments[0]) {
+                        let (av, _) = b.read_var(&segments[0]);
+                        let lidx = b.func.calls.len() as u32;
+                        b.func.calls.push(CallExtra {
+                            callee: "arena_len".to_string(),
+                            args: vec![av],
+                            inout_slots: Vec::new(),
+                        });
+                        let lv = b.emit(OpCode::Call, IrType::I64, 0, lidx, 0);
+                        (true, av, lv, IrType::I64)
+                    } else if segments.len() == 1 {
+                        let (av, _) = lower_expr(b, iter);
+                        let (n, ety) = b
+                            .array_lens
+                            .get(&segments[0])
+                            .copied()
+                            .unwrap_or((0, IrType::I64));
+                        (false, av, b.const_int(n as i64), ety)
+                    } else {
+                        let (av, _) = lower_expr(b, iter);
+                        (false, av, b.const_int(0), IrType::I64)
+                    }
+                } else if let Expr::ArrayLit { elements, .. } = iter.as_ref() {
+                    let ety = if elements.iter().any(|e| matches!(e, Expr::FloatLit { .. })) {
+                        IrType::F64
+                    } else {
+                        IrType::I64
+                    };
+                    let n = elements.len();
+                    let (av, _) = lower_expr(b, iter);
+                    (false, av, b.const_int(n as i64), ety)
+                } else {
+                    let (av, _) = lower_expr(b, iter);
+                    (false, av, b.const_int(0), IrType::I64)
+                };
+
+                let idx_name = format!("__for_in_idx_{}", b.func.num_locals);
+                let arr_name = format!("__for_in_arr_{}", b.func.num_locals + 1);
+                let len_name = format!("__for_in_len_{}", b.func.num_locals + 2);
+                let zero = b.const_int(0);
+                b.alloc_slot(&idx_name, IrType::I64, zero);
+                b.alloc_slot(&arr_name, if is_arena { IrType::I64 } else { IrType::Tensor }, arr_v);
+                b.alloc_slot(&len_name, IrType::I64, len_v);
+
+                let saved_var = b.locals.get(var).copied();
+                let init_elem = if elem_ty == IrType::F64 {
+                    b.const_float(0.0)
+                } else {
+                    b.const_int(0)
+                };
+                b.alloc_slot(var, elem_ty, init_elem);
+
+                let header_bb = b.new_block("for_in_header");
+                let body_bb = b.new_block("for_in_body");
+                let step_bb = b.new_block("for_in_step");
+                let exit_bb = b.new_block("for_in_exit");
+                b.emit(OpCode::Jump, IrType::Void, 0, header_bb, 0);
+
+                b.cur_bb = header_bb;
+                reload_slots(b);
+                let (cur_i, _) = b.read_var(&idx_name);
+                let (cur_len, _) = b.read_var(&len_name);
+                let cond = b.emit(OpCode::Lt, IrType::Bool, 0, cur_i, cur_len);
+                let br_idx = b.func.branches.len() as u32;
+                b.func.branches.push(BranchExtra {
+                    cond,
+                    then_bb: body_bb,
+                    else_bb: exit_bb,
+                });
+                b.emit(OpCode::BranchIf, IrType::Void, 0, br_idx, 0);
+
+                b.cur_bb = body_bb;
+                let (cur_arr, _) = b.read_var(&arr_name);
+                let (cur_idx, _) = b.read_var(&idx_name);
+                let elem_v = if is_arena {
+                    let gidx = b.func.calls.len() as u32;
+                    b.func.calls.push(CallExtra {
+                        callee: "arena_get".to_string(),
+                        args: vec![cur_arr, cur_idx],
+                        inout_slots: Vec::new(),
+                    });
+                    b.emit(OpCode::Call, IrType::I64, 0, gidx, 0)
+                } else {
+                    b.emit(OpCode::ArrayGet, elem_ty, 0, cur_arr, cur_idx)
+                };
+                if let Some(&(vslot, _)) = b.locals.get(var) {
+                    b.emit(OpCode::Move, elem_ty, 0, vslot, elem_v);
+                    b.slot_values.insert(vslot, elem_v);
+                }
+
+                let loop_defer_base = b.defer_stack.len();
+                b.loop_stack.push((step_bb, exit_bb, loop_defer_base));
+                lower_stmts(b, body);
+                b.loop_stack.pop();
+                if !b.is_terminated(b.cur_bb) {
+                    b.emit(OpCode::Jump, IrType::Void, 0, step_bb, 0);
+                }
+
+                b.cur_bb = step_bb;
+                reload_slots(b);
+                let (ci, _) = b.read_var(&idx_name);
+                let one = b.const_int(1);
+                let next_i = b.emit(OpCode::Add, IrType::I64, 0, ci, one);
+                if let Some(&(islot, _)) = b.locals.get(&idx_name) {
+                    b.emit(OpCode::Move, IrType::I64, 0, islot, next_i);
+                    b.slot_values.insert(islot, next_i);
+                }
+                b.emit(OpCode::Jump, IrType::Void, 0, header_bb, 0);
+
+                b.cur_bb = exit_bb;
+                if let Some(prev) = saved_var {
+                    b.locals.insert(var.clone(), prev);
+                } else {
+                    b.locals.remove(var);
+                }
+                b.locals.remove(&idx_name);
+                b.locals.remove(&arr_name);
+                b.locals.remove(&len_name);
                 reload_slots(b);
             }
             Stmt::If {
@@ -3287,6 +3422,28 @@ fn lower_expr(b: &mut FnBuilder<'_>, expr: &Expr) -> (ValueId, IrType) {
 
             if let Some(inlined) = try_inline_inout_call(b, &callee_name, args) {
                 return inlined;
+            }
+
+            if callee_name == "len" && args.len() == 1 {
+                if let Expr::Path { segments, .. } = &args[0].expr {
+                    if segments.len() == 1 && b.array_arenas.contains(&segments[0]) {
+                        let (av, _) = b.read_var(&segments[0]);
+                        let lidx = b.func.calls.len() as u32;
+                        b.func.calls.push(CallExtra {
+                            callee: "arena_len".to_string(),
+                            args: vec![av],
+                            inout_slots: Vec::new(),
+                        });
+                        return (b.emit(OpCode::Call, IrType::I64, 0, lidx, 0), IrType::I64);
+                    }
+                    if segments.len() == 1 {
+                        if let Some(&(n, _)) = b.array_lens.get(&segments[0]) {
+                            return (b.const_int(n as i64), IrType::I64);
+                        }
+                    }
+                } else if let Expr::ArrayLit { elements, .. } = &args[0].expr {
+                    return (b.const_int(elements.len() as i64), IrType::I64);
+                }
             }
 
             if callee_name == "claim" && args.len() == 1 {

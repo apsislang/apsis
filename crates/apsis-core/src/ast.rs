@@ -220,6 +220,12 @@ pub enum Stmt {
         body: Vec<Stmt>,
         span: Span,
     },
+    ForIn {
+        var: String,
+        iter: Box<Expr>,
+        body: Vec<Stmt>,
+        span: Span,
+    },
     Match {
         scrutinee: Box<Expr>,
         arms: Vec<MatchArm>,

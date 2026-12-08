@@ -309,6 +309,7 @@ fn eval_stmts(stmts: &[Stmt], env: &mut BTreeMap<String, f64>) -> Option<f64> {
             | Stmt::GhostBlock { .. } => {}
             Stmt::While { .. }
             | Stmt::ForRange { .. }
+            | Stmt::ForIn { .. }
             | Stmt::IndexAssign { .. }
             | Stmt::Match { .. } => return None,
         }
@@ -899,6 +900,7 @@ fn eval_stmts_interval(stmts: &[Stmt], env: &mut BTreeMap<String, Interval>) -> 
             | Stmt::GhostBlock { .. } => {}
             Stmt::While { .. }
             | Stmt::ForRange { .. }
+            | Stmt::ForIn { .. }
             | Stmt::IndexAssign { .. }
             | Stmt::Match { .. } => return None,
         }
@@ -1367,6 +1369,23 @@ fn verify_refinement_stmts(
                     diagnostics,
                 );
             }
+            Stmt::ForIn {
+                var, iter, body, ..
+            } => {
+                check_expr_call_refinements(iter, env, ctx, diagnostics);
+                let mut body_env = env.clone();
+                body_env.insert(var.clone(), Interval::top());
+                let mut br = local_ranges.clone();
+                let _ = verify_refinement_stmts(
+                    body,
+                    &mut body_env,
+                    &mut br,
+                    ret_range,
+                    ctx,
+                    fn_name,
+                    diagnostics,
+                );
+            }
             Stmt::IndexAssign { index, value, .. } => {
                 check_expr_call_refinements(index, env, ctx, diagnostics);
                 check_expr_call_refinements(value, env, ctx, diagnostics);
@@ -1437,7 +1456,7 @@ fn has_loop_invariant(stmts: &[Stmt]) -> bool {
             Stmt::While {
                 invariant: Some(_), ..
             } => return true,
-            Stmt::While { body, .. } | Stmt::ForRange { body, .. } => {
+            Stmt::While { body, .. } | Stmt::ForRange { body, .. } | Stmt::ForIn { body, .. } => {
                 if has_loop_invariant(body) {
                     return true;
                 }
@@ -1611,7 +1630,10 @@ fn check_stmts_loop_invariants(
             }
             Stmt::Return { .. } | Stmt::Break { .. } | Stmt::Continue { .. } => return false,
             Stmt::Defer { .. } | Stmt::Expr { .. } | Stmt::GhostBlock { .. } => {}
-            Stmt::ForRange { .. } | Stmt::IndexAssign { .. } | Stmt::Match { .. } => return false,
+            Stmt::ForRange { .. }
+            | Stmt::ForIn { .. }
+            | Stmt::IndexAssign { .. }
+            | Stmt::Match { .. } => return false,
         }
     }
     false

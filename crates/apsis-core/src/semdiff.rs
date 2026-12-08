@@ -528,6 +528,19 @@ fn fmt_stmt(st: &Stmt, out: &mut String) {
             }
             out.push('}');
         }
+        Stmt::ForIn {
+            var, iter, body, ..
+        } => {
+            out.push_str("for ");
+            out.push_str(var);
+            out.push_str(" in ");
+            fmt_expr(iter, out);
+            out.push('{');
+            for s in body {
+                fmt_stmt(s, out);
+            }
+            out.push('}');
+        }
         Stmt::IndexAssign {
             target,
             index,

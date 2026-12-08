@@ -655,4 +655,35 @@ mod tests {
         let (res, _) = vm.call_fn("main", vec![]).expect("vm ok");
         assert_eq!(res, Val::Int(42));
     }
+
+    #[test]
+    fn optimizer_inlines_pure_leaf_functions_and_folds_across_calls() {
+        let src = r#"
+            fn sq(x: i64) -> i64 {
+                return x * x
+            }
+            fn add_bias(x: i64) -> i64 {
+                return x + 7
+            }
+            fn main() -> i64 {
+                return add_bias(sq(6))
+            }
+        "#;
+        let ast = apsis_core::parse_source(src).expect("parse ok");
+        let ir = lower_module(&ast);
+        let mf = ir.functions.iter().find(|f| f.name == "main").unwrap();
+        let live_calls = mf
+            .blocks
+            .iter()
+            .flat_map(|bb| bb.insts.iter())
+            .filter(|&&vid| mf.ops[vid as usize].opcode == OpCode::Call)
+            .count();
+        assert_eq!(
+            live_calls, 0,
+            "pure leaf calls `sq` and `add_bias` must be completely inlined into `main`"
+        );
+        let mut vm = Vm::new(&ir, Timeline::new_live());
+        let (res, _) = vm.call_fn("main", vec![]).expect("vm ok");
+        assert_eq!(res, Val::Int(43));
+    }
 }

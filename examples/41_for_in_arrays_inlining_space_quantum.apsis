@@ -1,0 +1,55 @@
+// Golden Example 41: Zero-Heap `for x in arr` Iteration, `len(arr)`,
+// `ApsisIR` Pure Leaf Function Inlining, and `std.space` + `std.quantum`
+
+import std.space
+import std.quantum
+
+// Small pure leaf helpers inlined directly by ApsisIR into callers
+fn scale_add(x: i64, k: i64, b: i64) -> i64 {
+    return x * k + b
+}
+
+fn sum_immutable() -> i64 {
+    vals := [10, 20, 30, 40]
+    mut acc: i64 = len(vals)
+    for v in vals {
+        if v == 30 {
+            continue
+        }
+        acc += scale_add(v, 1, 0)
+    }
+    // len=4 + (10 + 20 + 40) = 74
+    return acc
+}
+
+fn sum_mutable_array() -> i64 {
+    mut buf := [3, 6, 9, 12]
+    buf[1] = 10
+    mut total: i64 = len(buf)
+    for x in buf {
+        if x > 10 {
+            break
+        }
+        total += x
+    }
+    // len=4 + (3 + 10 + 9) = 26
+    return total
+}
+
+fn main() -> i64 {
+    a := sum_immutable()
+    b := sum_mutable_array()
+    // std.space: dot3((1,2,3), (4,5,6)) = 32.0, cross_z(1,0,0,1) = 1.0
+    d := dot3(1.0, 2.0, 3.0, 4.0, 5.0, 6.0)
+    cz := cross_z(1.0, 0.0, 0.0, 1.0)
+    // std.quantum: born_prob(0.6, 0.8) = 1.0, fidelity_1q(1,0, 1,0) = 1.0
+    p := born_prob(0.6, 0.8)
+    f := fidelity_1q(1.0, 0.0, 1.0, 0.0)
+    // 74 + 26 + 32 + 1 + 1 + 1 = 135
+    return a + b + f64_to_i64(d + cz + p + f)
+}
+
+@test
+fn test_for_in_arrays_inlining_and_space_quantum() -> bool {
+    return main() == 135
+}

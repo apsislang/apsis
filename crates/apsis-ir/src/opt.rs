@@ -12,11 +12,13 @@ pub struct OptStats {
     pub algebraic_rewrites: usize,
     pub cse_eliminated: usize,
     pub folded_branches: usize,
+    pub inlined_calls: usize,
     pub eliminated_dead_ops: usize,
 }
 
 pub fn optimize_module(module: &mut IrModule) -> OptStats {
     let mut total = OptStats::default();
+    // Pass 0: First optimize each function so pure leaf helpers shrink before inlining.
     for f in &mut module.functions {
         let s = optimize_fn(f);
         total.folded_constants += s.folded_constants;
@@ -25,7 +27,303 @@ pub fn optimize_module(module: &mut IrModule) -> OptStats {
         total.folded_branches += s.folded_branches;
         total.eliminated_dead_ops += s.eliminated_dead_ops;
     }
+
+    // Pass 1: Inline small single-block pure leaf functions into callers, then re-optimize callers
+    // so constant folding, algebraic rewrites, CSE, and CFG branch folding apply across boundaries.
+    let inlined = inline_leaf_calls(module);
+    total.inlined_calls += inlined;
+    if inlined > 0 {
+        for f in &mut module.functions {
+            let s = optimize_fn(f);
+            total.folded_constants += s.folded_constants;
+            total.algebraic_rewrites += s.algebraic_rewrites;
+            total.cse_eliminated += s.cse_eliminated;
+            total.folded_branches += s.folded_branches;
+            total.eliminated_dead_ops += s.eliminated_dead_ops;
+        }
+    }
     total
+}
+
+fn is_inlineable_leaf(f: &IrFunction) -> bool {
+    if f.name == "main" || f.is_shader || f.blocks.len() != 1 {
+        return false;
+    }
+    let insts = &f.blocks[0].insts;
+    if insts.is_empty() || insts.len() > 24 {
+        return false;
+    }
+    let mut ret_count = 0usize;
+    for &vid in insts {
+        let op = f.ops[vid as usize];
+        match op.opcode {
+            OpCode::Nop
+            | OpCode::Param
+            | OpCode::ConstInt
+            | OpCode::ConstFloat
+            | OpCode::ConstBool
+            | OpCode::Move
+            | OpCode::Neg
+            | OpCode::Not
+            | OpCode::Add
+            | OpCode::Sub
+            | OpCode::Mul
+            | OpCode::Div
+            | OpCode::Rem
+            | OpCode::Eq
+            | OpCode::NotEq
+            | OpCode::Lt
+            | OpCode::LtEq
+            | OpCode::Gt
+            | OpCode::GtEq
+            | OpCode::And
+            | OpCode::Or
+            | OpCode::BitAnd
+            | OpCode::BitOr
+            | OpCode::BitXor
+            | OpCode::Shl
+            | OpCode::Shr => {}
+            OpCode::Ret => ret_count += 1,
+            _ => return false,
+        }
+    }
+    ret_count == 1 && f.ops[*insts.last().unwrap() as usize].opcode == OpCode::Ret
+}
+
+fn inline_leaf_calls(module: &mut IrModule) -> usize {
+    let leaves: BTreeMap<String, IrFunction> = module
+        .functions
+        .iter()
+        .filter(|f| is_inlineable_leaf(f))
+        .map(|f| (f.name.clone(), f.clone()))
+        .collect();
+    if leaves.is_empty() {
+        return 0;
+    }
+
+    let mut total_inlined = 0usize;
+    for caller in &mut module.functions {
+        if caller.is_shader {
+            continue;
+        }
+        let mut aliases: BTreeMap<ValueId, ValueId> = BTreeMap::new();
+        let mut did_inline = false;
+
+        for bi in 0..caller.blocks.len() {
+            let old_insts = std::mem::take(&mut caller.blocks[bi].insts);
+            let mut new_insts = Vec::with_capacity(old_insts.len());
+
+            for vid in old_insts {
+                let op = caller.ops[vid as usize];
+                if op.opcode == OpCode::Call {
+                    let call = caller.calls[op.a as usize].clone();
+                    if call.callee != caller.name && call.inout_slots.is_empty() {
+                        if let Some(callee) = leaves.get(&call.callee) {
+                            if call.args.len() == callee.params.len() {
+                                let slot_base = caller.num_locals;
+                                caller.num_locals += callee.num_locals;
+                                let mut vmap: BTreeMap<ValueId, ValueId> = BTreeMap::new();
+                                let mut ret_mapped: Option<ValueId> = None;
+
+                                for &cvid in &callee.blocks[0].insts {
+                                    let cop = callee.ops[cvid as usize];
+                                    match cop.opcode {
+                                        OpCode::Nop => {}
+                                        OpCode::Param => {
+                                            let arg_v = call.args[cop.a as usize];
+                                            let resolved = aliases.get(&arg_v).copied().unwrap_or(arg_v);
+                                            vmap.insert(cvid, resolved);
+                                        }
+                                        OpCode::ConstInt => {
+                                            let pidx = caller.int_pool.len() as u32;
+                                            caller.int_pool.push(callee.int_pool[cop.a as usize]);
+                                            let nid = caller.ops.len() as ValueId;
+                                            caller.ops.push(IrOp {
+                                                opcode: OpCode::ConstInt,
+                                                ty: cop.ty,
+                                                flags: 0,
+                                                a: pidx,
+                                                b: 0,
+                                            });
+                                            new_insts.push(nid);
+                                            vmap.insert(cvid, nid);
+                                        }
+                                        OpCode::ConstFloat => {
+                                            let pidx = caller.float_pool.len() as u32;
+                                            caller.float_pool.push(callee.float_pool[cop.a as usize]);
+                                            let nid = caller.ops.len() as ValueId;
+                                            caller.ops.push(IrOp {
+                                                opcode: OpCode::ConstFloat,
+                                                ty: cop.ty,
+                                                flags: 0,
+                                                a: pidx,
+                                                b: 0,
+                                            });
+                                            new_insts.push(nid);
+                                            vmap.insert(cvid, nid);
+                                        }
+                                        OpCode::ConstBool => {
+                                            let nid = caller.ops.len() as ValueId;
+                                            caller.ops.push(cop);
+                                            new_insts.push(nid);
+                                            vmap.insert(cvid, nid);
+                                        }
+                                        OpCode::Move => {
+                                            let nid = caller.ops.len() as ValueId;
+                                            let new_b = if cop.flags == 0 {
+                                                vmap[&cop.b]
+                                            } else {
+                                                0
+                                            };
+                                            caller.ops.push(IrOp {
+                                                opcode: OpCode::Move,
+                                                ty: cop.ty,
+                                                flags: cop.flags,
+                                                a: cop.a + slot_base,
+                                                b: new_b,
+                                            });
+                                            new_insts.push(nid);
+                                            vmap.insert(cvid, nid);
+                                        }
+                                        OpCode::Neg | OpCode::Not => {
+                                            let nid = caller.ops.len() as ValueId;
+                                            caller.ops.push(IrOp {
+                                                opcode: cop.opcode,
+                                                ty: cop.ty,
+                                                flags: cop.flags,
+                                                a: vmap[&cop.a],
+                                                b: 0,
+                                            });
+                                            new_insts.push(nid);
+                                            vmap.insert(cvid, nid);
+                                        }
+                                        OpCode::Ret => {
+                                            ret_mapped = Some(vmap[&cop.a]);
+                                        }
+                                        _ => {
+                                            // Binary arithmetic / comparison / bitwise / logical
+                                            let nid = caller.ops.len() as ValueId;
+                                            caller.ops.push(IrOp {
+                                                opcode: cop.opcode,
+                                                ty: cop.ty,
+                                                flags: cop.flags,
+                                                a: vmap[&cop.a],
+                                                b: vmap[&cop.b],
+                                            });
+                                            new_insts.push(nid);
+                                            vmap.insert(cvid, nid);
+                                        }
+                                    }
+                                }
+                                if let Some(rv) = ret_mapped {
+                                    caller.ops[vid as usize] = IrOp {
+                                        opcode: OpCode::Nop,
+                                        ty: IrType::Void,
+                                        flags: 0,
+                                        a: 0,
+                                        b: 0,
+                                    };
+                                    aliases.insert(vid, rv);
+                                    did_inline = true;
+                                    total_inlined += 1;
+                                    continue;
+                                }
+                            }
+                        }
+                    }
+                }
+                new_insts.push(vid);
+            }
+            caller.blocks[bi].insts = new_insts;
+        }
+
+        if did_inline {
+            let resolve_inlined = |mut v: ValueId| -> ValueId {
+                while let Some(&next) = aliases.get(&v) {
+                    if next == v {
+                        break;
+                    }
+                    v = next;
+                }
+                v
+            };
+            for vid in 0..caller.ops.len() {
+                let mut op = caller.ops[vid];
+                match op.opcode {
+                    OpCode::Neg
+                    | OpCode::Not
+                    | OpCode::ClaimWrap
+                    | OpCode::FieldGet
+                    | OpCode::VariantTagEq
+                    | OpCode::Ret => {
+                        op.a = resolve_inlined(op.a);
+                    }
+                    OpCode::Move if op.flags == 0 => {
+                        op.b = resolve_inlined(op.b);
+                    }
+                    OpCode::Add
+                    | OpCode::Sub
+                    | OpCode::Mul
+                    | OpCode::Div
+                    | OpCode::Rem
+                    | OpCode::Eq
+                    | OpCode::NotEq
+                    | OpCode::Lt
+                    | OpCode::LtEq
+                    | OpCode::Gt
+                    | OpCode::GtEq
+                    | OpCode::And
+                    | OpCode::Or
+                    | OpCode::BitAnd
+                    | OpCode::BitOr
+                    | OpCode::BitXor
+                    | OpCode::Shl
+                    | OpCode::Shr
+                    | OpCode::ArrayGet => {
+                        op.a = resolve_inlined(op.a);
+                        op.b = resolve_inlined(op.b);
+                    }
+                    OpCode::Call | OpCode::EffectCall => {
+                        for arg in &mut caller.calls[op.a as usize].args {
+                            *arg = resolve_inlined(*arg);
+                        }
+                    }
+                    OpCode::BranchIf => {
+                        let br = &mut caller.branches[op.a as usize];
+                        br.cond = resolve_inlined(br.cond);
+                    }
+                    OpCode::VerifyOr => {
+                        let v = &mut caller.verifies[op.a as usize];
+                        v.claim = resolve_inlined(v.claim);
+                        for c in &mut v.captures {
+                            *c = resolve_inlined(*c);
+                        }
+                        v.fallback = resolve_inlined(v.fallback);
+                    }
+                    OpCode::PushHandler => {
+                        for arm in &mut caller.handlers[op.a as usize].arms {
+                            for c in &mut arm.captures {
+                                *c = resolve_inlined(*c);
+                            }
+                        }
+                    }
+                    OpCode::StructInit => {
+                        for (_, fv) in &mut caller.structs[op.a as usize].fields {
+                            *fv = resolve_inlined(*fv);
+                        }
+                    }
+                    OpCode::ArrayLit => {
+                        for ev in &mut caller.arrays[op.a as usize] {
+                            *ev = resolve_inlined(*ev);
+                        }
+                    }
+                    _ => {}
+                }
+                caller.ops[vid] = op;
+            }
+        }
+    }
+    total_inlined
 }
 
 pub fn optimize_fn(f: &mut IrFunction) -> OptStats {

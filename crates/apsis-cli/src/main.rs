@@ -295,10 +295,14 @@ fn cmd_run(args: &[String]) -> ExitCode {
         return ExitCode::FAILURE;
     };
     let mut record_path: Option<String> = None;
+    let mut target_name: Option<String> = None;
     let mut i = 1;
     while i < args.len() {
         if args[i] == "--record" {
             record_path = args.get(i + 1).cloned();
+            i += 2;
+        } else if args[i] == "--target" {
+            target_name = args.get(i + 1).cloned();
             i += 2;
         } else {
             i += 1;
@@ -325,6 +329,64 @@ fn cmd_run(args: &[String]) -> ExitCode {
     };
 
     let ir = lower_module(&ast);
+    if let Some(tname) = target_name.as_deref() {
+        if tname != "vm" {
+            let emu_res: Result<(i64, String, &str), String> = match tname {
+                "linux-x86_64" | "x86_64" => {
+                    emit_target_binary(&ir, Target::LinuxX86_64).and_then(|bin| {
+                        apsis_codegen::x86_64_emu::run_linux_x86_64_elf(&bin, 2_000_000)
+                            .map(|r| (r.exit_code, r.stdout, "linux-x86_64 (ELF64 emu)"))
+                    })
+                }
+                "windows-x86_64" | "win64" => {
+                    emit_target_binary(&ir, Target::WindowsX86_64).and_then(|bin| {
+                        apsis_codegen::x86_64_emu::run_windows_x86_64_pe(&bin, 2_000_000)
+                            .map(|r| (r.exit_code, r.stdout, "windows-x86_64 (PE32+ emu)"))
+                    })
+                }
+                "freestanding-arm64" | "arm64" => {
+                    emit_target_binary(&ir, Target::FreestandingArm64).and_then(|bin| {
+                        apsis_codegen::arm64_emu::execute_freestanding_arm64(&bin, 2_000_000)
+                            .map(|code| (code, String::new(), "freestanding-arm64 (AArch64 emu)"))
+                    })
+                }
+                "freestanding-riscv64" | "riscv64" | "rv64" => {
+                    emit_target_binary(&ir, Target::FreestandingRiscv64).and_then(|bin| {
+                        let mut cpu = apsis_codegen::rv64_emu::Rv64Emu::new(&bin, 256 * 1024);
+                        cpu.run(2_000_000)
+                            .map(|code| (code, String::new(), "freestanding-riscv64 (RV64IMFD emu)"))
+                    })
+                }
+                "linux-riscv64" => {
+                    emit_target_binary(&ir, Target::LinuxRiscv64).and_then(|bin| {
+                        let mut cpu =
+                            apsis_codegen::rv64_emu::Rv64Emu::from_elf(&bin, 256 * 1024)?;
+                        let code = cpu.run(2_000_000)?;
+                        let out = String::from_utf8_lossy(&cpu.stdout).into_owned();
+                        Ok((code, out, "linux-riscv64 (ELF64 emu)"))
+                    })
+                }
+                other => Err(format!(
+                    "unsupported `--target {other}` for `apsis run` (expected vm, linux-x86_64, windows-x86_64, freestanding-arm64, freestanding-riscv64, or linux-riscv64)"
+                )),
+            };
+            return match emu_res {
+                Ok((code, out, label)) => {
+                    if !out.is_empty() {
+                        print!("{out}");
+                    }
+                    let ms = t0.elapsed().as_secs_f64() * 1000.0;
+                    println!("\x1b[1;32m✓ [{label}] Exit:\x1b[0m {code} ({ms:.2} ms)");
+                    ExitCode::SUCCESS
+                }
+                Err(e) => {
+                    eprintln!("emulation error: {e}");
+                    ExitCode::FAILURE
+                }
+            };
+        }
+    }
+
     let mut vm = Vm::new(&ir, Timeline::new_live());
     match vm.call_fn("main", Vec::new()) {
         Ok((val, _)) => {

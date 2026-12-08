@@ -41,11 +41,57 @@ pub fn builtin_std_module(path: &[String]) -> Option<&'static str> {
             space Camera
             space Lidar
             space Imu
+
+            fn dot3(ax: f64, ay: f64, az: f64, bx: f64, by: f64, bz: f64) -> f64 {
+                return ax * bx + ay * by + az * bz
+            }
+            fn norm_sq3(x: f64, y: f64, z: f64) -> f64 {
+                return x * x + y * y + z * z
+            }
+            fn cross_x(ay: f64, az: f64, by: f64, bz: f64) -> f64 {
+                return ay * bz - az * by
+            }
+            fn cross_y(ax: f64, az: f64, bx: f64, bz: f64) -> f64 {
+                return az * bx - ax * bz
+            }
+            fn cross_z(ax: f64, ay: f64, bx: f64, by: f64) -> f64 {
+                return ax * by - ay * bx
+            }
+            fn deg_to_rad(deg: f64) -> f64 {
+                return deg * 0.017453292519943295
+            }
+            fn rad_to_deg(rad: f64) -> f64 {
+                return rad * 57.29577951308232
+            }
+            fn lerp_f64(a: f64, b: f64, t: f64) -> f64 {
+                return a + (b - a) * t
+            }
             "#,
         ),
         "std.quantum" => Some(
             r#"
             unit rad
+
+            fn born_prob(re: f64, im: f64) -> f64 {
+                return re * re + im * im
+            }
+            fn pauli_z_expect(p0: f64, p1: f64) -> f64 {
+                return p0 - p1
+            }
+            fn fidelity_1q(a_re: f64, a_im: f64, b_re: f64, b_im: f64) -> f64 {
+                ov_re := a_re * b_re + a_im * b_im
+                ov_im := a_re * b_im - a_im * b_re
+                return ov_re * ov_re + ov_im * ov_im
+            }
+            fn qft_phase_angle(k: i64) -> f64 {
+                mut denom: f64 = 1.0
+                mut i: i64 = 0
+                while i < k {
+                    denom = denom * 2.0
+                    i += 1
+                }
+                return 6.283185307179586 / denom
+            }
             "#,
         ),
         "std.nn" => Some(

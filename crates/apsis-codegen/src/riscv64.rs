@@ -125,7 +125,7 @@ fn compile_fn_rv64(
     call_patches: &mut Vec<RvCallPatch>,
 ) -> Result<(), String> {
     // Registers: sp=x2, ra=x1, fp/s0=x8, a0..a7=x10..x17, t0=x5, t1=x6, t2=x7, t3=x28, t4=x29
-    let mut extra_arena_qwords: usize = 0;
+    let mut extra_arena_qwords: usize = f.arrays.iter().map(Vec::len).sum();
     for op in &f.ops {
         if matches!(op.opcode, OpCode::Call | OpCode::EffectCall) {
             let c = &f.calls[op.a as usize];
@@ -340,6 +340,26 @@ fn compile_fn_rv64(
                     emit_ld_sp(words, 5, val_off(v.claim));
                     words.push(0x0005_1463); // bne a0, x0, +8
                     words.push(enc_addi(5, 6, 0)); // mv t0, t1
+                    emit_sd_sp(words, 5, val_off(vid));
+                }
+                OpCode::ArrayLit => {
+                    let elems = &f.arrays[op.a as usize];
+                    let base_off = cur_arena_off;
+                    for (i, &e) in elems.iter().enumerate() {
+                        emit_ld_sp(words, 6, val_off(e));
+                        emit_sd_sp(words, 6, base_off + (i as i32) * 8);
+                    }
+                    emit_addi_sp(words, 5, base_off);
+                    emit_sd_sp(words, 5, val_off(vid));
+                    cur_arena_off += (elems.len() * 8) as i32;
+                }
+                OpCode::ArrayGet => {
+                    emit_ld_sp(words, 5, val_off(op.a));
+                    emit_ld_sp(words, 6, val_off(op.b));
+                    words.push(enc_addi(7, 0, 3));
+                    words.push(enc_r(0x00, 7, 6, 1, 6, 0x33)); // sll t1, t1, 3
+                    words.push(enc_r(0x00, 6, 5, 0, 5, 0x33)); // add t0, t0, t1
+                    words.push(enc_ld(5, 5, 0));
                     emit_sd_sp(words, 5, val_off(vid));
                 }
                 OpCode::Call | OpCode::EffectCall => {

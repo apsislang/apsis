@@ -1084,6 +1084,43 @@ impl Checker {
                     loop_ctx.in_loop = true;
                     self.check_stmts(body, &mut loop_scope, &loop_ctx);
                 }
+                Stmt::ForIn {
+                    var,
+                    iter,
+                    body,
+                    span,
+                } => {
+                    let it_ty = self.check_expr(iter, scope, ctx);
+                    if it_ty.is_secret() {
+                        self.diagnostics.push(Diagnostic::error(
+                            "E0406",
+                            "Constant-Time violation: cannot iterate over `Secret` collection in `for` loop",
+                            *span,
+                        ));
+                    }
+                    let elem_ty = match &it_ty {
+                        Ty::Tensor { dtype, .. } => Ty::Scalar {
+                            base: dtype.clone(),
+                            unit: UnitMap::new(),
+                        },
+                        _ => Ty::Unknown,
+                    };
+                    let mut loop_scope = scope.clone();
+                    loop_scope.insert(
+                        var.clone(),
+                        VarBinding {
+                            ty: elem_ty,
+                            is_mutable: false,
+                            is_ghost: ctx.in_ghost,
+                            owned_linear: false,
+                            consumed_at: None,
+                            decl_span: *span,
+                        },
+                    );
+                    let mut loop_ctx = ctx.clone();
+                    loop_ctx.in_loop = true;
+                    self.check_stmts(body, &mut loop_scope, &loop_ctx);
+                }
                 Stmt::If {
                     cond,
                     then_body,
@@ -2225,7 +2262,7 @@ impl Checker {
                             name: "Arena".to_string(),
                         };
                     }
-                    "arena_push" | "arena_get" | "arena_len" | "arena_cap" => {
+                    "arena_push" | "arena_get" | "arena_len" | "arena_cap" | "len" => {
                         if callee_name == "arena_get" && arg_tys.len() >= 2 && arg_tys[1].1.is_secret() {
                             self.diagnostics.push(Diagnostic::error(
                                 "E0406",

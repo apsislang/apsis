@@ -7,8 +7,7 @@ pub mod macho;
 pub mod qasm;
 pub mod r1cs;
 pub mod riscv64;
-#[cfg(test)]
-mod rv64_emu;
+pub mod rv64_emu;
 pub mod sha256;
 pub mod wasm;
 pub mod x86_64;
@@ -3221,5 +3220,25 @@ mod tests {
         .unwrap();
         assert_eq!(run_win_x64(&s33), 18585);
         assert_eq!(run_linux_x64(&s33).exit_code, 18585);
+
+        // 5. Golden example 41: `for x in arr`, `len(arr)`, leaf inlining, `std.space` + `std.quantum`
+        //    Verified identically across VM, Linux x86_64, Windows PE32+, ARM64, and RV64IMFD!
+        let s41 = std::fs::read_to_string(
+            workspace_root().join("examples/41_for_in_arrays_inlining_space_quantum.apsis"),
+        )
+        .unwrap();
+        let (ast41, _) = apsis_core::check_source(&s41).expect("example 41 check");
+        let ir41 = apsis_ir::lower_module(&ast41);
+        let mut vm41 = apsis_ir::vm::Vm::new(&ir41, apsis_ir::vm::Timeline::new_live());
+        let (v41, _) = vm41.call_fn("main", vec![]).expect("vm 41 ok");
+        assert_eq!(v41, apsis_ir::vm::Val::Int(135));
+        assert_eq!(run_linux_x64(&s41).exit_code, 135);
+        assert_eq!(run_win_x64(&s41), 135);
+        assert_eq!(compile_and_emulate_rv64(&s41).unwrap(), 135);
+        let arm64_41 = emit_target_binary(&ir41, Target::FreestandingArm64).unwrap();
+        assert_eq!(
+            arm64_emu::execute_freestanding_arm64(&arm64_41, 200_000).unwrap(),
+            135
+        );
     }
 }

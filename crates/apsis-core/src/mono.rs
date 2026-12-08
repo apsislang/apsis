@@ -329,6 +329,12 @@ impl Monomorphizer {
                     self.rewrite_stmt(s);
                 }
             }
+            Stmt::ForIn { iter, body, .. } => {
+                self.rewrite_expr(iter);
+                for s in body {
+                    self.rewrite_stmt(s);
+                }
+            }
             Stmt::Match {
                 scrutinee, arms, ..
             } => {
@@ -542,6 +548,12 @@ fn subst_stmt(stmt: &mut Stmt, subst: &BTreeMap<String, TypeExpr>) {
         } => {
             subst_expr(start, subst);
             subst_expr(end, subst);
+            for s in body {
+                subst_stmt(s, subst);
+            }
+        }
+        Stmt::ForIn { iter, body, .. } => {
+            subst_expr(iter, subst);
             for s in body {
                 subst_stmt(s, subst);
             }

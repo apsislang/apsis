@@ -820,24 +820,39 @@ impl Parser {
 
         if self.eat(&TokenKind::For) {
             let (var, _) = self.expect_ident("loop variable after `for`")?;
-            self.expect(&TokenKind::In, "`in` in `for` range loop")?;
-            let range_start = Box::new(self.parse_expr_no_struct()?);
-            let inclusive = if self.eat(&TokenKind::DotDotEq) {
-                true
+            self.expect(&TokenKind::In, "`in` in `for` loop")?;
+            let first = Box::new(self.parse_expr_no_struct()?);
+            if self.eat(&TokenKind::DotDotEq) {
+                let range_end = Box::new(self.parse_expr_no_struct()?);
+                let body = self.parse_block_stmts()?;
+                return Ok(Stmt::ForRange {
+                    var,
+                    start: first,
+                    end: range_end,
+                    inclusive: true,
+                    body,
+                    span: start,
+                });
+            } else if self.eat(&TokenKind::DotDot) {
+                let range_end = Box::new(self.parse_expr_no_struct()?);
+                let body = self.parse_block_stmts()?;
+                return Ok(Stmt::ForRange {
+                    var,
+                    start: first,
+                    end: range_end,
+                    inclusive: false,
+                    body,
+                    span: start,
+                });
             } else {
-                self.expect(&TokenKind::DotDot, "`..` or `..=` in `for` range")?;
-                false
-            };
-            let range_end = Box::new(self.parse_expr_no_struct()?);
-            let body = self.parse_block_stmts()?;
-            return Ok(Stmt::ForRange {
-                var,
-                start: range_start,
-                end: range_end,
-                inclusive,
-                body,
-                span: start,
-            });
+                let body = self.parse_block_stmts()?;
+                return Ok(Stmt::ForIn {
+                    var,
+                    iter: first,
+                    body,
+                    span: start,
+                });
+            }
         }
 
         if self.eat(&TokenKind::Match) {
