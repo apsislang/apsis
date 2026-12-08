@@ -1,0 +1,21 @@
+// Apsis Example 26: Zero-Knowledge Proof Arithmetic Circuit (`--target r1cs`)
+// Compiles a single pure Apsis function to Groth16/Plonk-ready R1CS constraints
+// (`(A · w) * (B · w) = (C · w)`) over BN254 Fr AND executes natively on CPU/Wasm!
+
+fn cubic_zk_gadget(x: i64, y: i64) -> i64 {
+    // Classic Groth16 polynomial: x^3 + x + y^2 + 5 (3 R1CS multiplication constraints!)
+    x2 := x * x
+    x3 := x2 * x
+    y2 := y * y
+    return x3 + x + y2 + 5
+}
+
+@test
+fn test_zk_r1cs_gadget() -> i64 {
+    // x=3, y=4 -> 27 + 3 + 16 + 5 = 51
+    return cubic_zk_gadget(3, 4)
+}
+
+fn main() -> i64 {
+    return test_zk_r1cs_gadget()
+}

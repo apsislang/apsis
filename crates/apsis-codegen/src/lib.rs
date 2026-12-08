@@ -4,6 +4,7 @@ pub mod elf;
 pub mod gpu;
 pub mod macho;
 pub mod qasm;
+pub mod r1cs;
 pub mod riscv64;
 #[cfg(test)]
 mod rv64_emu;
@@ -27,6 +28,7 @@ pub enum Target {
     VulkanSpirv,
     WebGpuWgsl,
     OpenQasm3,
+    ZkR1cs,
 }
 
 impl Target {
@@ -44,6 +46,7 @@ impl Target {
             "spirv" | "spv" | "vulkan-spirv" => Some(Self::VulkanSpirv),
             "wgsl" | "webgpu" | "webgpu-wgsl" => Some(Self::WebGpuWgsl),
             "qasm3" | "qasm" | "openqasm" => Some(Self::OpenQasm3),
+            "r1cs" | "zk" | "zk-r1cs" => Some(Self::ZkR1cs),
             _ => None,
         }
     }
@@ -70,6 +73,7 @@ impl Target {
             Self::VulkanSpirv => "spv",
             Self::WebGpuWgsl => "wgsl",
             Self::OpenQasm3 => "qasm",
+            Self::ZkR1cs => "r1cs.json",
         }
     }
 
@@ -119,6 +123,7 @@ pub fn emit_target_binary(module: &IrModule, target: Target) -> Result<Vec<u8>, 
         Target::VulkanSpirv => gpu::emit_vulkan_spirv(module),
         Target::WebGpuWgsl => gpu::emit_webgpu_wgsl(module).map(String::into_bytes),
         Target::OpenQasm3 => Ok(qasm::emit_openqasm3(module).into_bytes()),
+        Target::ZkR1cs => r1cs::emit_zk_r1cs(module).map(String::into_bytes),
     }
 }
 
@@ -2560,6 +2565,200 @@ mod tests {
         let wasm = emit_target_binary(&pir, Target::Wasm32).expect("wasm emit");
         if let Some(out) = run_wasm_in_node(&wasm, "console.log(e.main().toString());") {
             assert_eq!(out, "94", "Wasm V8 stage1 mini-compiler mismatch");
+        }
+    }
+
+    #[test]
+    fn emits_and_verifies_zk_r1cs_circuit_and_rejects_tampered_witness() {
+        let src = std::fs::read_to_string(
+            workspace_root().join("examples/26_zk_r1cs_circuit.apsis"),
+        )
+        .expect("read example 26");
+        let (ast, _) = check_source(&src).expect("check ex26");
+        let ir = lower_module(&ast);
+        let json = String::from_utf8(
+            emit_target_binary(&ir, Target::ZkR1cs).expect("r1cs emit"),
+        )
+        .expect("utf8 r1cs");
+        assert!(json.contains("\"format\": \"apsis-r1cs-v1\""));
+        assert!(json.contains("\"function\": \"cubic_zk_gadget\""));
+
+        let f = ir
+            .functions
+            .iter()
+            .find(|f| f.name == "cubic_zk_gadget")
+            .unwrap();
+        let circuit = r1cs::compile_fn_to_r1cs(f).expect("compile r1cs");
+        // 3 multiplication gates (x*x, x2*x, y*y) + 1 public_out binding = 4 constraints!
+        assert_eq!(circuit.constraints.len(), 4);
+
+        let mut witness = circuit.compute_witness(&[3, 4]).expect("valid witness");
+        assert_eq!(witness[1], 51); // public output = 3^3 + 3 + 4^2 + 5 = 51
+        circuit.verify_witness(&witness).expect("verify valid witness");
+
+        // Tamper with public output wire: 51 -> 52 must fail R1CS verification!
+        witness[1] = 52;
+        assert!(circuit.verify_witness(&witness).is_err());
+    }
+
+    #[test]
+    fn executes_second_order_autodiff_grad2_across_all_six_targets() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let core_src = std::fs::read_to_string(
+            workspace_root().join("examples/28_second_order_autodiff.apsis"),
+        )
+        .expect("read example 28");
+        let io_src = core_src.replace(
+            "fn main() -> i64 {\n    return test_second_order_autodiff()\n}",
+            "fn main() -> i64 with !IO {\n    print_i64(test_second_order_autodiff())\n    return 0\n}",
+        );
+        let (ast, _) = check_source(&io_src).expect("check example 28 io");
+        let ir = lower_module(&ast);
+        let expected = "56\n";
+
+        // 1. VM
+        let mut vm = apsis_ir::Vm::new(&ir, apsis_ir::Timeline::new_live());
+        let (ret, _) = vm.call_fn("main", vec![]).expect("vm run");
+        assert_eq!(ret, apsis_ir::Val::Int(0));
+        assert_eq!(vm.timeline.stdout_log.join("\n") + "\n", expected);
+
+        // 2. macOS ARM64 native
+        #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+        {
+            let macho = emit_target_binary(&ir, Target::MacosArm64).expect("macho emit");
+            let bin = std::env::temp_dir().join(format!("apsis_g2_mac_{}", std::process::id()));
+            std::fs::write(&bin, &macho).unwrap();
+            std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+            let out = std::process::Command::new(&bin).output().expect("run macos-arm64");
+            let _ = std::fs::remove_file(&bin);
+            assert_eq!(out.status.code(), Some(0));
+            assert_eq!(String::from_utf8_lossy(&out.stdout), expected);
+        }
+
+        // 3 & 4. Linux ARM64 + Linux x86_64 via Colima
+        let colima_ok = std::process::Command::new("colima")
+            .args(["ssh", "--", "true"])
+            .output()
+            .is_ok_and(|o| o.status.success());
+        if colima_ok {
+            let dir = workspace_root().join("target/lnx");
+            let _ = std::fs::create_dir_all(&dir);
+            for (name, target) in [
+                ("linux_arm64", Target::LinuxArm64),
+                ("linux_x86_64", Target::LinuxX86_64),
+            ] {
+                let elf = emit_target_binary(&ir, target).expect("elf emit");
+                let bin = dir.join(format!("g2_{name}_{}", std::process::id()));
+                std::fs::write(&bin, &elf).unwrap();
+                std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+                let out = std::process::Command::new("colima")
+                    .args(["ssh", "--"])
+                    .arg(&bin)
+                    .output()
+                    .expect("run linux elf via colima");
+                let _ = std::fs::remove_file(&bin);
+                assert_eq!(out.status.code(), Some(0), "{name} non-zero exit");
+                assert_eq!(String::from_utf8_lossy(&out.stdout), expected);
+            }
+        }
+
+        // 5. Linux RISC-V 64 ELF64
+        let rv_elf = emit_target_binary(&ir, Target::LinuxRiscv64).expect("rv64 elf emit");
+        let mut rv_emu = rv64_emu::Rv64Emu::from_elf(&rv_elf, 1 << 20).expect("load rv64 elf");
+        assert_eq!(rv_emu.run(5_000_000).expect("run rv64 elf"), 0);
+        assert_eq!(String::from_utf8_lossy(&rv_emu.stdout), expected);
+
+        // 6. WebAssembly (V8)
+        let (past, _) = check_source(&core_src).expect("pure check ok");
+        let pir = lower_module(&past);
+        let wasm = emit_target_binary(&pir, Target::Wasm32).expect("wasm emit");
+        if let Some(out) = run_wasm_in_node(&wasm, "console.log(e.main().toString());") {
+            assert_eq!(out, "56", "Wasm V8 grad2 mismatch");
+        }
+    }
+
+    #[test]
+    fn executes_differential_privacy_budget_and_rewrites_across_all_six_targets() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let core_src = std::fs::read_to_string(
+            workspace_root().join("examples/29_privacy_and_rewrites.apsis"),
+        )
+        .expect("read example 29");
+        let io_src = core_src.replace(
+            "fn main() -> i64 {\n    return test_privacy_budget_and_rewrites()\n}",
+            "fn main() -> i64 with !IO {\n    print_i64(test_privacy_budget_and_rewrites())\n    return 0\n}",
+        );
+        let (ast, _) = check_source(&io_src).expect("check example 29 io");
+        let ir = lower_module(&ast);
+        let expected = "322\n";
+
+        // Verify `double_fast` was algebraically strength-reduced (`x * 2` -> `Add`, zero `Mul` ops!)
+        let df = ir.functions.iter().find(|f| f.name == "double_fast").unwrap();
+        assert!(
+            !df.ops.iter().any(|op| op.opcode == apsis_ir::OpCode::Mul),
+            "expected active algebraic rewrite to eliminate Mul in double_fast"
+        );
+
+        // 1. VM
+        let mut vm = apsis_ir::Vm::new(&ir, apsis_ir::Timeline::new_live());
+        let (ret, _) = vm.call_fn("main", vec![]).expect("vm run");
+        assert_eq!(ret, apsis_ir::Val::Int(0));
+        assert_eq!(vm.timeline.stdout_log.join("\n") + "\n", expected);
+
+        // 2. macOS ARM64 native
+        #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+        {
+            let macho = emit_target_binary(&ir, Target::MacosArm64).expect("macho emit");
+            let bin = std::env::temp_dir().join(format!("apsis_dp_mac_{}", std::process::id()));
+            std::fs::write(&bin, &macho).unwrap();
+            std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+            let out = std::process::Command::new(&bin).output().expect("run macos-arm64");
+            let _ = std::fs::remove_file(&bin);
+            assert_eq!(out.status.code(), Some(0));
+            assert_eq!(String::from_utf8_lossy(&out.stdout), expected);
+        }
+
+        // 3 & 4. Linux ARM64 + Linux x86_64 via Colima
+        let colima_ok = std::process::Command::new("colima")
+            .args(["ssh", "--", "true"])
+            .output()
+            .is_ok_and(|o| o.status.success());
+        if colima_ok {
+            let dir = workspace_root().join("target/lnx");
+            let _ = std::fs::create_dir_all(&dir);
+            for (name, target) in [
+                ("linux_arm64", Target::LinuxArm64),
+                ("linux_x86_64", Target::LinuxX86_64),
+            ] {
+                let elf = emit_target_binary(&ir, target).expect("elf emit");
+                let bin = dir.join(format!("dp_{name}_{}", std::process::id()));
+                std::fs::write(&bin, &elf).unwrap();
+                std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+                let out = std::process::Command::new("colima")
+                    .args(["ssh", "--"])
+                    .arg(&bin)
+                    .output()
+                    .expect("run linux elf via colima");
+                let _ = std::fs::remove_file(&bin);
+                assert_eq!(out.status.code(), Some(0), "{name} non-zero exit");
+                assert_eq!(String::from_utf8_lossy(&out.stdout), expected);
+            }
+        }
+
+        // 5. Linux RISC-V 64 ELF64
+        let rv_elf = emit_target_binary(&ir, Target::LinuxRiscv64).expect("rv64 elf emit");
+        let mut rv_emu = rv64_emu::Rv64Emu::from_elf(&rv_elf, 1 << 20).expect("load rv64 elf");
+        assert_eq!(rv_emu.run(5_000_000).expect("run rv64 elf"), 0);
+        assert_eq!(String::from_utf8_lossy(&rv_emu.stdout), expected);
+
+        // 6. WebAssembly (V8)
+        let (past, _) = check_source(&core_src).expect("pure check ok");
+        let pir = lower_module(&past);
+        let wasm = emit_target_binary(&pir, Target::Wasm32).expect("wasm emit");
+        if let Some(out) = run_wasm_in_node(&wasm, "console.log(e.main().toString());") {
+            assert_eq!(out, "322", "Wasm V8 dp/rewrite mismatch");
         }
     }
 }

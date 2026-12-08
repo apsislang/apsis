@@ -2042,6 +2042,26 @@ impl Checker {
                     "chan_send" | "chan_close" => {
                         return Ty::UnitVoid;
                     }
+                    // Linear Differential Privacy conservation (`~PrivacyBudget`)
+                    "dp_budget_new" if arg_tys.len() == 1 => {
+                        return Ty::Linear {
+                            name: "PrivacyBudget".to_string(),
+                        };
+                    }
+                    "dp_try_spend" if arg_tys.len() == 2 => {
+                        return Ty::Named {
+                            name: "bool".to_string(),
+                        };
+                    }
+                    "dp_remaining" if arg_tys.len() == 1 => {
+                        return Ty::Scalar {
+                            base: "i64".to_string(),
+                            unit: BTreeMap::new(),
+                        };
+                    }
+                    "dp_close" if arg_tys.len() == 1 => {
+                        return Ty::UnitVoid;
+                    }
                     // Linear token/latency conservation (`~Budget`)
                     "budget_new" if arg_tys.len() == 1 => {
                         return Ty::Linear {
@@ -2245,6 +2265,16 @@ impl Checker {
                     };
                 }
 
+                if let Some(base) = callee_name.strip_prefix("adjoint_") {
+                    if let Some(sig) = self.fns.get(base).cloned() {
+                        return sig.ret;
+                    }
+                }
+                if let Some(base) = callee_name.strip_prefix("grad2_") {
+                    if let Some(sig) = self.fns.get(base).cloned() {
+                        return sig.ret;
+                    }
+                }
                 if let Some(sig) = self.fns.get(&callee_name).cloned() {
                     if ctx.has_zero_heap
                         && !sig.envelope.has_zero_heap

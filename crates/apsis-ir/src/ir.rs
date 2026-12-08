@@ -559,6 +559,46 @@ pub fn lower_module(ast: &Module) -> IrModule {
         lowering_errors.extend(errs);
     }
 
+    // Synthesize requested `adjoint_<fn>` reversible/quantum inverses (from AST)
+    let mut adjoint_done: BTreeSet<String> = functions.iter().map(|f| f.name.clone()).collect();
+    loop {
+        let reqs = collect_prefix_requests(&functions, "adjoint_");
+        let mut added = false;
+        for target in reqs {
+            let adj_name = format!("adjoint_{target}");
+            if adjoint_done.contains(&adj_name) {
+                continue;
+            }
+            if let Some(primal_ast) = user_fns.get(&target) {
+                let adj_ast = synthesize_adjoint_ast(primal_ast, &adj_name);
+                let (adj_ir, _, errs) = lower_fn(
+                    &adj_ast,
+                    &fn_ret_types,
+                    &fn_ret_layouts,
+                    &fn_ret_structs,
+                    &layout_types,
+                    &distinct_types,
+                    &type_aliases,
+                    &scalar_structs,
+                    &user_fns,
+                    &impl_methods,
+                    &consts,
+                    &unit_enum_names,
+                    &unit_enum_tags,
+                    &unit_variants,
+                    &mut lift_counter,
+                );
+                adjoint_done.insert(adj_name);
+                functions.push(adj_ir);
+                lowering_errors.extend(errs);
+                added = true;
+            }
+        }
+        if !added {
+            break;
+        }
+    }
+
     let requested_grads = collect_grad_requests(&functions);
     for target in requested_grads {
         if let Some(primal) = functions.iter().find(|f| f.name == target).cloned() {
@@ -567,6 +607,29 @@ pub fn lower_module(ast: &Module) -> IrModule {
                 if let Some(grad_fn) = crate::autodiff::synthesize_grad_fn(&primal) {
                     functions.push(grad_fn);
                 }
+            }
+        }
+    }
+
+    // Higher-order autodiff (`grad2_<fn>` = d²f/dx²): compose reverse-mode autodiff twice!
+    let requested_grad2s = collect_prefix_requests(&functions, "grad2_");
+    for target in requested_grad2s {
+        let grad2_name = format!("grad2_{target}");
+        if functions.iter().any(|f| f.name == grad2_name) {
+            continue;
+        }
+        let grad1_name = format!("grad_{target}");
+        let grad1_fn = if let Some(existing) = functions.iter().find(|f| f.name == grad1_name) {
+            Some(existing.clone())
+        } else if let Some(primal) = functions.iter().find(|f| f.name == target).cloned() {
+            crate::autodiff::synthesize_grad_fn(&primal)
+        } else {
+            None
+        };
+        if let Some(g1) = grad1_fn {
+            if let Some(mut g2) = crate::autodiff::synthesize_grad_fn(&g1) {
+                g2.name = grad2_name;
+                functions.push(g2);
             }
         }
     }
@@ -876,15 +939,149 @@ fn collect_free_vars(
 }
 
 fn collect_grad_requests(fns: &[IrFunction]) -> Vec<String> {
+    collect_prefix_requests(fns, "grad_")
+}
+
+fn collect_prefix_requests(fns: &[IrFunction], prefix: &str) -> Vec<String> {
     let mut out = Vec::new();
     for f in fns {
         for c in &f.calls {
-            if let Some(rest) = c.callee.strip_prefix("grad_") {
+            if let Some(rest) = c.callee.strip_prefix(prefix) {
                 out.push(rest.to_string());
             }
         }
     }
     out
+}
+
+/// Synthesizes the exact algebraic inverse `adjoint_<f>` of a reversible classical
+/// or unitary quantum function by reversing statement order and inverting each operation:
+/// - `rx_gate`/`ry_gate`/`rz_gate(theta, inout q)` -> negate angle `-theta`
+/// - `s_gate(inout q)` -> `rz_gate(-pi/2, inout q)` (`S†`)
+/// - `t_gate(inout q)` -> `rz_gate(-pi/4, inout q)` (`T†`)
+/// - `h_gate`/`x_gate`/`y_gate`/`z_gate`/`cnot_gate`/`cz_gate` -> self-inverse
+/// - `x += e` <-> `x -= e`
+fn synthesize_adjoint_ast(primal: &FnDecl, adj_name: &str) -> FnDecl {
+    let mut adj = primal.clone();
+    adj.name = adj_name.to_string();
+    adj.body = primal.body.iter().rev().map(invert_stmt).collect();
+    adj
+}
+
+fn invert_stmt(stmt: &Stmt) -> Stmt {
+    match stmt {
+        Stmt::Assign {
+            target,
+            op,
+            value,
+            span,
+        } => {
+            let inv_op = match op {
+                AssignOp::AddAssign => AssignOp::SubAssign,
+                AssignOp::SubAssign => AssignOp::AddAssign,
+                other => *other,
+            };
+            Stmt::Assign {
+                target: target.clone(),
+                op: inv_op,
+                value: value.clone(),
+                span: *span,
+            }
+        }
+        Stmt::Expr { expr, span } => Stmt::Expr {
+            expr: Box::new(invert_expr(expr)),
+            span: *span,
+        },
+        other => other.clone(),
+    }
+}
+
+fn invert_expr(expr: &Expr) -> Expr {
+    if let Expr::Call {
+        callee,
+        type_args,
+        args,
+        span,
+    } = expr
+    {
+        if let Expr::Path { segments, .. } = callee.as_ref() {
+            if segments.len() == 1 {
+                let name = segments[0].as_str();
+                match name {
+                    "rx_gate" | "ry_gate" | "rz_gate" if args.len() == 2 => {
+                        let mut new_args = args.clone();
+                        new_args[0].expr = Expr::UnaryNeg {
+                            inner: Box::new(args[0].expr.clone()),
+                            span: args[0].span,
+                        };
+                        return Expr::Call {
+                            callee: callee.clone(),
+                            type_args: type_args.clone(),
+                            args: new_args,
+                            span: *span,
+                        };
+                    }
+                    "s_gate" if args.len() == 1 => {
+                        let neg_half_pi = CallArg {
+                            label: None,
+                            mode: ArgMode::Let,
+                            expr: Expr::FloatLit {
+                                value: -std::f64::consts::FRAC_PI_2,
+                                unit: None,
+                                span: *span,
+                            },
+                            span: *span,
+                        };
+                        return Expr::Call {
+                            callee: Box::new(Expr::Path {
+                                segments: vec!["rz_gate".to_string()],
+                                span: *span,
+                            }),
+                            type_args: Vec::new(),
+                            args: vec![neg_half_pi, args[0].clone()],
+                            span: *span,
+                        };
+                    }
+                    "t_gate" if args.len() == 1 => {
+                        let neg_quarter_pi = CallArg {
+                            label: None,
+                            mode: ArgMode::Let,
+                            expr: Expr::FloatLit {
+                                value: -std::f64::consts::FRAC_PI_4,
+                                unit: None,
+                                span: *span,
+                            },
+                            span: *span,
+                        };
+                        return Expr::Call {
+                            callee: Box::new(Expr::Path {
+                                segments: vec!["rz_gate".to_string()],
+                                span: *span,
+                            }),
+                            type_args: Vec::new(),
+                            args: vec![neg_quarter_pi, args[0].clone()],
+                            span: *span,
+                        };
+                    }
+                    "h_gate" | "x_gate" | "y_gate" | "z_gate" | "cnot_gate" | "cz_gate" => {
+                        return expr.clone();
+                    }
+                    _ => {
+                        return Expr::Call {
+                            callee: Box::new(Expr::Path {
+                                segments: vec![format!("adjoint_{name}")],
+                                span: *span,
+                            }),
+                            type_args: type_args.clone(),
+                            args: args.clone(),
+                            span: *span,
+                        };
+                    }
+                }
+            }
+        }
+    }
+    expr.clone()
 }
 
 fn lower_ast_type_with_ctx(
@@ -2890,6 +3087,14 @@ fn lower_expr(b: &mut FnBuilder<'_>, expr: &Expr) -> (ValueId, IrType) {
                 arg_vals.push(av);
             }
 
+            let callee_name = match callee_name.as_str() {
+                "dp_budget_new" => "budget_new".to_string(),
+                "dp_try_spend" => "budget_try_spend".to_string(),
+                "dp_remaining" => "budget_remaining".to_string(),
+                "dp_close" => "budget_close".to_string(),
+                _ => callee_name,
+            };
+
             let is_effect = matches!(
                 callee_name.as_str(),
                 "print_i64"
@@ -2906,7 +3111,10 @@ fn lower_expr(b: &mut FnBuilder<'_>, expr: &Expr) -> (ValueId, IrType) {
                 "pose_translate" | "pose_rot_z" | "point3" | "vec3" => IrType::Record,
                 "mse_loss" | "tensor_sum" | "vec3_x" | "vec3_y" | "vec3_z" => IrType::F64,
                 "infer_f64" | "measure_z_expectation" | "simulate_best_thrust" => IrType::Claim,
-                _ if callee_name.starts_with("grad_") || callee_name.ends_with("_f64") => {
+                _ if callee_name.starts_with("grad_")
+                    || callee_name.starts_with("grad2_")
+                    || callee_name.ends_with("_f64") =>
+                {
                     IrType::F64
                 }
                 _ => b

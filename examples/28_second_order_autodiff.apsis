@@ -1,0 +1,22 @@
+// Apsis Example 28: Higher-Order Automatic Differentiation (`grad_<fn>` & `grad2_<fn>`)
+// Composes ApsisIR reverse-mode autodiff twice to synthesize exact 2nd derivatives (d²f/dx²),
+// powering Newton-Raphson root-finding & curvature / financial Gamma natively across all 6 targets!
+
+fn cubic_energy(x: f64) -> f64 {
+    // f(x)   = x^3 + 2x^2 - 5x + 7
+    // f'(x)  = 3x^2 + 4x - 5   -> at x=3: 27 + 12 - 5 = 34
+    // f''(x) = 6x + 4          -> at x=3: 18 + 4      = 22
+    return x * x * x + 2.0 * x * x - 5.0 * x + 7.0
+}
+
+@test
+fn test_second_order_autodiff() -> i64 {
+    d1 := grad_cubic_energy(3.0)
+    d2 := grad2_cubic_energy(3.0)
+    // 34 + 22 = 56
+    return f64_to_i64(d1 + d2)
+}
+
+fn main() -> i64 {
+    return test_second_order_autodiff()
+}

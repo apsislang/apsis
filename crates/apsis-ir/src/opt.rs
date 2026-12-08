@@ -203,6 +203,68 @@ pub fn optimize_fn(f: &mut IrFunction) -> OptStats {
                     };
                     stats.folded_constants += 1;
                 }
+            } else if op.opcode == OpCode::Mul {
+                // Active algebraic `@rewrite` strength reduction: `x * 2 -> x + x`
+                if cb == Some(2) {
+                    f.ops[vid] = IrOp {
+                        opcode: OpCode::Add,
+                        ty: op.ty,
+                        flags: 0,
+                        a: op.a,
+                        b: op.a,
+                    };
+                    stats.algebraic_rewrites += 1;
+                } else if ca == Some(2) {
+                    f.ops[vid] = IrOp {
+                        opcode: OpCode::Add,
+                        ty: op.ty,
+                        flags: 0,
+                        a: op.b,
+                        b: op.b,
+                    };
+                    stats.algebraic_rewrites += 1;
+                } else if cb == Some(1) {
+                    alias_of[vid] = op.a;
+                    stats.algebraic_rewrites += 1;
+                } else if ca == Some(1) {
+                    alias_of[vid] = op.b;
+                    stats.algebraic_rewrites += 1;
+                } else if cb == Some(0) || ca == Some(0) {
+                    let pidx = f.int_pool.len() as u32;
+                    f.int_pool.push(0);
+                    f.ops[vid] = IrOp {
+                        opcode: OpCode::ConstInt,
+                        ty: IrType::I64,
+                        flags: 0,
+                        a: pidx,
+                        b: 0,
+                    };
+                    stats.algebraic_rewrites += 1;
+                }
+            } else if op.opcode == OpCode::Add {
+                if cb == Some(0) {
+                    alias_of[vid] = op.a;
+                    stats.algebraic_rewrites += 1;
+                } else if ca == Some(0) {
+                    alias_of[vid] = op.b;
+                    stats.algebraic_rewrites += 1;
+                }
+            } else if op.opcode == OpCode::Sub {
+                if cb == Some(0) {
+                    alias_of[vid] = op.a;
+                    stats.algebraic_rewrites += 1;
+                } else if op.a == op.b {
+                    let pidx = f.int_pool.len() as u32;
+                    f.int_pool.push(0);
+                    f.ops[vid] = IrOp {
+                        opcode: OpCode::ConstInt,
+                        ty: IrType::I64,
+                        flags: 0,
+                        a: pidx,
+                        b: 0,
+                    };
+                    stats.algebraic_rewrites += 1;
+                }
             }
         }
     }

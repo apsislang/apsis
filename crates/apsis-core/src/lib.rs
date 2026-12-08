@@ -1360,6 +1360,10 @@ mod tests {
             "../../examples/23_for_and_arrays.apsis",
             "../../examples/24_generics_monomorph.apsis",
             "../../examples/25_stage1_mini_compiler.apsis",
+            "../../examples/26_zk_r1cs_circuit.apsis",
+            "../../examples/27_reversible_adjoint.apsis",
+            "../../examples/28_second_order_autodiff.apsis",
+            "../../examples/29_privacy_and_rewrites.apsis",
         ] {
             let src = std::fs::read_to_string(
                 std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(file),

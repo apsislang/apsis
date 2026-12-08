@@ -45,7 +45,8 @@ fn print_usage() {
          \x20 apsis run <file.apsis> [--record <trace.apsislog>]        Compile to ApsisIR (with autodiff & @crystallize) and run `main`\n\
          \x20 apsis replay <trace.apsislog> <file.apsis>                Deterministically replay & verify hash-chained flight log\n\
          \x20 apsis replay --verify <trace.apsislog>                    Verify SHA-256 hash chain integrity of a flight log standalone\n\
-         \x20 apsis build <file.apsis> [-o <out>] [--target <target>]   Emit Zero-LLVM binary (`macos-arm64`, `linux-arm64`, `linux-x86_64`, `linux-riscv64`, `freestanding-arm64`, `freestanding-riscv64`, `wasm32`, `ptx`, `metal`, `spirv`, `qasm3`)\n\
+         \x20 apsis build <file.apsis> [-o <out>] [--target <target>] [--cert] Emit Zero-LLVM binary (`macos-arm64`, `linux-arm64`, `linux-x86_64`, `linux-riscv64`, `freestanding-arm64`, `freestanding-riscv64`, `wasm32`, `ptx`, `metal`, `spirv`, `wgsl`, `qasm3`, `r1cs`) + optional `.apsiscert`\n\
+         \x20 apsis verify-cert <binary> <file.apsiscert>               Verify SHA3-256 Proof-Carrying Binary certificate offline\n\
          \x20 apsis bindgen <header.h> [-o <out.apsis>]                 Import C11 header declarations without Clang (`@import_c`)\n\
          \x20 apsis diff <old.apsis> <new.apsis>                        Semantic AST/contract/effect diff (ignores whitespace & comments)\n\
          \x20 apsis snap <file.apsis> [-o <out.apsissnap>]              Emit Merkle-tree semantic proof snapshot\n\
@@ -76,6 +77,7 @@ fn main() -> ExitCode {
         "run" => cmd_run(&args[1..]),
         "replay" => cmd_replay(&args[1..]),
         "build" => cmd_build(&args[1..]),
+        "verify-cert" => cmd_verify_cert(&args[1..]),
         "bindgen" => cmd_bindgen(&args[1..]),
         "diff" => cmd_diff(&args[1..]),
         "snap" => cmd_snap(&args[1..]),
@@ -438,12 +440,17 @@ fn cmd_build(args: &[String]) -> ExitCode {
 
     let mut target = Target::host_default();
     let mut out_path: Option<PathBuf> = None;
+    let mut emit_cert = false;
     let mut i = 1;
     while i < args.len() {
         match args[i].as_str() {
             "-o" => {
                 out_path = args.get(i + 1).map(PathBuf::from);
                 i += 2;
+            }
+            "--cert" => {
+                emit_cert = true;
+                i += 1;
             }
             "--target" => {
                 let Some(tname) = args.get(i + 1) else {
@@ -452,7 +459,7 @@ fn cmd_build(args: &[String]) -> ExitCode {
                 };
                 let Some(parsed) = Target::parse(tname) else {
                     eprintln!(
-                        "error: unknown target `{tname}` (supported: `macos-arm64`, `linux-arm64`, `linux-x86_64`, `linux-riscv64`, `freestanding-arm64`, `freestanding-riscv64`, `wasm32`, `ptx`, `metal`, `spirv`, `qasm3`)"
+                        "error: unknown target `{tname}` (supported: `macos-arm64`, `linux-arm64`, `linux-x86_64`, `linux-riscv64`, `freestanding-arm64`, `freestanding-riscv64`, `wasm32`, `ptx`, `metal`, `spirv`, `wgsl`, `qasm3`, `r1cs`)"
                     );
                     return ExitCode::FAILURE;
                 };
@@ -486,7 +493,7 @@ fn cmd_build(args: &[String]) -> ExitCode {
     };
 
     let t0 = Instant::now();
-    let (_, ast, _) = match check_file(Path::new(path)) {
+    let (_, ast, summary) = match check_file(Path::new(path)) {
         Ok(v) => v,
         Err(diags) => {
             for d in diags {
@@ -524,7 +531,153 @@ fn cmd_build(args: &[String]) -> ExitCode {
         bytes.len(),
         ms
     );
+
+    if emit_cert {
+        let cert_path = PathBuf::from(format!("{}.apsiscert", out.display()));
+        let cert_text = build_proof_certificate(path, target, &ast, &summary, &bytes);
+        if let Err(e) = fs::write(&cert_path, &cert_text) {
+            eprintln!("error: failed to write `{}`: {e}", cert_path.display());
+            return ExitCode::FAILURE;
+        }
+        println!(
+            "\x1b[1;36m✓ Emitted SHA3-256 Proof Certificate\x1b[0m -> `{}`",
+            cert_path.display()
+        );
+    }
+
     ExitCode::SUCCESS
+}
+
+fn build_proof_certificate(
+    source_path: &str,
+    target: Target,
+    ast: &apsis_core::ast::Module,
+    summary: &apsis_core::checker::CheckSummary,
+    binary_bytes: &[u8],
+) -> String {
+    let snap = apsis_core::semdiff::fingerprint_module(ast);
+    let binary_sha3 = apsis_core::sha3::sha3_256_hex(binary_bytes);
+    let mut profiles: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
+    let mut enclaves = 0usize;
+    let mut collect_prof = |attrs: &[apsis_core::ast::Attribute]| {
+        for a in attrs {
+            if a.name == "profile" {
+                for (_, v) in &a.args {
+                    if let apsis_core::ast::Expr::Path { segments, .. } = v {
+                        if let Some(p) = segments.first() {
+                            profiles.insert(p.clone());
+                        }
+                    }
+                }
+            } else if a.name == "enclave" {
+                enclaves += 1;
+            }
+        }
+    };
+    collect_prof(&ast.attrs);
+    for item in &ast.items {
+        if let apsis_core::ast::Item::FnDecl(f) = item {
+            collect_prof(&f.attrs);
+        }
+    }
+    let profile_str = if profiles.is_empty() {
+        "standard".to_string()
+    } else {
+        profiles.into_iter().collect::<Vec<_>>().join(",")
+    };
+    let target_str = format!("{target:?}");
+    let payload = format!(
+        "apsis-cert-v1|{target_str}|{binary_sha3}|{}|{profile_str}|{enclaves}|{}|{}",
+        snap.root_hash, summary.functions, summary.contracts_verified
+    );
+    let seal = apsis_core::sha3::sha3_256_hex(payload.as_bytes());
+    format!(
+        "format=apsis-cert-v1\n\
+         source={source_path}\n\
+         target={target_str}\n\
+         binary_sha3_256={binary_sha3}\n\
+         ast_merkle_root={}\n\
+         profiles={profile_str}\n\
+         enclaves={enclaves}\n\
+         functions={}\n\
+         contracts_verified={}\n\
+         certificate_seal_sha3_256={seal}\n",
+        snap.root_hash, summary.functions, summary.contracts_verified
+    )
+}
+
+fn verify_proof_certificate(binary_bytes: &[u8], cert_text: &str) -> Result<String, String> {
+    let mut kv: std::collections::BTreeMap<&str, &str> = std::collections::BTreeMap::new();
+    for line in cert_text.lines() {
+        if let Some((k, v)) = line.split_once('=') {
+            kv.insert(k.trim(), v.trim());
+        }
+    }
+    if kv.get("format").copied() != Some("apsis-cert-v1") {
+        return Err("invalid or unsupported certificate format".to_string());
+    }
+    let expected_bin = *kv
+        .get("binary_sha3_256")
+        .ok_or_else(|| "missing binary_sha3_256".to_string())?;
+    let actual_bin = apsis_core::sha3::sha3_256_hex(binary_bytes);
+    if actual_bin != expected_bin {
+        return Err(format!(
+            "binary digest mismatch (tampered binary): expected {expected_bin}, got {actual_bin}"
+        ));
+    }
+    let target = *kv.get("target").ok_or("missing target")?;
+    let merkle = *kv.get("ast_merkle_root").ok_or("missing ast_merkle_root")?;
+    let profiles = *kv.get("profiles").ok_or("missing profiles")?;
+    let enclaves = *kv.get("enclaves").ok_or("missing enclaves")?;
+    let functions = *kv.get("functions").ok_or("missing functions")?;
+    let contracts = *kv.get("contracts_verified").ok_or("missing contracts_verified")?;
+    let expected_seal = *kv
+        .get("certificate_seal_sha3_256")
+        .ok_or("missing certificate_seal_sha3_256")?;
+    let payload = format!(
+        "apsis-cert-v1|{target}|{actual_bin}|{merkle}|{profiles}|{enclaves}|{functions}|{contracts}"
+    );
+    let actual_seal = apsis_core::sha3::sha3_256_hex(payload.as_bytes());
+    if actual_seal != expected_seal {
+        return Err(format!(
+            "certificate seal mismatch (tampered certificate metadata): expected {expected_seal}, got {actual_seal}"
+        ));
+    }
+    Ok(format!(
+        "target={target}, profiles={profiles}, enclaves={enclaves}, fns={functions}, contracts={contracts}, seal={}",
+        &actual_seal[..16]
+    ))
+}
+
+fn cmd_verify_cert(args: &[String]) -> ExitCode {
+    if args.len() < 2 {
+        eprintln!("usage: apsis verify-cert <binary> <file.apsiscert>");
+        return ExitCode::FAILURE;
+    }
+    let bin_bytes = match fs::read(&args[0]) {
+        Ok(b) => b,
+        Err(e) => {
+            eprintln!("error: cannot read binary `{}`: {e}", args[0]);
+            return ExitCode::FAILURE;
+        }
+    };
+    let cert_text = match fs::read_to_string(&args[1]) {
+        Ok(s) => s,
+        Err(e) => {
+            eprintln!("error: cannot read certificate `{}`: {e}", args[1]);
+            return ExitCode::FAILURE;
+        }
+    };
+    match verify_proof_certificate(&bin_bytes, &cert_text) {
+        Ok(info) => {
+            println!("\x1b[1;32m✓ Proof-Carrying Binary VERIFIED\x1b[0m ({info})");
+            ExitCode::SUCCESS
+        }
+        Err(e) => {
+            eprintln!("\x1b[1;31m✗ Certificate verification FAILED:\x1b[0m {e}");
+            ExitCode::FAILURE
+        }
+    }
 }
 
 fn cmd_test(args: &[String]) -> ExitCode {
@@ -999,5 +1152,39 @@ fn cmd_tokens(args: &[String]) -> ExitCode {
             eprint!("{}", d.render(path, &src));
             ExitCode::FAILURE
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn proof_carrying_binary_certificate_verifies_and_detects_tampering() {
+        let src = r#"
+            @profile(do178c_a)
+            fn safe_add(a: i64, b: i64) -> i64 {
+                return a + b
+            }
+            @enclave
+            fn seal(x: i64) -> i64 { return x * 2 }
+            fn main() -> i64 { return safe_add(10, seal(5)) }
+        "#;
+        let (ast, summary) = apsis_core::check_source(src).expect("check ok");
+        let ir = lower_module(&ast);
+        let wasm = emit_target_binary(&ir, Target::Wasm32).expect("wasm emit");
+        let cert = build_proof_certificate("test.apsis", Target::Wasm32, &ast, &summary, &wasm);
+        assert!(cert.contains("profiles=do178c_a"));
+        assert!(cert.contains("enclaves=1"));
+        verify_proof_certificate(&wasm, &cert).expect("valid cert must verify");
+
+        // 1. Flip a single bit in the binary -> must fail!
+        let mut tampered_bin = wasm.clone();
+        tampered_bin[0] ^= 1;
+        assert!(verify_proof_certificate(&tampered_bin, &cert).is_err());
+
+        // 2. Tamper with certificate metadata (`enclaves=1` -> `enclaves=0`) -> must fail!
+        let tampered_cert = cert.replace("enclaves=1", "enclaves=0");
+        assert!(verify_proof_certificate(&wasm, &tampered_cert).is_err());
     }
 }

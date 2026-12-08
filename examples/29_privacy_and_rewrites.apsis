@@ -1,0 +1,35 @@
+// Apsis Example 29: Linear Differential Privacy (`~PrivacyBudget`) & Active `@rewrite` IR Fusion
+// Every private query linearly debits milli-epsilon from `~PrivacyBudget` (`dp_try_spend`);
+// forgetting `dp_close(take pb)` or double-consuming is a compile-time linear error (`E0302`/`E0303`).
+// `@rewrite` algebraic strength reduction (`x * 2 -> x + x`, `x + 0 -> x`) fires in `apsis-ir::opt`.
+
+@rewrite(lhs: x * 2, rhs: x + x)
+fn double_fast(x: i64) -> i64 {
+    return (x * 2) + 0
+}
+
+@test
+fn test_privacy_budget_and_rewrites() -> i64 {
+    // 1000 milli-epsilon (epsilon = 1.0) linear Differential Privacy budget
+    pb := dp_budget_new(1000)
+    defer dp_close(take pb)
+
+    // Query 1: spend 350 milli-epsilon -> succeeds (remaining = 650)
+    ok1 := dp_try_spend(inout pb, 350)
+    // Query 2: spend 400 milli-epsilon -> succeeds (remaining = 250)
+    ok2 := dp_try_spend(inout pb, 400)
+    // Query 3: attempt to spend 500 milli-epsilon -> rejected! (remaining stays 250)
+    ok3 := dp_try_spend(inout pb, 500)
+
+    rem := dp_remaining(pb)
+    mut score: i64 = rem
+    if ok1 { score += 10 }
+    if ok2 { score += 10 }
+    if !ok3 { score += 10 }
+    // 250 + 30 + double_fast(21) [42] = 322
+    return score + double_fast(21)
+}
+
+fn main() -> i64 {
+    return test_privacy_budget_and_rewrites()
+}

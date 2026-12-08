@@ -28,7 +28,7 @@ Apsis binds both extremes under one conserved mathematical type system—and com
 Built in 100% pure Rust (`std` only—**zero external crates, zero LLVM, zero `ld`, zero `clang`, zero `nvcc`**):
 
 ```bash
-# 1. Verify all 25 golden .apsis examples + run `@test` suite (~12 ms)
+# 1. Verify all 29 golden .apsis examples + run `@test` suite (~16 ms)
 cargo run -p apsis-cli -- check examples --lock
 cargo run -p apsis-cli -- test examples
 
@@ -85,7 +85,7 @@ specification is still design, not implementation.
 
 | Subsystem | Status | Notes |
 | :--- | :---: | :--- |
-| `ApsisIR` + optimizer + effect specialization + `@layout` + `grad_*` | ✅ | Autodiff covers scalar `f64` functions including `if/else` branches and `while` loops (`+ - * /`, neg) across CPU, Wasm & GPU; `handle ... with { ... }` regions specialize into direct calls; `@layout(bits: N)` structs pack/unpack bit-exact register words; flat scalar `struct`s scalarize via SROA (including by-value struct returns, chained methods, and `inout` field mutation); zero-heap tagged `Result`/`Option` (`?`, `Ok`/`Err`/`Some`/`None`, `.unwrap_or`), zero-cost `distinct` types, and unit `enum match` lower identically across VM, native, and Wasm. |
+| `ApsisIR` + optimizer + effect specialization + `@layout` + `grad_*`/`grad2_*`/`adjoint_*` | ✅ | First- and second-order reverse-mode autodiff (`grad_*`, `grad2_*` = $\partial^2 f/\partial x^2$) across CPU, Wasm & GPU; automatic reversible & quantum `adjoint_*` inverse synthesis; active algebraic `@rewrite` strength reduction (`x * 2 -> x + x`, `x + 0 -> x`, `x - x -> 0`); `handle ... with { ... }` specialization; `@layout(bits: N)` bitfields; SROA flat scalar `struct`s (including by-value struct returns, chained methods, and `inout` field mutation); zero-heap tagged `Result`/`Option` (`?`), zero-cost `distinct` types, linear `~PrivacyBudget`, and unit `enum match`. |
 | Interpreter VM, `.apsislog` replay, `~Arena`, `~Task`/`~Chan` & handlers | ✅ | Tamper-evident SHA-256 hash-chained `.apsislog` deterministic replay of `!Clock`/`!Sensor`/`!Infer`, dynamic `handle ... with { ... }`, linear `~Arena` bump/reset regions, and colorless OS-thread structured concurrency (`task_spawn`/`task_join`/`task_cancel`/`task_race`/`task_par_sum`/`task_yield`, bounded/unbounded `~Chan`, `chan_try_send`, `chan_select2`). |
 | 2D tensors, SE(3) poses, drone rollout | 🟡 | Built-in VM primitives, not a general tensor library. |
 | Quantum state-vector simulator, OpenQASM 3 | ✅ (core) | Exact $2^n$ state-vector simulator with ancilla disentanglement trapping; OpenQASM 3.0 emitter supports `h`/`x`/`y`/`z`/`s`/`t`/`rx`/`ry`/`rz`/`cx`/`cz` gates, computed constant angles, and true recursive subcircuit inlining. |
@@ -106,7 +106,8 @@ specification is still design, not implementation.
 | `wgsl` | **Structural unit tests** | `@shader` kernels emit WebGPU WGSL 1.0 `@compute @workgroup_size(64)` entry points with `@group(0) @binding(N)` storage buffers, structured `loop { switch (_bb) { ... } }` CFG, bitwise/`@layout`, `verify_or` `select`, and helper calls; `f64`/`i64` lowered to `f32`/`i32`. |
 | `linux-riscv64` | **Executed via ELF64 loader + Linux `ecall` (`SYS_write`/`SYS_exit`) in RV64IMFD emulator** | Verifies `ELF64` (`EM_RISCV`), `PT_LOAD` mapping at `0x10000`, `_start` -> `main`, `f64` autodiff, `~Task`/`~Chan`, `print_str`/`print_i64` stdout via `SYS_write`, and `SYS_exit`. |
 | `freestanding-arm64` | Header checks only — **not executed** | |
-| `qasm3` | Text output only | |
+| `qasm3` | Text output only | Supports `h`/`x`/`y`/`z`/`s`/`t`/`rx`/`ry`/`rz`/`cx`/`cz`, recursive subcircuits, and synthesized `adjoint_*` inverses. |
+| `r1cs` | **Witness-verified & tamper-tested in unit tests** | Compiles pure Apsis functions directly to Groth16/Plonk-ready BN254 $F_r$ R1CS arithmetic circuits (`--target r1cs`) with built-in witness generator & verifier. |
 
 ### Not implemented yet
 
@@ -121,7 +122,7 @@ specification is still design, not implementation.
 - **[docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)** — Sovereign Compiler Architecture, `ApsisIR`, & 3-Stage Zero-LLVM Self-Hosting Plan
 - **[docs/GRAMMAR.ebnf](docs/GRAMMAR.ebnf)** — Formal LL(k) Surface Grammar
 - **[docs/PITCH.md](docs/PITCH.md)** — Overview & Launch Narrative
-- **[examples/](examples/)** — Canonical & runnable `.apsis` programs (`01` through `25`)
+- **[examples/](examples/)** — Canonical & runnable `.apsis` programs (`01` through `29`)
 - **[crates/apsis-core/](crates/apsis-core/)** — Lexer, parser, formatter, `@literal`, C11 `bindgen`, `apsis.lock`, Tier-1 & `apsis-smt`
 - **[crates/apsis-ir/](crates/apsis-ir/)** — 16-byte SoA `ApsisIR`, optimizer, autodiff, `@crystallize`, quantum sim & replay VM
 - **[crates/apsis-codegen/](crates/apsis-codegen/)** — Zero-LLVM `aarch64` (int+FP64+stdout), `x86_64`, Mach-O, ELF64, Wasm32, PTX, Metal, SPIR-V & OpenQASM 3

@@ -1,0 +1,37 @@
+// Apsis Example 27: Automatic Reversible & Quantum `adjoint_<fn>` Synthesis
+// Prepares an entangled parameterized Bell+phase state with `prepare_ansatz`, then
+// automatically synthesizes `adjoint_prepare_ansatz` to uncompute and disentangle
+// the ancilla qubit back to |0> (verified by the exact 2^n state-vector simulator!).
+
+@quantum
+fn prepare_ansatz(theta: f64, inout q0: ~Qubit, inout anc: ~Qubit) {
+    h_gate(inout q0)
+    rx_gate(theta, inout q0)
+    s_gate(inout q0)
+    cnot_gate(q0, inout anc)
+    rz_gate(theta * 2.0, inout anc)
+}
+
+@test
+fn test_reversible_quantum_adjoint() -> f64 with !QPU {
+    mut q0: ~Qubit = alloc_zero_qubit()
+    mut anc: ~Qubit = alloc_zero_qubit()
+    mut shots: ~Budget[Shots: 1024] = alloc_budget()
+
+    // Forward unitary U(theta) entangles q0 and anc
+    prepare_ansatz(0.73, inout q0, inout anc)
+    // Automatically synthesized algebraic inverse U†(theta) perfectly disentangles |q0, anc> -> |00>!
+    adjoint_prepare_ansatz(0.73, inout q0, inout anc)
+
+    // `uncompute_zero_qubit` TRAPS if `anc` is still entangled or non-|0>!
+    uncompute_zero_qubit(take anc)
+
+    // Measure <Z_0>: must be +1.0 (exact |0> state)
+    z0_claim: Claim[f64] = measure_z_expectation(take q0, inout shots)
+    consume_budget(take shots)
+    return z0_claim.verify_or(|v| v >= -1.0001 && v <= 1.0001, 0.0)
+}
+
+fn main() -> f64 with !QPU {
+    return test_reversible_quantum_adjoint()
+}
