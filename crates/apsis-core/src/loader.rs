@@ -257,7 +257,96 @@ pub fn builtin_std_module(path: &[String]) -> Option<&'static str> {
             }
             "#,
         ),
-        "std.sync" | "std.arena" | "std.core" | "std.io" | "std.bio" | "std.world" | "std.db" => {
+        "std.fin" => Some(
+            r#"
+            const BPS_SCALE: i64 = 10000
+            const CENTS_PER_UNIT: i64 = 100
+            fn apply_bps(amount: i64, bps: i64) -> i64 {
+                return (amount * bps) / BPS_SCALE
+            }
+            fn net_after_fee_bps(gross: i64, fee_bps: i64) -> i64 {
+                return gross - apply_bps(gross, fee_bps)
+            }
+            fn compound_bps(principal: i64, rate_bps: i64, periods: i64) -> i64 {
+                mut acc: i64 = principal
+                mut i: i64 = 0
+                while i < periods {
+                    acc = acc + apply_bps(acc, rate_bps)
+                    i = i + 1
+                }
+                return acc
+            }
+            fn call_payoff_f64(spot: f64, strike: f64) -> f64 {
+                diff := spot - strike
+                if diff > 0.0 {
+                    return diff
+                }
+                return 0.0
+            }
+            fn put_payoff_f64(spot: f64, strike: f64) -> f64 {
+                diff := strike - spot
+                if diff > 0.0 {
+                    return diff
+                }
+                return 0.0
+            }
+            fn simple_yield_f64(start_val: f64, end_val: f64) -> f64 {
+                return (end_val - start_val) / start_val
+            }
+            "#,
+        ),
+        "std.bio" => Some(
+            r#"
+            const DNA_A: i64 = 0
+            const DNA_C: i64 = 1
+            const DNA_G: i64 = 2
+            const DNA_T: i64 = 3
+            fn dna_complement_base(b: i64) -> i64 {
+                return (b & 3) ^ 3
+            }
+            fn dna_reverse_complement_kmer(packed: i64, len: i64) -> i64 {
+                mut src: i64 = packed
+                mut out: i64 = 0
+                mut i: i64 = 0
+                while i < len {
+                    base := src & 3
+                    comp := base ^ 3
+                    out = (out << 2) | comp
+                    src = src >> 2
+                    i = i + 1
+                }
+                return out
+            }
+            fn dna_gc_count_kmer(packed: i64, len: i64) -> i64 {
+                mut src: i64 = packed
+                mut gc: i64 = 0
+                mut i: i64 = 0
+                while i < len {
+                    base := src & 3
+                    if (base == DNA_C) || (base == DNA_G) {
+                        gc = gc + 1
+                    }
+                    src = src >> 2
+                    i = i + 1
+                }
+                return gc
+            }
+            fn dna_hamming_kmer(a: i64, b: i64, len: i64) -> i64 {
+                mut x: i64 = a ^ b
+                mut dist: i64 = 0
+                mut i: i64 = 0
+                while i < len {
+                    if (x & 3) != 0 {
+                        dist = dist + 1
+                    }
+                    x = x >> 2
+                    i = i + 1
+                }
+                return dist
+            }
+            "#,
+        ),
+        "std.sync" | "std.arena" | "std.core" | "std.io" | "std.world" | "std.db" => {
             Some("")
         }
         _ => None,

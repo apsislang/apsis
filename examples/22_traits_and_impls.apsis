@@ -1,0 +1,55 @@
+// Apsis Example 22: Zero-Cost Static Traits (`trait` / `impl Trait for Type`),
+// Inherent `impl` Methods (including `inout self`), and `distinct` Type Methods.
+
+trait Metric {
+    fn sq_norm(self: Self) -> i64
+}
+
+type Vec2 = {
+    x: i64,
+    y: i64,
+}
+
+impl Metric for Vec2 {
+    fn sq_norm(self: Vec2) -> i64 {
+        return self.x * self.x + self.y * self.y
+    }
+}
+
+impl Vec2 {
+    fn dot(self: Vec2, other: Vec2) -> i64 {
+        return self.x * other.x + self.y * other.y
+    }
+    fn scale(inout self: Vec2, k: i64) {
+        self.x *= k
+        self.y *= k
+    }
+}
+
+distinct type Meter = i64
+
+impl Meter {
+    fn to_cm(self: Meter) -> i64 {
+        return self.raw() * 100
+    }
+}
+
+@test
+fn test_traits_and_impls() -> i64 {
+    mut v := Vec2 { x: 3, y: 4 }
+    // v.sq_norm() = 25
+    n1 := v.sq_norm()
+    // v.scale(2) -> (6, 8); v.dot((5, 2)) = 30 + 16 = 46; v.sq_norm() = 100
+    v.scale(2)
+    d := v.dot(Vec2 { x: 5, y: 2 })
+    n2 := v.sq_norm()
+    // Meter(3).to_cm() = 300
+    dist := Meter(3)
+    cm := dist.to_cm()
+    // 25 + 46 + 100 + 300 = 471
+    return n1 + d + n2 + cm
+}
+
+fn main() -> i64 {
+    return test_traits_and_impls()
+}

@@ -1018,6 +1018,282 @@ mod tests {
     }
 
     #[test]
+    fn enforces_distinct_types_try_operator_and_result_option_exhaustiveness() {
+        // 1. Nominal `distinct` type mismatch (E0207)
+        let bad_distinct = r#"
+            distinct type PhysAddr = i64
+            distinct type VirtAddr = i64
+            fn read_mmio(p: PhysAddr) -> i64 { return p.raw() }
+            fn bad(v: VirtAddr) -> i64 {
+                return read_mmio(v)
+            }
+        "#;
+        let e1 = check_source(bad_distinct).unwrap_err();
+        assert!(e1.iter().any(|d| d.kind == "E0207"), "expected E0207, got: {e1:?}");
+
+        let bad_raw = r#"
+            distinct type PhysAddr = i64
+            fn bad() -> PhysAddr {
+                return 4096
+            }
+        "#;
+        let e2 = check_source(bad_raw).unwrap_err();
+        assert!(e2.iter().any(|d| d.kind == "E0207"), "expected E0207, got: {e2:?}");
+
+        // 2. `?` operator misuse (E0208)
+        let bad_try_ret = r#"
+            fn helper() -> Result[i64, i64] { return Ok(1) }
+            fn bad() -> i64 {
+                x := helper()?
+                return x
+            }
+        "#;
+        let e3 = check_source(bad_try_ret).unwrap_err();
+        assert!(e3.iter().any(|d| d.kind == "E0208"), "expected E0208, got: {e3:?}");
+
+        let bad_try_non_res = r#"
+            fn bad(x: i64) -> Result[i64, i64] {
+                y := x?
+                return Ok(y)
+            }
+        "#;
+        let e4 = check_source(bad_try_non_res).unwrap_err();
+        assert!(e4.iter().any(|d| d.kind == "E0208"), "expected E0208, got: {e4:?}");
+
+        // 3. Non-exhaustive `Result` and `Option` match (E0310)
+        let bad_res_match = r#"
+            fn f(r: Result[i64, i64]) -> i64 {
+                match r {
+                    Ok(v) => { return v }
+                }
+                return 0
+            }
+        "#;
+        let e5 = check_source(bad_res_match).unwrap_err();
+        assert!(e5.iter().any(|d| d.kind == "E0310"), "expected E0310, got: {e5:?}");
+
+        let bad_opt_match = r#"
+            fn f(o: Option[i64]) -> i64 {
+                match o {
+                    Some(v) => { return v }
+                }
+                return 0
+            }
+        "#;
+        let e6 = check_source(bad_opt_match).unwrap_err();
+        assert!(e6.iter().any(|d| d.kind == "E0310"), "expected E0310, got: {e6:?}");
+    }
+
+    #[test]
+    fn enforces_certification_profiles_and_enclave_isolation() {
+        // 1. `@profile(freestanding)` forbids `!IO` and `dyn` (E0420)
+        let bad_free = r#"
+            @profile(freestanding)
+            unit us
+            fn bad_host() with !IO {
+                print_i64(1)
+            }
+        "#;
+        let e1 = check_source(bad_free).unwrap_err();
+        assert!(e1.iter().any(|d| d.kind == "E0420"), "expected E0420, got: {e1:?}");
+
+        // 2. `@profile(do178c_a)` forbids `!Infer`, recursion (E0421), and unbounded `while` (E0412)
+        let bad_do178 = r#"
+            @profile(do178c_a)
+            fn rec(n: i64) -> i64 {
+                if n <= 0 { return 0 }
+                return rec(n - 1)
+            }
+            @profile(iso26262_d)
+            fn bad_ai() with !Infer {}
+            @profile(do178c_a)
+            fn unbounded(n: i64) -> i64 {
+                mut i: i64 = n
+                while i > 0 { i -= 1 }
+                return i
+            }
+        "#;
+        let e2 = check_source(bad_do178).unwrap_err();
+        assert!(e2.iter().any(|d| d.kind == "E0421"), "expected E0421, got: {e2:?}");
+        assert!(e2.iter().any(|d| d.kind == "E0412"), "expected E0412, got: {e2:?}");
+
+        // 3. `@enclave` forbids host I/O (E0422) and unverified `Claim` crossing boundary (E0403)
+        let bad_enclave_io = r#"
+            @enclave
+            fn leak_net() with !Net {}
+        "#;
+        let e3 = check_source(bad_enclave_io).unwrap_err();
+        assert!(e3.iter().any(|d| d.kind == "E0422"), "expected E0422, got: {e3:?}");
+
+        let bad_enclave_claim = r#"
+            @enclave
+            fn seal(x: i64) -> i64 { return x }
+            fn caller(c: Claim[i64]) -> i64 {
+                return seal(c)
+            }
+        "#;
+        let e4 = check_source(bad_enclave_claim).unwrap_err();
+        assert!(e4.iter().any(|d| d.kind == "E0403"), "expected E0403, got: {e4:?}");
+    }
+
+    #[test]
+    fn enforces_refinement_subtypes_e0503_across_aliases_calls_and_guards() {
+        // 1. Out-of-range literal on refinement alias (`let`)
+        let bad_let = r#"
+            type Throttle = i64 in 0..=100
+            fn bad() -> i64 {
+                t: Throttle = 150
+                return t
+            }
+        "#;
+        let e1 = check_source(bad_let).unwrap_err();
+        assert!(e1.iter().any(|d| d.kind == "E0503"), "expected E0503, got: {e1:?}");
+
+        // 2. Unguarded parameter returned as refined type
+        let bad_ret = r#"
+            type Throttle = i64 in 0..=100
+            fn bad(x: i64) -> Throttle {
+                return x
+            }
+        "#;
+        let e2 = check_source(bad_ret).unwrap_err();
+        assert!(e2.iter().any(|d| d.kind == "E0503"), "expected E0503, got: {e2:?}");
+
+        // 3. Out-of-range call argument to refined parameter
+        let bad_call = r#"
+            type Throttle = i64 in 0..=100
+            fn apply(t: Throttle) -> i64 { return t }
+            fn caller() -> i64 {
+                return apply(120)
+            }
+        "#;
+        let e3 = check_source(bad_call).unwrap_err();
+        assert!(e3.iter().any(|d| d.kind == "E0503"), "expected E0503, got: {e3:?}");
+
+        // 4. Out-of-range mutable reassignment on refined local
+        let bad_assign = r#"
+            type Throttle = i64 in 0..=100
+            fn bad() -> i64 {
+                mut t: Throttle = 60
+                t += 50
+                return t
+            }
+        "#;
+        let e4 = check_source(bad_assign).unwrap_err();
+        assert!(e4.iter().any(|d| d.kind == "E0503"), "expected E0503, got: {e4:?}");
+    }
+
+    #[test]
+    fn checks_const_declarations_and_propagates_const_values_to_refinements() {
+        // 1. `const` with SI unit mismatch rejected (E0204)
+        let bad_unit_const = r#"
+            unit m
+            unit s
+            const BAD: f64[m] = 9.8_s
+        "#;
+        let e1 = check_source(bad_unit_const).unwrap_err();
+        assert!(e1.iter().any(|d| d.kind == "E0204"), "expected E0204, got: {e1:?}");
+
+        // 2. `const` exceeding refinement subtype rejected (E0503)
+        let bad_ref_const = r#"
+            type Throttle = i64 in 0..=100
+            const TOO_HIGH: i64 = 150
+            fn bad() -> Throttle {
+                return TOO_HIGH
+            }
+        "#;
+        let e2 = check_source(bad_ref_const).unwrap_err();
+        assert!(e2.iter().any(|d| d.kind == "E0503"), "expected E0503, got: {e2:?}");
+
+        // 3. Valid `const` inside refinement subtype succeeds
+        let good_const = r#"
+            type Throttle = i64 in 0..=100
+            const CRUISE_THROTTLE: i64 = 75
+            fn cruise() -> Throttle {
+                return CRUISE_THROTTLE
+            }
+        "#;
+        check_source(good_const).expect("valid const should pass");
+    }
+
+    #[test]
+    fn enforces_struct_field_types_mutability_and_uppercase_const_in_conditions() {
+        // 1. Immutable struct field mutation rejected (E0305)
+        let bad_mut = r#"
+            type Vec2 = { x: i64, y: i64 }
+            fn bad() -> i64 {
+                p := Vec2 { x: 1, y: 2 }
+                p.x = 5
+                return p.x
+            }
+        "#;
+        let e1 = check_source(bad_mut).unwrap_err();
+        assert!(e1.iter().any(|d| d.kind == "E0305"), "expected E0305, got: {e1:?}");
+
+        // 2. Struct field SI unit mismatch on StructInit and field assignment (E0204)
+        let bad_field_unit = r#"
+            unit m
+            unit s
+            type Pos = { dist: f64[m] }
+            fn bad() -> f64[m] {
+                mut p := Pos { dist: 1.0_s }
+                p.dist = 2.0_s
+                return p.dist
+            }
+        "#;
+        let e2 = check_source(bad_field_unit).unwrap_err();
+        assert!(e2.iter().filter(|d| d.kind == "E0204").count() >= 2, "expected E0204, got: {e2:?}");
+
+        // 3. Uppercase `const` directly before `{` in `if`/`while` parses cleanly
+        let ok_upper = r#"
+            const LIMIT: i64 = 5
+            fn count_to_limit() -> i64 {
+                mut i: i64 = 0
+                while i < LIMIT {
+                    i += 1
+                }
+                if i == LIMIT {
+                    return 1
+                }
+                return 0
+            }
+        "#;
+        check_source(ok_upper).expect("uppercase const in if/while should parse & check");
+    }
+
+    #[test]
+    fn enforces_trait_conformance_and_impl_method_mutability_and_effects() {
+        // 1. Missing trait method rejected (E0601)
+        let bad_trait = r#"
+            trait Metric {
+                fn sq_norm(self: Self) -> i64
+                fn manhattan(self: Self) -> i64
+            }
+            type Vec2 = { x: i64, y: i64 }
+            impl Metric for Vec2 {
+                fn sq_norm(self: Vec2) -> i64 { return self.x * self.x + self.y * self.y }
+            }
+        "#;
+        let e1 = check_source(bad_trait).unwrap_err();
+        assert!(e1.iter().any(|d| d.kind == "E0601"), "expected E0601, got: {e1:?}");
+
+        // 2. Calling `inout self` method on immutable binding rejected (E0305)
+        let bad_inout_method = r#"
+            type Vec2 = { x: i64, y: i64 }
+            impl Vec2 {
+                fn scale(inout self: Vec2, k: i64) { self.x *= k }
+            }
+            fn bad() -> i64 {
+                v := Vec2 { x: 2, y: 3 }
+                v.scale(4)
+                return v.x
+            }
+        "#;
+        let e2 = check_source(bad_inout_method).unwrap_err();
+        assert!(e2.iter().any(|d| d.kind == "E0305"), "expected E0305, got: {e2:?}");
+    }
+
+    #[test]
     fn verifies_all_golden_examples() {
         for file in [
             "../../examples/01_uart_mmio.apsis",
@@ -1036,6 +1312,12 @@ mod tests {
             "../../examples/14_pqc_and_envelopes.apsis",
             "../../examples/15_colorless_concurrency.apsis",
             "../../examples/16_best_of_all_worlds.apsis",
+            "../../examples/17_result_option_distinct.apsis",
+            "../../examples/18_enclave_and_profiles.apsis",
+            "../../examples/19_refinement_subtypes.apsis",
+            "../../examples/20_const_fin_bio.apsis",
+            "../../examples/21_scalarized_structs.apsis",
+            "../../examples/22_traits_and_impls.apsis",
         ] {
             let src = std::fs::read_to_string(
                 std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(file),

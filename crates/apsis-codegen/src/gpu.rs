@@ -1958,3 +1958,314 @@ pub fn emit_vulkan_spirv(module: &IrModule) -> Result<Vec<u8>, String> {
 
     Ok(w.iter().flat_map(|x| x.to_le_bytes()).collect())
 }
+
+// ------------------------------------------------------------ WebGPU WGSL ---
+
+fn wgsl_ty(t: IrType) -> &'static str {
+    match t {
+        IrType::F64 => "f32", // WGSL has no f64; Apsis f64 lowers to 32-bit f32
+        _ => "i32",           // WGSL has no i64; integers & bools lower to i32
+    }
+}
+
+fn wgsl_zero(t: IrType) -> &'static str {
+    if t == IrType::F64 {
+        "0.0f"
+    } else {
+        "0i"
+    }
+}
+
+fn wgsl_i32_lit(v: i64) -> String {
+    let iv = v as i32;
+    if iv == i32::MIN {
+        "(-2147483647i - 1i)".to_string()
+    } else {
+        format!("{iv}i")
+    }
+}
+
+fn wgsl_operand(o: Operand) -> String {
+    match o {
+        Operand::Param(i) => format!("p{i}"),
+        Operand::ConstF(v) => format!("{v:?}f"),
+        Operand::ConstI(v) => wgsl_i32_lit(v),
+        Operand::Temp(v) => format!("v{v}"),
+    }
+}
+
+fn wgsl_emit_inst(out: &mut String, indent: &str, inst: &GInst, predeclared: bool) {
+    let assign_lhs = if predeclared {
+        format!("v{}", inst.dst)
+    } else {
+        format!("let v{}: {}", inst.dst, wgsl_ty(inst.ty))
+    };
+    match &inst.kind {
+        GKind::Copy(a) => {
+            out.push_str(&format!("{indent}{assign_lhs} = {};\n", wgsl_operand(*a)));
+        }
+        GKind::LoadSlot(s) => {
+            out.push_str(&format!("{indent}{assign_lhs} = s{s};\n"));
+        }
+        GKind::StoreSlot(s, a) => {
+            let rhs = wgsl_operand(*a);
+            out.push_str(&format!("{indent}s{s} = {rhs};\n"));
+            out.push_str(&format!("{indent}{assign_lhs} = s{s};\n"));
+            if !predeclared {
+                out.push_str(&format!("{indent}_ = v{};\n", inst.dst));
+            }
+        }
+        GKind::Neg(a) => {
+            out.push_str(&format!("{indent}{assign_lhs} = -({});\n", wgsl_operand(*a)));
+        }
+        GKind::Not(a) => {
+            out.push_str(&format!(
+                "{indent}{assign_lhs} = select(0i, 1i, {} == 0i);\n",
+                wgsl_operand(*a)
+            ));
+        }
+        GKind::Bin(k, a, b) => match k {
+            BinKind::Shl => {
+                out.push_str(&format!(
+                    "{indent}{assign_lhs} = ({} << (u32({}) & 31u));\n",
+                    wgsl_operand(*a),
+                    wgsl_operand(*b)
+                ));
+            }
+            BinKind::Shr => {
+                out.push_str(&format!(
+                    "{indent}{assign_lhs} = bitcast<i32>(bitcast<u32>({}) >> (u32({}) & 31u));\n",
+                    wgsl_operand(*a),
+                    wgsl_operand(*b)
+                ));
+            }
+            _ => {
+                let sym = match k {
+                    BinKind::Add => "+",
+                    BinKind::Sub => "-",
+                    BinKind::Mul => "*",
+                    BinKind::Div => "/",
+                    BinKind::Rem => "%",
+                    BinKind::BitAnd => "&",
+                    BinKind::BitOr => "|",
+                    BinKind::BitXor => "^",
+                    BinKind::Shl | BinKind::Shr => unreachable!(),
+                };
+                out.push_str(&format!(
+                    "{indent}{assign_lhs} = ({} {sym} {});\n",
+                    wgsl_operand(*a),
+                    wgsl_operand(*b)
+                ));
+            }
+        },
+        GKind::Cmp(k, _, a, b) => {
+            let sym = match k {
+                CmpKind::Eq => "==",
+                CmpKind::NotEq => "!=",
+                CmpKind::Lt => "<",
+                CmpKind::LtEq => "<=",
+                CmpKind::Gt => ">",
+                CmpKind::GtEq => ">=",
+            };
+            out.push_str(&format!(
+                "{indent}{assign_lhs} = select(0i, 1i, {} {sym} {});\n",
+                wgsl_operand(*a),
+                wgsl_operand(*b)
+            ));
+        }
+        GKind::And(a, b) => {
+            out.push_str(&format!(
+                "{indent}{assign_lhs} = select(0i, 1i, ({} != 0i) && ({} != 0i));\n",
+                wgsl_operand(*a),
+                wgsl_operand(*b)
+            ));
+        }
+        GKind::Or(a, b) => {
+            out.push_str(&format!(
+                "{indent}{assign_lhs} = select(0i, 1i, ({} != 0i) || ({} != 0i));\n",
+                wgsl_operand(*a),
+                wgsl_operand(*b)
+            ));
+        }
+        GKind::Call(callee, args) => {
+            let arg_str = args
+                .iter()
+                .map(|a| wgsl_operand(*a))
+                .collect::<Vec<_>>()
+                .join(", ");
+            if inst.ty == IrType::Void {
+                out.push_str(&format!("{indent}{callee}({arg_str});\n"));
+            } else {
+                out.push_str(&format!("{indent}{assign_lhs} = {callee}({arg_str});\n"));
+            }
+        }
+        GKind::Select {
+            pred_fn,
+            claim,
+            captures,
+            fallback,
+        } => {
+            let mut call_args = Vec::with_capacity(1 + captures.len());
+            call_args.push(wgsl_operand(*claim));
+            for c in captures {
+                call_args.push(wgsl_operand(*c));
+            }
+            out.push_str(&format!(
+                "{indent}{assign_lhs} = select({}, {}, {pred_fn}({}) != 0i);\n",
+                wgsl_operand(*fallback),
+                wgsl_operand(*claim),
+                call_args.join(", ")
+            ));
+        }
+    }
+}
+
+/// Emits WebGPU Shading Language (WGSL 1.0) compute shaders for `@shader` kernels
+/// and transitive helper functions, with zero external toolchain dependencies.
+pub fn emit_webgpu_wgsl(module: &IrModule) -> Result<String, String> {
+    let fns = analyze_gpu_module(module)?;
+    let mut out = String::from(
+        "// Generated by Apsis Zero-LLVM WebGPU WGSL backend (https://apsislang.org)\n\
+         // Note: Apsis f64/i64 are lowered to WebGPU f32/i32.\n\n",
+    );
+
+    // Emit storage buffer bindings for every `@shader` compute kernel.
+    let mut binding_idx = 0u32;
+    let mut kernel_bindings: BTreeMap<&str, (Vec<String>, Option<String>)> = BTreeMap::new();
+    for g in &fns {
+        if g.is_kernel {
+            let mut in_names = Vec::with_capacity(g.param_names.len());
+            for (i, n) in g.param_names.iter().enumerate() {
+                let buf = format!("{}_in_{n}", g.name);
+                out.push_str(&format!(
+                    "@group(0) @binding({binding_idx}) var<storage, read> {buf}: array<{}>;\n",
+                    wgsl_ty(g.param_tys[i])
+                ));
+                binding_idx += 1;
+                in_names.push(buf);
+            }
+            let out_buf = if g.ret_ty != IrType::Void {
+                let buf = format!("{}_out", g.name);
+                out.push_str(&format!(
+                    "@group(0) @binding({binding_idx}) var<storage, read_write> {buf}: array<{}>;\n",
+                    wgsl_ty(g.ret_ty)
+                ));
+                binding_idx += 1;
+                Some(buf)
+            } else {
+                None
+            };
+            kernel_bindings.insert(g.name.as_str(), (in_names, out_buf));
+        }
+    }
+    if binding_idx > 0 {
+        out.push('\n');
+    }
+
+    for g in &fns {
+        if g.is_kernel {
+            let (in_bufs, out_buf) = &kernel_bindings[g.name.as_str()];
+            out.push_str(&format!(
+                "@compute @workgroup_size(64)\nfn {}(@builtin(global_invocation_id) gid: vec3<u32>) {{\n    let tid: u32 = gid.x;\n",
+                g.name
+            ));
+            for (i, buf) in in_bufs.iter().enumerate() {
+                out.push_str(&format!(
+                    "    let p{i}: {} = {buf}[tid];\n",
+                    wgsl_ty(g.param_tys[i])
+                ));
+            }
+            let out_target = out_buf.as_deref();
+            wgsl_emit_fn_body(&mut out, g, out_target);
+        } else {
+            let params = g
+                .param_tys
+                .iter()
+                .enumerate()
+                .map(|(i, t)| format!("p{i}: {}", wgsl_ty(*t)))
+                .collect::<Vec<_>>()
+                .join(", ");
+            if g.ret_ty == IrType::Void {
+                out.push_str(&format!("fn {}({params}) {{\n", g.name));
+            } else {
+                out.push_str(&format!("fn {}({params}) -> {} {{\n", g.name, wgsl_ty(g.ret_ty)));
+            }
+            wgsl_emit_fn_body(&mut out, g, None);
+        }
+        out.push_str("}\n\n");
+    }
+
+    Ok(out)
+}
+
+fn wgsl_emit_fn_body(out: &mut String, g: &GpuFn, out_buf: Option<&str>) {
+    for (&s, &ty) in &g.slot_tys {
+        if ty != IrType::Void {
+            out.push_str(&format!("    var s{s}: {} = {};\n", wgsl_ty(ty), wgsl_zero(ty)));
+        }
+    }
+
+    if g.is_single_block() {
+        let bb = &g.blocks[0];
+        for inst in &bb.insts {
+            wgsl_emit_inst(out, "    ", inst, false);
+        }
+        if let GTerm::Ret(Some(r)) = bb.term {
+            if let Some(buf) = out_buf {
+                out.push_str(&format!("    {buf}[tid] = {};\n", wgsl_operand(r)));
+            } else if !g.is_kernel && g.ret_ty != IrType::Void {
+                out.push_str(&format!("    return {};\n", wgsl_operand(r)));
+            }
+        }
+    } else {
+        for (&vid, &ty) in &g.temp_tys {
+            if ty != IrType::Void {
+                out.push_str(&format!("    var v{vid}: {} = {};\n", wgsl_ty(ty), wgsl_zero(ty)));
+            }
+        }
+        out.push_str("    var _bb: u32 = 0u;\n    loop {\n        switch (_bb) {\n");
+        for bb in &g.blocks {
+            out.push_str(&format!("        case {}u: {{\n", bb.id));
+            for inst in &bb.insts {
+                wgsl_emit_inst(out, "            ", inst, true);
+            }
+            match bb.term {
+                GTerm::Jump(target) => {
+                    out.push_str(&format!("            _bb = {target}u;\n"));
+                }
+                GTerm::BranchIf {
+                    cond,
+                    then_bb,
+                    else_bb,
+                } => {
+                    out.push_str(&format!(
+                        "            _bb = select({else_bb}u, {then_bb}u, {} != 0i);\n",
+                        wgsl_operand(cond)
+                    ));
+                }
+                GTerm::Ret(opt_r) => {
+                    if g.is_kernel {
+                        if let (Some(r), Some(buf)) = (opt_r, out_buf) {
+                            out.push_str(&format!("            {buf}[tid] = {};\n", wgsl_operand(r)));
+                        }
+                        out.push_str("            return;\n");
+                    } else if let (Some(r), true) = (opt_r, g.ret_ty != IrType::Void) {
+                        out.push_str(&format!("            return {};\n", wgsl_operand(r)));
+                    } else {
+                        out.push_str("            return;\n");
+                    }
+                }
+            }
+            out.push_str("        }\n");
+        }
+        if g.is_kernel || g.ret_ty == IrType::Void {
+            out.push_str("        default: {\n            return;\n        }\n");
+        } else {
+            out.push_str(&format!(
+                "        default: {{\n            return {};\n        }}\n",
+                wgsl_zero(g.ret_ty)
+            ));
+        }
+        out.push_str("        }\n    }\n");
+    }
+}

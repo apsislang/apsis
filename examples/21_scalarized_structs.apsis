@@ -1,0 +1,36 @@
+// Apsis Example 21: Zero-Overhead Scalarized Flat `struct`s (SROA),
+// `inout` Struct Field Mutation, and Uppercase `const` Conditions Across All 6 Targets.
+
+const TARGET_X: i64 = 10
+
+type Vec2 = {
+    x: i64,
+    y: i64,
+}
+
+fn dot2(a: Vec2, b: Vec2) -> i64 {
+    return a.x * b.x + a.y * b.y
+}
+
+fn step_vec(inout v: Vec2, dx: i64, dy: i64) {
+    v.x += dx
+    v.y += dy
+}
+
+@test
+fn test_scalarized_structs() -> i64 {
+    mut p := Vec2 { x: 3, y: 4 }
+    step_vec(inout p, 7, 2)
+    // p is now (10, 6)
+    mut bonus: i64 = 0
+    if p.x == TARGET_X {
+        bonus = 15
+    }
+    p.y = p.y * 2
+    // p is now (10, 12); dot2((10, 12), (4, 3)) = 40 + 36 = 76; 76 + 15 = 91
+    return dot2(p, Vec2 { x: 4, y: 3 }) + bonus
+}
+
+fn main() -> i64 {
+    return test_scalarized_structs()
+}

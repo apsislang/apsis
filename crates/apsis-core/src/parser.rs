@@ -6,11 +6,24 @@ use crate::lexer::{Token, TokenKind};
 pub struct Parser {
     tokens: Vec<Token>,
     pos: usize,
+    no_struct_lit: bool,
 }
 
 impl Parser {
     pub fn new(tokens: Vec<Token>) -> Self {
-        Self { tokens, pos: 0 }
+        Self {
+            tokens,
+            pos: 0,
+            no_struct_lit: false,
+        }
+    }
+
+    fn parse_expr_no_struct(&mut self) -> Result<Expr, Diagnostic> {
+        let prev = self.no_struct_lit;
+        self.no_struct_lit = true;
+        let res = self.parse_expr();
+        self.no_struct_lit = prev;
+        res
     }
 
     fn peek(&self) -> &Token {
@@ -768,9 +781,9 @@ impl Parser {
         }
 
         if self.eat(&TokenKind::While) {
-            let cond = Box::new(self.parse_expr()?);
+            let cond = Box::new(self.parse_expr_no_struct()?);
             let decreases = if self.eat(&TokenKind::Decreases) {
-                Some(Box::new(self.parse_expr()?))
+                Some(Box::new(self.parse_expr_no_struct()?))
             } else {
                 None
             };
@@ -784,7 +797,7 @@ impl Parser {
         }
 
         if self.eat(&TokenKind::Match) {
-            let scrutinee = Box::new(self.parse_expr()?);
+            let scrutinee = Box::new(self.parse_expr_no_struct()?);
             self.expect(&TokenKind::LBrace, "`{` in match")?;
             let mut arms = Vec::new();
             while !matches!(self.peek().kind, TokenKind::RBrace | TokenKind::Eof) {
@@ -848,8 +861,8 @@ impl Parser {
             });
         }
 
-        // Assignment: `x = expr`, `x += expr`, etc.
-        if matches!(self.peek().kind, TokenKind::Ident(_))
+        // Assignment: `x = expr`, `x += expr`, `p.field = expr`, `p.field += expr`, etc.
+        let is_simple_assign = matches!(self.peek().kind, TokenKind::Ident(_))
             && matches!(
                 self.peek_n(1).kind,
                 TokenKind::Eq
@@ -857,9 +870,25 @@ impl Parser {
                     | TokenKind::MinusEq
                     | TokenKind::StarEq
                     | TokenKind::SlashEq
-            )
-        {
-            let (target, _) = self.expect_ident("assignment target")?;
+            );
+        let is_field_assign = matches!(self.peek().kind, TokenKind::Ident(_))
+            && matches!(self.peek_n(1).kind, TokenKind::Dot)
+            && matches!(self.peek_n(2).kind, TokenKind::Ident(_))
+            && matches!(
+                self.peek_n(3).kind,
+                TokenKind::Eq
+                    | TokenKind::PlusEq
+                    | TokenKind::MinusEq
+                    | TokenKind::StarEq
+                    | TokenKind::SlashEq
+            );
+        if is_simple_assign || is_field_assign {
+            let (mut target, _) = self.expect_ident("assignment target")?;
+            if is_field_assign {
+                self.bump(); // `.`
+                let (field, _) = self.expect_ident("assignment field")?;
+                target = format!("{target}.{field}");
+            }
             let op = match self.bump().kind {
                 TokenKind::Eq => AssignOp::Assign,
                 TokenKind::PlusEq => AssignOp::AddAssign,
@@ -883,7 +912,7 @@ impl Parser {
     }
 
     fn parse_if_stmt(&mut self, start: Span) -> Result<Stmt, Diagnostic> {
-        let cond = Box::new(self.parse_expr()?);
+        let cond = Box::new(self.parse_expr_no_struct()?);
         let then_body = self.parse_block_stmts()?;
         let else_body = if self.eat(&TokenKind::Else) {
             if self.eat(&TokenKind::If) {
@@ -942,7 +971,28 @@ impl Parser {
                         has_rest,
                         span: tok.span,
                     })
-                } else if path.len() > 1 {
+                } else if self.eat(&TokenKind::LParen) {
+                    let mut bindings = Vec::new();
+                    let mut has_rest = false;
+                    while !matches!(self.peek().kind, TokenKind::RParen | TokenKind::Eof) {
+                        if self.eat(&TokenKind::DotDot) {
+                            has_rest = true;
+                        } else {
+                            let (b, _) = self.expect_ident("pattern binding")?;
+                            bindings.push(b);
+                        }
+                        if !self.eat(&TokenKind::Comma) {
+                            break;
+                        }
+                    }
+                    self.expect(&TokenKind::RParen, "`)` closing variant pattern")?;
+                    Ok(Pattern::Variant {
+                        path,
+                        bindings,
+                        has_rest,
+                        span: tok.span,
+                    })
+                } else if path.len() > 1 || path[0] == "None" {
                     Ok(Pattern::Variant {
                         path,
                         bindings: Vec::new(),
@@ -1265,7 +1315,8 @@ impl Parser {
                     } else if let Expr::Path { mut segments, span } = expr {
                         segments.push(member);
                         let full_span = Span::new(span.start, mspan.end, span.line, span.col);
-                        if matches!(self.peek().kind, TokenKind::LBrace)
+                        if !self.no_struct_lit
+                            && matches!(self.peek().kind, TokenKind::LBrace)
                             && path_looks_like_type(&segments)
                         {
                             expr = self.parse_struct_init(segments, full_span)?;
@@ -1383,7 +1434,7 @@ impl Parser {
             }
             TokenKind::If => {
                 let start = self.bump().span;
-                let cond = self.parse_expr()?;
+                let cond = self.parse_expr_no_struct()?;
                 self.expect(&TokenKind::LBrace, "`{` in if expression")?;
                 let then_expr = self.parse_expr()?;
                 self.expect(&TokenKind::RBrace, "`}` in if expression")?;
@@ -1499,14 +1550,20 @@ impl Parser {
             }
             TokenKind::LParen => {
                 self.bump();
-                let inner = self.parse_expr()?;
+                let prev = self.no_struct_lit;
+                self.no_struct_lit = false;
+                let inner = self.parse_expr();
+                self.no_struct_lit = prev;
+                let inner = inner?;
                 self.expect(&TokenKind::RParen, "`)`")?;
                 Ok(inner)
             }
             TokenKind::Ident(first) => {
                 self.bump();
                 let segments = vec![first];
-                if matches!(self.peek().kind, TokenKind::LBrace) && path_looks_like_type(&segments)
+                if !self.no_struct_lit
+                    && matches!(self.peek().kind, TokenKind::LBrace)
+                    && path_looks_like_type(&segments)
                 {
                     self.parse_struct_init(segments, tok.span)
                 } else {

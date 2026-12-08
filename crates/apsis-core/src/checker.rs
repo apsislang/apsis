@@ -36,6 +36,7 @@ pub enum Ty {
     Untrusted(Box<Ty>),
     Secret(Box<Ty>),
     Result(Box<Ty>, Box<Ty>),
+    Option(Box<Ty>),
     Linear {
         name: String,
     },
@@ -69,6 +70,8 @@ struct FnSigInfo {
     ret: Ty,
     effects: BTreeSet<String>,
     envelope: EnvelopeSpec,
+    is_enclave: bool,
+    safety_profile: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -85,6 +88,13 @@ pub struct Checker {
     pub spaces: BTreeSet<String>,
     pub types: BTreeSet<String>,
     enums: BTreeMap<String, Vec<String>>,
+    traits: BTreeMap<String, Vec<String>>,
+    impl_methods: BTreeMap<(String, String), FnSigInfo>,
+    distinct_types: BTreeMap<String, Ty>,
+    type_aliases: BTreeMap<String, Ty>,
+    struct_fields: BTreeMap<String, BTreeMap<String, Ty>>,
+    consts: BTreeMap<String, Ty>,
+    module_profiles: BTreeSet<String>,
     fns: BTreeMap<String, FnSigInfo>,
     call_graph: BTreeMap<String, BTreeSet<String>>,
     pub diagnostics: Vec<Diagnostic>,
@@ -103,6 +113,13 @@ impl Checker {
             spaces: BTreeSet::new(),
             types: BTreeSet::new(),
             enums: BTreeMap::new(),
+            traits: BTreeMap::new(),
+            impl_methods: BTreeMap::new(),
+            distinct_types: BTreeMap::new(),
+            type_aliases: BTreeMap::new(),
+            struct_fields: BTreeMap::new(),
+            consts: BTreeMap::new(),
+            module_profiles: BTreeSet::new(),
             fns: BTreeMap::new(),
             call_graph: BTreeMap::new(),
             diagnostics: Vec::new(),
@@ -110,6 +127,7 @@ impl Checker {
     }
 
     pub fn check_module(&mut self, module: &Module) -> Result<CheckSummary, Vec<Diagnostic>> {
+        self.module_profiles = collect_profiles(&module.attrs);
         for item in &module.items {
             match item {
                 Item::UnitDecl { name, .. } => {
@@ -137,10 +155,66 @@ impl Checker {
                         variants.iter().map(|v| v.name.clone()).collect(),
                     );
                 }
-                Item::TraitDecl { name, .. } => {
+                Item::TraitDecl { name, methods, .. } => {
                     self.types.insert(name.clone());
+                    self.traits.insert(
+                        name.clone(),
+                        methods.iter().map(|m| m.name.clone()).collect(),
+                    );
                 }
                 Item::ImportDecl { .. } | Item::ConstDecl { .. } | Item::ImplDecl { .. } | Item::FnDecl(_) => {}
+            }
+        }
+
+        for item in &module.items {
+            if let Item::TypeDecl {
+                is_distinct,
+                name,
+                body,
+                ..
+            } = item
+            {
+                match body {
+                    TypeDefBody::Alias(inner) => {
+                        let underlying = self.lower_type(inner);
+                        if *is_distinct {
+                            self.distinct_types.insert(name.clone(), underlying);
+                        } else {
+                            self.type_aliases.insert(name.clone(), underlying);
+                        }
+                    }
+                    TypeDefBody::Struct(fields) => {
+                        let mut fmap = BTreeMap::new();
+                        for f in fields {
+                            fmap.insert(f.name.clone(), self.lower_type(&f.ty));
+                        }
+                        self.struct_fields.insert(name.clone(), fmap);
+                    }
+                }
+            }
+        }
+
+        for item in &module.items {
+            if let Item::ConstDecl {
+                name,
+                ty,
+                value,
+                span,
+            } = item
+            {
+                let declared_ty = self.lower_type(ty);
+                let mut empty_scope = BTreeMap::new();
+                let const_ctx = FnCheckCtx {
+                    fn_name: format!("const {name}"),
+                    expected_ret: declared_ty.clone(),
+                    caller_effects: BTreeSet::new(),
+                    has_wcet: false,
+                    has_zero_heap: true,
+                    envelope: EnvelopeSpec::default(),
+                };
+                let val_ty = self.check_expr(value, &mut empty_scope, &const_ctx);
+                self.verify_assignable(&declared_ty, &val_ty, *span);
+                self.consts.insert(name.clone(), declared_ty);
             }
         }
 
@@ -149,47 +223,84 @@ impl Checker {
             if let Item::FnDecl(f) = item {
                 fn_count += 1;
                 self.register_fn_sig(f);
-            } else if let Item::ImplDecl { methods, .. } = item {
+            } else if let Item::ImplDecl {
+                trait_name,
+                target_ty,
+                methods,
+                span,
+                ..
+            } = item
+            {
+                if let Some(tname) = trait_name {
+                    if let Some(required) = self.traits.get(tname).cloned() {
+                        let provided: BTreeSet<&str> =
+                            methods.iter().map(|m| m.name.as_str()).collect();
+                        for req in required {
+                            if !provided.contains(req.as_str()) {
+                                self.diagnostics.push(Diagnostic::error(
+                                    "E0601",
+                                    format!(
+                                        "incomplete trait implementation: `impl {tname} for {}` is missing required method `{req}`",
+                                        target_ty.name
+                                    ),
+                                    *span,
+                                ));
+                            }
+                        }
+                    }
+                }
                 for m in methods {
                     fn_count += 1;
                     self.register_fn_sig(m);
+                    if let Some(sig) = self.fns.get(&m.name).cloned() {
+                        self.impl_methods
+                            .insert((target_ty.name.clone(), m.name.clone()), sig);
+                    }
                 }
             }
         }
 
+        let refinement_ctx = smt::RefinementCtx::from_module(module);
         let mut contracts_verified = 0usize;
         for item in &module.items {
             if let Item::FnDecl(f) = item {
                 contracts_verified += f.requires.len() + f.ensures.len();
                 self.check_fn(f);
-                smt::verify_fn_contracts(f, &mut self.diagnostics);
+                smt::verify_fn_contracts_with_ctx(f, &refinement_ctx, &mut self.diagnostics);
             } else if let Item::ImplDecl { methods, .. } = item {
                 for m in methods {
                     contracts_verified += m.requires.len() + m.ensures.len();
                     self.check_fn(m);
-                    smt::verify_fn_contracts(m, &mut self.diagnostics);
+                    smt::verify_fn_contracts_with_ctx(m, &refinement_ctx, &mut self.diagnostics);
                 }
             }
         }
 
-        // Verify `@envelope(wcet: ...)` call graphs are strictly non-recursive
+        // Verify `@envelope(wcet: ...)` and safety-certified (`do178c_a` / `iso26262_d`) call graphs are strictly non-recursive
         for item in &module.items {
             if let Item::FnDecl(f) = item {
-                if self
-                    .fns
-                    .get(&f.name)
-                    .map(|s| s.envelope.has_wcet)
-                    .unwrap_or(false)
-                    && self.reaches_cycle(&f.name)
-                {
-                    self.diagnostics.push(Diagnostic::error(
-                        "E0410",
-                        format!(
-                            "`@envelope(wcet)` function `{}` participates in recursion; static WCET proof requires an acyclic call graph",
-                            f.name
-                        ),
-                        f.span,
-                    ));
+                if let Some(sig) = self.fns.get(&f.name).cloned() {
+                    if self.reaches_cycle(&f.name) {
+                        if let Some(prof) = &sig.safety_profile {
+                            self.diagnostics.push(Diagnostic::error(
+                                "E0421",
+                                format!(
+                                    "`@profile({prof})` function `{}` participates in recursion; safety certification requires an acyclic call graph",
+                                    f.name
+                                ),
+                                f.span,
+                            ));
+                        } else if sig.envelope.has_wcet {
+                            self.diagnostics.push(Diagnostic::error(
+                                "E0410",
+                                format!(
+                                    "`@envelope(wcet)` function `{}` participates in recursion; static WCET proof requires an acyclic call graph",
+                                    f.name
+                                ),
+                                f.span,
+                            ));
+                        }
+                    }
                 }
             }
         }
@@ -209,7 +320,68 @@ impl Checker {
     }
 
     fn register_fn_sig(&mut self, f: &FnDecl) {
-        let envelope = parse_envelope_spec(&f.attrs);
+        let mut envelope = parse_envelope_spec(&f.attrs);
+        let mut profiles = self.module_profiles.clone();
+        profiles.extend(collect_profiles(&f.attrs));
+        let is_enclave = f.attrs.iter().any(|a| a.name == "enclave");
+        let is_freestanding = profiles.contains("freestanding");
+        let safety_profile = if profiles.contains("do178c_a") {
+            Some("do178c_a".to_string())
+        } else if profiles.contains("iso26262_d") {
+            Some("iso26262_d".to_string())
+        } else {
+            None
+        };
+
+        if is_freestanding || safety_profile.is_some() || is_enclave {
+            envelope.has_zero_heap = true;
+        }
+        if safety_profile.is_some() {
+            envelope.has_wcet = true;
+        }
+
+        if is_freestanding {
+            for eff in &f.effects {
+                if matches!(eff.as_str(), "IO" | "Net" | "DB" | "Infer" | "Alloc") {
+                    self.diagnostics.push(Diagnostic::error(
+                        "E0420",
+                        format!(
+                            "`@profile(freestanding)` violation on `{}`: host effect `!{eff}` is forbidden in freestanding bare-metal code",
+                            f.name
+                        ),
+                        f.span,
+                    ));
+                }
+            }
+        }
+        if let Some(prof) = &safety_profile {
+            for eff in &f.effects {
+                if matches!(eff.as_str(), "Infer" | "Entropy" | "Unsafe" | "Alloc" | "Net") {
+                    self.diagnostics.push(Diagnostic::error(
+                        "E0421",
+                        format!(
+                            "`@profile({prof})` violation on `{}`: non-deterministic or unsafe effect `!{eff}` is forbidden under safety certification",
+                            f.name
+                        ),
+                        f.span,
+                    ));
+                }
+            }
+        }
+        if is_enclave {
+            for eff in &f.effects {
+                if matches!(eff.as_str(), "IO" | "Net" | "DB" | "Infer" | "Alloc") {
+                    self.diagnostics.push(Diagnostic::error(
+                        "E0422",
+                        format!(
+                            "`@enclave` isolation violation on `{}`: untrusted host effect `!{eff}` is forbidden inside a hardware enclave",
+                            f.name
+                        ),
+                        f.span,
+                    ));
+                }
+            }
+        }
         if let (Some(wcet), Some(period)) = (envelope.wcet_us, envelope.period_us()) {
             if wcet > period {
                 self.diagnostics.push(Diagnostic::error(
@@ -242,11 +414,41 @@ impl Checker {
             .iter()
             .map(|p| {
                 let ty = self.lower_type(&p.ty);
-                if envelope.has_wcet && matches!(ty, Ty::DynTrait { .. }) {
+                if matches!(ty, Ty::DynTrait { .. }) {
+                    if let Some(prof) = &safety_profile {
+                        self.diagnostics.push(Diagnostic::error(
+                            "E0421",
+                            format!(
+                                "`@profile({prof})` function `{}` cannot accept `dyn` existential parameter `{}`",
+                                f.name, p.name
+                            ),
+                            p.span,
+                        ));
+                    } else if is_freestanding {
+                        self.diagnostics.push(Diagnostic::error(
+                            "E0420",
+                            format!(
+                                "`@profile(freestanding)` function `{}` cannot accept `dyn` existential parameter `{}`",
+                                f.name, p.name
+                            ),
+                            p.span,
+                        ));
+                    } else if envelope.has_wcet {
+                        self.diagnostics.push(Diagnostic::error(
+                            "E0411",
+                            format!(
+                                "`@envelope(wcet)` function `{}` cannot accept `dyn` existential parameter `{}`; indirect vtable calls prevent static WCET bounds",
+                                f.name, p.name
+                            ),
+                            p.span,
+                        ));
+                    }
+                }
+                if is_enclave && ty.is_epistemically_unverified() {
                     self.diagnostics.push(Diagnostic::error(
-                        "E0411",
+                        "E0403",
                         format!(
-                            "`@envelope(wcet)` function `{}` cannot accept `dyn` existential parameter `{}`; indirect vtable calls prevent static WCET bounds",
+                            "Epistemic Gate violation: `@enclave` function `{}` cannot accept unverified `Claim`/`Untrusted` parameter `{}`",
                             f.name, p.name
                         ),
                         p.span,
@@ -268,6 +470,8 @@ impl Checker {
                 ret,
                 effects,
                 envelope,
+                is_enclave,
+                safety_profile,
             },
         );
     }
@@ -450,9 +654,22 @@ impl Checker {
                 };
                 Ty::Result(Box::new(ok), Box::new(err))
             }
-            _ => Ty::Named {
-                name: te.name.clone(),
-            },
+            "Option" => {
+                let inner = match te.args.first() {
+                    Some(TypeArg::Type(t)) => self.lower_type(t),
+                    _ => Ty::Unknown,
+                };
+                Ty::Option(Box::new(inner))
+            }
+            _ => {
+                if let Some(aliased) = self.type_aliases.get(&te.name) {
+                    aliased.clone()
+                } else {
+                    Ty::Named {
+                        name: te.name.clone(),
+                    }
+                }
+            }
         }
     }
 
@@ -483,7 +700,11 @@ impl Checker {
             .as_ref()
             .map(|t| self.lower_type(t))
             .unwrap_or(Ty::UnitVoid);
-        let envelope = parse_envelope_spec(&f.attrs);
+        let envelope = self
+            .fns
+            .get(&f.name)
+            .map(|s| s.envelope.clone())
+            .unwrap_or_else(|| parse_envelope_spec(&f.attrs));
 
         for p in &f.params {
             let ty = self.lower_type(&p.ty);
@@ -594,7 +815,35 @@ impl Checker {
                     ..
                 } => {
                     let rhs_ty = self.check_expr(value, scope, ctx);
-                    if let Some(b) = scope.get(target).cloned() {
+                    if let Some((root, field)) = target.split_once('.') {
+                        if let Some(b) = scope.get(root).cloned() {
+                            if !b.is_mutable {
+                                self.diagnostics.push(Diagnostic::error(
+                                    "E0305",
+                                    format!(
+                                        "cannot mutate field `{target}` of immutable binding `{root}`; declare with `mut {root}` or `inout {root}`"
+                                    ),
+                                    *span,
+                                ));
+                            }
+                            if let Ty::Named { name: sname } = &b.ty {
+                                if let Some(fty) = self
+                                    .struct_fields
+                                    .get(sname)
+                                    .and_then(|m| m.get(field))
+                                    .cloned()
+                                {
+                                    self.verify_assignable(&fty, &rhs_ty, *span);
+                                }
+                            }
+                        } else {
+                            self.diagnostics.push(Diagnostic::error(
+                                "E0306",
+                                format!("assignment to undeclared variable `{root}`"),
+                                *span,
+                            ));
+                        }
+                    } else if let Some(b) = scope.get(target).cloned() {
                         if !b.is_mutable {
                             self.diagnostics.push(Diagnostic::error(
                                 "E0305",
@@ -724,21 +973,20 @@ impl Checker {
                         }
                     }
                     if !has_wildcard {
-                        if let Some(enum_name) = inferred_enum {
-                            if let Some(all_variants) = self.enums.get(&enum_name) {
-                                let missing: Vec<&str> = all_variants
-                                    .iter()
-                                    .filter(|v| !covered.contains(v.as_str()))
-                                    .map(String::as_str)
+                        match &scrut_ty {
+                            Ty::Result(_, _) => {
+                                let missing: Vec<&str> = ["Ok", "Err"]
+                                    .into_iter()
+                                    .filter(|v| !covered.contains(*v))
                                     .collect();
                                 if !missing.is_empty() {
                                     self.diagnostics.push(Diagnostic::error(
                                         "E0310",
                                         format!(
-                                            "non-exhaustive `match` on enum `{enum_name}`: missing variant(s) {}",
+                                            "non-exhaustive `match` on `Result`: missing variant(s) {}",
                                             missing
                                                 .iter()
-                                                .map(|v| format!("`{enum_name}.{v}`"))
+                                                .map(|v| format!("`{v}`"))
                                                 .collect::<Vec<_>>()
                                                 .join(", ")
                                         ),
@@ -746,16 +994,68 @@ impl Checker {
                                     ));
                                 }
                             }
+                            Ty::Option(_) => {
+                                let missing: Vec<&str> = ["Some", "None"]
+                                    .into_iter()
+                                    .filter(|v| !covered.contains(*v))
+                                    .collect();
+                                if !missing.is_empty() {
+                                    self.diagnostics.push(Diagnostic::error(
+                                        "E0310",
+                                        format!(
+                                            "non-exhaustive `match` on `Option`: missing variant(s) {}",
+                                            missing
+                                                .iter()
+                                                .map(|v| format!("`{v}`"))
+                                                .collect::<Vec<_>>()
+                                                .join(", ")
+                                        ),
+                                        *span,
+                                    ));
+                                }
+                            }
+                            _ => {
+                                if let Some(enum_name) = inferred_enum {
+                                    if let Some(all_variants) = self.enums.get(&enum_name) {
+                                        let missing: Vec<&str> = all_variants
+                                            .iter()
+                                            .filter(|v| !covered.contains(v.as_str()))
+                                            .map(String::as_str)
+                                            .collect();
+                                        if !missing.is_empty() {
+                                            self.diagnostics.push(Diagnostic::error(
+                                                "E0310",
+                                                format!(
+                                                    "non-exhaustive `match` on enum `{enum_name}`: missing variant(s) {}",
+                                                    missing
+                                                        .iter()
+                                                        .map(|v| format!("`{enum_name}.{v}`"))
+                                                        .collect::<Vec<_>>()
+                                                        .join(", ")
+                                                ),
+                                                *span,
+                                            ));
+                                        }
+                                    }
+                                }
+                            }
                         }
                     }
                     for arm in arms {
                         let mut arm_scope = scope.clone();
-                        if let Pattern::Variant { bindings, .. } = &arm.pattern {
+                        if let Pattern::Variant { path, bindings, .. } = &arm.pattern {
+                            let tag = path.last().map(String::as_str).unwrap_or("");
+                            let payload_ty = match (&scrut_ty, tag) {
+                                (Ty::Result(ok, _), "Ok") => (**ok).clone(),
+                                (Ty::Result(_, err), "Err") => (**err).clone(),
+                                (Ty::Option(inner), "Some") => (**inner).clone(),
+                                _ => Ty::Unknown,
+                            };
                             for b in bindings {
                                 arm_scope.insert(
                                     b.clone(),
                                     VarBinding {
-                                        ty: Ty::Unknown,
+                                        ty: payload_ty.clone(),
                                         is_mutable: false,
                                         owned_linear: false,
                                         consumed_at: None,
@@ -767,7 +1067,7 @@ impl Checker {
                             arm_scope.insert(
                                 b.clone(),
                                 VarBinding {
-                                    ty: Ty::Unknown,
+                                    ty: scrut_ty.clone(),
                                     is_mutable: false,
                                     owned_linear: false,
                                     consumed_at: None,
@@ -891,6 +1191,48 @@ impl Checker {
             (Ty::Secret(e_in), Ty::Secret(a_in)) => {
                 self.verify_assignable(e_in, a_in, span);
             }
+            (Ty::Result(e_ok, e_err), Ty::Result(a_ok, a_err)) => {
+                self.verify_assignable(e_ok, a_ok, span);
+                self.verify_assignable(e_err, a_err, span);
+            }
+            (Ty::Option(e_in), Ty::Option(a_in)) => {
+                self.verify_assignable(e_in, a_in, span);
+            }
+            (Ty::Result(_, _), Ty::Option(_)) | (Ty::Option(_), Ty::Result(_, _)) => {
+                self.diagnostics.push(Diagnostic::error(
+                    "E0208",
+                    "type mismatch: cannot mix `Result` and `Option`".to_string(),
+                    span,
+                ));
+            }
+            (Ty::Named { name: e_name }, actual_ty)
+                if self.distinct_types.contains_key(e_name) =>
+            {
+                let same = matches!(actual_ty, Ty::Named { name: a_name } if a_name == e_name);
+                if !same {
+                    self.diagnostics.push(Diagnostic::error(
+                        "E0207",
+                        format!(
+                            "nominal `distinct` type mismatch: expected `{e_name}`, found `{actual_ty:?}` (construct explicitly with `{e_name}(...)`)"
+                        ),
+                        span,
+                    ));
+                }
+            }
+            (expected_ty, Ty::Named { name: a_name })
+                if self.distinct_types.contains_key(a_name) =>
+            {
+                let same = matches!(expected_ty, Ty::Named { name: e_name } if e_name == a_name);
+                if !same {
+                    self.diagnostics.push(Diagnostic::error(
+                        "E0207",
+                        format!(
+                            "nominal `distinct` type mismatch: cannot implicitly convert `{a_name}` to `{expected_ty:?}` (unwrap explicitly with `.raw()`)"
+                        ),
+                        span,
+                    ));
+                }
+            }
             _ => {}
         }
     }
@@ -962,19 +1304,56 @@ impl Checker {
                         }
                         return b.ty.clone();
                     }
+                    if segments[0] == "None" {
+                        return Ty::Option(Box::new(Ty::Unknown));
+                    }
+                    if let Some(cty) = self.consts.get(&segments[0]) {
+                        return cty.clone();
+                    }
+                } else if segments.len() == 2 {
+                    if self.enums.contains_key(&segments[0]) {
+                        return Ty::Named {
+                            name: segments[0].clone(),
+                        };
+                    }
+                    if let Some(b) = scope.get(&segments[0]) {
+                        if let Ty::Named { name: sname } = &b.ty {
+                            if let Some(fty) = self
+                                .struct_fields
+                                .get(sname)
+                                .and_then(|m| m.get(&segments[1]))
+                            {
+                                return fty.clone();
+                            }
+                        }
+                    }
                 }
                 Ty::Unknown
             }
             Expr::StructInit { path, fields, .. } => {
-                for (_, fe) in fields {
-                    self.check_expr(fe, scope, ctx);
+                let sname = path.first().cloned().unwrap_or_default();
+                let expected_fields = if path.len() == 1 {
+                    self.struct_fields.get(&sname).cloned()
+                } else {
+                    None
+                };
+                for (fname, fe) in fields {
+                    let fty = self.check_expr(fe, scope, ctx);
+                    if let Some(ef) = expected_fields.as_ref().and_then(|m| m.get(fname)) {
+                        self.verify_assignable(ef, &fty, fe.span());
+                    }
                 }
-                Ty::Named {
-                    name: path.first().cloned().unwrap_or_default(),
-                }
+                Ty::Named { name: sname }
             }
-            Expr::FieldAccess { receiver, .. } => {
-                self.check_expr(receiver, scope, ctx);
+            Expr::FieldAccess {
+                receiver, field, ..
+            } => {
+                let rty = self.check_expr(receiver, scope, ctx);
+                if let Ty::Named { name: sname } = rty {
+                    if let Some(fty) = self.struct_fields.get(&sname).and_then(|m| m.get(field)) {
+                        return fty.clone();
+                    }
+                }
                 Ty::Unknown
             }
             Expr::Index {
@@ -993,11 +1372,52 @@ impl Checker {
                 }
                 Ty::Unknown
             }
-            Expr::Try { inner, .. } => {
+            Expr::Try { inner, span } => {
                 let inner_ty = self.check_expr(inner, scope, ctx);
                 match inner_ty {
-                    Ty::Result(ok, _) => *ok,
-                    _ => Ty::Unknown,
+                    Ty::Result(ok, err) => {
+                        match &ctx.expected_ret {
+                            Ty::Result(_, fn_err) => {
+                                self.verify_assignable(fn_err, &err, *span);
+                            }
+                            Ty::Unknown => {}
+                            _ => {
+                                self.diagnostics.push(Diagnostic::error(
+                                    "E0208",
+                                    format!(
+                                        "`?` operator on `Result` requires enclosing function `{}` to return `Result[_, E]`",
+                                        ctx.fn_name
+                                    ),
+                                    *span,
+                                ));
+                            }
+                        }
+                        *ok
+                    }
+                    Ty::Option(some) => {
+                        if !matches!(ctx.expected_ret, Ty::Option(_) | Ty::Unknown) {
+                            self.diagnostics.push(Diagnostic::error(
+                                "E0208",
+                                format!(
+                                    "`?` operator on `Option` requires enclosing function `{}` to return `Option[_]`",
+                                    ctx.fn_name
+                                ),
+                                *span,
+                            ));
+                        }
+                        *some
+                    }
+                    Ty::Unknown => Ty::Unknown,
+                    other => {
+                        self.diagnostics.push(Diagnostic::error(
+                            "E0208",
+                            format!(
+                                "`?` operator requires `Result[T, E]` or `Option[T]`, found `{other:?}`"
+                            ),
+                            *span,
+                        ));
+                        Ty::Unknown
+                    }
                 }
             }
             Expr::UnaryNeg { inner, .. } => self.check_expr(inner, scope, ctx),
@@ -1108,11 +1528,12 @@ impl Checker {
                 receiver,
                 method,
                 args,
-                ..
+                span,
             } => {
                 let recv_ty = self.check_expr(receiver, scope, ctx);
+                let mut arg_tys = Vec::new();
                 for a in args {
-                    self.check_call_arg(a, scope, ctx);
+                    arg_tys.push((a.span, self.check_call_arg(a, scope, ctx)));
                 }
 
                 if let Ty::Claim(inner) = recv_ty {
@@ -1154,6 +1575,85 @@ impl Checker {
                 } else if let Ty::Secret(inner) = recv_ty {
                     if method == "declassify" && args.is_empty() {
                         return *inner;
+                    }
+                } else if let Ty::Result(ok, err) = recv_ty {
+                    match method.as_str() {
+                        "is_ok" | "is_err" if args.is_empty() => {
+                            return Ty::Named {
+                                name: "bool".to_string(),
+                            };
+                        }
+                        "unwrap_or" if arg_tys.len() == 1 => {
+                            self.verify_assignable(&ok, &arg_tys[0].1, arg_tys[0].0);
+                            return *ok;
+                        }
+                        "unwrap_err_or" if arg_tys.len() == 1 => {
+                            self.verify_assignable(&err, &arg_tys[0].1, arg_tys[0].0);
+                            return *err;
+                        }
+                        _ => {}
+                    }
+                } else if let Ty::Option(inner) = recv_ty {
+                    match method.as_str() {
+                        "is_some" | "is_none" if args.is_empty() => {
+                            return Ty::Named {
+                                name: "bool".to_string(),
+                            };
+                        }
+                        "unwrap_or" if arg_tys.len() == 1 => {
+                            self.verify_assignable(&inner, &arg_tys[0].1, arg_tys[0].0);
+                            return *inner;
+                        }
+                        _ => {}
+                    }
+                } else if let Ty::Named { name } = &recv_ty {
+                    if method == "raw" && args.is_empty() {
+                        if let Some(underlying) = self.distinct_types.get(name) {
+                            return underlying.clone();
+                        }
+                    }
+                    if let Some(sig) = self.impl_methods.get(&(name.clone(), method.clone())).cloned()
+                    {
+                        for eff in &sig.effects {
+                            if !ctx.caller_effects.contains(eff) {
+                                self.diagnostics.push(Diagnostic::error(
+                                    "E0401",
+                                    format!(
+                                        "calling `{name}.{method}` requires `with !{eff}` capability on enclosing function `{}`",
+                                        ctx.fn_name
+                                    ),
+                                    *span,
+                                ));
+                            }
+                        }
+                        if sig
+                            .params
+                            .first()
+                            .is_some_and(|(mode, _)| *mode == ParamMode::Inout)
+                        {
+                            if let Expr::Path { segments, .. } = receiver.as_ref() {
+                                if segments.len() == 1 {
+                                    if let Some(b) = scope.get(&segments[0]) {
+                                        if !b.is_mutable {
+                                            self.diagnostics.push(Diagnostic::error(
+                                                "E0305",
+                                                format!(
+                                                    "cannot call `inout` method `{name}.{method}` on immutable binding `{}`",
+                                                    segments[0]
+                                                ),
+                                                *span,
+                                            ));
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        for (idx, (aspan, aty)) in arg_tys.iter().enumerate() {
+                            if let Some((_, pty)) = sig.params.get(idx + 1) {
+                                self.verify_assignable(pty, aty, *aspan);
+                            }
+                        }
+                        return sig.ret;
                     }
                 }
                 Ty::Unknown
@@ -1660,6 +2160,24 @@ impl Checker {
                     }
                 }
 
+                if callee_name == "Ok" && arg_tys.len() == 1 {
+                    return Ty::Result(Box::new(arg_tys[0].1.clone()), Box::new(Ty::Unknown));
+                }
+                if callee_name == "Err" && arg_tys.len() == 1 {
+                    return Ty::Result(Box::new(Ty::Unknown), Box::new(arg_tys[0].1.clone()));
+                }
+                if callee_name == "Some" && arg_tys.len() == 1 {
+                    return Ty::Option(Box::new(arg_tys[0].1.clone()));
+                }
+                if let Some(underlying) = self.distinct_types.get(&callee_name).cloned() {
+                    if arg_tys.len() == 1 {
+                        self.verify_assignable(&underlying, &arg_tys[0].1, arg_tys[0].0);
+                    }
+                    return Ty::Named {
+                        name: callee_name,
+                    };
+                }
+
                 if let Some(sig) = self.fns.get(&callee_name).cloned() {
                     if ctx.has_zero_heap
                         && !sig.envelope.has_zero_heap
@@ -1689,9 +2207,10 @@ impl Checker {
                         }
                     }
 
-                    let touches_world = sig.effects.iter().any(|e| {
-                        matches!(e.as_str(), "Actuator" | "DB" | "Net" | "MMIO")
-                    });
+                    let touches_world = sig.is_enclave
+                        || sig.effects.iter().any(|e| {
+                            matches!(e.as_str(), "Actuator" | "DB" | "Net" | "MMIO")
+                        });
 
                     for (idx, (aspan, aty)) in arg_tys.iter().enumerate() {
                         let param_expects_claim = sig
@@ -1724,6 +2243,8 @@ impl Checker {
                                 ),
                                 *aspan,
                             ));
+                        } else if let Some((_, pty)) = sig.params.get(idx) {
+                            self.verify_assignable(pty, aty, *aspan);
                         }
                     }
 
@@ -1734,8 +2255,12 @@ impl Checker {
             }
             Expr::Binary { op, lhs, rhs, span } => {
                 if *op == BinOp::Pipe {
-                    // Desugar Elixir/Gleam pipe `x |> f` -> `f(x)` and `x |> f(a, b)` -> `f(x, a, b)`
-                    let desugared = match rhs.as_ref() {
+                    // Desugar Elixir/Gleam pipe `x |> f`, `x |> f(a)`, `x |> f()?`
+                    let (rhs_core, try_span) = match rhs.as_ref() {
+                        Expr::Try { inner, span: tspan } => (inner.as_ref(), Some(*tspan)),
+                        other => (other, None),
+                    };
+                    let desugared = match rhs_core {
                         Expr::Call {
                             callee,
                             type_args,
@@ -1757,7 +2282,7 @@ impl Checker {
                             })
                         }
                         Expr::Path { .. } => Some(Expr::Call {
-                            callee: rhs.clone(),
+                            callee: Box::new(rhs_core.clone()),
                             type_args: Vec::new(),
                             args: vec![CallArg {
                                 label: None,
@@ -1770,7 +2295,15 @@ impl Checker {
                         _ => None,
                     };
                     if let Some(call_expr) = desugared {
-                        return self.check_expr(&call_expr, scope, ctx);
+                        let final_expr = if let Some(tspan) = try_span {
+                            Expr::Try {
+                                inner: Box::new(call_expr),
+                                span: tspan,
+                            }
+                        } else {
+                            call_expr
+                        };
+                        return self.check_expr(&final_expr, scope, ctx);
                     }
                 }
                 let lt = self.check_expr(lhs, scope, ctx);
@@ -2248,6 +2781,22 @@ fn parse_envelope_spec(attrs: &[Attribute]) -> EnvelopeSpec {
         }
     }
     spec
+}
+
+fn collect_profiles(attrs: &[Attribute]) -> BTreeSet<String> {
+    let mut out = BTreeSet::new();
+    for a in attrs {
+        if a.name == "profile" {
+            for (_, v) in &a.args {
+                if let Expr::Path { segments, .. } = v {
+                    if let Some(p) = segments.first() {
+                        out.insert(p.clone());
+                    }
+                }
+            }
+        }
+    }
+    out
 }
 
 fn combine_units(lhs: &UnitMap, rhs: &UnitMap, rhs_sign: i32) -> UnitMap {

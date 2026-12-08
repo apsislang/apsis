@@ -28,7 +28,7 @@ Apsis binds both extremes under one conserved mathematical type system—and com
 Built in 100% pure Rust (`std` only—**zero external crates, zero LLVM, zero `ld`, zero `clang`, zero `nvcc`**):
 
 ```bash
-# 1. Verify all 16 golden .apsis examples + run `@test` suite (~2 ms)
+# 1. Verify all 22 golden .apsis examples + run `@test` suite (~10 ms)
 cargo run -p apsis-cli -- check examples --lock
 cargo run -p apsis-cli -- test examples
 
@@ -46,10 +46,11 @@ cargo run -p apsis-cli -- build examples/05_quantum_vqe.apsis --target qasm3 -o 
 # 4. Run 2D Tensor grad_mse training + 2-bit DNA/SQL @literal validation + enum match
 cargo run -p apsis-cli -- run examples/09_bio_sql_domains.apsis
 
-# 5. Emit Zero-LLVM GPU Compute Kernels (NVIDIA PTX 8.0, Apple Metal, Vulkan SPIR-V 1.6)
+# 5. Emit Zero-LLVM GPU Compute Kernels (NVIDIA PTX 8.0, Apple Metal, Vulkan SPIR-V 1.6, WebGPU WGSL)
 cargo run -p apsis-cli -- build examples/08_gpu_shader_kernel.apsis --target ptx -o /tmp/spring.ptx
 cargo run -p apsis-cli -- build examples/08_gpu_shader_kernel.apsis --target metal -o /tmp/spring.metal
 cargo run -p apsis-cli -- build examples/08_gpu_shader_kernel.apsis --target spirv -o /tmp/spring.spv
+cargo run -p apsis-cli -- build examples/08_gpu_shader_kernel.apsis --target wgsl -o /tmp/spring.wgsl
 
 # 6. Generate the self-contained apsislang.org WebAssembly browser playground
 cargo run -p apsis-cli -- playground -o /tmp/apsis_web
@@ -70,21 +71,21 @@ specification is still design, not implementation.
 
 | Subsystem | Status | What actually exists |
 | :--- | :---: | :--- |
-| Lexer, parser, `apsis fmt` | ✅ | Structs, enums, traits/impls, `if/else`, `while`, exhaustive `match` (`E0310`), closures, Zig-style linear-aware `defer`, and full Elixir/Gleam `|>` pipe operator (`x |> f |> g(y)`). Formatter is indentation-based. |
+| Lexer, parser, `apsis fmt` | ✅ | Structs (with field type/mutability checks), enums (unit & payload), nominal `distinct` types (`E0207`), `Result[T, E]` / `Option[T]` with postfix `?` (`E0208`), `trait`/`impl` conformance (`E0601`) & static method dispatch (including `inout self`), `if/else`, `while`, exhaustive `match` (`E0310` on enums, `Result`, `Option`), closures, Zig-style linear-aware `defer` (runs on `return` and `?` early return), and full Elixir/Gleam `|>` pipe operator (`x |> f()? |> g(y)?`). Formatter is indentation-based. |
 | MVS `let`/`inout`/`take` & `~` linearity | ✅ | Rejects overlapping `inout` (including prefix `p` vs `p.x`, identical fields, and dynamic index aliasing `a[i]` vs `a[j]` while allowing disjoint `p.x`/`p.y` and `a[0]`/`a[1]`), use-after-`take`, `~T` copy/leak, and branch-inconsistent consumption. |
 | SI units, `Pose[A -> B]` frames | ✅ | Abelian unit exponents and frame chain checks on scalars, `Pose`, `Point3`/`Vec3`. |
 | Tensor shapes | ✅ (core) | Static shape & dtype checks across `matmul` (2D×2D, 2D×1D), `transpose`, `dot`, `elem_add`/`sub`/`mul`/`div`, `+`/`-`/`*` (including scalar scaling), `relu`/`softmax`/`gelu`/`silu`/`layer_norm`, `reduce_sum`/`mean`, and assignment/return verification. |
 | `Claim[T]` / `Untrusted[T]` / `Secret[T]` & `handle ... with` | ✅ | Blocks unverified values from `!Actuator`/`!DB`/`!Net`/`!MMIO` and trusted assignments; propagates `Untrusted[T]` and `Secret[T]`; enforces constant-time `Secret[T]` isolation (rejects secret branches, memory indexing, variable-time `/` `%`, and non-secret leaks without `.declassify()`); discharges `!Effect` rows in `handle ... with`. |
-| `@envelope(...)` & `@rate(hz)` | ✅ (static) | Enforces `wcet` (acyclic call graph, `decreases`, no `dyn`), `max_heap: 0_B`, monotonic call-graph bounds for `watts`, `joules`, `max_temp`, `max_stack` (including `~Arena` frames), `max_tokens`, `@rate(hz)` loop periods (`E0414`), and `determinism: strict` (`E0415`). No cycle-accurate hardware WCET estimator. |
-| Contract checking (`requires`/`ensures`) | 🟡 | Symbolic difference-logic prover + sound interval abstract interpretation (including branch refinement & unbounded domains) + bounded counterexample sampler (`E0501`). Not a full general SMT solver (no non-linear/quantifier reasoning). |
+| `@envelope(...)`, `@rate(hz)`, `@profile(...)` & `@enclave` | ✅ (static) | Enforces `wcet` (acyclic call graph, `decreases`, no `dyn`), `max_heap: 0_B`, monotonic call-graph bounds for `watts`, `joules`, `max_temp`, `max_stack` (including `~Arena` frames), `max_tokens`, `@rate(hz)` loop periods (`E0414`), `determinism: strict` (`E0415`), certification profiles `@profile(freestanding)` (`E0420`) and `@profile(do178c_a)`/`@profile(iso26262_d)` (`E0421`), and `@enclave` TEE isolation (`E0422` + `E0403`). No cycle-accurate hardware WCET estimator. |
+| Contract checking (`requires`/`ensures`) & refinement subtypes (`in lo..=hi`) | 🟡 | Symbolic difference-logic prover + sound interval abstract interpretation (branch refinement, guard clauses, `clamp`/`clamp_i64`/`clamp_f64`, unbounded domains) + static refinement subtype verification across `type` aliases, locals, assignments, calls, and returns (`E0503`) + bounded counterexample sampler (`E0501`). Not a full general SMT solver (no non-linear/quantifier reasoning). |
 | `@literal` (`dna`, `rna`, `sql`, `ip`/`ipv6`, `hex`, `uuid`, `json`, `semver`), `apsis bindgen`, `apsis.lock` | ✅ | Packs 2-bit DNA/RNA, 16-byte UUID, IPv4/IPv6 CIDR, hex bytes, and validates RFC 8259 JSON, SemVer 2.0, and SQL syntax at compile time; C importer handles `#define`, `typedef struct`, prototypes. |
-| `std.*` imports, `apsis test`, `apsis diff`, `apsis snap`, `apsis repl`, `apsis doc`, `apsis lsp` | ✅ | Embedded `std.units`, `std.space`, `std.math`, `std.bits`, `std.crypto` (constant-time `ct_select`/`ct_eq_mask`/`rotl64`/`rotr64`, NIST FIPS 203 ML-KEM $q=3329$ Barrett & NTT butterfly, linear `~SecretBuf` zeroize), `std.nn`, `std.arena`, `std.sync`, `std.quantum`; SHA-256 & FIPS 202 SHA3-256/SHAKE-256, Merkle-tree AST proof snapshots (`apsis snap` / `apsis diff`), interactive `apsis repl`, proof-aware Markdown `apsis doc`; `apsis-lsp` provides diagnostics, symbol-aware hover, go-to-definition, document symbols, completions, and formatting. |
+| `std.*` imports, `apsis test`, `apsis diff`, `apsis snap`, `apsis repl`, `apsis doc`, `apsis lsp` | ✅ | Embedded `std.units`, `std.space`, `std.math`, `std.bits`, `std.crypto` (constant-time `ct_select`/`ct_eq_mask`/`rotl64`/`rotr64`, NIST FIPS 203 ML-KEM $q=3329$ Barrett & NTT butterfly, linear `~SecretBuf` zeroize), `std.fin` (exact fixed-point basis-point arithmetic, compounding, option payoffs), `std.bio` (2-bit packed DNA reverse-complement, GC-count, Hamming distance), `std.nn`, `std.arena`, `std.sync`, `std.quantum`; module-level `const` evaluation & folding; SHA-256 & FIPS 202 SHA3-256/SHAKE-256, Merkle-tree AST proof snapshots (`apsis snap` / `apsis diff`), interactive `apsis repl`, proof-aware Markdown `apsis doc`; `apsis-lsp` provides diagnostics, symbol-aware hover, go-to-definition, document symbols, completions, and formatting. |
 
 ### Execution & runtime
 
 | Subsystem | Status | Notes |
 | :--- | :---: | :--- |
-| `ApsisIR` + optimizer + effect specialization + `@layout` + `grad_*` | ✅ | Autodiff covers scalar `f64` functions including `if/else` branches and `while` loops (`+ - * /`, neg) across CPU, Wasm & GPU; `handle ... with { ... }` regions specialize into direct calls; `@layout(bits: N)` structs pack/unpack bit-exact register words. |
+| `ApsisIR` + optimizer + effect specialization + `@layout` + `grad_*` | ✅ | Autodiff covers scalar `f64` functions including `if/else` branches and `while` loops (`+ - * /`, neg) across CPU, Wasm & GPU; `handle ... with { ... }` regions specialize into direct calls; `@layout(bits: N)` structs pack/unpack bit-exact register words; flat scalar `struct`s scalarize via SROA (including `inout` field mutation); zero-heap tagged `Result`/`Option` (`?`, `Ok`/`Err`/`Some`/`None`, `.unwrap_or`), zero-cost `distinct` types, and unit `enum match` lower identically across VM, native, and Wasm. |
 | Interpreter VM, `.apsislog` replay, `~Arena`, `~Task`/`~Chan` & handlers | ✅ | Tamper-evident SHA-256 hash-chained `.apsislog` deterministic replay of `!Clock`/`!Sensor`/`!Infer`, dynamic `handle ... with { ... }`, linear `~Arena` bump/reset regions, and colorless OS-thread structured concurrency (`task_spawn`/`task_join`/`task_cancel`/`task_race`/`task_par_sum`/`task_yield`, bounded/unbounded `~Chan`, `chan_try_send`, `chan_select2`). |
 | 2D tensors, SE(3) poses, drone rollout | 🟡 | Built-in VM primitives, not a general tensor library. |
 | Quantum state-vector simulator, OpenQASM 3 | ✅ (core) | Exact $2^n$ state-vector simulator with ancilla disentanglement trapping; OpenQASM 3.0 emitter supports `h`/`x`/`y`/`z`/`s`/`t`/`rx`/`ry`/`rz`/`cx`/`cz` gates, computed constant angles, and true recursive subcircuit inlining. |
@@ -102,6 +103,7 @@ specification is still design, not implementation.
 | `metal` | **Compiled with Apple `metal` compiler** (`xcrun -sdk macosx metal`, `clang++` fallback) | Straight-line & multi-block control-flow kernels (`if/else`, `while`, bitwise/`@layout`, calls, `verify_or`) lowered to structured `while`/`switch`; `f64` lowered to `float`. |
 | `ptx` | **Assembled with NVIDIA `ptxas -arch=sm_90`** (when available) | Straight-line & multi-block control-flow kernels (`$BB_` branches, loops, bitwise/`@layout`, `call.uni`, `verify_or`). |
 | `spirv` | **Validated with Khronos `spirv-val --target-env vulkan1.3`** (when available) | `@shader` kernels emit runnable Vulkan 1.3 `GLCompute` entry points (`LocalSize 64 1 1`, `GlobalInvocationId`, `StorageBuffer` bindings in descriptor set 0) with structured `OpLoopMerge`/`OpSwitch` CFG & bitwise/`@layout` ops; non-kernel modules emit `Linkage` libraries. |
+| `wgsl` | **Structural unit tests** | `@shader` kernels emit WebGPU WGSL 1.0 `@compute @workgroup_size(64)` entry points with `@group(0) @binding(N)` storage buffers, structured `loop { switch (_bb) { ... } }` CFG, bitwise/`@layout`, `verify_or` `select`, and helper calls; `f64`/`i64` lowered to `f32`/`i32`. |
 | `linux-riscv64` | **Executed via ELF64 loader + Linux `ecall` (`SYS_write`/`SYS_exit`) in RV64IMFD emulator** | Verifies `ELF64` (`EM_RISCV`), `PT_LOAD` mapping at `0x10000`, `_start` -> `main`, `f64` autodiff, `~Task`/`~Chan`, `print_str`/`print_i64` stdout via `SYS_write`, and `SYS_exit`. |
 | `freestanding-arm64` | Header checks only — **not executed** | |
 | `qasm3` | Text output only | |
@@ -119,7 +121,7 @@ specification is still design, not implementation.
 - **[docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)** — Sovereign Compiler Architecture, `ApsisIR`, & 3-Stage Zero-LLVM Self-Hosting Plan
 - **[docs/GRAMMAR.ebnf](docs/GRAMMAR.ebnf)** — Formal LL(k) Surface Grammar
 - **[docs/PITCH.md](docs/PITCH.md)** — Overview & Launch Narrative
-- **[examples/](examples/)** — Canonical & runnable `.apsis` programs (`01` through `12`)
+- **[examples/](examples/)** — Canonical & runnable `.apsis` programs (`01` through `22`)
 - **[crates/apsis-core/](crates/apsis-core/)** — Lexer, parser, formatter, `@literal`, C11 `bindgen`, `apsis.lock`, Tier-1 & `apsis-smt`
 - **[crates/apsis-ir/](crates/apsis-ir/)** — 16-byte SoA `ApsisIR`, optimizer, autodiff, `@crystallize`, quantum sim & replay VM
 - **[crates/apsis-codegen/](crates/apsis-codegen/)** — Zero-LLVM `aarch64` (int+FP64+stdout), `x86_64`, Mach-O, ELF64, Wasm32, PTX, Metal, SPIR-V & OpenQASM 3

@@ -1,0 +1,42 @@
+// Apsis Example 18: Safety Certification Profiles (`@profile(do178c_a)` / `@profile(iso26262_d)`),
+// Hardware TEE `@enclave` Isolation, and WebGPU WGSL / Metal / PTX / SPIR-V `@shader` Kernels.
+
+import std.crypto
+
+@profile(do178c_a)
+fn bounded_flight_sum(n: i64) -> i64
+    requires n >= 0
+{
+    mut i: i64 = n
+    mut acc: i64 = 0
+    while i > 0 decreases i {
+        acc += i
+        i -= 1
+    }
+    return acc
+}
+
+@enclave
+fn enclave_seal_key(key: Secret[i64], salt: Secret[i64]) -> i64 {
+    mask := ct_eq_mask_secret(salt, secret(42))
+    mixed := ct_select_secret(mask, key, secret(0))
+    return mixed.declassify()
+}
+
+@shader
+fn wgsl_clamp_energy(x: f64, limit: f64) -> f64 {
+    if x > limit {
+        return limit
+    }
+    return x * x * 0.5
+}
+
+@test
+fn test_enclave_and_profiles() -> i64 {
+    // bounded_flight_sum(10) = 55; enclave_seal_key(secret(13), secret(42)) = 13 -> 68
+    return bounded_flight_sum(10) + enclave_seal_key(secret(13), secret(42))
+}
+
+fn main() -> i64 {
+    return test_enclave_and_profiles()
+}

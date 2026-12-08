@@ -25,6 +25,7 @@ pub enum Target {
     NvidiaPtx,
     AppleMetal,
     VulkanSpirv,
+    WebGpuWgsl,
     OpenQasm3,
 }
 
@@ -41,6 +42,7 @@ impl Target {
             "ptx" | "cuda" | "nvidia-ptx" => Some(Self::NvidiaPtx),
             "metal" | "msl" | "apple-metal" => Some(Self::AppleMetal),
             "spirv" | "spv" | "vulkan-spirv" => Some(Self::VulkanSpirv),
+            "wgsl" | "webgpu" | "webgpu-wgsl" => Some(Self::WebGpuWgsl),
             "qasm3" | "qasm" | "openqasm" => Some(Self::OpenQasm3),
             _ => None,
         }
@@ -66,6 +68,7 @@ impl Target {
             Self::NvidiaPtx => "ptx",
             Self::AppleMetal => "metal",
             Self::VulkanSpirv => "spv",
+            Self::WebGpuWgsl => "wgsl",
             Self::OpenQasm3 => "qasm",
         }
     }
@@ -114,6 +117,7 @@ pub fn emit_target_binary(module: &IrModule, target: Target) -> Result<Vec<u8>, 
         Target::NvidiaPtx => gpu::emit_nvidia_ptx(module).map(String::into_bytes),
         Target::AppleMetal => gpu::emit_apple_metal(module).map(String::into_bytes),
         Target::VulkanSpirv => gpu::emit_vulkan_spirv(module),
+        Target::WebGpuWgsl => gpu::emit_webgpu_wgsl(module).map(String::into_bytes),
         Target::OpenQasm3 => Ok(qasm::emit_openqasm3(module).into_bytes()),
     }
 }
@@ -1897,6 +1901,434 @@ mod tests {
         let wasm = emit_target_binary(&pir, Target::Wasm32).expect("wasm emit");
         if let Some(out) = run_wasm_in_node(&wasm, "console.log(e.main().toString());") {
             assert_eq!(out, "85", "Wasm V8 defer/pipe mismatch");
+        }
+    }
+
+    #[test]
+    fn executes_result_option_try_distinct_and_unit_enum_across_all_six_targets() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let core_src = std::fs::read_to_string(
+            workspace_root().join("examples/17_result_option_distinct.apsis"),
+        )
+        .expect("read example 17");
+        let io_src = core_src.replace(
+            "fn main() -> i64 {\n    return test_result_option_distinct()\n}",
+            "fn main() -> i64 with !IO {\n    print_i64(test_result_option_distinct())\n    return 0\n}",
+        );
+        let (ast, _) = check_source(&io_src).expect("check example 17 io");
+        let ir = lower_module(&ast);
+        let expected = "68\n";
+
+        // 1. VM
+        let mut vm = apsis_ir::Vm::new(&ir, apsis_ir::Timeline::new_live());
+        let (ret, _) = vm.call_fn("main", vec![]).expect("vm run");
+        assert_eq!(ret, apsis_ir::Val::Int(0));
+        assert_eq!(vm.timeline.stdout_log.join("\n") + "\n", expected);
+
+        // 2. macOS ARM64 native
+        #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+        {
+            let macho = emit_target_binary(&ir, Target::MacosArm64).expect("macho emit");
+            let bin = std::env::temp_dir().join(format!("apsis_res_mac_{}", std::process::id()));
+            std::fs::write(&bin, &macho).unwrap();
+            std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+            let out = std::process::Command::new(&bin).output().expect("run macos-arm64");
+            let _ = std::fs::remove_file(&bin);
+            assert_eq!(out.status.code(), Some(0));
+            assert_eq!(String::from_utf8_lossy(&out.stdout), expected);
+        }
+
+        // 3 & 4. Linux ARM64 + Linux x86_64 via Colima
+        let colima_ok = std::process::Command::new("colima")
+            .args(["ssh", "--", "true"])
+            .output()
+            .is_ok_and(|o| o.status.success());
+        if colima_ok {
+            let dir = workspace_root().join("target/lnx");
+            let _ = std::fs::create_dir_all(&dir);
+            for (name, target) in [
+                ("linux_arm64", Target::LinuxArm64),
+                ("linux_x86_64", Target::LinuxX86_64),
+            ] {
+                let elf = emit_target_binary(&ir, target).expect("elf emit");
+                let bin = dir.join(format!("res_{name}_{}", std::process::id()));
+                std::fs::write(&bin, &elf).unwrap();
+                std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+                let out = std::process::Command::new("colima")
+                    .args(["ssh", "--"])
+                    .arg(&bin)
+                    .output()
+                    .expect("run linux elf via colima");
+                let _ = std::fs::remove_file(&bin);
+                assert_eq!(out.status.code(), Some(0), "{name} non-zero exit");
+                assert_eq!(String::from_utf8_lossy(&out.stdout), expected);
+            }
+        }
+
+        // 5. Linux RISC-V 64 ELF64
+        let rv_elf = emit_target_binary(&ir, Target::LinuxRiscv64).expect("rv64 elf emit");
+        let mut rv_emu = rv64_emu::Rv64Emu::from_elf(&rv_elf, 1 << 20).expect("load rv64 elf");
+        assert_eq!(rv_emu.run(5_000_000).expect("run rv64 elf"), 0);
+        assert_eq!(String::from_utf8_lossy(&rv_emu.stdout), expected);
+
+        // 6. WebAssembly (V8)
+        let (past, _) = check_source(&core_src).expect("pure check ok");
+        let pir = lower_module(&past);
+        let wasm = emit_target_binary(&pir, Target::Wasm32).expect("wasm emit");
+        if let Some(out) = run_wasm_in_node(&wasm, "console.log(e.main().toString());") {
+            assert_eq!(out, "68", "Wasm V8 result/option/distinct/enum mismatch");
+        }
+    }
+
+    #[test]
+    fn emits_webgpu_wgsl_for_straight_line_and_multi_block_bitwise_kernels() {
+        // 1. Straight-line autodiff shader (example 08)
+        let ex08 = std::fs::read_to_string(workspace_root().join("examples/08_gpu_shader_kernel.apsis"))
+            .expect("read example 08");
+        let (ast08, _) = check_source(&ex08).expect("check ex08");
+        let ir08 = lower_module(&ast08);
+        let wgsl08 = String::from_utf8(
+            emit_target_binary(&ir08, Target::WebGpuWgsl).expect("wgsl ex08"),
+        )
+        .expect("utf8 wgsl");
+        assert!(wgsl08.contains("@group(0) @binding(0) var<storage, read>"));
+        assert!(wgsl08.contains("var<storage, read_write> spring_force_kernel_out: array<f32>"));
+        assert!(wgsl08.contains("@compute @workgroup_size(64)"));
+        assert!(wgsl08.contains("fn spring_force_kernel(@builtin(global_invocation_id) gid: vec3<u32>)"));
+        assert!(wgsl08.contains("fn grad_energy_term("));
+
+        // 2. Multi-block control-flow + bitwise + verify_or kernel
+        let cfg_src = r#"
+            @shader
+            fn guarded_loop_shift(n: i64, mask: i64) -> i64 {
+                mut i: i64 = n
+                mut acc: i64 = 0
+                while i > 0 {
+                    acc = (acc + ((i & mask) ^ (i >> 1)))
+                    i -= 1
+                }
+                c := claim(acc)
+                return c.verify_or(|v| v >= 0, 0)
+            }
+        "#;
+        let (ast_cfg, _) = check_source(cfg_src).expect("check cfg wgsl");
+        let ir_cfg = lower_module(&ast_cfg);
+        let wgsl_cfg = String::from_utf8(
+            emit_target_binary(&ir_cfg, Target::WebGpuWgsl).expect("wgsl cfg"),
+        )
+        .expect("utf8 wgsl cfg");
+        assert!(wgsl_cfg.contains("loop {\n        switch (_bb) {"));
+        assert!(wgsl_cfg.contains("bitcast<u32>"));
+        assert!(wgsl_cfg.contains("select("));
+        assert!(wgsl_cfg.contains("guarded_loop_shift_out[tid]"));
+    }
+
+    #[test]
+    fn executes_refinement_subtypes_across_all_six_targets() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let core_src = std::fs::read_to_string(
+            workspace_root().join("examples/19_refinement_subtypes.apsis"),
+        )
+        .expect("read example 19");
+        let io_src = core_src.replace(
+            "fn main() -> i64 {\n    return test_refinement_subtypes()\n}",
+            "fn main() -> i64 with !IO {\n    print_i64(test_refinement_subtypes())\n    return 0\n}",
+        );
+        let (ast, _) = check_source(&io_src).expect("check example 19 io");
+        let ir = lower_module(&ast);
+        let expected = "125\n";
+
+        // 1. VM
+        let mut vm = apsis_ir::Vm::new(&ir, apsis_ir::Timeline::new_live());
+        let (ret, _) = vm.call_fn("main", vec![]).expect("vm run");
+        assert_eq!(ret, apsis_ir::Val::Int(0));
+        assert_eq!(vm.timeline.stdout_log.join("\n") + "\n", expected);
+
+        // 2. macOS ARM64 native
+        #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+        {
+            let macho = emit_target_binary(&ir, Target::MacosArm64).expect("macho emit");
+            let bin = std::env::temp_dir().join(format!("apsis_ref_mac_{}", std::process::id()));
+            std::fs::write(&bin, &macho).unwrap();
+            std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+            let out = std::process::Command::new(&bin).output().expect("run macos-arm64");
+            let _ = std::fs::remove_file(&bin);
+            assert_eq!(out.status.code(), Some(0));
+            assert_eq!(String::from_utf8_lossy(&out.stdout), expected);
+        }
+
+        // 3 & 4. Linux ARM64 + Linux x86_64 via Colima
+        let colima_ok = std::process::Command::new("colima")
+            .args(["ssh", "--", "true"])
+            .output()
+            .is_ok_and(|o| o.status.success());
+        if colima_ok {
+            let dir = workspace_root().join("target/lnx");
+            let _ = std::fs::create_dir_all(&dir);
+            for (name, target) in [
+                ("linux_arm64", Target::LinuxArm64),
+                ("linux_x86_64", Target::LinuxX86_64),
+            ] {
+                let elf = emit_target_binary(&ir, target).expect("elf emit");
+                let bin = dir.join(format!("ref_{name}_{}", std::process::id()));
+                std::fs::write(&bin, &elf).unwrap();
+                std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+                let out = std::process::Command::new("colima")
+                    .args(["ssh", "--"])
+                    .arg(&bin)
+                    .output()
+                    .expect("run linux elf via colima");
+                let _ = std::fs::remove_file(&bin);
+                assert_eq!(out.status.code(), Some(0), "{name} non-zero exit");
+                assert_eq!(String::from_utf8_lossy(&out.stdout), expected);
+            }
+        }
+
+        // 5. Linux RISC-V 64 ELF64
+        let rv_elf = emit_target_binary(&ir, Target::LinuxRiscv64).expect("rv64 elf emit");
+        let mut rv_emu = rv64_emu::Rv64Emu::from_elf(&rv_elf, 1 << 20).expect("load rv64 elf");
+        assert_eq!(rv_emu.run(5_000_000).expect("run rv64 elf"), 0);
+        assert_eq!(String::from_utf8_lossy(&rv_emu.stdout), expected);
+
+        // 6. WebAssembly (V8)
+        let (past, _) = check_source(&core_src).expect("pure check ok");
+        let pir = lower_module(&past);
+        let wasm = emit_target_binary(&pir, Target::Wasm32).expect("wasm emit");
+        if let Some(out) = run_wasm_in_node(&wasm, "console.log(e.main().toString());") {
+            assert_eq!(out, "125", "Wasm V8 refinement subtypes mismatch");
+        }
+    }
+
+    #[test]
+    fn executes_const_std_fin_and_std_bio_across_all_six_targets() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let core_src = std::fs::read_to_string(
+            workspace_root().join("examples/20_const_fin_bio.apsis"),
+        )
+        .expect("read example 20");
+        let io_src = core_src.replace(
+            "fn main() -> i64 {\n    return test_const_fin_and_bio()\n}",
+            "fn main() -> i64 with !IO {\n    print_i64(test_const_fin_and_bio())\n    return 0\n}",
+        );
+        let (ast, _) = check_source(&io_src).expect("check example 20 io");
+        let ir = lower_module(&ast);
+        let expected = "110782\n";
+
+        // 1. VM
+        let mut vm = apsis_ir::Vm::new(&ir, apsis_ir::Timeline::new_live());
+        let (ret, _) = vm.call_fn("main", vec![]).expect("vm run");
+        assert_eq!(ret, apsis_ir::Val::Int(0));
+        assert_eq!(vm.timeline.stdout_log.join("\n") + "\n", expected);
+
+        // 2. macOS ARM64 native
+        #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+        {
+            let macho = emit_target_binary(&ir, Target::MacosArm64).expect("macho emit");
+            let bin = std::env::temp_dir().join(format!("apsis_finbio_mac_{}", std::process::id()));
+            std::fs::write(&bin, &macho).unwrap();
+            std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+            let out = std::process::Command::new(&bin).output().expect("run macos-arm64");
+            let _ = std::fs::remove_file(&bin);
+            assert_eq!(out.status.code(), Some(0));
+            assert_eq!(String::from_utf8_lossy(&out.stdout), expected);
+        }
+
+        // 3 & 4. Linux ARM64 + Linux x86_64 via Colima
+        let colima_ok = std::process::Command::new("colima")
+            .args(["ssh", "--", "true"])
+            .output()
+            .is_ok_and(|o| o.status.success());
+        if colima_ok {
+            let dir = workspace_root().join("target/lnx");
+            let _ = std::fs::create_dir_all(&dir);
+            for (name, target) in [
+                ("linux_arm64", Target::LinuxArm64),
+                ("linux_x86_64", Target::LinuxX86_64),
+            ] {
+                let elf = emit_target_binary(&ir, target).expect("elf emit");
+                let bin = dir.join(format!("finbio_{name}_{}", std::process::id()));
+                std::fs::write(&bin, &elf).unwrap();
+                std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+                let out = std::process::Command::new("colima")
+                    .args(["ssh", "--"])
+                    .arg(&bin)
+                    .output()
+                    .expect("run linux elf via colima");
+                let _ = std::fs::remove_file(&bin);
+                assert_eq!(out.status.code(), Some(0), "{name} non-zero exit");
+                assert_eq!(String::from_utf8_lossy(&out.stdout), expected);
+            }
+        }
+
+        // 5. Linux RISC-V 64 ELF64
+        let rv_elf = emit_target_binary(&ir, Target::LinuxRiscv64).expect("rv64 elf emit");
+        let mut rv_emu = rv64_emu::Rv64Emu::from_elf(&rv_elf, 1 << 20).expect("load rv64 elf");
+        assert_eq!(rv_emu.run(5_000_000).expect("run rv64 elf"), 0);
+        assert_eq!(String::from_utf8_lossy(&rv_emu.stdout), expected);
+
+        // 6. WebAssembly (V8)
+        let (past, _) = check_source(&core_src).expect("pure check ok");
+        let pir = lower_module(&past);
+        let wasm = emit_target_binary(&pir, Target::Wasm32).expect("wasm emit");
+        if let Some(out) = run_wasm_in_node(&wasm, "console.log(e.main().toString());") {
+            assert_eq!(out, "110782", "Wasm V8 const/fin/bio mismatch");
+        }
+    }
+
+    #[test]
+    fn executes_scalarized_structs_and_inout_field_mutation_across_all_six_targets() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let core_src = std::fs::read_to_string(
+            workspace_root().join("examples/21_scalarized_structs.apsis"),
+        )
+        .expect("read example 21");
+        let io_src = core_src.replace(
+            "fn main() -> i64 {\n    return test_scalarized_structs()\n}",
+            "fn main() -> i64 with !IO {\n    print_i64(test_scalarized_structs())\n    return 0\n}",
+        );
+        let (ast, _) = check_source(&io_src).expect("check example 21 io");
+        let ir = lower_module(&ast);
+        let expected = "91\n";
+
+        // 1. VM
+        let mut vm = apsis_ir::Vm::new(&ir, apsis_ir::Timeline::new_live());
+        let (ret, _) = vm.call_fn("main", vec![]).expect("vm run");
+        assert_eq!(ret, apsis_ir::Val::Int(0));
+        assert_eq!(vm.timeline.stdout_log.join("\n") + "\n", expected);
+
+        // 2. macOS ARM64 native
+        #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+        {
+            let macho = emit_target_binary(&ir, Target::MacosArm64).expect("macho emit");
+            let bin = std::env::temp_dir().join(format!("apsis_sroa_mac_{}", std::process::id()));
+            std::fs::write(&bin, &macho).unwrap();
+            std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+            let out = std::process::Command::new(&bin).output().expect("run macos-arm64");
+            let _ = std::fs::remove_file(&bin);
+            assert_eq!(out.status.code(), Some(0));
+            assert_eq!(String::from_utf8_lossy(&out.stdout), expected);
+        }
+
+        // 3 & 4. Linux ARM64 + Linux x86_64 via Colima
+        let colima_ok = std::process::Command::new("colima")
+            .args(["ssh", "--", "true"])
+            .output()
+            .is_ok_and(|o| o.status.success());
+        if colima_ok {
+            let dir = workspace_root().join("target/lnx");
+            let _ = std::fs::create_dir_all(&dir);
+            for (name, target) in [
+                ("linux_arm64", Target::LinuxArm64),
+                ("linux_x86_64", Target::LinuxX86_64),
+            ] {
+                let elf = emit_target_binary(&ir, target).expect("elf emit");
+                let bin = dir.join(format!("sroa_{name}_{}", std::process::id()));
+                std::fs::write(&bin, &elf).unwrap();
+                std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+                let out = std::process::Command::new("colima")
+                    .args(["ssh", "--"])
+                    .arg(&bin)
+                    .output()
+                    .expect("run linux elf via colima");
+                let _ = std::fs::remove_file(&bin);
+                assert_eq!(out.status.code(), Some(0), "{name} non-zero exit");
+                assert_eq!(String::from_utf8_lossy(&out.stdout), expected);
+            }
+        }
+
+        // 5. Linux RISC-V 64 ELF64
+        let rv_elf = emit_target_binary(&ir, Target::LinuxRiscv64).expect("rv64 elf emit");
+        let mut rv_emu = rv64_emu::Rv64Emu::from_elf(&rv_elf, 1 << 20).expect("load rv64 elf");
+        assert_eq!(rv_emu.run(5_000_000).expect("run rv64 elf"), 0);
+        assert_eq!(String::from_utf8_lossy(&rv_emu.stdout), expected);
+
+        // 6. WebAssembly (V8)
+        let (past, _) = check_source(&core_src).expect("pure check ok");
+        let pir = lower_module(&past);
+        let wasm = emit_target_binary(&pir, Target::Wasm32).expect("wasm emit");
+        if let Some(out) = run_wasm_in_node(&wasm, "console.log(e.main().toString());") {
+            assert_eq!(out, "91", "Wasm V8 scalarized structs mismatch");
+        }
+    }
+
+    #[test]
+    fn executes_traits_and_impl_methods_across_all_six_targets() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let core_src = std::fs::read_to_string(
+            workspace_root().join("examples/22_traits_and_impls.apsis"),
+        )
+        .expect("read example 22");
+        let io_src = core_src.replace(
+            "fn main() -> i64 {\n    return test_traits_and_impls()\n}",
+            "fn main() -> i64 with !IO {\n    print_i64(test_traits_and_impls())\n    return 0\n}",
+        );
+        let (ast, _) = check_source(&io_src).expect("check example 22 io");
+        let ir = lower_module(&ast);
+        let expected = "471\n";
+
+        // 1. VM
+        let mut vm = apsis_ir::Vm::new(&ir, apsis_ir::Timeline::new_live());
+        let (ret, _) = vm.call_fn("main", vec![]).expect("vm run");
+        assert_eq!(ret, apsis_ir::Val::Int(0));
+        assert_eq!(vm.timeline.stdout_log.join("\n") + "\n", expected);
+
+        // 2. macOS ARM64 native
+        #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+        {
+            let macho = emit_target_binary(&ir, Target::MacosArm64).expect("macho emit");
+            let bin = std::env::temp_dir().join(format!("apsis_impl_mac_{}", std::process::id()));
+            std::fs::write(&bin, &macho).unwrap();
+            std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+            let out = std::process::Command::new(&bin).output().expect("run macos-arm64");
+            let _ = std::fs::remove_file(&bin);
+            assert_eq!(out.status.code(), Some(0));
+            assert_eq!(String::from_utf8_lossy(&out.stdout), expected);
+        }
+
+        // 3 & 4. Linux ARM64 + Linux x86_64 via Colima
+        let colima_ok = std::process::Command::new("colima")
+            .args(["ssh", "--", "true"])
+            .output()
+            .is_ok_and(|o| o.status.success());
+        if colima_ok {
+            let dir = workspace_root().join("target/lnx");
+            let _ = std::fs::create_dir_all(&dir);
+            for (name, target) in [
+                ("linux_arm64", Target::LinuxArm64),
+                ("linux_x86_64", Target::LinuxX86_64),
+            ] {
+                let elf = emit_target_binary(&ir, target).expect("elf emit");
+                let bin = dir.join(format!("impl_{name}_{}", std::process::id()));
+                std::fs::write(&bin, &elf).unwrap();
+                std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+                let out = std::process::Command::new("colima")
+                    .args(["ssh", "--"])
+                    .arg(&bin)
+                    .output()
+                    .expect("run linux elf via colima");
+                let _ = std::fs::remove_file(&bin);
+                assert_eq!(out.status.code(), Some(0), "{name} non-zero exit");
+                assert_eq!(String::from_utf8_lossy(&out.stdout), expected);
+            }
+        }
+
+        // 5. Linux RISC-V 64 ELF64
+        let rv_elf = emit_target_binary(&ir, Target::LinuxRiscv64).expect("rv64 elf emit");
+        let mut rv_emu = rv64_emu::Rv64Emu::from_elf(&rv_elf, 1 << 20).expect("load rv64 elf");
+        assert_eq!(rv_emu.run(5_000_000).expect("run rv64 elf"), 0);
+        assert_eq!(String::from_utf8_lossy(&rv_emu.stdout), expected);
+
+        // 6. WebAssembly (V8)
+        let (past, _) = check_source(&core_src).expect("pure check ok");
+        let pir = lower_module(&past);
+        let wasm = emit_target_binary(&pir, Target::Wasm32).expect("wasm emit");
+        if let Some(out) = run_wasm_in_node(&wasm, "console.log(e.main().toString());") {
+            assert_eq!(out, "471", "Wasm V8 traits/impls mismatch");
         }
     }
 }

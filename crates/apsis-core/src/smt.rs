@@ -10,13 +10,103 @@ use std::collections::BTreeMap;
 use crate::ast::*;
 use crate::diag::Diagnostic;
 
+/// Module-wide refinement subtype metadata collected from `type Alias = T in lo..=hi`
+/// and function parameter / return refinement bounds.
+#[derive(Debug, Clone, Default)]
+pub struct RefinementCtx {
+    pub alias_ranges: BTreeMap<String, (f64, f64)>,
+    pub fn_param_ranges: BTreeMap<String, Vec<Option<(f64, f64)>>>,
+    pub fn_ret_ranges: BTreeMap<String, (f64, f64)>,
+    pub const_vals: BTreeMap<String, f64>,
+}
+
+impl RefinementCtx {
+    pub fn from_module(module: &Module) -> Self {
+        let mut ctx = Self::default();
+        for item in &module.items {
+            if let Item::TypeDecl {
+                name,
+                body: TypeDefBody::Alias(inner),
+                ..
+            } = item
+            {
+                if let Some((lo_e, hi_e)) = inner.refinement.as_deref() {
+                    if let (Some(lo), Some(hi)) = (eval_const_f64(lo_e), eval_const_f64(hi_e)) {
+                        ctx.alias_ranges.insert(name.clone(), (lo, hi));
+                    }
+                }
+            }
+        }
+        for item in &module.items {
+            if let Item::ConstDecl { name, value, .. } = item {
+                let const_env: BTreeMap<String, Interval> = ctx
+                    .const_vals
+                    .iter()
+                    .map(|(k, &v)| (k.clone(), Interval::point(v)))
+                    .collect();
+                if let Some(iv) = eval_expr_interval(value, &const_env) {
+                    if (iv.lo - iv.hi).abs() < 1e-12 && iv.lo.is_finite() {
+                        ctx.const_vals.insert(name.clone(), iv.lo);
+                    }
+                }
+            }
+        }
+        for item in &module.items {
+            match item {
+                Item::FnDecl(f) => ctx.register_fn(f),
+                Item::ImplDecl { methods, .. } => {
+                    for m in methods {
+                        ctx.register_fn(m);
+                    }
+                }
+                _ => {}
+            }
+        }
+        ctx
+    }
+
+    fn register_fn(&mut self, f: &FnDecl) {
+        let pranges: Vec<Option<(f64, f64)>> = f
+            .params
+            .iter()
+            .map(|p| self.resolve_type_range(&p.ty))
+            .collect();
+        self.fn_param_ranges.insert(f.name.clone(), pranges);
+        if let Some(rt) = &f.ret_ty {
+            if let Some(r) = self.resolve_type_range(rt) {
+                self.fn_ret_ranges.insert(f.name.clone(), r);
+            }
+        }
+    }
+
+    pub fn resolve_type_range(&self, ty: &TypeExpr) -> Option<(f64, f64)> {
+        if let Some((lo_e, hi_e)) = ty.refinement.as_deref() {
+            if let (Some(lo), Some(hi)) = (eval_const_f64(lo_e), eval_const_f64(hi_e)) {
+                return Some((lo, hi));
+            }
+        }
+        self.alias_ranges.get(&ty.name).copied()
+    }
+}
+
 pub fn verify_fn_contracts(f: &FnDecl, diagnostics: &mut Vec<Diagnostic>) {
+    verify_fn_contracts_with_ctx(f, &RefinementCtx::default(), diagnostics);
+}
+
+pub fn verify_fn_contracts_with_ctx(
+    f: &FnDecl,
+    ctx: &RefinementCtx,
+    diagnostics: &mut Vec<Diagnostic>,
+) {
     // Verify `@rewrite(lhs: ..., rhs: ...)` soundness obligations on annotated functions
     for attr in &f.attrs {
         if attr.name == "rewrite" && attr.args.len() == 2 {
             verify_rewrite_equivalence(&f.name, &f.params, &attr.args[0].1, &attr.args[1].1, attr.span, diagnostics);
         }
     }
+
+    // Verify static refinement subtypes (`T in lo..=hi` and refinement type aliases, `E0503`)
+    verify_refinement_subtypes(f, ctx, diagnostics);
 
     if f.ensures.is_empty() {
         return;
@@ -29,7 +119,7 @@ pub fn verify_fn_contracts(f: &FnDecl, diagnostics: &mut Vec<Diagnostic>) {
 
     // Fast path 2: sound interval abstract interpretation across `requires`, `let`, `if/else`,
     // and arithmetic (`+ - * / abs clamp min max`) over unbounded domains.
-    match check_interval_contracts(f) {
+    match check_interval_contracts(f, ctx) {
         IntervalVerdict::Proved => return,
         IntervalVerdict::Disproved(msg, span) => {
             diagnostics.push(Diagnostic::error("E0501", msg, span));
@@ -555,8 +645,11 @@ enum IntervalVerdict {
     Unknown,
 }
 
-fn check_interval_contracts(f: &FnDecl) -> IntervalVerdict {
+fn check_interval_contracts(f: &FnDecl, ctx: &RefinementCtx) -> IntervalVerdict {
     let mut env: BTreeMap<String, Interval> = BTreeMap::new();
+    for (cname, &cval) in &ctx.const_vals {
+        env.insert(cname.clone(), Interval::point(cval));
+    }
     for p in &f.params {
         let mut iv = if p.ty.name.starts_with('u') {
             Interval {
@@ -566,10 +659,8 @@ fn check_interval_contracts(f: &FnDecl) -> IntervalVerdict {
         } else {
             Interval::top()
         };
-        if let Some((lo_e, hi_e)) = p.ty.refinement.as_deref() {
-            if let (Some(lo), Some(hi)) = (eval_const_f64(lo_e), eval_const_f64(hi_e)) {
-                iv = iv.meet(Interval { lo, hi });
-            }
+        if let Some((lo, hi)) = ctx.resolve_type_range(&p.ty) {
+            iv = iv.meet(Interval { lo, hi });
         }
         env.insert(p.name.clone(), iv);
     }
@@ -782,10 +873,10 @@ fn eval_expr_interval(expr: &Expr, env: &BTreeMap<String, Interval>) -> Option<I
         Expr::Call { callee, args, .. } => {
             if let Expr::Path { segments, .. } = callee.as_ref() {
                 let name = segments.join(".");
-                if name == "abs" && args.len() == 1 {
+                if matches!(name.as_str(), "abs" | "abs_i64" | "abs_f64") && args.len() == 1 {
                     return Some(eval_expr_interval(&args[0].expr, env)?.abs());
                 }
-                if name == "clamp" && args.len() == 3 {
+                if matches!(name.as_str(), "clamp" | "clamp_i64" | "clamp_f64") && args.len() == 3 {
                     let x = eval_expr_interval(&args[0].expr, env)?;
                     let lo = eval_expr_interval(&args[1].expr, env)?;
                     let hi = eval_expr_interval(&args[2].expr, env)?;
@@ -794,7 +885,7 @@ fn eval_expr_interval(expr: &Expr, env: &BTreeMap<String, Interval>) -> Option<I
                         hi: x.hi.clamp(lo.lo, hi.hi),
                     });
                 }
-                if name == "min" && args.len() == 2 {
+                if matches!(name.as_str(), "min" | "min_i64" | "min_f64") && args.len() == 2 {
                     let a = eval_expr_interval(&args[0].expr, env)?;
                     let b = eval_expr_interval(&args[1].expr, env)?;
                     return Some(Interval {
@@ -802,7 +893,7 @@ fn eval_expr_interval(expr: &Expr, env: &BTreeMap<String, Interval>) -> Option<I
                         hi: a.hi.min(b.hi),
                     });
                 }
-                if name == "max" && args.len() == 2 {
+                if matches!(name.as_str(), "max" | "max_i64" | "max_f64") && args.len() == 2 {
                     let a = eval_expr_interval(&args[0].expr, env)?;
                     let b = eval_expr_interval(&args[1].expr, env)?;
                     return Some(Interval {
@@ -884,4 +975,305 @@ fn check_interval_predicate(expr: &Expr, env: &BTreeMap<String, Interval>) -> Op
         }
         _ => None,
     }
+}
+
+fn eval_expr_interval_ctx(
+    expr: &Expr,
+    env: &BTreeMap<String, Interval>,
+    ctx: &RefinementCtx,
+) -> Option<Interval> {
+    if let Expr::Call { callee, .. } = expr {
+        if let Expr::Path { segments, .. } = callee.as_ref() {
+            let name = segments.join(".");
+            if let Some(&(lo, hi)) = ctx.fn_ret_ranges.get(&name) {
+                return Some(Interval { lo, hi });
+            }
+        }
+    }
+    eval_expr_interval(expr, env)
+}
+
+fn verify_refinement_subtypes(
+    f: &FnDecl,
+    ctx: &RefinementCtx,
+    diagnostics: &mut Vec<Diagnostic>,
+) {
+    let mut env: BTreeMap<String, Interval> = BTreeMap::new();
+    for (cname, &cval) in &ctx.const_vals {
+        env.insert(cname.clone(), Interval::point(cval));
+    }
+    let mut local_ranges: BTreeMap<String, (f64, f64)> = BTreeMap::new();
+    for p in &f.params {
+        let mut iv = if p.ty.name.starts_with('u') {
+            Interval {
+                lo: 0.0,
+                hi: f64::INFINITY,
+            }
+        } else {
+            Interval::top()
+        };
+        if let Some((lo, hi)) = ctx.resolve_type_range(&p.ty) {
+            iv = iv.meet(Interval { lo, hi });
+            local_ranges.insert(p.name.clone(), (lo, hi));
+        }
+        env.insert(p.name.clone(), iv);
+    }
+    for req in &f.requires {
+        refine_interval_env(req, true, &mut env);
+    }
+    let ret_range = f.ret_ty.as_ref().and_then(|rt| ctx.resolve_type_range(rt));
+    let _ = verify_refinement_stmts(
+        &f.body,
+        &mut env,
+        &mut local_ranges,
+        ret_range,
+        ctx,
+        &f.name,
+        diagnostics,
+    );
+}
+
+fn check_expr_call_refinements(
+    expr: &Expr,
+    env: &BTreeMap<String, Interval>,
+    ctx: &RefinementCtx,
+    diagnostics: &mut Vec<Diagnostic>,
+) {
+    match expr {
+        Expr::Call { callee, args, .. } => {
+            if let Expr::Path { segments, .. } = callee.as_ref() {
+                let callee_name = segments.join(".");
+                if let Some(pranges) = ctx.fn_param_ranges.get(&callee_name) {
+                    for (idx, a) in args.iter().enumerate() {
+                        if let Some(Some((lo, hi))) = pranges.get(idx) {
+                            if let Some(arg_iv) = eval_expr_interval_ctx(&a.expr, env, ctx) {
+                                if arg_iv.lo < *lo || arg_iv.hi > *hi {
+                                    diagnostics.push(Diagnostic::error(
+                                        "E0503",
+                                        format!(
+                                            "refinement subtype violation in call to `{callee_name}`: argument interval `[{}, {}]` is not guaranteed within `{lo}..={hi}`",
+                                            arg_iv.lo, arg_iv.hi
+                                        ),
+                                        a.span,
+                                    ));
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            for a in args {
+                check_expr_call_refinements(&a.expr, env, ctx, diagnostics);
+            }
+        }
+        Expr::MethodCall { receiver, args, .. } => {
+            check_expr_call_refinements(receiver, env, ctx, diagnostics);
+            for a in args {
+                check_expr_call_refinements(&a.expr, env, ctx, diagnostics);
+            }
+        }
+        Expr::Binary { lhs, rhs, .. } => {
+            check_expr_call_refinements(lhs, env, ctx, diagnostics);
+            check_expr_call_refinements(rhs, env, ctx, diagnostics);
+        }
+        Expr::UnaryNeg { inner, .. } | Expr::UnaryNot { inner, .. } | Expr::Try { inner, .. } => {
+            check_expr_call_refinements(inner, env, ctx, diagnostics);
+        }
+        Expr::IfExpr {
+            cond,
+            then_expr,
+            else_expr,
+            ..
+        } => {
+            check_expr_call_refinements(cond, env, ctx, diagnostics);
+            let mut te = env.clone();
+            refine_interval_env(cond, true, &mut te);
+            check_expr_call_refinements(then_expr, &te, ctx, diagnostics);
+            let mut ee = env.clone();
+            refine_interval_env(cond, false, &mut ee);
+            check_expr_call_refinements(else_expr, &ee, ctx, diagnostics);
+        }
+        _ => {}
+    }
+}
+
+/// Returns `true` if the statement block definitely terminates (e.g. via `return`).
+fn verify_refinement_stmts(
+    stmts: &[Stmt],
+    env: &mut BTreeMap<String, Interval>,
+    local_ranges: &mut BTreeMap<String, (f64, f64)>,
+    ret_range: Option<(f64, f64)>,
+    ctx: &RefinementCtx,
+    fn_name: &str,
+    diagnostics: &mut Vec<Diagnostic>,
+) -> bool {
+    for stmt in stmts {
+        match stmt {
+            Stmt::Let {
+                name,
+                ty,
+                init,
+                span,
+                ..
+            } => {
+                check_expr_call_refinements(init, env, ctx, diagnostics);
+                let val_iv = eval_expr_interval_ctx(init, env, ctx);
+                if let Some((lo, hi)) = ty.as_deref().and_then(|t| ctx.resolve_type_range(t)) {
+                    local_ranges.insert(name.clone(), (lo, hi));
+                    if let Some(iv) = val_iv {
+                        if iv.lo < lo || iv.hi > hi {
+                            diagnostics.push(Diagnostic::error(
+                                "E0503",
+                                format!(
+                                    "refinement subtype violation on `{name}`: value interval `[{}, {}]` is not guaranteed within `{lo}..={hi}`",
+                                    iv.lo, iv.hi
+                                ),
+                                *span,
+                            ));
+                        }
+                        env.insert(name.clone(), iv.meet(Interval { lo, hi }));
+                    } else {
+                        env.insert(name.clone(), Interval { lo, hi });
+                    }
+                } else if let Some(iv) = val_iv {
+                    env.insert(name.clone(), iv);
+                }
+            }
+            Stmt::Assign {
+                target,
+                op,
+                value,
+                span,
+            } => {
+                check_expr_call_refinements(value, env, ctx, diagnostics);
+                let rhs_iv = eval_expr_interval_ctx(value, env, ctx);
+                let new_iv = match (op, env.get(target).copied(), rhs_iv) {
+                    (AssignOp::Assign, _, Some(r)) => Some(r),
+                    (AssignOp::AddAssign, Some(l), Some(r)) => Some(l.add(r)),
+                    (AssignOp::SubAssign, Some(l), Some(r)) => Some(l.sub(r)),
+                    (AssignOp::MulAssign, Some(l), Some(r)) => Some(l.mul(r)),
+                    (AssignOp::DivAssign, Some(l), Some(r)) => Some(l.div(r)),
+                    _ => None,
+                };
+                if let Some(&(lo, hi)) = local_ranges.get(target) {
+                    if let Some(iv) = new_iv {
+                        if iv.lo < lo || iv.hi > hi {
+                            diagnostics.push(Diagnostic::error(
+                                "E0503",
+                                format!(
+                                    "refinement subtype violation on `{target}`: assigned interval `[{}, {}]` is not guaranteed within `{lo}..={hi}`",
+                                    iv.lo, iv.hi
+                                ),
+                                *span,
+                            ));
+                        }
+                        env.insert(target.clone(), iv.meet(Interval { lo, hi }));
+                    }
+                } else if let Some(iv) = new_iv {
+                    env.insert(target.clone(), iv);
+                }
+            }
+            Stmt::If {
+                cond,
+                then_body,
+                else_body,
+                ..
+            } => {
+                check_expr_call_refinements(cond, env, ctx, diagnostics);
+                let mut te = env.clone();
+                refine_interval_env(cond, true, &mut te);
+                let mut tr = local_ranges.clone();
+                let then_term = verify_refinement_stmts(
+                    then_body,
+                    &mut te,
+                    &mut tr,
+                    ret_range,
+                    ctx,
+                    fn_name,
+                    diagnostics,
+                );
+
+                let mut ee = env.clone();
+                refine_interval_env(cond, false, &mut ee);
+                let mut er = local_ranges.clone();
+                let else_term = verify_refinement_stmts(
+                    else_body,
+                    &mut ee,
+                    &mut er,
+                    ret_range,
+                    ctx,
+                    fn_name,
+                    diagnostics,
+                );
+
+                match (then_term, else_term) {
+                    (true, true) => return true,
+                    (true, false) => *env = ee,
+                    (false, true) => *env = te,
+                    (false, false) => {
+                        for (k, v) in te {
+                            if let Some(ev) = ee.get(&k) {
+                                env.insert(k, v.join(*ev));
+                            }
+                        }
+                    }
+                }
+            }
+            Stmt::While { cond, body, .. } => {
+                check_expr_call_refinements(cond, env, ctx, diagnostics);
+                let mut body_env = env.clone();
+                refine_interval_env(cond, true, &mut body_env);
+                let mut br = local_ranges.clone();
+                let _ = verify_refinement_stmts(
+                    body,
+                    &mut body_env,
+                    &mut br,
+                    ret_range,
+                    ctx,
+                    fn_name,
+                    diagnostics,
+                );
+            }
+            Stmt::Return { expr, span } => {
+                if let Some(e) = expr {
+                    check_expr_call_refinements(e, env, ctx, diagnostics);
+                    if let Some((lo, hi)) = ret_range {
+                        if let Some(iv) = eval_expr_interval_ctx(e, env, ctx) {
+                            if iv.lo < lo || iv.hi > hi {
+                                diagnostics.push(Diagnostic::error(
+                                    "E0503",
+                                    format!(
+                                        "refinement subtype violation on return of `{fn_name}`: return interval `[{}, {}]` is not guaranteed within `{lo}..={hi}`",
+                                        iv.lo, iv.hi
+                                    ),
+                                    *span,
+                                ));
+                            }
+                        }
+                    }
+                }
+                return true;
+            }
+            Stmt::Defer { expr, .. } | Stmt::Expr { expr, .. } => {
+                check_expr_call_refinements(expr, env, ctx, diagnostics);
+            }
+            Stmt::Match { scrutinee, arms, .. } => {
+                check_expr_call_refinements(scrutinee, env, ctx, diagnostics);
+                for arm in arms {
+                    let mut ae = env.clone();
+                    let mut ar = local_ranges.clone();
+                    let _ = verify_refinement_stmts(
+                        &arm.body,
+                        &mut ae,
+                        &mut ar,
+                        ret_range,
+                        ctx,
+                        fn_name,
+                        diagnostics,
+                    );
+                }
+            }
+        }
+    }
+    false
 }

@@ -1,0 +1,40 @@
+// Apsis Example 20: Compile-Time `const` Evaluation, `std.fin` Quantitative Finance,
+// and `std.bio` 2-Bit Packed DNA Genomics (Zero-Heap, Native Across All 6 Targets).
+
+import std.fin
+import std.bio
+
+const PRINCIPAL_CENTS: i64 = 100000
+const FEE_BPS: i64 = 25
+const RATE_BPS: i64 = 500
+
+fn pack_4mer(b0: i64, b1: i64, b2: i64, b3: i64) -> i64 {
+    return (b0 << 6) | (b1 << 4) | (b2 << 2) | b3
+}
+
+@test
+fn test_const_fin_and_bio() -> i64 {
+    // 1. Quantitative Finance (`std.fin` + `const`):
+    // net_after_fee_bps(100000, 25) = 100000 - 250 = 99750
+    net := net_after_fee_bps(PRINCIPAL_CENTS, FEE_BPS)
+    // compound_bps(10000, 500, 2): 10000 -> 10500 -> 11025
+    comp := compound_bps(BPS_SCALE, RATE_BPS, 2)
+
+    // 2. 2-Bit DNA Genomics (`std.bio` + `const`):
+    // kmer1 = ACGT (0,1,2,3) -> reverse complement is ACGT itself (palindrome!)
+    kmer1 := pack_4mer(DNA_A, DNA_C, DNA_G, DNA_T)
+    rc1 := dna_reverse_complement_kmer(kmer1, 4)
+    pal_bonus := if rc1 == kmer1 { 1 } else { 0 }
+
+    // kmer2 = CCGG (1,1,2,2): GC count = 4, Hamming(ACGT, CCGG) = 2 (positions 0 and 3)
+    kmer2 := pack_4mer(DNA_C, DNA_C, DNA_G, DNA_G)
+    gc := dna_gc_count_kmer(kmer2, 4)
+    ham := dna_hamming_kmer(kmer1, kmer2, 4)
+
+    // 99750 + 11025 + 1 + 4 + 2 = 110782
+    return net + comp + pal_bonus + gc + ham
+}
+
+fn main() -> i64 {
+    return test_const_fin_and_bio()
+}

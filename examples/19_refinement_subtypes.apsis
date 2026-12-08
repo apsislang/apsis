@@ -1,0 +1,40 @@
+// Apsis Example 19: Static Refinement Subtypes (`T in lo..=hi`) & Interval Proofs (`E0503`)
+// Verified statically at compile time across type aliases, guard clauses, `clamp_i64`, and calls.
+
+import std.math.{clamp_i64}
+
+type Throttle = i64 in 0..=100
+type ServoAngle = i64 in -90..=90
+
+fn safe_throttle(raw: i64) -> Throttle {
+    return clamp_i64(raw, 0, 100)
+}
+
+fn guard_angle(raw: i64) -> ServoAngle {
+    if raw < -90 {
+        return -90
+    }
+    if raw > 90 {
+        return 90
+    }
+    // Interval abstract interpreter proves `raw` is in [-90, 90] here!
+    return raw
+}
+
+fn mix_control(t: Throttle, a: ServoAngle) -> i64 {
+    return t + a
+}
+
+@test
+fn test_refinement_subtypes() -> i64 {
+    t1 := safe_throttle(140)
+    t2 := safe_throttle(-15)
+    a1 := guard_angle(120)
+    a2 := guard_angle(-65)
+    // (100 + 90) + (0 + (-65)) = 190 - 65 = 125
+    return mix_control(t1, a1) + mix_control(t2, a2)
+}
+
+fn main() -> i64 {
+    return test_refinement_subtypes()
+}
