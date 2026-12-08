@@ -412,4 +412,32 @@ mod tests {
         let (res, _) = vm.call_fn("main", vec![]).expect("vm ok");
         assert_eq!(res, Val::Int(5));
     }
+
+    #[test]
+    fn executes_expanded_std_math_nn_and_crypto_helpers() {
+        let src = r#"
+            import std.math
+            import std.nn
+            import std.crypto
+            fn main() -> i64 {
+                p := pow_i64(2, 10)
+                g := gcd_i64(48, 18)
+                h := huber_loss_f64(3.0, 1.0, 1.0)
+                s := fast_sigmoid_f64(0.0)
+                ne := ct_ne_mask_i64(7, 8)
+                sel := ct_select_i64(ne, 100, 0)
+                // p=1024, g=6, h=1.5 -> 15, s=0.5 -> 5, sel=100 => 1024+6+15+5+100 = 1150
+                return p + g + f64_to_i64(h * 10.0) + f64_to_i64(s * 10.0) + sel
+            }
+        "#;
+        let mut visited = std::collections::BTreeSet::new();
+        let ast = apsis_core::loader::resolve_source_with_imports(src, None, &mut visited)
+            .expect("resolve stdlib");
+        let mut checker = apsis_core::checker::Checker::new();
+        checker.check_module(&ast).expect("check ok");
+        let ir = lower_module(&ast);
+        let mut vm = Vm::new(&ir, Timeline::new_live());
+        let (res, _) = vm.call_fn("main", vec![]).expect("vm ok");
+        assert_eq!(res, Val::Int(1150));
+    }
 }

@@ -68,6 +68,20 @@ pub fn builtin_std_module(path: &[String]) -> Option<&'static str> {
                 d := pred - target
                 return d * d
             }
+            fn huber_loss_f64(pred: f64, target: f64, delta: f64) -> f64 {
+                mut d := pred - target
+                if d < 0.0 { d = 0.0 - d }
+                if d <= delta {
+                    return 0.5 * d * d
+                } else {
+                    return delta * (d - 0.5 * delta)
+                }
+            }
+            fn fast_sigmoid_f64(x: f64) -> f64 {
+                mut ax := x
+                if ax < 0.0 { ax = 0.0 - ax }
+                return 0.5 * (x / (1.0 + ax) + 1.0)
+            }
             "#,
         ),
         "std.math" => Some(
@@ -112,6 +126,29 @@ pub fn builtin_std_module(path: &[String]) -> Option<&'static str> {
                     i = i + 1
                 }
                 return g
+            }
+            fn pow_i64(base: i64, exp: i64) -> i64 {
+                mut acc := 1
+                mut b := base
+                mut e := exp
+                while e > 0 {
+                    if (e & 1) == 1 {
+                        acc = acc * b
+                    }
+                    b = b * b
+                    e = e >> 1
+                }
+                return acc
+            }
+            fn gcd_i64(a: i64, b: i64) -> i64 {
+                mut x := abs_i64(a)
+                mut y := abs_i64(b)
+                while y != 0 {
+                    t := x % y
+                    x = y
+                    y = t
+                }
+                return x
             }
             "#,
         ),
@@ -165,6 +202,9 @@ pub fn builtin_std_module(path: &[String]) -> Option<&'static str> {
             }
             fn ct_eq_mask_i64(a: i64, b: i64) -> i64 {
                 return ct_is_zero_mask(a ^ b)
+            }
+            fn ct_ne_mask_i64(a: i64, b: i64) -> i64 {
+                return ct_eq_mask_i64(a, b) ^ (0 - 1)
             }
             fn rotl64(x: i64, r: i64) -> i64 {
                 return (x << r) | (x >> (64 - r))

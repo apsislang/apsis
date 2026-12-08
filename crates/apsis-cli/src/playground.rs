@@ -108,7 +108,8 @@ pub fn build_playground_bundle() -> Result<(Vec<u8>, String), String> {
         <button class="tab active" onclick="showTab(0)">1. Reverse-Mode Autodiff</button>
         <button class="tab" onclick="showTab(1)">2. Spatial Pose[A -&gt; B]</button>
         <button class="tab" onclick="showTab(2)">3. Epistemic Claim[T] Gate</button>
-        <button class="tab" onclick="showTab(3)">4. Synthesized ApsisIR</button>
+        <button class="tab" onclick="showTab(3)">4. Secret[T] Constant-Time</button>
+        <button class="tab" onclick="showTab(4)">5. Synthesized ApsisIR</button>
       </div>
       <pre id="codeView"></pre>
       <div class="diag" id="diagBox">✓ Tier-1 Algebraic &amp; Epistemic Verifier: 0 errors (&lt; 1 ms)</div>
@@ -158,6 +159,13 @@ fn command_thruster(raw_hint: f64) -> f64 with !Infer, !Actuator {{
     safe := proposal.verify_or(|v| v >= 0.0, 2.5)
     actuate_f64(safe)
     return safe
+}}`,
+`import std.crypto
+
+fn verify_tag_ct(a: Secret[i64], b: Secret[i64]) -> i64 {{
+    // Secret branches (`if a == b`), memory indexing, and `/` are rejected (E0406)!
+    eq_mask := ct_eq_mask_secret(rotl64_secret(a, 13), rotl64_secret(b, 13))
+    return ct_select_secret(eq_mask, secret(1), secret(0)).declassify()
 }}`,
 {ir_listing:?}
 ];
@@ -229,4 +237,18 @@ fn base64_encode(bytes: &[u8]) -> String {
         }
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn playground_bundle_emits_valid_wasm_and_html_with_all_tabs() {
+        let (wasm, html) = build_playground_bundle().expect("playground bundle ok");
+        assert_eq!(&wasm[0..4], b"\0asm", "invalid Wasm magic");
+        assert!(html.contains("Reverse-Mode Autodiff"));
+        assert!(html.contains("Secret[T] Constant-Time"));
+        assert!(html.contains("grad_sq_loss"));
+    }
 }
