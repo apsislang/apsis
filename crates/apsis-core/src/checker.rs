@@ -71,6 +71,7 @@ struct FnSigInfo {
     effects: BTreeSet<String>,
     envelope: EnvelopeSpec,
     is_enclave: bool,
+    is_ghost: bool,
     safety_profile: Option<String>,
 }
 
@@ -78,6 +79,7 @@ struct FnSigInfo {
 struct VarBinding {
     ty: Ty,
     is_mutable: bool,
+    is_ghost: bool,
     owned_linear: bool,
     consumed_at: Option<Span>,
     decl_span: Span,
@@ -211,6 +213,7 @@ impl Checker {
                     has_wcet: false,
                     has_zero_heap: true,
                     in_loop: false,
+                    in_ghost: false,
                     envelope: EnvelopeSpec::default(),
                 };
                 let val_ty = self.check_expr(value, &mut empty_scope, &const_ctx);
@@ -477,6 +480,7 @@ impl Checker {
                 effects,
                 envelope,
                 is_enclave,
+                is_ghost: f.is_ghost,
                 safety_profile,
             },
         );
@@ -699,6 +703,17 @@ impl Checker {
     }
 
     fn check_fn(&mut self, f: &FnDecl) {
+        if f.is_ghost && !f.effects.is_empty() {
+            self.diagnostics.push(Diagnostic::error(
+                "E0505",
+                format!(
+                    "ghost function `{}` must be pure and cannot declare effects (`with !{}`)",
+                    f.name,
+                    f.effects.join(", !")
+                ),
+                f.span,
+            ));
+        }
         let mut scope: BTreeMap<String, VarBinding> = BTreeMap::new();
         let caller_effects: BTreeSet<String> = f.effects.iter().cloned().collect();
         let expected_ret = f
@@ -721,6 +736,7 @@ impl Checker {
                 VarBinding {
                     ty,
                     is_mutable,
+                    is_ghost: f.is_ghost,
                     owned_linear,
                     consumed_at: None,
                     decl_span: p.span,
@@ -735,6 +751,7 @@ impl Checker {
             has_wcet: envelope.has_wcet,
             has_zero_heap: envelope.has_zero_heap,
             in_loop: false,
+            in_ghost: f.is_ghost,
             envelope,
         };
         self.check_stmts(&f.body, &mut scope, &ctx);
@@ -764,11 +781,17 @@ impl Checker {
             match stmt {
                 Stmt::Let {
                     is_mut,
+                    is_ghost,
                     name,
                     ty,
                     init,
                     span,
                 } => {
+                    let is_ghost_binding = *is_ghost || ctx.in_ghost;
+                    let mut init_ctx = ctx.clone();
+                    if is_ghost_binding {
+                        init_ctx.in_ghost = true;
+                    }
                     if let Expr::Path {
                         segments,
                         span: pspan,
@@ -794,7 +817,7 @@ impl Checker {
                         }
                     }
 
-                    let inferred = self.check_expr(init, scope, ctx);
+                    let inferred = self.check_expr(init, scope, &init_ctx);
                     let final_ty = if let Some(ann) = ty {
                         let declared = self.lower_type(ann);
                         self.verify_assignable(&declared, &inferred, *span);
@@ -803,12 +826,13 @@ impl Checker {
                         inferred
                     };
 
-                    let owned_linear = final_ty.is_linear();
+                    let owned_linear = final_ty.is_linear() && !is_ghost_binding;
                     scope.insert(
                         name.clone(),
                         VarBinding {
                             ty: final_ty,
                             is_mutable: *is_mut,
+                            is_ghost: is_ghost_binding,
                             owned_linear,
                             consumed_at: None,
                             decl_span: *span,
@@ -929,6 +953,7 @@ impl Checker {
                                 unit: UnitMap::new(),
                             },
                             is_mutable: false,
+                            is_ghost: ctx.in_ghost,
                             owned_linear: false,
                             consumed_at: None,
                             decl_span: *span,
@@ -1135,6 +1160,7 @@ impl Checker {
                                     VarBinding {
                                         ty: payload_ty.clone(),
                                         is_mutable: false,
+                                        is_ghost: ctx.in_ghost,
                                         owned_linear: false,
                                         consumed_at: None,
                                         decl_span: arm.span,
@@ -1147,6 +1173,7 @@ impl Checker {
                                 VarBinding {
                                     ty: scrut_ty.clone(),
                                     is_mutable: false,
+                                    is_ghost: ctx.in_ghost,
                                     owned_linear: false,
                                     consumed_at: None,
                                     decl_span: *pspan,
@@ -1391,6 +1418,16 @@ impl Checker {
             Expr::Path { segments, span } => {
                 if segments.len() == 1 {
                     if let Some(b) = scope.get(&segments[0]) {
+                        if b.is_ghost && !ctx.in_ghost {
+                            self.diagnostics.push(Diagnostic::error(
+                                "E0505",
+                                format!(
+                                    "ghost variable `{}` cannot be used in runtime code (ghost state is erased at compile time)",
+                                    segments[0]
+                                ),
+                                *span,
+                            ));
+                        }
                         if b.consumed_at.is_some() {
                             self.diagnostics.push(Diagnostic::error(
                                 "E0303",
@@ -1600,6 +1637,7 @@ impl Checker {
                             VarBinding {
                                 ty: pty,
                                 is_mutable: false,
+                                is_ghost: ctx.in_ghost,
                                 owned_linear: false,
                                 consumed_at: None,
                                 decl_span: arm.span,
@@ -1782,15 +1820,24 @@ impl Checker {
                     }
                 }
 
-                let mut arg_tys = Vec::new();
-                for a in args {
-                    arg_tys.push((a.span, self.check_call_arg(a, scope, ctx)));
-                }
-
                 let callee_name = match callee.as_ref() {
                     Expr::Path { segments, .. } => segments.join("."),
                     _ => String::new(),
                 };
+
+                if callee_name == "ghost_assert" {
+                    let mut gctx = ctx.clone();
+                    gctx.in_ghost = true;
+                    for a in args {
+                        let _ = self.check_call_arg(a, scope, &gctx);
+                    }
+                    return Ty::UnitVoid;
+                }
+
+                let mut arg_tys = Vec::new();
+                for a in args {
+                    arg_tys.push((a.span, self.check_call_arg(a, scope, ctx)));
+                }
 
                 if !callee_name.is_empty() {
                     self.call_graph
@@ -2305,6 +2352,15 @@ impl Checker {
                     }
                 }
                 if let Some(sig) = self.fns.get(&callee_name).cloned() {
+                    if sig.is_ghost && !ctx.in_ghost {
+                        self.diagnostics.push(Diagnostic::error(
+                            "E0505",
+                            format!(
+                                "ghost function `{callee_name}` cannot be called from runtime code (use inside `ghost`, `ghost_assert`, `requires`, or `ensures`)"
+                            ),
+                            *span,
+                        ));
+                    }
                     if ctx.has_zero_heap
                         && !sig.envelope.has_zero_heap
                         && sig.effects.contains("Alloc")
@@ -2807,6 +2863,7 @@ struct FnCheckCtx {
     has_wcet: bool,
     has_zero_heap: bool,
     in_loop: bool,
+    in_ghost: bool,
     envelope: EnvelopeSpec,
 }
 

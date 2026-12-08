@@ -569,7 +569,168 @@ pub fn builtin_std_module(path: &[String]) -> Option<&'static str> {
             }
             "#,
         ),
-        "std.sync" | "std.arena" | "std.core" | "std.io" | "std.world" | "std.db" => {
+        "std.os" => Some(
+            r#"
+            const PAGE_SIZE_4K: i64 = 4096
+            fn align_up(addr: i64, align: i64) -> i64 {
+                if align <= 1 {
+                    return addr
+                }
+                rem := addr % align
+                if rem == 0 {
+                    return addr
+                }
+                return addr + (align - rem)
+            }
+            fn align_down(addr: i64, align: i64) -> i64 {
+                if align <= 1 {
+                    return addr
+                }
+                return addr - (addr % align)
+            }
+            fn ring_next(idx: i64, cap: i64) -> i64 {
+                if cap <= 0 {
+                    return 0
+                }
+                n := idx + 1
+                if n >= cap {
+                    return 0
+                }
+                return n
+            }
+            fn ring_len(head: i64, tail: i64, cap: i64) -> i64 {
+                if cap <= 0 {
+                    return 0
+                }
+                if head >= tail {
+                    return head - tail
+                }
+                return cap - tail + head
+            }
+            fn ring_is_empty(head: i64, tail: i64) -> i64 {
+                if head == tail {
+                    return 1
+                }
+                return 0
+            }
+            fn ring_is_full(head: i64, tail: i64, cap: i64) -> i64 {
+                if ring_next(head, cap) == tail {
+                    return 1
+                }
+                return 0
+            }
+            fn edf_earlier(deadline_a: i64, deadline_b: i64) -> i64 {
+                if deadline_a <= deadline_b {
+                    return 0
+                }
+                return 1
+            }
+            fn priority_ceiling(task_prio: i64, ceil_prio: i64) -> i64 {
+                if ceil_prio > task_prio {
+                    return ceil_prio
+                }
+                return task_prio
+            }
+            "#,
+        ),
+        "std.optim" => Some(
+            r#"
+            fn clip_grad(g: f64, max_norm: f64) -> f64 {
+                if g > max_norm {
+                    return max_norm
+                }
+                if g < -max_norm {
+                    return -max_norm
+                }
+                return g
+            }
+            fn sgd_step(w: f64, g: f64, lr: f64) -> f64 {
+                return w - lr * g
+            }
+            fn momentum_v(v: f64, g: f64, beta: f64) -> f64 {
+                return beta * v + g
+            }
+            fn adamw_m(m: f64, g: f64, beta1: f64) -> f64 {
+                return beta1 * m + (1.0 - beta1) * g
+            }
+            fn adamw_v(v: f64, g: f64, beta2: f64) -> f64 {
+                return beta2 * v + (1.0 - beta2) * g * g
+            }
+            fn adamw_step(w: f64, m: f64, v: f64, lr: f64, wd: f64, eps: f64) -> f64 {
+                // Newton-Raphson sqrt(v) for zero-libm freestanding compatibility
+                mut s := v
+                if s <= 0.0 {
+                    s = 0.0
+                } else {
+                    mut guess := s
+                    if guess < 1.0 {
+                        guess = 1.0
+                    }
+                    for _ in 0..8 {
+                        guess = 0.5 * (guess + s / guess)
+                    }
+                    s = guess
+                }
+                decayed := w * (1.0 - lr * wd)
+                return decayed - lr * (m / (s + eps))
+            }
+            fn warmup_lr(step: f64, warmup_steps: f64, base_lr: f64) -> f64 {
+                if warmup_steps <= 0.0 {
+                    return base_lr
+                }
+                if step >= warmup_steps {
+                    return base_lr
+                }
+                if step <= 0.0 {
+                    return 0.0
+                }
+                return base_lr * (step / warmup_steps)
+            }
+            "#,
+        ),
+        "std.world" => Some(
+            r#"
+            fn spring_damper(pos: f64, vel: f64, target: f64, kp: f64, kd: f64) -> f64 {
+                return kp * (target - pos) - kd * vel
+            }
+            fn contact_impulse(penetration: f64, rel_vel: f64, stiffness: f64, damping: f64) -> f64 {
+                if penetration <= 0.0 {
+                    return 0.0
+                }
+                f := stiffness * penetration - damping * rel_vel
+                if f < 0.0 {
+                    return 0.0
+                }
+                return f
+            }
+            fn coulomb_friction(vel: f64, normal_force: f64, mu: f64) -> f64 {
+                if normal_force <= 0.0 {
+                    return 0.0
+                }
+                mag := mu * normal_force
+                if vel > 0.0 {
+                    return -mag
+                }
+                if vel < 0.0 {
+                    return mag
+                }
+                return 0.0
+            }
+            fn verlet_pos(pos: f64, vel: f64, acc: f64, dt: f64) -> f64 {
+                return pos + vel * dt + 0.5 * acc * dt * dt
+            }
+            fn verlet_vel(vel: f64, acc_old: f64, acc_new: f64, dt: f64) -> f64 {
+                return vel + 0.5 * (acc_old + acc_new) * dt
+            }
+            fn aabb_overlap_1d(min_a: f64, max_a: f64, min_b: f64, max_b: f64) -> i64 {
+                if max_a >= min_b && max_b >= min_a {
+                    return 1
+                }
+                return 0
+            }
+            "#,
+        ),
+        "std.sync" | "std.arena" | "std.core" | "std.io" | "std.db" => {
             Some("")
         }
         _ => None,

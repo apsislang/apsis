@@ -1,0 +1,56 @@
+// 34_ghost_proofs_and_adts.apsis — Zero-cost `ghost` proof witnesses + `ghost fn`
+// lemmas + zero-heap tagged-scalar payload `enum` ADTs across VM, Native & Wasm!
+
+enum ActuatorCmd {
+    Idle,
+    Throttle { pct: i64 },
+    Pitch { deg: i64 },
+}
+
+ghost fn bounded_sum(a: i64, b: i64) -> bool {
+    return a + b >= 0
+}
+
+fn dispatch_cmd(cmd: ActuatorCmd) -> i64 {
+    match cmd {
+        ActuatorCmd.Idle => {
+            return 0
+        },
+        ActuatorCmd.Throttle { pct } => {
+            ghost non_neg := pct >= 0
+            ghost_assert(non_neg)
+            return pct * 10
+        },
+        ActuatorCmd.Pitch { deg } => {
+            // Negative signed 56-bit payloads round-trip losslessly!
+            return deg * 2
+        },
+    }
+    return 0
+}
+
+@envelope(wcet: 50_us, max_heap: 0_B)
+fn safe_combine(a: i64, b: i64) -> i64
+    requires a >= 0
+    requires b >= 0
+    ensures |r| r >= 0
+{
+    ghost witness := bounded_sum(a, b)
+    ghost_assert(witness)
+    return a + b
+}
+
+@test
+fn test_ghost_and_tagged_adts() -> bool {
+    c0 := ActuatorCmd.Idle
+    c1 := ActuatorCmd.Throttle { pct: 75 }
+    c2 := ActuatorCmd.Pitch { deg: -35 }
+    s := safe_combine(12, 30)
+    return dispatch_cmd(c0) == 0 && dispatch_cmd(c1) == 750 && dispatch_cmd(c2) == -70 && s == 42
+}
+
+fn main() -> i64 {
+    c1 := ActuatorCmd.Throttle { pct: 75 }
+    c2 := ActuatorCmd.Pitch { deg: -35 }
+    return dispatch_cmd(c1) + dispatch_cmd(c2) + safe_combine(12, 30)
+}

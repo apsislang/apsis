@@ -496,4 +496,63 @@ mod tests {
         }
         assert!(tbl.try_fast_path("noisy_fn", 2.0).is_none());
     }
+
+    #[test]
+    fn ghost_functions_and_bindings_erase_completely_from_ir() {
+        let with_ghost = r#"
+            ghost fn proof_lemma(a: i64, b: i64) -> bool {
+                return a + b >= 0
+            }
+            fn add_pos(a: i64, b: i64) -> i64 {
+                ghost ok := proof_lemma(a, b)
+                ghost sum_witness := a + b + 999
+                ghost_assert(ok && sum_witness > 0)
+                return a + b
+            }
+        "#;
+        let without_ghost = r#"
+            fn add_pos(a: i64, b: i64) -> i64 {
+                return a + b
+            }
+        "#;
+        let (ast_g, _) = check_source(with_ghost).expect("check with ghost");
+        let (ast_plain, _) = check_source(without_ghost).expect("check without ghost");
+        let ir_g = lower_module(&ast_g);
+        let ir_plain = lower_module(&ast_plain);
+        assert_eq!(ir_g.functions.len(), 1, "ghost fn must be erased from IR");
+        assert_eq!(
+            ir_g.functions[0].ops.len(),
+            ir_plain.functions[0].ops.len(),
+            "ghost bindings & ghost_assert must emit zero IR ops"
+        );
+    }
+
+    #[test]
+    fn executes_tagged_scalar_payload_enums_and_std_os_optim_world() {
+        let s34 = std::fs::read_to_string(
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("../../examples/34_ghost_proofs_and_adts.apsis"),
+        )
+        .expect("read ex34");
+        let (ast34, _) = check_source(&s34).expect("check ex34");
+        let ir34 = lower_module(&ast34);
+        assert!(
+            ir34.functions.iter().all(|f| f.name != "bounded_sum"),
+            "ghost fn bounded_sum must be erased"
+        );
+        let mut vm34 = Vm::new(&ir34, Timeline::new_live());
+        let (res34, _) = vm34.call_fn("main", vec![]).expect("vm ex34");
+        assert_eq!(res34, Val::Int(722));
+
+        let s35 = std::fs::read_to_string(
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("../../examples/35_os_optim_world.apsis"),
+        )
+        .expect("read ex35");
+        let (ast35, _) = check_source(&s35).expect("check ex35");
+        let ir35 = lower_module(&ast35);
+        let mut vm35 = Vm::new(&ir35, Timeline::new_live());
+        let (res35, _) = vm35.call_fn("main", vec![]).expect("vm ex35");
+        assert_eq!(res35, Val::Int(8196));
+    }
 }

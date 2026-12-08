@@ -421,11 +421,15 @@ fn fmt_stmt(st: &Stmt, out: &mut String) {
     match st {
         Stmt::Let {
             is_mut,
+            is_ghost,
             name,
             ty,
             init,
             ..
         } => {
+            if *is_ghost {
+                out.push_str("ghost ");
+            }
             if *is_mut {
                 out.push_str("mut ");
             }

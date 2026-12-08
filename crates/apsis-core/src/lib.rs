@@ -1,5 +1,6 @@
 pub mod ast;
 pub mod c_import;
+pub mod c_lift;
 pub mod checker;
 pub mod diag;
 pub mod docgen;
@@ -1379,6 +1380,8 @@ mod tests {
             "../../examples/31_safety_medical_rail_space.apsis",
             "../../examples/32_native_gui_and_mobile.apsis",
             "../../examples/33_satellite_orbit_ccsds.apsis",
+            "../../examples/34_ghost_proofs_and_adts.apsis",
+            "../../examples/35_os_optim_world.apsis",
         ] {
             let src = std::fs::read_to_string(
                 std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(file),
@@ -1388,5 +1391,44 @@ mod tests {
                 panic!("failed verifying {file}: {diags:?}");
             }
         }
+    }
+
+    #[test]
+    fn enforces_ghost_isolation_and_purity() {
+        // 1. Ghost variable cannot leak into runtime return
+        let leak_var = r#"
+            fn bad(x: i64) -> i64 {
+                ghost w := x + 1
+                return w
+            }
+        "#;
+        let diags = check_source(leak_var).expect_err("ghost var leak must fail");
+        assert!(diags.iter().any(|d| d.kind == "E0505"));
+
+        // 2. Ghost function cannot be called from runtime code
+        let call_ghost = r#"
+            ghost fn lemma(x: i64) -> i64 { return x * 2 }
+            fn bad(x: i64) -> i64 { return lemma(x) }
+        "#;
+        let diags = check_source(call_ghost).expect_err("ghost fn call in runtime must fail");
+        assert!(diags.iter().any(|d| d.kind == "E0505"));
+
+        // 3. Ghost function cannot declare effects
+        let impure_ghost = r#"
+            ghost fn bad_lemma(x: i64) -> i64 with !IO { return x }
+        "#;
+        let diags = check_source(impure_ghost).expect_err("impure ghost fn must fail");
+        assert!(diags.iter().any(|d| d.kind == "E0505"));
+
+        // 4. Valid ghost witness + ghost_assert passes cleanly
+        let ok_src = r#"
+            ghost fn non_neg(x: i64) -> bool { return x >= 0 }
+            fn good(x: i64) -> i64 {
+                ghost w := non_neg(x)
+                ghost_assert(w)
+                return x + 1
+            }
+        "#;
+        check_source(ok_src).expect("valid ghost usage should pass");
     }
 }

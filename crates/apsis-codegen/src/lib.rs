@@ -2964,4 +2964,36 @@ mod tests {
         assert_eq!(u16::from_le_bytes([pe[pe_off + 4], pe[pe_off + 5]]), 0x8664); // AMD64
         assert_eq!(u16::from_le_bytes([pe[pe_off + 24], pe[pe_off + 25]]), 0x020B); // PE32+
     }
+
+    #[test]
+    fn executes_ghost_erased_tagged_payload_enums_across_rv64_and_wasm32() {
+        let s34 = std::fs::read_to_string(
+            workspace_root().join("examples/34_ghost_proofs_and_adts.apsis"),
+        )
+        .expect("read example 34");
+        let (ast34, _) = check_source(&s34).expect("check ex34");
+        let ir34 = lower_module(&ast34);
+
+        // 1. RISC-V RV64IMFD emulator execution (zero-heap bit-packed payload enum + erased ghost)
+        assert_eq!(compile_and_emulate_rv64(&s34).unwrap(), 722);
+
+        // 2. Wasm32 V8 execution
+        let wasm34 = emit_target_binary(&ir34, Target::Wasm32).expect("wasm ex34");
+        if let Some(out) = run_wasm_in_node(&wasm34, "console.log(e.main().toString());") {
+            assert_eq!(out, "722", "Wasm V8 tagged-scalar ADT mismatch");
+        }
+
+        // 3. std.os + @isr ring buffer & EDF scheduler on RV64IMFD and Wasm32
+        let s35 = std::fs::read_to_string(
+            workspace_root().join("examples/35_os_optim_world.apsis"),
+        )
+        .expect("read example 35");
+        let (ast35, _) = check_source(&s35).expect("check ex35");
+        let ir35 = lower_module(&ast35);
+        assert_eq!(compile_and_emulate_rv64(&s35).unwrap(), 8196);
+        let wasm35 = emit_target_binary(&ir35, Target::Wasm32).expect("wasm ex35");
+        if let Some(out) = run_wasm_in_node(&wasm35, "console.log(e.main().toString());") {
+            assert_eq!(out, "8196", "Wasm V8 std.os mismatch");
+        }
+    }
 }

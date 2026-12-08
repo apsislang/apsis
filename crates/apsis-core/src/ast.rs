@@ -114,6 +114,7 @@ pub struct Param {
 #[derive(Debug, Clone, PartialEq)]
 pub struct FnDecl {
     pub attrs: Vec<Attribute>,
+    pub is_ghost: bool,
     pub name: String,
     pub generics: Vec<(String, Option<String>)>,
     pub params: Vec<Param>,
@@ -178,6 +179,7 @@ pub enum Pattern {
 pub enum Stmt {
     Let {
         is_mut: bool,
+        is_ghost: bool,
         name: String,
         ty: Option<Box<TypeExpr>>,
         init: Box<Expr>,

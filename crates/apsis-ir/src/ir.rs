@@ -355,6 +355,7 @@ pub fn lower_module(ast: &Module) -> IrModule {
     let mut consts = BTreeMap::new();
     let mut unit_enum_tags = BTreeMap::new();
     let mut unit_enum_names = BTreeSet::new();
+    let mut tagged_enum_variants: BTreeMap<String, (i64, bool)> = BTreeMap::new();
     let mut fn_ret_types = BTreeMap::new();
     let mut fn_ret_layouts = BTreeMap::new();
     let mut fn_ret_structs = BTreeMap::new();
@@ -384,6 +385,34 @@ pub fn lower_module(ast: &Module) -> IrModule {
                     unit_enum_names.insert(name.clone());
                     for (idx, v) in variants.iter().enumerate() {
                         unit_enum_tags.insert(format!("{name}.{}", v.name), idx as i64);
+                    }
+                } else if variants.len() <= 256
+                    && variants.iter().all(|v| {
+                        v.fields.len() <= 1
+                            && v.fields.iter().all(|f| {
+                                matches!(
+                                    lower_ast_type_with_ctx(
+                                        &f.ty,
+                                        &layout_types,
+                                        &distinct_types,
+                                        &type_aliases,
+                                        &unit_enum_names,
+                                    ),
+                                    IrType::I64 | IrType::Bool
+                                )
+                            })
+                    })
+                {
+                    // Zero-heap tagged-scalar ADT: `(payload << 8) | (tag & 0xFF)`
+                    // Works natively on VM, ARM64, x86_64, RISC-V64, Wasm32, and GPU!
+                    unit_enum_names.insert(name.clone());
+                    for (idx, v) in variants.iter().enumerate() {
+                        let full = format!("{name}.{}", v.name);
+                        let has_payload = !v.fields.is_empty();
+                        tagged_enum_variants.insert(full.clone(), (idx as i64, has_payload));
+                        if !has_payload {
+                            unit_enum_tags.insert(full, idx as i64);
+                        }
                     }
                 } else {
                     for v in variants {
@@ -471,7 +500,10 @@ pub fn lower_module(ast: &Module) -> IrModule {
     let mut pending: Vec<FnDecl> = ast
         .items
         .iter()
-        .filter_map(|it| if let Item::FnDecl(f) = it { Some(f.clone()) } else { None })
+        .filter_map(|it| match it {
+            Item::FnDecl(f) if !f.is_ghost => Some(f.clone()),
+            _ => None,
+        })
         .collect();
     for item in &ast.items {
         if let Item::ImplDecl {
@@ -533,6 +565,7 @@ pub fn lower_module(ast: &Module) -> IrModule {
             &consts,
             &unit_enum_names,
             &unit_enum_tags,
+            &tagged_enum_variants,
             &unit_variants,
             &mut lift_counter,
         );
@@ -585,6 +618,7 @@ pub fn lower_module(ast: &Module) -> IrModule {
                     &consts,
                     &unit_enum_names,
                     &unit_enum_tags,
+                    &tagged_enum_variants,
                     &unit_variants,
                     &mut lift_counter,
                 );
@@ -1179,6 +1213,7 @@ struct FnBuilder<'a> {
     impl_methods: &'a BTreeMap<(String, String), (String, bool)>,
     consts: &'a BTreeMap<String, Expr>,
     unit_enum_tags: &'a BTreeMap<String, i64>,
+    tagged_enum_variants: &'a BTreeMap<String, (i64, bool)>,
     unit_variants: &'a [String],
     lifted: Vec<FnDecl>,
     errors: Vec<String>,
@@ -1310,6 +1345,7 @@ fn lower_fn(
     consts: &BTreeMap<String, Expr>,
     unit_enum_names: &BTreeSet<String>,
     unit_enum_tags: &BTreeMap<String, i64>,
+    tagged_enum_variants: &BTreeMap<String, (i64, bool)>,
     unit_variants: &[String],
     lift_counter: &mut usize,
 ) -> (IrFunction, Vec<FnDecl>, Vec<String>) {
@@ -1366,6 +1402,7 @@ fn lower_fn(
         impl_methods,
         consts,
         unit_enum_tags,
+        tagged_enum_variants,
         unit_variants,
         lifted: Vec::new(),
         errors: Vec::new(),
@@ -1435,11 +1472,15 @@ fn lower_stmts(b: &mut FnBuilder<'_>, stmts: &[Stmt]) {
         match stmt {
             Stmt::Let {
                 is_mut,
+                is_ghost,
                 name,
                 ty,
                 init,
                 ..
             } => {
+                if *is_ghost {
+                    continue;
+                }
                 // Mutable integer array literal `mut arr := [e0, e1, ...]` lowers to zero-heap
                 // `arena_new(N)` + `arena_push` so `arr[i]` and `arr[i] = v` work natively on all 6 targets!
                 if *is_mut {
@@ -1780,6 +1821,11 @@ fn lower_stmts(b: &mut FnBuilder<'_>, stmts: &[Stmt]) {
                             } else if matches!(tag_name.as_str(), "Err" | "None") {
                                 let ok = tagged_is_ok(b, scrut_v);
                                 b.emit(OpCode::Not, IrType::Bool, 0, ok, 0)
+                            } else if let Some(&(tag_id, _)) = b.tagged_enum_variants.get(&tag_name) {
+                                let mask = b.const_int(0xFF);
+                                let got_tag = b.emit(OpCode::BitAnd, IrType::I64, 0, scrut_v, mask);
+                                let cv = b.const_int(tag_id);
+                                b.emit(OpCode::Eq, IrType::Bool, 0, got_tag, cv)
                             } else if let Some(&tag_id) = b.unit_enum_tags.get(&tag_name) {
                                 let cv = b.const_int(tag_id);
                                 b.emit(OpCode::Eq, IrType::Bool, 0, scrut_v, cv)
@@ -1811,6 +1857,15 @@ fn lower_stmts(b: &mut FnBuilder<'_>, stmts: &[Stmt]) {
                                 if let Some(bind_name) = bindings.first() {
                                     let payload = unpack_tagged_signed(b, scrut_v);
                                     b.alloc_slot(bind_name, IrType::I64, payload);
+                                }
+                            } else if let Some(&(_, has_payload)) =
+                                b.tagged_enum_variants.get(&tag_name)
+                            {
+                                if has_payload {
+                                    if let Some(bind_name) = bindings.first() {
+                                        let payload = unpack_enum_payload_signed(b, scrut_v);
+                                        b.alloc_slot(bind_name, IrType::I64, payload);
+                                    }
                                 }
                             } else if tag_name != "None" && !b.unit_enum_tags.contains_key(&tag_name)
                             {
@@ -1912,6 +1967,13 @@ fn lower_stmts(b: &mut FnBuilder<'_>, stmts: &[Stmt]) {
                 }
             }
             Stmt::Expr { expr, .. } => {
+                if let Expr::Call { callee, .. } = expr.as_ref() {
+                    if let Expr::Path { segments, .. } = callee.as_ref() {
+                        if segments.len() == 1 && segments[0] == "ghost_assert" {
+                            continue;
+                        }
+                    }
+                }
                 let _ = lower_expr(b, expr);
             }
         }
@@ -1968,6 +2030,28 @@ fn tagged_is_ok(b: &mut FnBuilder<'_>, packed: ValueId) -> ValueId {
     let one = b.const_int(1);
     let bit = b.emit(OpCode::BitAnd, IrType::I64, 0, packed, one);
     b.emit(OpCode::Eq, IrType::Bool, 0, bit, one)
+}
+
+/// Bit-packs a zero-heap tagged-scalar enum variant: `(payload << 8) | (tag & 0xFF)`.
+fn pack_enum_payload(b: &mut FnBuilder<'_>, payload: ValueId, tag_id: i64) -> ValueId {
+    let sh = b.const_int(8);
+    let shifted = b.emit(OpCode::Shl, IrType::I64, 0, payload, sh);
+    if tag_id != 0 {
+        let tv = b.const_int(tag_id & 0xFF);
+        b.emit(OpCode::BitOr, IrType::I64, 0, shifted, tv)
+    } else {
+        shifted
+    }
+}
+
+/// Exact signed 56-bit payload recovery from a tagged-scalar enum word:
+/// `((packed >> 8) ^ (1 << 55)) - (1 << 55)`.
+fn unpack_enum_payload_signed(b: &mut FnBuilder<'_>, packed: ValueId) -> ValueId {
+    let sh = b.const_int(8);
+    let u = b.emit(OpCode::Shr, IrType::I64, 0, packed, sh);
+    let sign_bit = b.const_int(1i64 << 55);
+    let x = b.emit(OpCode::BitXor, IrType::I64, 0, u, sign_bit);
+    b.emit(OpCode::Sub, IrType::I64, 0, x, sign_bit)
 }
 
 fn reload_slots(b: &mut FnBuilder<'_>) {
@@ -2560,6 +2644,18 @@ fn lower_expr(b: &mut FnBuilder<'_>, expr: &Expr) -> (ValueId, IrType) {
         }
         Expr::StructInit { path, fields, .. } => {
             let tag = path.join(".");
+            if let Some(&(tag_id, has_payload)) = b.tagged_enum_variants.get(&tag) {
+                if has_payload {
+                    let payload = if let Some((_, fexpr)) = fields.first() {
+                        lower_expr(b, fexpr).0
+                    } else {
+                        b.const_int(0)
+                    };
+                    return (pack_enum_payload(b, payload, tag_id), IrType::I64);
+                } else {
+                    return (b.const_int(tag_id & 0xFF), IrType::I64);
+                }
+            }
             if let Some(layout) = b.layout_types.get(&tag).cloned() {
                 let mut acc = b.const_int(0);
                 for lf in &layout.fields {
@@ -2902,6 +2998,7 @@ fn lower_expr(b: &mut FnBuilder<'_>, expr: &Expr) -> (ValueId, IrType) {
                             let name = format!("__verify_pred_{}_{}", b.func.name, *b.lift_counter);
                             b.lifted.push(FnDecl {
                                 attrs: Vec::new(),
+                                is_ghost: false,
                                 name: name.clone(),
                                 generics: Vec::new(),
                                 params: fn_params,
@@ -3356,6 +3453,7 @@ fn lower_expr(b: &mut FnBuilder<'_>, expr: &Expr) -> (ValueId, IrType) {
                 let hname = format!("__effect_handler_{}_{}", b.func.name, *b.lift_counter);
                 b.lifted.push(FnDecl {
                     attrs: Vec::new(),
+                    is_ghost: false,
                     name: hname.clone(),
                     generics: Vec::new(),
                     params: fn_params,

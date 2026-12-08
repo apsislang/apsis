@@ -1,0 +1,58 @@
+// 35_os_optim_world.apsis — Zero-heap `std.os` (@isr SPSC ring buffer & EDF scheduler),
+// `std.optim` (stateless AdamW + reverse-mode autodiff), and `std.world` (contact physics).
+
+import std.os
+import std.optim
+import std.world
+
+@isr(irq: 14)
+@envelope(wcet: 10_us, max_heap: 0_B)
+fn uart_rx_isr(head: i64, tail: i64, cap: i64) -> i64 {
+    if ring_is_full(head, tail, cap) == 1 {
+        return head
+    }
+    return ring_next(head, tail * 0 + cap)
+}
+
+fn quadratic_loss(w: f64) -> f64 {
+    err := w - 3.0
+    return err * err
+}
+
+@test
+fn test_std_os_ring_and_edf() -> bool {
+    aligned := align_up(4097, PAGE_SIZE_4K)
+    next_h := uart_rx_isr(3, 0, 8)
+    len := ring_len(next_h, 0, 8)
+    pick := edf_earlier(120, 90)
+    prio := priority_ceiling(2, 5)
+    return aligned == 8192 && next_h == 4 && len == 4 && pick == 1 && prio == 5
+}
+
+@test
+fn test_std_optim_with_autodiff() -> bool {
+    mut w := 0.0
+    mut m := 0.0
+    mut v := 0.0
+    for _ in 0..20 {
+        g := clip_grad(grad_quadratic_loss(w), 10.0)
+        m = adamw_m(m, g, 0.9)
+        v = adamw_v(v, g, 0.999)
+        w = adamw_step(w, m, v, 0.2, 0.0, 0.000001)
+    }
+    return w > 2.0 && w < 4.0
+}
+
+@test
+fn test_std_world_contact_and_verlet() -> bool {
+    f_contact := contact_impulse(0.05, -0.2, 1000.0, 20.0)
+    f_fric := coulomb_friction(1.5, f_contact, 0.3)
+    p1 := verlet_pos(0.0, 2.0, -9.8, 0.1)
+    overlap := aabb_overlap_1d(0.0, 2.0, 1.5, 4.0)
+    return f_contact > 50.0 && f_fric < 0.0 && p1 > 0.1 && overlap == 1
+}
+
+fn main() -> i64 {
+    next_h := uart_rx_isr(3, 0, 8)
+    return align_up(4097, PAGE_SIZE_4K) + next_h
+}

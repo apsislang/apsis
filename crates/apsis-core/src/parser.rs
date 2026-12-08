@@ -157,6 +157,12 @@ impl Parser {
                 TokenKind::Impl => {
                     items.push(self.parse_impl_decl()?);
                 }
+                TokenKind::Ghost => {
+                    self.bump();
+                    let mut decl = self.parse_fn_decl(pending_attrs)?;
+                    decl.is_ghost = true;
+                    items.push(Item::FnDecl(decl));
+                }
                 TokenKind::Fn => {
                     items.push(Item::FnDecl(self.parse_fn_decl(pending_attrs)?));
                 }
@@ -569,6 +575,7 @@ impl Parser {
 
         Ok(FnDecl {
             attrs,
+            is_ghost: false,
             name,
             generics,
             params,
@@ -859,8 +866,8 @@ impl Parser {
             });
         }
 
-        // Let binding: `mut x := ...`, `x := ...`, `mut x: T = ...`, `x: T = ...`
-        let is_let = matches!(self.peek().kind, TokenKind::Mut)
+        // Let binding: `ghost x := ...`, `mut x := ...`, `x := ...`, `mut x: T = ...`, `x: T = ...`
+        let is_let = matches!(self.peek().kind, TokenKind::Mut | TokenKind::Ghost)
             || (matches!(self.peek().kind, TokenKind::Ident(_))
                 && matches!(
                     self.peek_n(1).kind,
@@ -868,6 +875,7 @@ impl Parser {
                 ));
 
         if is_let {
+            let is_ghost = self.eat(&TokenKind::Ghost);
             let is_mut = self.eat(&TokenKind::Mut);
             let (name, _) = self.expect_ident("variable binding")?;
             let ty = if self.eat(&TokenKind::Colon) {
@@ -884,6 +892,7 @@ impl Parser {
             let init = Box::new(self.parse_expr()?);
             return Ok(Stmt::Let {
                 is_mut,
+                is_ghost,
                 name,
                 ty,
                 init,

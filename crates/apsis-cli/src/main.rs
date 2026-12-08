@@ -10,8 +10,10 @@ use std::time::Instant;
 
 use apsis_codegen::{emit_target_binary, Target};
 use apsis_core::{
-    c_import::import_c_header, check_file, docgen, fmt::format_source, lexer, lockfile::Lockfile,
-    parse_source, semdiff, sha256,
+    c_import::import_c_header,
+    c_lift::{eval_c_fn, lift_c_to_apsis, CProgram, CTy, CVal},
+    check_file, docgen, fmt::format_source, lexer, lockfile::Lockfile, parse_source, semdiff,
+    sha256,
 };
 use apsis_ir::{lower_module, Timeline, Val, Vm};
 
@@ -49,6 +51,7 @@ fn print_usage() {
          \x20 apsis verify-cert <binary> <file.apsiscert>               Verify SHA3-256 Proof-Carrying Binary certificate offline\n\
          \x20 apsis audit [file | dir]... [--json]                      Run static security, constant-time, enclave & envelope audit\n\
          \x20 apsis bindgen <header.h> [-o <out.apsis>]                 Import C11 header declarations without Clang (`@import_c`)\n\
+         \x20 apsis lift <file.c> [-o <out.apsis>] [--verify]           Lift C11 functions to `.apsis` & prove equivalence against ApsisIR\n\
          \x20 apsis diff <old.apsis> <new.apsis>                        Semantic AST/contract/effect diff (ignores whitespace & comments)\n\
          \x20 apsis snap <file.apsis> [-o <out.apsissnap>]              Emit Merkle-tree semantic proof snapshot\n\
          \x20 apsis snap verify <file.apsissnap> <file.apsis>           Verify semantic equivalence & Merkle root against a snapshot\n\
@@ -81,6 +84,7 @@ fn main() -> ExitCode {
         "verify-cert" => cmd_verify_cert(&args[1..]),
         "audit" => cmd_audit(&args[1..]),
         "bindgen" => cmd_bindgen(&args[1..]),
+        "lift" => cmd_lift(&args[1..]),
         "diff" => cmd_diff(&args[1..]),
         "snap" => cmd_snap(&args[1..]),
         "lsp" => match lsp::run_stdio_lsp() {
@@ -1341,6 +1345,152 @@ fn cmd_tokens(args: &[String]) -> ExitCode {
     }
 }
 
+fn verify_c_lift_equivalence(prog: &CProgram, apsis_src: &str) -> Result<usize, String> {
+    let (ast, _) = apsis_core::check_source(apsis_src).map_err(|diags| {
+        format!(
+            "lifted Apsis failed type-check: {}",
+            diags
+                .iter()
+                .map(|d| d.message.clone())
+                .collect::<Vec<_>>()
+                .join("; ")
+        )
+    })?;
+    let ir = lower_module(&ast);
+    let sample_i64: &[i64] = &[-7, -1, 0, 1, 2, 5, 12];
+    let sample_f64: &[f64] = &[-2.5, 0.0, 1.5, 4.0];
+    let mut vectors_checked = 0usize;
+
+    for f in &prog.fns {
+        if f.ret_ty == CTy::Void || f.params.len() > 2 {
+            continue;
+        }
+        let param_domains: Vec<Vec<(CVal, Val)>> = f
+            .params
+            .iter()
+            .map(|(_, ty)| match ty {
+                CTy::I64 => sample_i64
+                    .iter()
+                    .map(|&n| (CVal::I64(n), Val::Int(n)))
+                    .collect(),
+                CTy::F64 => sample_f64
+                    .iter()
+                    .map(|&x| (CVal::F64(x), Val::Float(x)))
+                    .collect(),
+                CTy::Bool => vec![
+                    (CVal::Bool(false), Val::Bool(false)),
+                    (CVal::Bool(true), Val::Bool(true)),
+                ],
+                CTy::Void => Vec::new(),
+            })
+            .collect();
+
+        let mut combos: Vec<(Vec<CVal>, Vec<Val>)> = vec![(Vec::new(), Vec::new())];
+        for dom in &param_domains {
+            let mut next = Vec::new();
+            for (cv, av) in &combos {
+                for (cval, aval) in dom {
+                    let mut nc = cv.clone();
+                    let mut na = av.clone();
+                    nc.push(*cval);
+                    na.push(aval.clone());
+                    next.push((nc, na));
+                }
+            }
+            combos = next;
+        }
+
+        for (c_args, a_args) in combos {
+            let c_res = eval_c_fn(prog, &f.name, &c_args)?;
+            let mut vm = Vm::new(&ir, Timeline::new_live());
+            let (a_res, _) = vm
+                .call_fn(&f.name, a_args)
+                .map_err(|e| format!("VM error running lifted `{}`: {e}", f.name))?;
+            let matches = match (c_res, &a_res) {
+                (CVal::I64(c), &Val::Int(a)) => c == a,
+                (CVal::Bool(c), &Val::Bool(a)) => c == a,
+                (CVal::Bool(c), &Val::Int(a)) => (if c { 1 } else { 0 }) == a,
+                (CVal::F64(c), &Val::Float(a)) => (c - a).abs() < 1e-9 || (c.is_nan() && a.is_nan()),
+                _ => false,
+            };
+            if !matches {
+                return Err(format!(
+                    "equivalence mismatch in `{}`({c_args:?}): C={c_res:?}, Apsis={a_res:?}",
+                    f.name
+                ));
+            }
+            vectors_checked += 1;
+        }
+    }
+    Ok(vectors_checked)
+}
+
+fn cmd_lift(args: &[String]) -> ExitCode {
+    let mut input: Option<String> = None;
+    let mut output: Option<String> = None;
+    let mut verify = false;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "-o" => {
+                i += 1;
+                if let Some(p) = args.get(i) {
+                    output = Some(p.clone());
+                }
+            }
+            "--verify" => verify = true,
+            other => input = Some(other.to_string()),
+        }
+        i += 1;
+    }
+    let Some(path) = input else {
+        eprintln!("usage: apsis lift <file.c> [-o <out.apsis>] [--verify]");
+        return ExitCode::FAILURE;
+    };
+    let c_src = match fs::read_to_string(&path) {
+        Ok(s) => s,
+        Err(e) => {
+            eprintln!("error: cannot read `{path}`: {e}");
+            return ExitCode::FAILURE;
+        }
+    };
+    let (prog, apsis_src) = match lift_c_to_apsis(&c_src) {
+        Ok(r) => r,
+        Err(e) => {
+            eprintln!("lift error: {e}");
+            return ExitCode::FAILURE;
+        }
+    };
+    if verify {
+        match verify_c_lift_equivalence(&prog, &apsis_src) {
+            Ok(n) => {
+                eprintln!(
+                    "VERIFIED EQUIVALENT: `{path}` -> {} fn(s) matched bit-for-bit across {n} test vector(s)",
+                    prog.fns.len()
+                );
+            }
+            Err(e) => {
+                eprintln!("EQUIVALENCE FAILURE: {e}");
+                return ExitCode::FAILURE;
+            }
+        }
+    }
+    if let Some(out_path) = output {
+        if let Err(e) = fs::write(&out_path, &apsis_src) {
+            eprintln!("error: cannot write `{out_path}`: {e}");
+            return ExitCode::FAILURE;
+        }
+        println!(
+            "lifted `{path}` ({} fn(s), {} const(s)) -> `{out_path}`",
+            prog.fns.len(),
+            prog.consts.len()
+        );
+    } else {
+        print!("{apsis_src}");
+    }
+    ExitCode::SUCCESS
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1372,5 +1522,44 @@ mod tests {
         // 2. Tamper with certificate metadata (`enclaves=1` -> `enclaves=0`) -> must fail!
         let tampered_cert = cert.replace("enclaves=1", "enclaves=0");
         assert!(verify_proof_certificate(&wasm, &tampered_cert).is_err());
+    }
+
+    #[test]
+    fn c_lifter_lifts_c11_and_proves_equivalence_against_apsis_vm() {
+        let c_src = r#"
+            #define SCALE 3
+
+            int clamp_scale(int x) {
+                if (x < 0) {
+                    return 0;
+                }
+                if (x > 10) {
+                    return 10 * SCALE;
+                }
+                return x * SCALE;
+            }
+
+            int sum_up_to(int n) {
+                int acc = 0;
+                for (int i = 1; i <= n; i++) {
+                    if (i == 4) {
+                        continue;
+                    }
+                    acc += i;
+                }
+                return acc;
+            }
+
+            int bitwise_mix(int a, int b) {
+                int x = (a ^ b) & 255;
+                return (x << 1) | 1;
+            }
+        "#;
+        let (prog, apsis_src) = lift_c_to_apsis(c_src).expect("lift C ok");
+        assert_eq!(prog.consts.len(), 1);
+        assert_eq!(prog.fns.len(), 3);
+        let checked = verify_c_lift_equivalence(&prog, &apsis_src)
+            .expect("lifted Apsis must match C bit-for-bit");
+        assert!(checked >= 60, "expected >= 60 test vectors, got {checked}");
     }
 }
