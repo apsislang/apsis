@@ -1322,6 +1322,39 @@ impl Checker {
                             unit: BTreeMap::new(),
                         };
                     }
+                    "task_cancel" if arg_tys.len() == 1 => {
+                        return Ty::UnitVoid;
+                    }
+                    "task_yield" if args.is_empty() => {
+                        return Ty::UnitVoid;
+                    }
+                    "task_race" if args.len() == 4 => {
+                        for &arg_idx in &[0usize, 2usize] {
+                            if let Expr::Path { segments, .. } = &args[arg_idx].expr {
+                                if segments.len() == 1 {
+                                    if let Some(sig) = self.fns.get(&segments[0]) {
+                                        let unsafe_eff = sig.effects.iter().any(|e| {
+                                            matches!(e.as_str(), "Actuator" | "MMIO" | "Unsafe")
+                                        });
+                                        if unsafe_eff {
+                                            self.diagnostics.push(Diagnostic::error(
+                                                "E0405",
+                                                format!(
+                                                    "cannot race `{}` with non-thread-safe effects {:?}",
+                                                    segments[0], sig.effects
+                                                ),
+                                                args[arg_idx].span,
+                                            ));
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        return Ty::Scalar {
+                            base: "i64".to_string(),
+                            unit: BTreeMap::new(),
+                        };
+                    }
                     "task_par_sum" if args.len() == 3 => {
                         if let Expr::Path { segments, .. } = &args[0].expr {
                             if segments.len() == 1 {
@@ -1349,7 +1382,23 @@ impl Checker {
                             name: "Chan".to_string(),
                         };
                     }
-                    "chan_recv" if arg_tys.len() == 1 => {
+                    "chan_bounded" if arg_tys.len() == 1 => {
+                        return Ty::Linear {
+                            name: "Chan".to_string(),
+                        };
+                    }
+                    "chan_try_send" if arg_tys.len() == 2 => {
+                        return Ty::Named {
+                            name: "bool".to_string(),
+                        };
+                    }
+                    "chan_recv" | "chan_len" if arg_tys.len() == 1 => {
+                        return Ty::Scalar {
+                            base: "i64".to_string(),
+                            unit: BTreeMap::new(),
+                        };
+                    }
+                    "chan_select2" if arg_tys.len() == 2 => {
                         return Ty::Scalar {
                             base: "i64".to_string(),
                             unit: BTreeMap::new(),

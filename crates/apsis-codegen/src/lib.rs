@@ -1698,4 +1698,111 @@ mod tests {
         assert!(qasm.contains("c[0] = measure q[0];"), "got:\n{qasm}");
         assert!(qasm.contains("c[1] = measure q[1];"), "got:\n{qasm}");
     }
+
+    #[test]
+    fn executes_bounded_chan_select2_cancel_and_race_across_all_six_targets() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let src = r#"
+            fn double_val(x: i64) -> i64 {
+                task_yield()
+                return x * 2
+            }
+            fn run_all() -> i64 {
+                c1 := chan_bounded(2)
+                c2 := chan_bounded(2)
+                ok1 := chan_try_send(inout c1, 10)
+                ok2 := chan_try_send(inout c1, 20)
+                full := chan_try_send(inout c1, 30)
+                n1 := chan_len(c1)
+                sel_a := chan_select2(inout c1, inout c2)
+                v1 := chan_recv(inout c1)
+                v2 := chan_recv(inout c1)
+                _ok3 := chan_try_send(inout c2, 50)
+                sel_b := chan_select2(inout c1, inout c2)
+                v3 := chan_recv(inout c2)
+                chan_close(take c1)
+                chan_close(take c2)
+                t_unused := task_spawn(double_val, 99)
+                task_cancel(take t_unused)
+                raced := task_race(double_val, 7, double_val, 7)
+                mut score := v1 + v2 + v3 + raced + n1 + sel_a + sel_b
+                if ok1 && ok2 && !full {
+                    score = score + 100
+                }
+                return score
+            }
+            fn main() -> i64 with !IO {
+                print_i64(run_all())
+                return 0
+            }
+        "#;
+        let (ast, _) = check_source(src).expect("check ok");
+        let ir = lower_module(&ast);
+        let expected = "199\n";
+
+        // 1. VM (real OS threads + Condvar bounded channels)
+        let mut vm = apsis_ir::Vm::new(&ir, apsis_ir::Timeline::new_live());
+        let (ret, _) = vm.call_fn("main", vec![]).expect("vm run");
+        assert_eq!(ret, apsis_ir::Val::Int(0));
+        assert_eq!(vm.timeline.stdout_log.join("\n") + "\n", expected);
+
+        // 2. macOS ARM64 native
+        #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+        {
+            let macho = emit_target_binary(&ir, Target::MacosArm64).expect("macho emit");
+            let bin = std::env::temp_dir().join(format!("apsis_sel_mac_{}", std::process::id()));
+            std::fs::write(&bin, &macho).unwrap();
+            std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+            let out = std::process::Command::new(&bin).output().expect("run macos-arm64");
+            let _ = std::fs::remove_file(&bin);
+            assert_eq!(out.status.code(), Some(0));
+            assert_eq!(String::from_utf8_lossy(&out.stdout), expected);
+        }
+
+        // 3 & 4. Linux ARM64 + Linux x86_64 via Colima
+        let colima_ok = std::process::Command::new("colima")
+            .args(["ssh", "--", "true"])
+            .output()
+            .is_ok_and(|o| o.status.success());
+        if colima_ok {
+            let dir = workspace_root().join("target/lnx");
+            let _ = std::fs::create_dir_all(&dir);
+            for (name, target) in [
+                ("linux_arm64", Target::LinuxArm64),
+                ("linux_x86_64", Target::LinuxX86_64),
+            ] {
+                let elf = emit_target_binary(&ir, target).expect("elf emit");
+                let bin = dir.join(format!("sel_{name}_{}", std::process::id()));
+                std::fs::write(&bin, &elf).unwrap();
+                std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+                let out = std::process::Command::new("colima")
+                    .args(["ssh", "--"])
+                    .arg(&bin)
+                    .output()
+                    .expect("run linux elf via colima");
+                let _ = std::fs::remove_file(&bin);
+                assert_eq!(out.status.code(), Some(0), "{name} non-zero exit");
+                assert_eq!(String::from_utf8_lossy(&out.stdout), expected);
+            }
+        }
+
+        // 5. Linux RISC-V 64 ELF64
+        let rv_elf = emit_target_binary(&ir, Target::LinuxRiscv64).expect("rv64 elf emit");
+        let mut rv_emu = rv64_emu::Rv64Emu::from_elf(&rv_elf, 1 << 20).expect("load rv64 elf");
+        assert_eq!(rv_emu.run(5_000_000).expect("run rv64 elf"), 0);
+        assert_eq!(String::from_utf8_lossy(&rv_emu.stdout), expected);
+
+        // 6. WebAssembly (V8)
+        let pure_src = src.replace(
+            "fn main() -> i64 with !IO {\n                print_i64(run_all())\n                return 0\n            }",
+            "fn main() -> i64 { return run_all() }",
+        );
+        let (past, _) = check_source(&pure_src).expect("pure check ok");
+        let pir = lower_module(&past);
+        let wasm = emit_target_binary(&pir, Target::Wasm32).expect("wasm emit");
+        if let Some(out) = run_wasm_in_node(&wasm, "console.log(e.main().toString());") {
+            assert_eq!(out, "199", "Wasm V8 bounded chan/select2 mismatch");
+        }
+    }
 }

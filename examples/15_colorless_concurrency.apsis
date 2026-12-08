@@ -1,0 +1,46 @@
+// Apsis Example 15: Colorless Structured Concurrency (Go `chan` + `select` + Trio/Swift `cancel`/`race`)
+//
+// Zero `async fn` coloring, zero `Pin`/`Send` lifetime virality, zero goroutine/channel leaks:
+// `~Task` must be joined OR cancelled (`take`), `~Chan` must be closed (`take`).
+
+fn double_val(x: i64) -> i64 {
+    task_yield()
+    return x * 2
+}
+
+@test
+fn test_colorless_concurrency() -> i64 {
+    // 1. Bounded backpressure channel (cap = 2): 3rd try_send cleanly returns false (no OOM/deadlock)
+    c1 := chan_bounded(2)
+    c2 := chan_bounded(2)
+    ok1 := chan_try_send(inout c1, 10)
+    ok2 := chan_try_send(inout c1, 20)
+    full := chan_try_send(inout c1, 30)
+    n1 := chan_len(c1)
+
+    // 2. Go-style multi-channel select2: c1 ready -> 1; after draining c1 and sending on c2 -> 2
+    sel_a := chan_select2(inout c1, inout c2)
+    v1 := chan_recv(inout c1)
+    v2 := chan_recv(inout c1)
+    _ok3 := chan_try_send(inout c2, 50)
+    sel_b := chan_select2(inout c1, inout c2)
+    v3 := chan_recv(inout c2)
+    chan_close(take c1)
+    chan_close(take c2)
+
+    // 3. Structured cancellation (`task_cancel(take t)`) + `task_race`
+    t_unused := task_spawn(double_val, 99)
+    task_cancel(take t_unused)
+    raced := task_race(double_val, 7, double_val, 7)
+
+    mut score := v1 + v2 + v3 + raced + n1 + sel_a + sel_b
+    if ok1 && ok2 && !full {
+        score = score + 100
+    }
+    // 10 + 20 + 50 + 14 + 2 + 1 + 2 + 100 = 199
+    return score
+}
+
+fn main() -> i64 {
+    return test_colorless_concurrency()
+}

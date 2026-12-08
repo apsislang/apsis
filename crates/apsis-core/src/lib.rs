@@ -969,6 +969,7 @@ mod tests {
             "../../examples/12_sovereign_runtime.apsis",
             "../../examples/13_constant_time_crypto.apsis",
             "../../examples/14_pqc_and_envelopes.apsis",
+            "../../examples/15_colorless_concurrency.apsis",
         ] {
             let src = std::fs::read_to_string(
                 std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(file),

@@ -1598,7 +1598,10 @@ fn lower_expr(b: &mut FnBuilder<'_>, expr: &Expr) -> (ValueId, IrType) {
             let mut arg_vals = Vec::new();
             let mut inout_slots = Vec::new();
             for (idx, a) in args.iter().enumerate() {
-                if idx == 0 && matches!(callee_name.as_str(), "task_spawn" | "task_par_sum") {
+                let is_fn_ref_arg =
+                    (idx == 0 && matches!(callee_name.as_str(), "task_spawn" | "task_par_sum"))
+                        || ((idx == 0 || idx == 2) && callee_name == "task_race");
+                if is_fn_ref_arg {
                     if let Expr::Path { segments, .. } = &a.expr {
                         if segments.len() == 1 {
                             let sidx = b.intern_str(&segments[0]);

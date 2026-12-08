@@ -21,10 +21,17 @@ fn uses_structured_concurrency(module: &IrModule) -> bool {
                 c.callee.as_str(),
                 "task_spawn"
                     | "task_join"
+                    | "task_cancel"
+                    | "task_yield"
+                    | "task_race"
                     | "task_par_sum"
                     | "chan_new"
+                    | "chan_bounded"
                     | "chan_send"
+                    | "chan_try_send"
                     | "chan_recv"
+                    | "chan_len"
+                    | "chan_select2"
                     | "chan_close"
                     | "secret_buf_new"
                     | "secret_buf_push"
@@ -45,6 +52,9 @@ pub fn lower_structured_concurrency(module: &IrModule) -> Result<IrModule, Strin
     let mut out = module.clone();
     let mut par_sum_workers: BTreeSet<String> = BTreeSet::new();
     let mut needs_chan_recv = false;
+    let mut needs_chan_len = false;
+    let mut needs_chan_try_send = false;
+    let mut needs_chan_select2 = false;
     let mut needs_secret_zeroize = false;
 
     for f in &mut out.functions {
@@ -90,6 +100,23 @@ pub fn lower_structured_concurrency(module: &IrModule) -> Result<IrModule, Strin
                         };
                         new_insts.push(vid);
                     }
+                    "task_cancel" | "task_yield" => {
+                        // Consumed/no-op in deterministic single-threaded native lowering
+                    }
+                    "task_race" if args.len() == 4 => {
+                        let fn1 = extract_const_str(f, args[0]).ok_or_else(|| {
+                            format!(
+                                "`task_race` in `{}` requires named worker functions for native/Wasm codegen",
+                                f.name
+                            )
+                        })?;
+                        dead_str_vids.insert(args[0]);
+                        dead_str_vids.insert(args[2]);
+                        f.calls[cidx].callee = fn1;
+                        f.calls[cidx].args = vec![args[1]];
+                        f.calls[cidx].inout_slots.clear();
+                        new_insts.push(vid);
+                    }
                     "task_par_sum" if args.len() == 3 => {
                         let worker = extract_const_str(f, args[0]).ok_or_else(|| {
                             format!(
@@ -133,14 +160,65 @@ pub fn lower_structured_concurrency(module: &IrModule) -> Result<IrModule, Strin
                         });
                         new_insts.push(init_push_vid);
                     }
+                    "chan_bounded" if args.len() == 1 => {
+                        let cap_op = f.ops[args[0] as usize];
+                        let raw_cap = if cap_op.opcode == OpCode::ConstInt {
+                            f.int_pool[cap_op.a as usize].max(1)
+                        } else {
+                            DEFAULT_CHAN_CAP
+                        };
+                        // Reserve 1 extra slot for index 0 (`read_idx`)
+                        let cap_vid = push_const_i64(f, raw_cap + 1);
+                        new_insts.push(cap_vid);
+                        f.calls[cidx].callee = "arena_new".to_string();
+                        f.calls[cidx].args = vec![cap_vid];
+                        f.calls[cidx].inout_slots.clear();
+                        new_insts.push(vid);
+
+                        let one_vid = push_const_i64(f, 1);
+                        new_insts.push(one_vid);
+                        let push_cidx = f.calls.len() as u32;
+                        f.calls.push(CallExtra {
+                            callee: "arena_push".to_string(),
+                            args: vec![vid, one_vid],
+                            inout_slots: Vec::new(),
+                        });
+                        let init_push_vid = f.ops.len() as ValueId;
+                        f.ops.push(IrOp {
+                            opcode: OpCode::Call,
+                            ty: IrType::I64,
+                            flags: 0,
+                            a: push_cidx,
+                            b: 0,
+                        });
+                        new_insts.push(init_push_vid);
+                    }
                     "chan_send" if args.len() == 2 => {
                         f.calls[cidx].callee = "arena_push".to_string();
+                        f.calls[cidx].inout_slots.clear();
+                        new_insts.push(vid);
+                    }
+                    "chan_try_send" if args.len() == 2 => {
+                        needs_chan_try_send = true;
+                        f.calls[cidx].callee = "__apsis_chan_try_send".to_string();
                         f.calls[cidx].inout_slots.clear();
                         new_insts.push(vid);
                     }
                     "chan_recv" if args.len() == 1 => {
                         needs_chan_recv = true;
                         f.calls[cidx].callee = "__apsis_chan_recv".to_string();
+                        f.calls[cidx].inout_slots.clear();
+                        new_insts.push(vid);
+                    }
+                    "chan_len" if args.len() == 1 => {
+                        needs_chan_len = true;
+                        f.calls[cidx].callee = "__apsis_chan_len".to_string();
+                        f.calls[cidx].inout_slots.clear();
+                        new_insts.push(vid);
+                    }
+                    "chan_select2" if args.len() == 2 => {
+                        needs_chan_select2 = true;
+                        f.calls[cidx].callee = "__apsis_chan_select2".to_string();
                         f.calls[cidx].inout_slots.clear();
                         new_insts.push(vid);
                     }
@@ -195,6 +273,15 @@ pub fn lower_structured_concurrency(module: &IrModule) -> Result<IrModule, Strin
     }
     if needs_chan_recv {
         out.functions.push(build_chan_recv_helper());
+    }
+    if needs_chan_len {
+        out.functions.push(build_chan_len_helper());
+    }
+    if needs_chan_try_send {
+        out.functions.push(build_chan_try_send_helper());
+    }
+    if needs_chan_select2 {
+        out.functions.push(build_chan_select2_helper());
     }
     if needs_secret_zeroize {
         out.functions.push(build_secret_zeroize_helper());
@@ -812,5 +899,452 @@ fn build_secret_zeroize_helper() -> IrFunction {
         },
     );
 
+    f
+}
+
+fn build_chan_len_helper() -> IrFunction {
+    let mut f = empty_fn(
+        "__apsis_chan_len".into(),
+        vec![("ch".into(), IrType::I64, false)],
+        0,
+    );
+    f.blocks.push(IrBlock {
+        id: 0,
+        name: "entry".into(),
+        insts: Vec::new(),
+    });
+    let ch = emit_op(
+        &mut f,
+        0,
+        IrOp {
+            opcode: OpCode::Param,
+            ty: IrType::I64,
+            flags: 0,
+            a: 0,
+            b: 0,
+        },
+    );
+    let z = push_const_i64(&mut f, 0);
+    f.blocks[0].insts.push(z);
+    let c_len = f.calls.len() as u32;
+    f.calls.push(CallExtra {
+        callee: "arena_len".into(),
+        args: vec![ch],
+        inout_slots: Vec::new(),
+    });
+    let alen = emit_op(
+        &mut f,
+        0,
+        IrOp {
+            opcode: OpCode::Call,
+            ty: IrType::I64,
+            flags: 0,
+            a: c_len,
+            b: 0,
+        },
+    );
+    let c_idx = f.calls.len() as u32;
+    f.calls.push(CallExtra {
+        callee: "arena_get".into(),
+        args: vec![ch, z],
+        inout_slots: Vec::new(),
+    });
+    let ridx = emit_op(
+        &mut f,
+        0,
+        IrOp {
+            opcode: OpCode::Call,
+            ty: IrType::I64,
+            flags: 0,
+            a: c_idx,
+            b: 0,
+        },
+    );
+    let diff = emit_op(
+        &mut f,
+        0,
+        IrOp {
+            opcode: OpCode::Sub,
+            ty: IrType::I64,
+            flags: 0,
+            a: alen,
+            b: ridx,
+        },
+    );
+    emit_op(
+        &mut f,
+        0,
+        IrOp {
+            opcode: OpCode::Ret,
+            ty: IrType::I64,
+            flags: 0,
+            a: diff,
+            b: 0,
+        },
+    );
+    f
+}
+
+fn build_chan_try_send_helper() -> IrFunction {
+    let mut f = empty_fn(
+        "__apsis_chan_try_send".into(),
+        vec![
+            ("ch".into(), IrType::I64, false),
+            ("val".into(), IrType::I64, false),
+        ],
+        0,
+    );
+    for (id, name) in [(0, "entry"), (1, "ok"), (2, "full")] {
+        f.blocks.push(IrBlock {
+            id,
+            name: name.into(),
+            insts: Vec::new(),
+        });
+    }
+    let ch = emit_op(
+        &mut f,
+        0,
+        IrOp {
+            opcode: OpCode::Param,
+            ty: IrType::I64,
+            flags: 0,
+            a: 0,
+            b: 0,
+        },
+    );
+    let val = emit_op(
+        &mut f,
+        0,
+        IrOp {
+            opcode: OpCode::Param,
+            ty: IrType::I64,
+            flags: 0,
+            a: 1,
+            b: 0,
+        },
+    );
+    let c_len = f.calls.len() as u32;
+    f.calls.push(CallExtra {
+        callee: "arena_len".into(),
+        args: vec![ch],
+        inout_slots: Vec::new(),
+    });
+    let alen = emit_op(
+        &mut f,
+        0,
+        IrOp {
+            opcode: OpCode::Call,
+            ty: IrType::I64,
+            flags: 0,
+            a: c_len,
+            b: 0,
+        },
+    );
+    let c_cap = f.calls.len() as u32;
+    f.calls.push(CallExtra {
+        callee: "arena_cap".into(),
+        args: vec![ch],
+        inout_slots: Vec::new(),
+    });
+    let acap = emit_op(
+        &mut f,
+        0,
+        IrOp {
+            opcode: OpCode::Call,
+            ty: IrType::I64,
+            flags: 0,
+            a: c_cap,
+            b: 0,
+        },
+    );
+    let has_room = emit_op(
+        &mut f,
+        0,
+        IrOp {
+            opcode: OpCode::Lt,
+            ty: IrType::Bool,
+            flags: 0,
+            a: alen,
+            b: acap,
+        },
+    );
+    let bidx = f.branches.len() as u32;
+    f.branches.push(BranchExtra {
+        cond: has_room,
+        then_bb: 1,
+        else_bb: 2,
+    });
+    emit_op(
+        &mut f,
+        0,
+        IrOp {
+            opcode: OpCode::BranchIf,
+            ty: IrType::Void,
+            flags: 0,
+            a: bidx,
+            b: 0,
+        },
+    );
+
+    // bb1: push & return 1
+    let c_push = f.calls.len() as u32;
+    f.calls.push(CallExtra {
+        callee: "arena_push".into(),
+        args: vec![ch, val],
+        inout_slots: Vec::new(),
+    });
+    emit_op(
+        &mut f,
+        1,
+        IrOp {
+            opcode: OpCode::Call,
+            ty: IrType::I64,
+            flags: 0,
+            a: c_push,
+            b: 0,
+        },
+    );
+    let one = push_const_i64(&mut f, 1);
+    f.blocks[1].insts.push(one);
+    emit_op(
+        &mut f,
+        1,
+        IrOp {
+            opcode: OpCode::Ret,
+            ty: IrType::I64,
+            flags: 0,
+            a: one,
+            b: 0,
+        },
+    );
+
+    // bb2: full -> return 0
+    let zero = push_const_i64(&mut f, 0);
+    f.blocks[2].insts.push(zero);
+    emit_op(
+        &mut f,
+        2,
+        IrOp {
+            opcode: OpCode::Ret,
+            ty: IrType::I64,
+            flags: 0,
+            a: zero,
+            b: 0,
+        },
+    );
+    f
+}
+
+fn build_chan_select2_helper() -> IrFunction {
+    let mut f = empty_fn(
+        "__apsis_chan_select2".into(),
+        vec![
+            ("c1".into(), IrType::I64, false),
+            ("c2".into(), IrType::I64, false),
+        ],
+        0,
+    );
+    for (id, name) in [(0, "entry"), (1, "hit1"), (2, "check2"), (3, "hit2"), (4, "none")] {
+        f.blocks.push(IrBlock {
+            id,
+            name: name.into(),
+            insts: Vec::new(),
+        });
+    }
+    let c1 = emit_op(
+        &mut f,
+        0,
+        IrOp {
+            opcode: OpCode::Param,
+            ty: IrType::I64,
+            flags: 0,
+            a: 0,
+            b: 0,
+        },
+    );
+    let c2 = emit_op(
+        &mut f,
+        0,
+        IrOp {
+            opcode: OpCode::Param,
+            ty: IrType::I64,
+            flags: 0,
+            a: 1,
+            b: 0,
+        },
+    );
+    let z = push_const_i64(&mut f, 0);
+    f.blocks[0].insts.push(z);
+
+    // Check c1 ready: arena_len(c1) > arena_get(c1, 0)
+    let call_l1 = f.calls.len() as u32;
+    f.calls.push(CallExtra {
+        callee: "arena_len".into(),
+        args: vec![c1],
+        inout_slots: Vec::new(),
+    });
+    let l1 = emit_op(
+        &mut f,
+        0,
+        IrOp {
+            opcode: OpCode::Call,
+            ty: IrType::I64,
+            flags: 0,
+            a: call_l1,
+            b: 0,
+        },
+    );
+    let call_r1 = f.calls.len() as u32;
+    f.calls.push(CallExtra {
+        callee: "arena_get".into(),
+        args: vec![c1, z],
+        inout_slots: Vec::new(),
+    });
+    let r1 = emit_op(
+        &mut f,
+        0,
+        IrOp {
+            opcode: OpCode::Call,
+            ty: IrType::I64,
+            flags: 0,
+            a: call_r1,
+            b: 0,
+        },
+    );
+    let ok1 = emit_op(
+        &mut f,
+        0,
+        IrOp {
+            opcode: OpCode::Gt,
+            ty: IrType::Bool,
+            flags: 0,
+            a: l1,
+            b: r1,
+        },
+    );
+    let b1 = f.branches.len() as u32;
+    f.branches.push(BranchExtra {
+        cond: ok1,
+        then_bb: 1,
+        else_bb: 2,
+    });
+    emit_op(
+        &mut f,
+        0,
+        IrOp {
+            opcode: OpCode::BranchIf,
+            ty: IrType::Void,
+            flags: 0,
+            a: b1,
+            b: 0,
+        },
+    );
+
+    // bb1: return 1
+    let one = push_const_i64(&mut f, 1);
+    f.blocks[1].insts.push(one);
+    emit_op(
+        &mut f,
+        1,
+        IrOp {
+            opcode: OpCode::Ret,
+            ty: IrType::I64,
+            flags: 0,
+            a: one,
+            b: 0,
+        },
+    );
+
+    // bb2: check c2 ready
+    let call_l2 = f.calls.len() as u32;
+    f.calls.push(CallExtra {
+        callee: "arena_len".into(),
+        args: vec![c2],
+        inout_slots: Vec::new(),
+    });
+    let l2 = emit_op(
+        &mut f,
+        2,
+        IrOp {
+            opcode: OpCode::Call,
+            ty: IrType::I64,
+            flags: 0,
+            a: call_l2,
+            b: 0,
+        },
+    );
+    let call_r2 = f.calls.len() as u32;
+    f.calls.push(CallExtra {
+        callee: "arena_get".into(),
+        args: vec![c2, z],
+        inout_slots: Vec::new(),
+    });
+    let r2 = emit_op(
+        &mut f,
+        2,
+        IrOp {
+            opcode: OpCode::Call,
+            ty: IrType::I64,
+            flags: 0,
+            a: call_r2,
+            b: 0,
+        },
+    );
+    let ok2 = emit_op(
+        &mut f,
+        2,
+        IrOp {
+            opcode: OpCode::Gt,
+            ty: IrType::Bool,
+            flags: 0,
+            a: l2,
+            b: r2,
+        },
+    );
+    let b2 = f.branches.len() as u32;
+    f.branches.push(BranchExtra {
+        cond: ok2,
+        then_bb: 3,
+        else_bb: 4,
+    });
+    emit_op(
+        &mut f,
+        2,
+        IrOp {
+            opcode: OpCode::BranchIf,
+            ty: IrType::Void,
+            flags: 0,
+            a: b2,
+            b: 0,
+        },
+    );
+
+    // bb3: return 2
+    let two = push_const_i64(&mut f, 2);
+    f.blocks[3].insts.push(two);
+    emit_op(
+        &mut f,
+        3,
+        IrOp {
+            opcode: OpCode::Ret,
+            ty: IrType::I64,
+            flags: 0,
+            a: two,
+            b: 0,
+        },
+    );
+
+    // bb4: return 0
+    emit_op(
+        &mut f,
+        4,
+        IrOp {
+            opcode: OpCode::Ret,
+            ty: IrType::I64,
+            flags: 0,
+            a: z,
+            b: 0,
+        },
+    );
     f
 }

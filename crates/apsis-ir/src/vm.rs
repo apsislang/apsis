@@ -1,7 +1,7 @@
 //! Zero-GC `ApsisIR` Virtual Machine, 2D Tensor Engine, `@crystallize` Runtime & `Timeline` Replay.
 
-use std::collections::BTreeMap;
-use std::sync::{mpsc, Arc, Mutex};
+use std::collections::{BTreeMap, VecDeque};
+use std::sync::{mpsc, Arc, Condvar, Mutex};
 use std::thread;
 use crate::crystallize::CrystallizeTable;
 use crate::ir::*;
@@ -265,7 +265,14 @@ struct ActiveHandlerArm {
     captures: Vec<Val>,
 }
 
-type SharedChanEntry = (mpsc::Sender<Val>, Arc<Mutex<mpsc::Receiver<Val>>>);
+#[derive(Debug)]
+struct ChanQueue {
+    cap: Option<usize>,
+    closed: bool,
+    buf: VecDeque<Val>,
+}
+
+type SharedChanEntry = Arc<(Mutex<ChanQueue>, Condvar)>;
 type SharedChannels = Arc<Mutex<Vec<Option<SharedChanEntry>>>>;
 
 pub struct Vm<'a> {
@@ -1191,43 +1198,188 @@ impl<'a> Vm<'a> {
                 })?;
                 Ok(Some(Val::Int(total_sum)))
             }
+            "task_cancel" if args.len() == 1 => {
+                let tid = args[0].as_i64() as usize;
+                let slot = self
+                    .tasks
+                    .get_mut(tid)
+                    .ok_or_else(|| format!("invalid Task handle {tid}"))?;
+                let Some(handle) = slot.take() else {
+                    return Err(format!("Task handle {tid} already joined or cancelled"));
+                };
+                // Structured cancellation: join cleanly so no detached OS thread leaks
+                let _ = handle.join();
+                Ok(Some(Val::Void))
+            }
+            "task_yield" if args.is_empty() => {
+                thread::yield_now();
+                Ok(Some(Val::Void))
+            }
+            "task_race" if args.len() == 4 => {
+                let fn1 = match &args[0] {
+                    Val::Str(s) => s.clone(),
+                    _ => return Err("`task_race` arg 0 must be a function name".into()),
+                };
+                let arg1 = args[1].clone();
+                let fn2 = match &args[2] {
+                    Val::Str(s) => s.clone(),
+                    _ => return Err("`task_race` arg 2 must be a function name".into()),
+                };
+                let arg2 = args[3].clone();
+                let mod_ref = self.module;
+                let chans = Arc::clone(&self.channels);
+                let (tx, rx) = mpsc::channel::<Result<Val, String>>();
+                thread::scope(|s| {
+                    let tx1 = tx.clone();
+                    let ch1 = Arc::clone(&chans);
+                    s.spawn(move || {
+                        let mut child = Vm::with_channels(mod_ref, Timeline::new_live(), ch1);
+                        let _ = tx1.send(child.call_fn(&fn1, vec![arg1]).map(|(v, _)| v));
+                    });
+                    let tx2 = tx;
+                    let ch2 = Arc::clone(&chans);
+                    s.spawn(move || {
+                        let mut child = Vm::with_channels(mod_ref, Timeline::new_live(), ch2);
+                        let _ = tx2.send(child.call_fn(&fn2, vec![arg2]).map(|(v, _)| v));
+                    });
+                    rx.recv()
+                        .map_err(|_| "task_race workers failed".to_string())?
+                })
+                .map(Some)
+            }
             "chan_new" if args.is_empty() => {
-                let (tx, rx) = mpsc::channel();
+                let entry = Arc::new((
+                    Mutex::new(ChanQueue {
+                        cap: None,
+                        closed: false,
+                        buf: VecDeque::new(),
+                    }),
+                    Condvar::new(),
+                ));
                 let mut guard = self.channels.lock().map_err(|_| "channel lock poisoned")?;
                 let id = guard.len() as i64;
-                guard.push(Some((tx, Arc::new(Mutex::new(rx)))));
+                guard.push(Some(entry));
+                Ok(Some(Val::Int(id)))
+            }
+            "chan_bounded" if args.len() == 1 => {
+                let cap = args[0].as_i64().max(1) as usize;
+                let entry = Arc::new((
+                    Mutex::new(ChanQueue {
+                        cap: Some(cap),
+                        closed: false,
+                        buf: VecDeque::with_capacity(cap),
+                    }),
+                    Condvar::new(),
+                ));
+                let mut guard = self.channels.lock().map_err(|_| "channel lock poisoned")?;
+                let id = guard.len() as i64;
+                guard.push(Some(entry));
                 Ok(Some(Val::Int(id)))
             }
             "chan_send" if args.len() == 2 => {
                 let id = args[0].as_i64() as usize;
                 let val = args[1].clone();
-                let tx = {
+                let entry = {
                     let guard = self.channels.lock().map_err(|_| "channel lock poisoned")?;
                     guard
                         .get(id)
                         .and_then(|s| s.as_ref())
-                        .map(|(tx, _)| tx.clone())
+                        .cloned()
                         .ok_or_else(|| format!("send on closed or invalid Chan {id}"))?
                 };
-                tx.send(val)
-                    .map_err(|_| format!("channel {id} receiver dropped"))?;
+                let (lock, cv) = &*entry;
+                let mut q = lock.lock().map_err(|_| "channel lock poisoned")?;
+                while !q.closed && q.cap.is_some_and(|c| q.buf.len() >= c) {
+                    q = cv.wait(q).map_err(|_| "channel wait poisoned")?;
+                }
+                if q.closed {
+                    return Err(format!("send on closed Chan {id}"));
+                }
+                q.buf.push_back(val);
+                cv.notify_all();
                 Ok(Some(Val::Void))
+            }
+            "chan_try_send" if args.len() == 2 => {
+                let id = args[0].as_i64() as usize;
+                let val = args[1].clone();
+                let entry = {
+                    let guard = self.channels.lock().map_err(|_| "channel lock poisoned")?;
+                    guard
+                        .get(id)
+                        .and_then(|s| s.as_ref())
+                        .cloned()
+                        .ok_or_else(|| format!("try_send on closed or invalid Chan {id}"))?
+                };
+                let (lock, cv) = &*entry;
+                let mut q = lock.lock().map_err(|_| "channel lock poisoned")?;
+                if q.closed || q.cap.is_some_and(|c| q.buf.len() >= c) {
+                    return Ok(Some(Val::Bool(false)));
+                }
+                q.buf.push_back(val);
+                cv.notify_all();
+                Ok(Some(Val::Bool(true)))
             }
             "chan_recv" if args.len() == 1 => {
                 let id = args[0].as_i64() as usize;
-                let rx_arc = {
+                let entry = {
                     let guard = self.channels.lock().map_err(|_| "channel lock poisoned")?;
                     guard
                         .get(id)
                         .and_then(|s| s.as_ref())
-                        .map(|(_, rx)| Arc::clone(rx))
+                        .cloned()
                         .ok_or_else(|| format!("recv on closed or invalid Chan {id}"))?
                 };
-                let rx = rx_arc.lock().map_err(|_| "channel rx lock poisoned")?;
-                let val = rx
-                    .recv()
-                    .map_err(|_| format!("channel {id} closed before recv"))?;
+                let (lock, cv) = &*entry;
+                let mut q = lock.lock().map_err(|_| "channel lock poisoned")?;
+                while q.buf.is_empty() && !q.closed {
+                    q = cv.wait(q).map_err(|_| "channel wait poisoned")?;
+                }
+                let val = q
+                    .buf
+                    .pop_front()
+                    .ok_or_else(|| format!("channel {id} closed before recv"))?;
+                cv.notify_all();
                 Ok(Some(val))
+            }
+            "chan_len" if args.len() == 1 => {
+                let id = args[0].as_i64() as usize;
+                let entry = {
+                    let guard = self.channels.lock().map_err(|_| "channel lock poisoned")?;
+                    guard
+                        .get(id)
+                        .and_then(|s| s.as_ref())
+                        .cloned()
+                        .ok_or_else(|| format!("len on closed or invalid Chan {id}"))?
+                };
+                let q = entry.0.lock().map_err(|_| "channel lock poisoned")?;
+                Ok(Some(Val::Int(q.buf.len() as i64)))
+            }
+            "chan_select2" if args.len() == 2 => {
+                let id1 = args[0].as_i64() as usize;
+                let id2 = args[1].as_i64() as usize;
+                let (e1, e2) = {
+                    let guard = self.channels.lock().map_err(|_| "channel lock poisoned")?;
+                    let a = guard
+                        .get(id1)
+                        .and_then(|s| s.as_ref())
+                        .cloned()
+                        .ok_or_else(|| format!("select2 on closed or invalid Chan {id1}"))?;
+                    let b = guard
+                        .get(id2)
+                        .and_then(|s| s.as_ref())
+                        .cloned()
+                        .ok_or_else(|| format!("select2 on closed or invalid Chan {id2}"))?;
+                    (a, b)
+                };
+                let ready1 = !e1.0.lock().map_err(|_| "channel lock poisoned")?.buf.is_empty();
+                if ready1 {
+                    return Ok(Some(Val::Int(1)));
+                }
+                let ready2 = !e2.0.lock().map_err(|_| "channel lock poisoned")?.buf.is_empty();
+                if ready2 {
+                    return Ok(Some(Val::Int(2)));
+                }
+                Ok(Some(Val::Int(0)))
             }
             "chan_close" if args.len() == 1 => {
                 let id = args[0].as_i64() as usize;
@@ -1235,10 +1387,14 @@ impl<'a> Vm<'a> {
                 let slot = guard
                     .get_mut(id)
                     .ok_or_else(|| format!("invalid Chan handle {id}"))?;
-                if slot.is_none() {
+                let Some(entry) = slot.take() else {
                     return Err(format!("double close of Chan {id}"));
+                };
+                let (lock, cv) = &*entry;
+                if let Ok(mut q) = lock.lock() {
+                    q.closed = true;
+                    cv.notify_all();
                 }
-                *slot = None;
                 Ok(Some(Val::Void))
             }
             "budget_new" if args.len() == 1 => {
