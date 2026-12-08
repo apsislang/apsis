@@ -88,7 +88,7 @@ specification is still design, not implementation.
 | Interpreter VM, `.apsislog` replay, `~Arena`, `~Task`/`~Chan` & handlers | ✅ | Tamper-evident SHA-256 hash-chained `.apsislog` deterministic replay of `!Clock`/`!Sensor`/`!Infer`, dynamic `handle ... with { ... }`, linear `~Arena` bump/reset regions, and real OS-thread structured concurrency (`task_spawn`/`task_join`, scoped `task_par_sum`, `~Chan` `mpsc` handoff). |
 | 2D tensors, SE(3) poses, drone rollout | 🟡 | Built-in VM primitives, not a general tensor library. |
 | Quantum state-vector simulator, OpenQASM 3 | ✅ (core) | Exact $2^n$ state-vector simulator with ancilla disentanglement trapping; OpenQASM 3.0 emitter supports `h`/`x`/`y`/`z`/`s`/`t`/`rx`/`ry`/`rz`/`cx`/`cz` gates, computed constant angles, and true recursive subcircuit inlining. |
-| `@crystallize` | 🟡 | Demonstration: fits a 1-D linear model with a range-based OOD guard. |
+| `@crystallize` | ✅ (core) | Fits linear or quadratic ridge-regularized student kernels with finite-sample split-conformal quantile (`q_hat`) intervals, rejects poorly-fitting traces, and falls back on OOD inputs. |
 
 ### Code generation — verification level per target
 

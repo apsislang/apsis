@@ -472,4 +472,28 @@ mod tests {
         let v = res.as_f64();
         assert!((v - (-2.0)).abs() < 1e-9, "expected -2.0, got {v}");
     }
+
+    #[test]
+    fn crystallize_fits_quadratic_with_conformal_interval_and_rejects_noisy_unfit() {
+        let mut tbl = crystallize::CrystallizeTable::new();
+        tbl.register_fn("quad_fn", 5);
+        for x in [0.0, 1.0, 2.0, 3.0, 4.0] {
+            tbl.record_verified_trace("quad_fn", x, 2.0 * x * x - 3.0 * x + 5.0);
+        }
+        let (y_hat, lo, hi) = tbl
+            .try_fast_path_with_interval("quad_fn", 2.5)
+            .expect("in-distribution quadratic fast path");
+        let exact = 2.0 * 6.25 - 7.5 + 5.0; // 10.0
+        assert!((y_hat - exact).abs() < 1e-4, "expected {exact}, got {y_hat}");
+        assert!(lo <= exact + 1e-4 && hi >= exact - 1e-4);
+        // Out-of-distribution input triggers fallback
+        assert!(tbl.try_fast_path("quad_fn", 100.0).is_none());
+
+        // Wildly oscillatory / unfit function is refused crystallization
+        tbl.register_fn("noisy_fn", 5);
+        for (x, y) in [(0.0, 0.0), (1.0, 100.0), (2.0, -100.0), (3.0, 100.0), (4.0, -100.0)] {
+            tbl.record_verified_trace("noisy_fn", x, y);
+        }
+        assert!(tbl.try_fast_path("noisy_fn", 2.0).is_none());
+    }
 }
