@@ -18,6 +18,7 @@ pub struct RefinementCtx {
     pub fn_param_ranges: BTreeMap<String, Vec<Option<(f64, f64)>>>,
     pub fn_ret_ranges: BTreeMap<String, (f64, f64)>,
     pub const_vals: BTreeMap<String, f64>,
+    pub type_invariants: BTreeMap<String, Vec<Expr>>,
 }
 
 impl RefinementCtx {
@@ -26,14 +27,20 @@ impl RefinementCtx {
         for item in &module.items {
             if let Item::TypeDecl {
                 name,
-                body: TypeDefBody::Alias(inner),
+                body,
+                invariants,
                 ..
             } = item
             {
-                if let Some((lo_e, hi_e)) = inner.refinement.as_deref() {
-                    if let (Some(lo), Some(hi)) = (eval_const_f64(lo_e), eval_const_f64(hi_e)) {
-                        ctx.alias_ranges.insert(name.clone(), (lo, hi));
+                if let TypeDefBody::Alias(inner) = body {
+                    if let Some((lo_e, hi_e)) = inner.refinement.as_deref() {
+                        if let (Some(lo), Some(hi)) = (eval_const_f64(lo_e), eval_const_f64(hi_e)) {
+                            ctx.alias_ranges.insert(name.clone(), (lo, hi));
+                        }
                     }
+                }
+                if !invariants.is_empty() {
+                    ctx.type_invariants.insert(name.clone(), invariants.clone());
                 }
             }
         }
@@ -290,7 +297,10 @@ fn eval_stmts(stmts: &[Stmt], env: &mut BTreeMap<String, f64>) -> Option<f64> {
                 let _ = eval_expr(expr, env)?;
             }
             Stmt::Defer { .. } => {}
-            Stmt::While { .. } | Stmt::Match { .. } => return None,
+            Stmt::While { .. }
+            | Stmt::ForRange { .. }
+            | Stmt::IndexAssign { .. }
+            | Stmt::Match { .. } => return None,
         }
     }
     None
@@ -840,7 +850,10 @@ fn eval_stmts_interval(stmts: &[Stmt], env: &mut BTreeMap<String, Interval>) -> 
                 });
             }
             Stmt::Expr { .. } | Stmt::Defer { .. } => {}
-            Stmt::While { .. } | Stmt::Match { .. } => return None,
+            Stmt::While { .. }
+            | Stmt::ForRange { .. }
+            | Stmt::IndexAssign { .. }
+            | Stmt::Match { .. } => return None,
         }
     }
     joined_ret
@@ -1093,6 +1106,35 @@ fn check_expr_call_refinements(
             refine_interval_env(cond, false, &mut ee);
             check_expr_call_refinements(else_expr, &ee, ctx, diagnostics);
         }
+        Expr::StructInit {
+            path, fields, span, ..
+        } => {
+            if path.len() == 1 {
+                if let Some(invs) = ctx.type_invariants.get(&path[0]) {
+                    let mut field_env = env.clone();
+                    for (fname, fexpr) in fields {
+                        if let Some(iv) = eval_expr_interval_ctx(fexpr, env, ctx) {
+                            field_env.insert(fname.clone(), iv);
+                        }
+                    }
+                    for inv in invs {
+                        if check_interval_predicate(inv, &field_env) == Some(false) {
+                            diagnostics.push(Diagnostic::error(
+                                "E0504",
+                                format!(
+                                    "type invariant violation on `{}`: field values provably violate `invariant` clause",
+                                    path[0]
+                                ),
+                                *span,
+                            ));
+                        }
+                    }
+                }
+            }
+            for (_, fexpr) in fields {
+                check_expr_call_refinements(fexpr, env, ctx, diagnostics);
+            }
+        }
         _ => {}
     }
 }
@@ -1218,6 +1260,41 @@ fn verify_refinement_stmts(
                         }
                     }
                 }
+            }
+            Stmt::ForRange {
+                var,
+                start,
+                end,
+                inclusive,
+                body,
+                ..
+            } => {
+                check_expr_call_refinements(start, env, ctx, diagnostics);
+                check_expr_call_refinements(end, env, ctx, diagnostics);
+                let mut body_env = env.clone();
+                if let (Some(siv), Some(eiv)) = (
+                    eval_expr_interval_ctx(start, env, ctx),
+                    eval_expr_interval_ctx(end, env, ctx),
+                ) {
+                    let hi = if *inclusive { eiv.hi } else { eiv.hi - 1.0 };
+                    body_env.insert(var.clone(), Interval { lo: siv.lo, hi });
+                } else {
+                    body_env.insert(var.clone(), Interval::top());
+                }
+                let mut br = local_ranges.clone();
+                let _ = verify_refinement_stmts(
+                    body,
+                    &mut body_env,
+                    &mut br,
+                    ret_range,
+                    ctx,
+                    fn_name,
+                    diagnostics,
+                );
+            }
+            Stmt::IndexAssign { index, value, .. } => {
+                check_expr_call_refinements(index, env, ctx, diagnostics);
+                check_expr_call_refinements(value, env, ctx, diagnostics);
             }
             Stmt::While { cond, body, .. } => {
                 check_expr_call_refinements(cond, env, ctx, diagnostics);

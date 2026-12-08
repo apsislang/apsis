@@ -437,14 +437,46 @@ fn collect_document_symbols(src: &str) -> Vec<LspSymbol> {
                 col: span.col,
                 detail: format!("space {name}"),
             }),
-            Item::ConstDecl { name, span, .. } => out.push(LspSymbol {
+            Item::ConstDecl { name, ty, span, .. } => out.push(LspSymbol {
                 name: name.clone(),
                 kind: 14,
                 line: span.line,
                 col: span.col,
-                detail: format!("const {name}"),
+                detail: format!("const {name}: {}", ty.name),
             }),
-            Item::ImportDecl { .. } | Item::ImplDecl { .. } => {}
+            Item::ImplDecl {
+                trait_name,
+                target_ty,
+                methods,
+                ..
+            } => {
+                let owner = match trait_name {
+                    Some(t) => format!("impl {t} for {}", target_ty.name),
+                    None => format!("impl {}", target_ty.name),
+                };
+                for m in methods {
+                    let effs = if m.effects.is_empty() {
+                        String::new()
+                    } else {
+                        format!(
+                            " with {}",
+                            m.effects
+                                .iter()
+                                .map(|e| format!("!{e}"))
+                                .collect::<Vec<_>>()
+                                .join(", ")
+                        )
+                    };
+                    out.push(LspSymbol {
+                        name: m.name.clone(),
+                        kind: 6,
+                        line: m.span.line,
+                        col: m.span.col,
+                        detail: format!("{owner} :: fn {}(...){effs}", m.name),
+                    });
+                }
+            }
+            Item::ImportDecl { .. } => {}
         }
     }
     out

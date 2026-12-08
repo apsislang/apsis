@@ -497,6 +497,41 @@ fn fmt_stmt(st: &Stmt, out: &mut String) {
             }
             out.push('}');
         }
+        Stmt::ForRange {
+            var,
+            start,
+            end,
+            inclusive,
+            body,
+            ..
+        } => {
+            out.push_str("for ");
+            out.push_str(var);
+            out.push_str(" in ");
+            fmt_expr(start, out);
+            out.push_str(if *inclusive { "..=" } else { ".." });
+            fmt_expr(end, out);
+            out.push('{');
+            for s in body {
+                fmt_stmt(s, out);
+            }
+            out.push('}');
+        }
+        Stmt::IndexAssign {
+            target,
+            index,
+            op,
+            value,
+            ..
+        } => {
+            out.push_str(target);
+            out.push('[');
+            fmt_expr(index, out);
+            out.push(']');
+            out.push_str(&format!("{op:?}"));
+            fmt_expr(value, out);
+            out.push(';');
+        }
         Stmt::Match {
             scrutinee, arms, ..
         } => {

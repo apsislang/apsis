@@ -796,6 +796,28 @@ impl Parser {
             });
         }
 
+        if self.eat(&TokenKind::For) {
+            let (var, _) = self.expect_ident("loop variable after `for`")?;
+            self.expect(&TokenKind::In, "`in` in `for` range loop")?;
+            let range_start = Box::new(self.parse_expr_no_struct()?);
+            let inclusive = if self.eat(&TokenKind::DotDotEq) {
+                true
+            } else {
+                self.expect(&TokenKind::DotDot, "`..` or `..=` in `for` range")?;
+                false
+            };
+            let range_end = Box::new(self.parse_expr_no_struct()?);
+            let body = self.parse_block_stmts()?;
+            return Ok(Stmt::ForRange {
+                var,
+                start: range_start,
+                end: range_end,
+                inclusive,
+                body,
+                span: start,
+            });
+        }
+
         if self.eat(&TokenKind::Match) {
             let scrutinee = Box::new(self.parse_expr_no_struct()?);
             self.expect(&TokenKind::LBrace, "`{` in match")?;
@@ -907,6 +929,45 @@ impl Parser {
         }
 
         let expr = Box::new(self.parse_expr()?);
+        if matches!(
+            self.peek().kind,
+            TokenKind::Eq
+                | TokenKind::PlusEq
+                | TokenKind::MinusEq
+                | TokenKind::StarEq
+                | TokenKind::SlashEq
+        ) {
+            if let Expr::Index {
+                receiver, index, ..
+            } = *expr
+            {
+                if let Expr::Path { segments, .. } = *receiver {
+                    if segments.len() == 1 {
+                        let op = match self.bump().kind {
+                            TokenKind::Eq => AssignOp::Assign,
+                            TokenKind::PlusEq => AssignOp::AddAssign,
+                            TokenKind::MinusEq => AssignOp::SubAssign,
+                            TokenKind::StarEq => AssignOp::MulAssign,
+                            TokenKind::SlashEq => AssignOp::DivAssign,
+                            _ => unreachable!(),
+                        };
+                        let value = Box::new(self.parse_expr()?);
+                        return Ok(Stmt::IndexAssign {
+                            target: segments[0].clone(),
+                            index,
+                            op,
+                            value,
+                            span: start,
+                        });
+                    }
+                }
+                return Err(Diagnostic::error(
+                    "E0019",
+                    "indexed assignment requires a simple array variable target",
+                    start,
+                ));
+            }
+        }
         let span = expr.span();
         Ok(Stmt::Expr { expr, span })
     }
@@ -1257,7 +1318,7 @@ impl Parser {
                         span: Span::new(s.start, qspan.end, s.line, s.col),
                     };
                 }
-                // Generic call `infer[TriageRoute](...)` vs indexing `arr[i]`
+                // Generic call `infer[TriageRoute](...)`, generic struct literal `Pair[i64] { ... }`, vs indexing `arr[i]`
                 TokenKind::LBracket => {
                     if matches!(self.peek_n(2).kind, TokenKind::RBracket)
                         && matches!(self.peek_n(3).kind, TokenKind::LParen)
@@ -1275,6 +1336,30 @@ impl Parser {
                             args,
                             span: Span::new(s.start, rspan.end, s.line, s.col),
                         };
+                    } else if !self.no_struct_lit
+                        && matches!(self.peek_n(2).kind, TokenKind::RBracket)
+                        && matches!(self.peek_n(3).kind, TokenKind::LBrace)
+                    {
+                        if let Expr::Path { segments, span } = expr {
+                            self.bump();
+                            let targ = self.parse_type_arg()?;
+                            self.expect(&TokenKind::RBracket, "`]`")?;
+                            let mut init = self.parse_struct_init(segments, span)?;
+                            if let Expr::StructInit { type_args, .. } = &mut init {
+                                type_args.push(targ);
+                            }
+                            expr = init;
+                        } else {
+                            self.bump();
+                            let index = self.parse_expr()?;
+                            let rspan = self.expect(&TokenKind::RBracket, "`]`")?;
+                            let s = expr.span();
+                            expr = Expr::Index {
+                                receiver: Box::new(expr),
+                                index: Box::new(index),
+                                span: Span::new(s.start, rspan.end, s.line, s.col),
+                            };
+                        }
                     } else {
                         self.bump();
                         let idx = self.parse_expr()?;
@@ -1602,6 +1687,7 @@ impl Parser {
         let end = self.expect(&TokenKind::RBrace, "`}` closing struct literal")?;
         Ok(Expr::StructInit {
             path,
+            type_args: Vec::new(),
             fields,
             span: Span::new(start.start, end.end, start.line, start.col),
         })

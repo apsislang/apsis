@@ -20,6 +20,9 @@ impl Vec2 {
     fn dot(self: Vec2, other: Vec2) -> i64 {
         return self.x * other.x + self.y * other.y
     }
+    fn add(self: Vec2, other: Vec2) -> Vec2 {
+        return Vec2 { x: self.x + other.x, y: self.y + other.y }
+    }
     fn scale(inout self: Vec2, k: i64) {
         self.x *= k
         self.y *= k
@@ -43,11 +46,15 @@ fn test_traits_and_impls() -> i64 {
     v.scale(2)
     d := v.dot(Vec2 { x: 5, y: 2 })
     n2 := v.sq_norm()
+    // Struct-returning method + chained method call:
+    // v3 = (6, 8) + (1, 2) = (7, 10); v3.add((3, 0)).dot((1, 1)) = (10, 10).(1, 1) = 20
+    v3 := v.add(Vec2 { x: 1, y: 2 })
+    chained := v3.add(Vec2 { x: 3, y: 0 }).dot(Vec2 { x: 1, y: 1 })
     // Meter(3).to_cm() = 300
     dist := Meter(3)
     cm := dist.to_cm()
-    // 25 + 46 + 100 + 300 = 471
-    return n1 + d + n2 + cm
+    // 25 + 46 + 100 + 20 + 300 = 491
+    return n1 + d + n2 + chained + cm
 }
 
 fn main() -> i64 {

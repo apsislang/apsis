@@ -120,6 +120,12 @@ impl Rv64Emu {
             let mut next = self.pc.wrapping_add(4);
 
             match opcode {
+                0x37 => {
+                    // LUI rd, imm20 (sign-extended to 64 bits on RV64)
+                    if rd != 0 {
+                        self.x[rd] = ((inst & 0xFFFF_F000) as i32 as i64) as u64;
+                    }
+                }
                 0x13 => {
                     let a = self.x[rs1];
                     let v = match funct3 {

@@ -8,6 +8,7 @@ pub mod lexer;
 pub mod literals;
 pub mod loader;
 pub mod lockfile;
+pub mod mono;
 pub mod parser;
 pub mod semdiff;
 pub mod sha256;
@@ -29,14 +30,16 @@ pub fn parse_source(source: &str) -> Result<Module, Diagnostic> {
 
 pub fn check_source(source: &str) -> Result<(Module, CheckSummary), Vec<Diagnostic>> {
     let mut visited = BTreeSet::new();
-    let module = loader::resolve_source_with_imports(source, None, &mut visited)?;
+    let raw_module = loader::resolve_source_with_imports(source, None, &mut visited)?;
+    let module = mono::monomorphize_module(&raw_module);
     let mut checker = Checker::new();
     let summary = checker.check_module(&module)?;
     Ok((module, summary))
 }
 
 pub fn check_file(path: &Path) -> Result<(String, Module, CheckSummary), Vec<Diagnostic>> {
-    let (raw_src, module) = loader::load_and_resolve_file(path)?;
+    let (raw_src, raw_module) = loader::load_and_resolve_file(path)?;
+    let module = mono::monomorphize_module(&raw_module);
     let mut checker = Checker::new();
     let summary = checker.check_module(&module)?;
     Ok((raw_src, module, summary))
@@ -1294,6 +1297,42 @@ mod tests {
     }
 
     #[test]
+    fn enforces_type_invariant_blocks_e0504_on_struct_init() {
+        let bad_inv = r#"
+            type SafeAltitude = {
+                alt: f64,
+                min_alt: f64,
+            } invariant {
+                alt >= 0.0
+                alt >= min_alt
+            }
+
+            fn bad() -> f64 {
+                s := SafeAltitude { alt: -5.0, min_alt: 10.0 }
+                return s.alt
+            }
+        "#;
+        let err = check_source(bad_inv).unwrap_err();
+        assert!(err.iter().any(|d| d.kind == "E0504"), "expected E0504, got: {err:?}");
+
+        let good_inv = r#"
+            type SafeAltitude = {
+                alt: f64,
+                min_alt: f64,
+            } invariant {
+                alt >= 0.0
+                alt >= min_alt
+            }
+
+            fn good() -> f64 {
+                s := SafeAltitude { alt: 120.0, min_alt: 10.0 }
+                return s.alt
+            }
+        "#;
+        check_source(good_inv).expect("valid invariant should pass");
+    }
+
+    #[test]
     fn verifies_all_golden_examples() {
         for file in [
             "../../examples/01_uart_mmio.apsis",
@@ -1318,6 +1357,9 @@ mod tests {
             "../../examples/20_const_fin_bio.apsis",
             "../../examples/21_scalarized_structs.apsis",
             "../../examples/22_traits_and_impls.apsis",
+            "../../examples/23_for_and_arrays.apsis",
+            "../../examples/24_generics_monomorph.apsis",
+            "../../examples/25_stage1_mini_compiler.apsis",
         ] {
             let src = std::fs::read_to_string(
                 std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(file),

@@ -862,6 +862,73 @@ impl Checker {
                         ));
                     }
                 }
+                Stmt::IndexAssign {
+                    target,
+                    index,
+                    value,
+                    span,
+                    ..
+                } => {
+                    let idx_ty = self.check_expr(index, scope, ctx);
+                    if idx_ty.is_secret() {
+                        self.diagnostics.push(Diagnostic::error(
+                            "E0406",
+                            "Constant-Time violation: cannot index memory with `Secret` offset (cache-timing leak)",
+                            *span,
+                        ));
+                    }
+                    let _ = self.check_expr(value, scope, ctx);
+                    if let Some(b) = scope.get(target) {
+                        if !b.is_mutable {
+                            self.diagnostics.push(Diagnostic::error(
+                                "E0305",
+                                format!(
+                                    "cannot mutate element of immutable array `{target}`; declare with `mut {target}` or `inout {target}`"
+                                ),
+                                *span,
+                            ));
+                        }
+                    } else {
+                        self.diagnostics.push(Diagnostic::error(
+                            "E0306",
+                            format!("indexed assignment to undeclared variable `{target}`"),
+                            *span,
+                        ));
+                    }
+                }
+                Stmt::ForRange {
+                    var,
+                    start,
+                    end,
+                    body,
+                    span,
+                    ..
+                } => {
+                    let st_ty = self.check_expr(start, scope, ctx);
+                    let en_ty = self.check_expr(end, scope, ctx);
+                    if st_ty.is_secret() || en_ty.is_secret() {
+                        self.diagnostics.push(Diagnostic::error(
+                            "E0406",
+                            "Constant-Time violation: cannot use `Secret` bound in `for` loop (control-flow timing leak)",
+                            *span,
+                        ));
+                    }
+                    let mut loop_scope = scope.clone();
+                    loop_scope.insert(
+                        var.clone(),
+                        VarBinding {
+                            ty: Ty::Scalar {
+                                base: "i64".to_string(),
+                                unit: UnitMap::new(),
+                            },
+                            is_mutable: false,
+                            owned_linear: false,
+                            consumed_at: None,
+                            decl_span: *span,
+                        },
+                    );
+                    self.check_stmts(body, &mut loop_scope, ctx);
+                }
                 Stmt::If {
                     cond,
                     then_body,

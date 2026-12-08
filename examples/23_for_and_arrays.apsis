@@ -1,0 +1,32 @@
+// Apsis Example 23: Statically Bounded `for i in lo..hi` / `lo..=hi` Loops
+// and Zero-Heap Mutable Indexed Arrays (`arr[i] = val`, `arr[i] += val`) Across All 6 Targets.
+
+@profile(do178c_a)
+fn sum_squares_inclusive(n: i64) -> i64 {
+    mut acc: i64 = 0
+    for i in 1..=n {
+        acc += i * i
+    }
+    return acc
+}
+
+@test
+fn test_for_and_mutable_arrays() -> i64 {
+    mut arr := [10, 20, 30, 40, 50]
+    for i in 0..5 {
+        arr[i] += i * 2
+    }
+    // arr is now [10, 22, 34, 46, 58]
+    arr[2] = 100
+    // arr is now [10, 22, 100, 46, 58] -> sum = 236
+    mut total: i64 = 0
+    for i in 0..5 {
+        total += arr[i]
+    }
+    // sum_squares_inclusive(4) = 1 + 4 + 9 + 16 = 30 -> 236 + 30 = 266
+    return total + sum_squares_inclusive(4)
+}
+
+fn main() -> i64 {
+    return test_for_and_mutable_arrays()
+}

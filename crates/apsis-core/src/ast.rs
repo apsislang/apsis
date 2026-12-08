@@ -189,6 +189,13 @@ pub enum Stmt {
         value: Box<Expr>,
         span: Span,
     },
+    IndexAssign {
+        target: String,
+        index: Box<Expr>,
+        op: AssignOp,
+        value: Box<Expr>,
+        span: Span,
+    },
     If {
         cond: Box<Expr>,
         then_body: Vec<Stmt>,
@@ -198,6 +205,14 @@ pub enum Stmt {
     While {
         cond: Box<Expr>,
         decreases: Option<Box<Expr>>,
+        body: Vec<Stmt>,
+        span: Span,
+    },
+    ForRange {
+        var: String,
+        start: Box<Expr>,
+        end: Box<Expr>,
+        inclusive: bool,
         body: Vec<Stmt>,
         span: Span,
     },
@@ -298,6 +313,7 @@ pub enum Expr {
     },
     StructInit {
         path: Vec<String>,
+        type_args: Vec<TypeArg>,
         fields: Vec<(String, Expr)>,
         span: Span,
     },

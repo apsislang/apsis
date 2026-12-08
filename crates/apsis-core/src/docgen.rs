@@ -20,15 +20,24 @@ pub fn render_module_docs(title: &str, module: &Module) -> String {
 
     let mut units = Vec::new();
     let mut spaces = Vec::new();
+    let mut consts = Vec::new();
     let mut types = Vec::new();
     let mut enums = Vec::new();
     let mut traits = Vec::new();
+    let mut impls = Vec::new();
     let mut fns = Vec::new();
+
+    if !module.attrs.is_empty() {
+        out.push_str(&format!("**Module Attributes:** {}\n\n", fmt_attrs(&module.attrs)));
+    }
 
     for item in &module.items {
         match item {
             Item::UnitDecl { name, .. } => units.push(name.as_str()),
             Item::SpaceDecl { name, .. } => spaces.push(name.as_str()),
+            Item::ConstDecl {
+                name, ty, value, ..
+            } => consts.push((name.as_str(), ty, value)),
             Item::TypeDecl {
                 attrs,
                 is_distinct,
@@ -38,9 +47,27 @@ pub fn render_module_docs(title: &str, module: &Module) -> String {
             } => types.push((attrs, *is_distinct, name.as_str(), body)),
             Item::EnumDecl { name, variants, .. } => enums.push((name.as_str(), variants)),
             Item::TraitDecl { name, methods, .. } => traits.push((name.as_str(), methods)),
+            Item::ImplDecl {
+                trait_name,
+                target_ty,
+                methods,
+                ..
+            } => impls.push((trait_name.as_deref(), target_ty, methods)),
             Item::FnDecl(f) => fns.push(f),
             _ => {}
         }
+    }
+
+    if !consts.is_empty() {
+        out.push_str("## Constants\n\n");
+        for (name, ty, val) in consts {
+            out.push_str(&format!(
+                "- `const {name}: {} = {}`\n",
+                fmt_type(ty),
+                fmt_expr_brief(val)
+            ));
+        }
+        out.push('\n');
     }
 
     if !units.is_empty() || !spaces.is_empty() {
@@ -112,6 +139,23 @@ pub fn render_module_docs(title: &str, module: &Module) -> String {
         out.push_str("## Traits\n\n");
         for (name, methods) in traits {
             out.push_str(&format!("- `trait {name}` ({} method(s))\n", methods.len()));
+        }
+        out.push('\n');
+    }
+
+    if !impls.is_empty() {
+        out.push_str("## Implementations\n\n");
+        for (trait_name, target_ty, methods) in impls {
+            let hdr = match trait_name {
+                Some(t) => format!("`impl {t} for {}`", fmt_type(target_ty)),
+                None => format!("`impl {}`", fmt_type(target_ty)),
+            };
+            let mlist = methods
+                .iter()
+                .map(|m| format!("`{}`", m.name))
+                .collect::<Vec<_>>()
+                .join(", ");
+            out.push_str(&format!("- {hdr}: {mlist}\n"));
         }
         out.push('\n');
     }
@@ -247,6 +291,13 @@ fn fmt_type(t: &TypeExpr) -> String {
             }
         }
         s.push(']');
+    }
+    if let Some((lo, hi)) = t.refinement.as_deref() {
+        s.push_str(&format!(
+            " in {}..={}",
+            fmt_expr_brief(lo),
+            fmt_expr_brief(hi)
+        ));
     }
     s
 }

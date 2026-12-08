@@ -1,0 +1,186 @@
+// Apsis Example 25: Stage-1 Self-Hosting Mini-Compiler Written in Apsis
+// Pipeline: ASCII Source -> Lexer -> Precedence Parser (`*` > `+`) -> Stack IR ->
+//           (1) RPN Evaluator (`12 + 7 * 5 = 47`) + (2) Bit-Exact `@layout` ARM64 `MOVZ` Encoder.
+// Exercises: @layout, `const`, scalarized `struct` + `impl` (`inout self`), `for` loops,
+// mutable arrays, linear `~Arena` + `defer`, and `Result[i64, i64]` + `?` across ALL 6 targets!
+
+const ASCII_SPACE: i64 = 32
+const ASCII_STAR: i64 = 42
+const ASCII_PLUS: i64 = 43
+const ASCII_ZERO: i64 = 48
+const ASCII_NINE: i64 = 57
+
+const TOK_NUM: i64 = 1
+const TOK_PLUS: i64 = 2
+const TOK_STAR: i64 = 3
+
+const IR_PUSH: i64 = 1
+const IR_ADD: i64 = 2
+const IR_MUL: i64 = 3
+
+@layout(bits: 32, endian: Little, align: 4)
+type Arm64Movz = {
+    rd: u5 @ 0..5,
+    imm16: u16 @ 5..21,
+    hw: u2 @ 21..23 = 0,
+    opc: u9 @ 23..32 = 420,
+}
+
+type Cursor = {
+    pos: i64,
+    len: i64,
+}
+
+impl Cursor {
+    fn has_more(self: Cursor) -> bool {
+        return self.pos < self.len
+    }
+    fn advance(inout self: Cursor) {
+        self.pos += 1
+    }
+}
+
+fn compile_and_eval_stage1() -> Result[i64, i64] {
+    // ASCII bytes for: "12 + 7 * 5"
+    mut src := [49, 50, 32, 43, 32, 55, 32, 42, 32, 53]
+
+    // Stage 1A: Lexer -> (tok_kinds, tok_vals) in linear ~Arenas
+    tok_kinds := arena_new(8)
+    defer arena_free(take tok_kinds)
+    tok_vals := arena_new(8)
+    defer arena_free(take tok_vals)
+    mut ntok: i64 = 0
+
+    mut cur := Cursor { pos: 0, len: 10 }
+    while cur.has_more() {
+        ch := src[cur.pos]
+        if ch == ASCII_SPACE {
+            cur.advance()
+        } else if ch == ASCII_PLUS {
+            _0 := arena_push(inout tok_kinds, TOK_PLUS)
+            _1 := arena_push(inout tok_vals, 0)
+            ntok += 1
+            cur.advance()
+        } else if ch == ASCII_STAR {
+            _0 := arena_push(inout tok_kinds, TOK_STAR)
+            _1 := arena_push(inout tok_vals, 0)
+            ntok += 1
+            cur.advance()
+        } else if ch >= ASCII_ZERO && ch <= ASCII_NINE {
+            mut num: i64 = 0
+            mut scanning: bool = true
+            while cur.has_more() && scanning {
+                d := src[cur.pos]
+                if d >= ASCII_ZERO && d <= ASCII_NINE {
+                    num = num * 10 + (d - ASCII_ZERO)
+                    cur.advance()
+                } else {
+                    scanning = false
+                }
+            }
+            _0 := arena_push(inout tok_kinds, TOK_NUM)
+            _1 := arena_push(inout tok_vals, num)
+            ntok += 1
+        } else {
+            return Err(-10)
+        }
+    }
+
+    // Stage 1B: Shunting-Yard Precedence Parser (`*` binds tighter than `+`) -> RPN IR
+    ir_ops := arena_new(8)
+    defer arena_free(take ir_ops)
+    ir_vals := arena_new(8)
+    defer arena_free(take ir_vals)
+    op_stack := arena_new(8)
+    defer arena_free(take op_stack)
+    mut nir: i64 = 0
+    mut osp: i64 = 0
+
+    for i in 0..ntok {
+        tk := arena_get(tok_kinds, i)
+        if tk == TOK_NUM {
+            _0 := arena_push(inout ir_ops, IR_PUSH)
+            _1 := arena_push(inout ir_vals, arena_get(tok_vals, i))
+            nir += 1
+        } else if tk == TOK_STAR {
+            if osp < arena_len(op_stack) {
+                arena_set(inout op_stack, osp, IR_MUL)
+            } else {
+                _0 := arena_push(inout op_stack, IR_MUL)
+            }
+            osp += 1
+        } else if tk == TOK_PLUS {
+            while osp > 0 {
+                osp -= 1
+                _0 := arena_push(inout ir_ops, arena_get(op_stack, osp))
+                _1 := arena_push(inout ir_vals, 0)
+                nir += 1
+            }
+            if osp < arena_len(op_stack) {
+                arena_set(inout op_stack, osp, IR_ADD)
+            } else {
+                _0 := arena_push(inout op_stack, IR_ADD)
+            }
+            osp += 1
+        }
+    }
+    while osp > 0 {
+        osp -= 1
+        _0 := arena_push(inout ir_ops, arena_get(op_stack, osp))
+        _1 := arena_push(inout ir_vals, 0)
+        nir += 1
+    }
+
+    // Stage 1C: Execute emitted RPN IR (`12 7 5 * +` -> 47)
+    st := arena_new(8)
+    defer arena_free(take st)
+    mut sp: i64 = 0
+    for i in 0..nir {
+        op := arena_get(ir_ops, i)
+        if op == IR_PUSH {
+            if sp < arena_len(st) {
+                arena_set(inout st, sp, arena_get(ir_vals, i))
+            } else {
+                _0 := arena_push(inout st, arena_get(ir_vals, i))
+            }
+            sp += 1
+        } else if op == IR_ADD {
+            if sp < 2 {
+                return Err(-1)
+            }
+            rhs := arena_get(st, sp - 1)
+            lhs := arena_get(st, sp - 2)
+            arena_set(inout st, sp - 2, lhs + rhs)
+            sp -= 1
+        } else if op == IR_MUL {
+            if sp < 2 {
+                return Err(-2)
+            }
+            rhs := arena_get(st, sp - 1)
+            lhs := arena_get(st, sp - 2)
+            arena_set(inout st, sp - 2, lhs * rhs)
+            sp -= 1
+        }
+    }
+    if sp != 1 {
+        return Err(-3)
+    }
+    return Ok(arena_get(st, 0))
+}
+
+fn emit_stage1_checked() -> Result[i64, i64] {
+    // Compile & evaluate `"12 + 7 * 5"` -> 47, then encode `MOVZ X0, #47` with `@layout`
+    val := compile_and_eval_stage1()?
+    insn := Arm64Movz { rd: 0, imm16: val, hw: 0, opc: 420 }
+    // Verify bit-exact imm16 field round-trips to 47 and rd == 0 -> 47 + 47 = 94
+    return Ok(val + insn.imm16 + insn.rd)
+}
+
+@test
+fn test_stage1_mini_compiler() -> i64 {
+    return emit_stage1_checked().unwrap_or(-1)
+}
+
+fn main() -> i64 {
+    return test_stage1_mini_compiler()
+}
