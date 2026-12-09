@@ -1,0 +1,35 @@
+// Golden Example 42: Zero-Cost SROA Tuples, Tuple Indexing (`t.0`, `t.1`),
+// Tuple Destructuring (`(a, b) := ...`), and Compound Bitwise/Shift Assignments
+
+fn main() -> i64 {
+    // 1. Zero-cost SROA tuple literal + indexed access
+    pair := (14, 28)
+    s0 := pair.0 + pair.1 // 42
+
+    // 2. Tuple destructuring (with `_` wildcard)
+    (lo, hi) := pair
+    (x, _, z) := (10, 999, 5)
+    s1 := (hi - lo) + x + z // 14 + 10 + 5 = 29
+
+    // 3. Compound bitwise & shift assignments on scalars
+    mut flags: i64 = 0b0001
+    flags |= 0b0100 // 0b0101 = 5
+    flags <<= 2 // 0b10100 = 20
+    flags ^= 0b0011 // 0b10111 = 23
+    flags &= 0b11111 // 23
+    flags >>= 1 // 11
+
+    // 4. Compound bitwise assignment on mutable array elements
+    mut regs := [0x0F, 0x10]
+    regs[0] |= 0x20 // 0x2F = 47
+    regs[1] >>= 2 // 4
+    s2 := regs[0] + regs[1] // 51
+
+    // 42 + 29 + 11 + 51 = 133
+    return s0 + s1 + flags + s2
+}
+
+@test
+fn test_tuples_and_bitwise_assign() -> bool {
+    return main() == 133
+}

@@ -46,6 +46,7 @@ pub enum Ty {
     Named {
         name: String,
     },
+    Tuple(Vec<Ty>),
     UnitVoid,
     Unknown,
 }
@@ -942,6 +943,44 @@ impl Checker {
                         },
                     );
                 }
+                Stmt::TupleLet { names, init, span } => {
+                    let init_ty = self.check_expr(init, scope, ctx);
+                    let elem_tys = match init_ty {
+                        Ty::Tuple(elems) => {
+                            if elems.len() != names.len() {
+                                self.diagnostics.push(Diagnostic::error(
+                                    "E0308",
+                                    format!(
+                                        "tuple destructuring arity mismatch: expected {} element(s), found {}",
+                                        names.len(),
+                                        elems.len()
+                                    ),
+                                    *span,
+                                ));
+                            }
+                            elems
+                        }
+                        _ => vec![Ty::Unknown; names.len()],
+                    };
+                    for (i, n) in names.iter().enumerate() {
+                        if n == "_" {
+                            continue;
+                        }
+                        let ty = elem_tys.get(i).cloned().unwrap_or(Ty::Unknown);
+                        let owned_linear = ty.is_linear() && !ctx.in_ghost;
+                        scope.insert(
+                            n.clone(),
+                            VarBinding {
+                                ty,
+                                is_mutable: false,
+                                is_ghost: ctx.in_ghost,
+                                owned_linear,
+                                consumed_at: None,
+                                decl_span: *span,
+                            },
+                        );
+                    }
+                }
                 Stmt::Assign {
                     target,
                     value,
@@ -1600,6 +1639,13 @@ impl Checker {
                 }
                 Ty::Unknown
             }
+            Expr::Tuple { elements, .. } => {
+                let elem_tys = elements
+                    .iter()
+                    .map(|el| self.check_expr(el, scope, ctx))
+                    .collect();
+                Ty::Tuple(elem_tys)
+            }
             Expr::Path { segments, span } => {
                 if segments.len() == 1 {
                     if let Some(b) = scope.get(&segments[0]) {
@@ -1664,9 +1710,27 @@ impl Checker {
                 Ty::Named { name: sname }
             }
             Expr::FieldAccess {
-                receiver, field, ..
+                receiver,
+                field,
+                span,
             } => {
                 let rty = self.check_expr(receiver, scope, ctx);
+                if let Ty::Tuple(elems) = rty {
+                    if let Ok(idx) = field.parse::<usize>() {
+                        if let Some(et) = elems.get(idx) {
+                            return et.clone();
+                        }
+                        self.diagnostics.push(Diagnostic::error(
+                            "E0308",
+                            format!(
+                                "tuple index `.{idx}` out of bounds for tuple of length {}",
+                                elems.len()
+                            ),
+                            *span,
+                        ));
+                    }
+                    return Ty::Unknown;
+                }
                 if let Ty::Named { name: sname } = rty {
                     if let Some(fty) = self.struct_fields.get(&sname).and_then(|m| m.get(field)) {
                         return fty.clone();

@@ -903,6 +903,56 @@ impl Parser {
             return Ok(Stmt::GhostBlock { body, span: start });
         }
 
+        // Tuple destructuring binding: `(a, b) := expr` or `(a, _, c) := expr`
+        if matches!(self.peek().kind, TokenKind::LParen) {
+            let mut look = 1usize;
+            let mut valid_tuple_pat = true;
+            let mut count = 0usize;
+            loop {
+                match self.peek_n(look).kind {
+                    TokenKind::Ident(_) => {
+                        count += 1;
+                        look += 1;
+                    }
+                    _ => {
+                        valid_tuple_pat = false;
+                        break;
+                    }
+                }
+                if matches!(self.peek_n(look).kind, TokenKind::Comma) {
+                    look += 1;
+                    if matches!(self.peek_n(look).kind, TokenKind::RParen) {
+                        break;
+                    }
+                } else {
+                    break;
+                }
+            }
+            if valid_tuple_pat
+                && count >= 2
+                && matches!(self.peek_n(look).kind, TokenKind::RParen)
+                && matches!(self.peek_n(look + 1).kind, TokenKind::ColonEq)
+            {
+                self.bump(); // `(`
+                let mut names = Vec::new();
+                while !matches!(self.peek().kind, TokenKind::RParen | TokenKind::Eof) {
+                    let (n, _) = self.expect_ident("tuple binding name")?;
+                    names.push(n);
+                    if !self.eat(&TokenKind::Comma) {
+                        break;
+                    }
+                }
+                self.expect(&TokenKind::RParen, "`)` closing tuple destructuring")?;
+                self.expect(&TokenKind::ColonEq, "`:=` in tuple destructuring")?;
+                let init = Box::new(self.parse_expr()?);
+                return Ok(Stmt::TupleLet {
+                    names,
+                    init,
+                    span: start,
+                });
+            }
+        }
+
         // Let binding: `ghost x := ...`, `mut x := ...`, `x := ...`, `mut x: T = ...`, `x: T = ...`
         let is_let = matches!(self.peek().kind, TokenKind::Mut | TokenKind::Ghost)
             || (matches!(self.peek().kind, TokenKind::Ident(_))
@@ -937,27 +987,41 @@ impl Parser {
             });
         }
 
-        // Assignment: `x = expr`, `x += expr`, `p.field = expr`, `p.field += expr`, etc.
-        let is_simple_assign = matches!(self.peek().kind, TokenKind::Ident(_))
-            && matches!(
-                self.peek_n(1).kind,
+        // Assignment: `x = expr`, `x += expr`, `x |= expr`, `p.field = expr`, etc.
+        let is_assign_tok = |k: &TokenKind| {
+            matches!(
+                k,
                 TokenKind::Eq
                     | TokenKind::PlusEq
                     | TokenKind::MinusEq
                     | TokenKind::StarEq
                     | TokenKind::SlashEq
-            );
+                    | TokenKind::AmpEq
+                    | TokenKind::PipeEq
+                    | TokenKind::CaretEq
+                    | TokenKind::ShlEq
+                    | TokenKind::ShrEq
+            )
+        };
+        let to_assign_op = |k: TokenKind| match k {
+            TokenKind::Eq => AssignOp::Assign,
+            TokenKind::PlusEq => AssignOp::AddAssign,
+            TokenKind::MinusEq => AssignOp::SubAssign,
+            TokenKind::StarEq => AssignOp::MulAssign,
+            TokenKind::SlashEq => AssignOp::DivAssign,
+            TokenKind::AmpEq => AssignOp::BitAndAssign,
+            TokenKind::PipeEq => AssignOp::BitOrAssign,
+            TokenKind::CaretEq => AssignOp::BitXorAssign,
+            TokenKind::ShlEq => AssignOp::ShlAssign,
+            TokenKind::ShrEq => AssignOp::ShrAssign,
+            _ => unreachable!(),
+        };
+        let is_simple_assign =
+            matches!(self.peek().kind, TokenKind::Ident(_)) && is_assign_tok(&self.peek_n(1).kind);
         let is_field_assign = matches!(self.peek().kind, TokenKind::Ident(_))
             && matches!(self.peek_n(1).kind, TokenKind::Dot)
             && matches!(self.peek_n(2).kind, TokenKind::Ident(_))
-            && matches!(
-                self.peek_n(3).kind,
-                TokenKind::Eq
-                    | TokenKind::PlusEq
-                    | TokenKind::MinusEq
-                    | TokenKind::StarEq
-                    | TokenKind::SlashEq
-            );
+            && is_assign_tok(&self.peek_n(3).kind);
         if is_simple_assign || is_field_assign {
             let (mut target, _) = self.expect_ident("assignment target")?;
             if is_field_assign {
@@ -965,14 +1029,7 @@ impl Parser {
                 let (field, _) = self.expect_ident("assignment field")?;
                 target = format!("{target}.{field}");
             }
-            let op = match self.bump().kind {
-                TokenKind::Eq => AssignOp::Assign,
-                TokenKind::PlusEq => AssignOp::AddAssign,
-                TokenKind::MinusEq => AssignOp::SubAssign,
-                TokenKind::StarEq => AssignOp::MulAssign,
-                TokenKind::SlashEq => AssignOp::DivAssign,
-                _ => unreachable!(),
-            };
+            let op = to_assign_op(self.bump().kind);
             let value = Box::new(self.parse_expr()?);
             return Ok(Stmt::Assign {
                 target,
@@ -983,28 +1040,14 @@ impl Parser {
         }
 
         let expr = Box::new(self.parse_expr()?);
-        if matches!(
-            self.peek().kind,
-            TokenKind::Eq
-                | TokenKind::PlusEq
-                | TokenKind::MinusEq
-                | TokenKind::StarEq
-                | TokenKind::SlashEq
-        ) {
+        if is_assign_tok(&self.peek().kind) {
             if let Expr::Index {
                 receiver, index, ..
             } = *expr
             {
                 if let Expr::Path { segments, .. } = *receiver {
                     if segments.len() == 1 {
-                        let op = match self.bump().kind {
-                            TokenKind::Eq => AssignOp::Assign,
-                            TokenKind::PlusEq => AssignOp::AddAssign,
-                            TokenKind::MinusEq => AssignOp::SubAssign,
-                            TokenKind::StarEq => AssignOp::MulAssign,
-                            TokenKind::SlashEq => AssignOp::DivAssign,
-                            _ => unreachable!(),
-                        };
+                        let op = to_assign_op(self.bump().kind);
                         let value = Box::new(self.parse_expr()?);
                         return Ok(Stmt::IndexAssign {
                             target: segments[0].clone(),
@@ -1426,7 +1469,10 @@ impl Parser {
                         };
                     }
                 }
-                TokenKind::LParen => {
+                TokenKind::LParen
+                    if self.pos > 0
+                        && self.peek().span.line == self.tokens[self.pos - 1].span.line =>
+                {
                     self.bump();
                     let args = self.parse_call_args()?;
                     let rspan = self.expect(&TokenKind::RParen, "`)` closing call")?;
@@ -1440,6 +1486,16 @@ impl Parser {
                 }
                 TokenKind::Dot => {
                     self.bump();
+                    if let TokenKind::IntLit { value, unit: None } = self.peek().kind.clone() {
+                        let mspan = self.bump().span;
+                        let s = expr.span();
+                        expr = Expr::FieldAccess {
+                            receiver: Box::new(expr),
+                            field: value.to_string(),
+                            span: Span::new(s.start, mspan.end, s.line, s.col),
+                        };
+                        continue;
+                    }
                     let (member, mspan) = self.expect_ident("field or method name")?;
                     if self.eat(&TokenKind::LParen) {
                         let args = self.parse_call_args()?;
@@ -1727,14 +1783,41 @@ impl Parser {
                 })
             }
             TokenKind::LParen => {
-                self.bump();
+                let start = self.bump().span;
                 let prev = self.no_struct_lit;
                 self.no_struct_lit = false;
-                let inner = self.parse_expr();
-                self.no_struct_lit = prev;
-                let inner = inner?;
-                self.expect(&TokenKind::RParen, "`)`")?;
-                Ok(inner)
+                let inner = match self.parse_expr() {
+                    Ok(v) => v,
+                    Err(e) => {
+                        self.no_struct_lit = prev;
+                        return Err(e);
+                    }
+                };
+                if self.eat(&TokenKind::Comma) {
+                    let mut elements = vec![inner];
+                    while !matches!(self.peek().kind, TokenKind::RParen | TokenKind::Eof) {
+                        match self.parse_expr() {
+                            Ok(el) => elements.push(el),
+                            Err(e) => {
+                                self.no_struct_lit = prev;
+                                return Err(e);
+                            }
+                        }
+                        if !self.eat(&TokenKind::Comma) {
+                            break;
+                        }
+                    }
+                    self.no_struct_lit = prev;
+                    let end = self.expect(&TokenKind::RParen, "`)` closing tuple")?;
+                    Ok(Expr::Tuple {
+                        elements,
+                        span: Span::new(start.start, end.end, start.line, start.col),
+                    })
+                } else {
+                    self.no_struct_lit = prev;
+                    self.expect(&TokenKind::RParen, "`)`")?;
+                    Ok(inner)
+                }
             }
             TokenKind::Ident(first) => {
                 self.bump();

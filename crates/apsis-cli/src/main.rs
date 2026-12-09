@@ -330,6 +330,84 @@ fn cmd_run(args: &[String]) -> ExitCode {
 
     let ir = lower_module(&ast);
     if let Some(tname) = target_name.as_deref() {
+        if tname == "all" {
+            let mut results: Vec<(&str, i64, f64)> = Vec::new();
+            let t_vm = Instant::now();
+            let mut vm = Vm::new(&ir, Timeline::new_live());
+            let vm_code = match vm.call_fn("main", Vec::new()) {
+                Ok((apsis_ir::Val::Int(n), _)) => n,
+                Ok((other, _)) => {
+                    eprintln!("error: `--target all` requires `main() -> i64`, got `{other:?}`");
+                    return ExitCode::FAILURE;
+                }
+                Err(e) => {
+                    eprintln!("VM error: {e}");
+                    return ExitCode::FAILURE;
+                }
+            };
+            results.push(("vm", vm_code, t_vm.elapsed().as_secs_f64() * 1000.0));
+
+            let native_targets: [(&str, Result<i64, String>); 4] = [
+                (
+                    "linux-x86_64",
+                    emit_target_binary(&ir, Target::LinuxX86_64).and_then(|bin| {
+                        apsis_codegen::x86_64_emu::run_linux_x86_64_elf(&bin, 2_000_000)
+                            .map(|r| r.exit_code)
+                    }),
+                ),
+                (
+                    "windows-x86_64",
+                    emit_target_binary(&ir, Target::WindowsX86_64).and_then(|bin| {
+                        apsis_codegen::x86_64_emu::run_windows_x86_64_pe(&bin, 2_000_000)
+                            .map(|r| r.exit_code)
+                    }),
+                ),
+                (
+                    "freestanding-arm64",
+                    emit_target_binary(&ir, Target::FreestandingArm64).and_then(|bin| {
+                        apsis_codegen::arm64_emu::execute_freestanding_arm64(&bin, 2_000_000)
+                    }),
+                ),
+                (
+                    "freestanding-riscv64",
+                    emit_target_binary(&ir, Target::FreestandingRiscv64).and_then(|bin| {
+                        let mut cpu = apsis_codegen::rv64_emu::Rv64Emu::new(&bin, 256 * 1024);
+                        cpu.run(2_000_000)
+                    }),
+                ),
+            ];
+            let mut mismatch = false;
+            for (label, res) in native_targets {
+                let ts = Instant::now();
+                match res {
+                    Ok(code) => {
+                        let dt = ts.elapsed().as_secs_f64() * 1000.0;
+                        if code != vm_code {
+                            mismatch = true;
+                        }
+                        results.push((label, code, dt));
+                    }
+                    Err(e) => {
+                        eprintln!("error: [{label}] {e}");
+                        return ExitCode::FAILURE;
+                    }
+                }
+            }
+            for (label, code, dt) in &results {
+                let mark = if *code == vm_code { "\x1b[1;32m✓\x1b[0m" } else { "\x1b[1;31m✗\x1b[0m" };
+                println!("  {mark} {label:<22} -> {code} ({dt:.2} ms)");
+            }
+            if mismatch {
+                eprintln!("\x1b[1;31m✗ Differential mismatch across targets!\x1b[0m");
+                return ExitCode::FAILURE;
+            }
+            let total_ms = t0.elapsed().as_secs_f64() * 1000.0;
+            println!(
+                "\x1b[1;32m✓ Bit-exact agreement across all {} targets:\x1b[0m {vm_code} ({total_ms:.2} ms)",
+                results.len()
+            );
+            return ExitCode::SUCCESS;
+        }
         if tname != "vm" {
             let emu_res: Result<(i64, String, &str), String> = match tname {
                 "linux-x86_64" | "x86_64" => {

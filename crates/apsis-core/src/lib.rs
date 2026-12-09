@@ -1638,5 +1638,25 @@ mod tests {
         let diags = check_source(bad_ghost_block)
             .expect_err("ghost block must not mutate runtime variable");
         assert!(diags.iter().any(|d| d.kind == "E0505"), "got {diags:?}");
+
+        // 5. Tuple destructuring arity mismatch & out-of-bounds tuple index (E0308)
+        let bad_tuple_arity = r#"
+            fn f() -> i64 {
+                t := (1, 2)
+                (a, b, c) := t
+                return a + b + c
+            }
+        "#;
+        let diags = check_source(bad_tuple_arity).expect_err("tuple arity mismatch must fail");
+        assert!(diags.iter().any(|d| d.kind == "E0308"), "got {diags:?}");
+
+        let bad_tuple_idx = r#"
+            fn f() -> i64 {
+                t := (1, 2)
+                return t.5
+            }
+        "#;
+        let diags = check_source(bad_tuple_idx).expect_err("tuple OOB index must fail");
+        assert!(diags.iter().any(|d| d.kind == "E0308"), "got {diags:?}");
     }
 }

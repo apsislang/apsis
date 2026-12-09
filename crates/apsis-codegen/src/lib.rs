@@ -3240,5 +3240,24 @@ mod tests {
             arm64_emu::execute_freestanding_arm64(&arm64_41, 200_000).unwrap(),
             135
         );
+
+        // 6. Golden example 42: SROA tuples, destructuring, compound bitwise/shift assign
+        let s42 = std::fs::read_to_string(
+            workspace_root().join("examples/42_tuples_bitwise_assign_and_sroa.apsis"),
+        )
+        .unwrap();
+        let (ast42, _) = apsis_core::check_source(&s42).expect("example 42 check");
+        let ir42 = apsis_ir::lower_module(&ast42);
+        let mut vm42 = apsis_ir::vm::Vm::new(&ir42, apsis_ir::vm::Timeline::new_live());
+        let (v42, _) = vm42.call_fn("main", vec![]).expect("vm 42 ok");
+        assert_eq!(v42, apsis_ir::vm::Val::Int(133));
+        assert_eq!(run_linux_x64(&s42).exit_code, 133);
+        assert_eq!(run_win_x64(&s42), 133);
+        assert_eq!(compile_and_emulate_rv64(&s42).unwrap(), 133);
+        let arm64_42 = emit_target_binary(&ir42, Target::FreestandingArm64).unwrap();
+        assert_eq!(
+            arm64_emu::execute_freestanding_arm64(&arm64_42, 200_000).unwrap(),
+            133
+        );
     }
 }

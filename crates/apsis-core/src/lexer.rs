@@ -71,6 +71,11 @@ pub enum TokenKind {
     MinusEq,   // -=
     StarEq,    // *=
     SlashEq,   // /=
+    AmpEq,     // &=
+    PipeEq,    // |=
+    CaretEq,   // ^=
+    ShlEq,     // <<=
+    ShrEq,     // >>=
     EqEq,      // ==
     NotEq,     // !=
     Lt,        // <
@@ -426,6 +431,11 @@ pub fn tokenize(src: &str) -> Result<Vec<Token>, Diagnostic> {
             ('-', Some('='), _) => (TokenKind::MinusEq, 2),
             ('*', Some('='), _) => (TokenKind::StarEq, 2),
             ('/', Some('='), _) => (TokenKind::SlashEq, 2),
+            ('&', Some('='), _) => (TokenKind::AmpEq, 2),
+            ('|', Some('='), _) => (TokenKind::PipeEq, 2),
+            ('^', Some('='), _) => (TokenKind::CaretEq, 2),
+            ('<', Some('<'), Some('=')) => (TokenKind::ShlEq, 3),
+            ('>', Some('>'), Some('=')) => (TokenKind::ShrEq, 3),
             ('|', Some('>'), _) => (TokenKind::PipeGt, 2),
             ('|', Some('|'), _) => (TokenKind::PipePipe, 2),
             ('<', Some('<'), _) => (TokenKind::Shl, 2),

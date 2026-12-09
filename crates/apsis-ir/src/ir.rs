@@ -950,7 +950,7 @@ fn collect_free_vars(
                 }
             }
         }
-        Expr::ArrayLit { elements, .. } => {
+        Expr::ArrayLit { elements, .. } | Expr::Tuple { elements, .. } => {
             for el in elements {
                 rec(el, out);
             }
@@ -1216,6 +1216,7 @@ struct FnBuilder<'a> {
     struct_locals: BTreeMap<String, String>,
     array_arenas: BTreeSet<String>,
     array_lens: BTreeMap<String, (usize, IrType)>,
+    tuple_locals: BTreeMap<String, Vec<IrType>>,
     slot_values: BTreeMap<u32, ValueId>,
     fn_ret_types: &'a BTreeMap<String, IrType>,
     fn_ret_layouts: &'a BTreeMap<String, String>,
@@ -1406,6 +1407,7 @@ fn lower_fn(
         struct_locals: BTreeMap::new(),
         array_arenas: BTreeSet::new(),
         array_lens: BTreeMap::new(),
+        tuple_locals: BTreeMap::new(),
         slot_values: BTreeMap::new(),
         fn_ret_types,
         fn_ret_layouts,
@@ -1542,6 +1544,28 @@ fn lower_stmts(b: &mut FnBuilder<'_>, stmts: &[Stmt]) {
                     };
                     b.array_lens.insert(name.clone(), (elements.len(), elem_ty));
                 }
+                if let Expr::Tuple { elements, .. } = init.as_ref() {
+                    let mut elem_tys = Vec::with_capacity(elements.len());
+                    for (idx, el) in elements.iter().enumerate() {
+                        let (ev, ety) = lower_expr(b, el);
+                        b.alloc_slot(&format!("{name}__t_{idx}"), ety, ev);
+                        elem_tys.push(ety);
+                    }
+                    b.tuple_locals.insert(name.clone(), elem_tys);
+                    continue;
+                }
+                if let Expr::Path { segments, .. } = init.as_ref() {
+                    if segments.len() == 1 {
+                        if let Some(elem_tys) = b.tuple_locals.get(&segments[0]).cloned() {
+                            for (idx, &ety) in elem_tys.iter().enumerate() {
+                                let (ev, _) = b.read_var(&format!("{}__t_{idx}", segments[0]));
+                                b.alloc_slot(&format!("{name}__t_{idx}"), ety, ev);
+                            }
+                            b.tuple_locals.insert(name.clone(), elem_tys);
+                            continue;
+                        }
+                    }
+                }
                 // Zero-overhead struct scalarization (SROA) for flat scalar structs!
                 if let Expr::StructInit { path, fields, .. } = init.as_ref() {
                     if path.len() == 1 {
@@ -1617,6 +1641,34 @@ fn lower_stmts(b: &mut FnBuilder<'_>, stmts: &[Stmt]) {
                 }
                 b.alloc_slot(name, final_ty, val);
             }
+            Stmt::TupleLet { names, init, .. } => {
+                match init.as_ref() {
+                    Expr::Tuple { elements, .. } => {
+                        for (idx, (name, el)) in names.iter().zip(elements.iter()).enumerate() {
+                            let (ev, ety) = lower_expr(b, el);
+                            let _ = idx;
+                            if name != "_" {
+                                b.alloc_slot(name, ety, ev);
+                            }
+                        }
+                    }
+                    Expr::Path { segments, .. } if segments.len() == 1 => {
+                        if let Some(elem_tys) = b.tuple_locals.get(&segments[0]).cloned() {
+                            for (idx, name) in names.iter().enumerate() {
+                                if name == "_" {
+                                    continue;
+                                }
+                                if let Some(&ety) = elem_tys.get(idx) {
+                                    let (ev, _) =
+                                        b.read_var(&format!("{}__t_{idx}", segments[0]));
+                                    b.alloc_slot(name, ety, ev);
+                                }
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
             Stmt::Assign {
                 target, op, value, ..
             } => {
@@ -1638,6 +1690,11 @@ fn lower_stmts(b: &mut FnBuilder<'_>, stmts: &[Stmt]) {
                         AssignOp::SubAssign => b.emit(OpCode::Sub, ty, 0, cur, rhs),
                         AssignOp::MulAssign => b.emit(OpCode::Mul, ty, 0, cur, rhs),
                         AssignOp::DivAssign => b.emit(OpCode::Div, ty, 0, cur, rhs),
+                        AssignOp::BitAndAssign => b.emit(OpCode::BitAnd, ty, 0, cur, rhs),
+                        AssignOp::BitOrAssign => b.emit(OpCode::BitOr, ty, 0, cur, rhs),
+                        AssignOp::BitXorAssign => b.emit(OpCode::BitXor, ty, 0, cur, rhs),
+                        AssignOp::ShlAssign => b.emit(OpCode::Shl, ty, 0, cur, rhs),
+                        AssignOp::ShrAssign => b.emit(OpCode::Shr, ty, 0, cur, rhs),
                     };
                     b.emit(OpCode::Move, ty, 0, slot, next);
                     b.slot_values.insert(slot, next);
@@ -1669,6 +1726,11 @@ fn lower_stmts(b: &mut FnBuilder<'_>, stmts: &[Stmt]) {
                             AssignOp::SubAssign => b.emit(OpCode::Sub, IrType::I64, 0, cur, rhs),
                             AssignOp::MulAssign => b.emit(OpCode::Mul, IrType::I64, 0, cur, rhs),
                             AssignOp::DivAssign => b.emit(OpCode::Div, IrType::I64, 0, cur, rhs),
+                            AssignOp::BitAndAssign => b.emit(OpCode::BitAnd, IrType::I64, 0, cur, rhs),
+                            AssignOp::BitOrAssign => b.emit(OpCode::BitOr, IrType::I64, 0, cur, rhs),
+                            AssignOp::BitXorAssign => b.emit(OpCode::BitXor, IrType::I64, 0, cur, rhs),
+                            AssignOp::ShlAssign => b.emit(OpCode::Shl, IrType::I64, 0, cur, rhs),
+                            AssignOp::ShrAssign => b.emit(OpCode::Shr, IrType::I64, 0, cur, rhs),
                             AssignOp::Assign => unreachable!(),
                         }
                     };
@@ -2755,6 +2817,13 @@ fn lower_expr(b: &mut FnBuilder<'_>, expr: &Expr) -> (ValueId, IrType) {
                 IrType::Tensor,
             )
         }
+        Expr::Tuple { elements, .. } => {
+            let mut last = (b.const_int(0), IrType::I64);
+            for el in elements {
+                last = lower_expr(b, el);
+            }
+            last
+        }
         Expr::Index {
             receiver, index, ..
         } => {
@@ -2859,8 +2928,18 @@ fn lower_expr(b: &mut FnBuilder<'_>, expr: &Expr) -> (ValueId, IrType) {
             receiver, field, ..
         } => {
             if let Expr::Path { segments, .. } = receiver.as_ref() {
+                if segments.len() == 1 && b.tuple_locals.contains_key(&segments[0]) {
+                    return b.read_var(&format!("{}__t_{field}", segments[0]));
+                }
                 if segments.len() == 1 && b.struct_locals.contains_key(&segments[0]) {
                     return b.read_var(&format!("{}__f_{field}", segments[0]));
+                }
+            }
+            if let Expr::Tuple { elements, .. } = receiver.as_ref() {
+                if let Ok(idx) = field.parse::<usize>() {
+                    if let Some(el) = elements.get(idx) {
+                        return lower_expr(b, el);
+                    }
                 }
             }
             if let Expr::StructInit { path, fields, .. } = receiver.as_ref() {

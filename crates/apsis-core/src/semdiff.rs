@@ -582,6 +582,13 @@ fn fmt_stmt(st: &Stmt, out: &mut String) {
             }
             out.push('}');
         }
+        Stmt::TupleLet { names, init, .. } => {
+            out.push('(');
+            out.push_str(&names.join(","));
+            out.push_str("):=");
+            fmt_expr(init, out);
+            out.push(';');
+        }
     }
 }
 
@@ -617,6 +624,14 @@ fn fmt_expr(e: &Expr, out: &mut String) {
                 out.push(',');
             }
             out.push(']');
+        }
+        Expr::Tuple { elements, .. } => {
+            out.push('(');
+            for el in elements {
+                fmt_expr(el, out);
+                out.push(',');
+            }
+            out.push(')');
         }
         Expr::Path { segments, .. } => out.push_str(&segments.join(".")),
         Expr::StructInit { path, fields, .. } => {

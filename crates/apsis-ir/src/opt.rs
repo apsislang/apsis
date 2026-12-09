@@ -11,6 +11,7 @@ pub struct OptStats {
     pub folded_constants: usize,
     pub algebraic_rewrites: usize,
     pub cse_eliminated: usize,
+    pub forwarded_loads: usize,
     pub folded_branches: usize,
     pub inlined_calls: usize,
     pub eliminated_dead_ops: usize,
@@ -24,6 +25,7 @@ pub fn optimize_module(module: &mut IrModule) -> OptStats {
         total.folded_constants += s.folded_constants;
         total.algebraic_rewrites += s.algebraic_rewrites;
         total.cse_eliminated += s.cse_eliminated;
+        total.forwarded_loads += s.forwarded_loads;
         total.folded_branches += s.folded_branches;
         total.eliminated_dead_ops += s.eliminated_dead_ops;
     }
@@ -624,6 +626,7 @@ pub fn optimize_fn(f: &mut IrFunction) -> OptStats {
     let block_insts: Vec<Vec<ValueId>> = f.blocks.iter().map(|b| b.insts.clone()).collect();
     for insts in &block_insts {
         let mut vn: BTreeMap<(u8, u8, ValueId, ValueId), ValueId> = BTreeMap::new();
+        let mut slot_val: BTreeMap<u32, ValueId> = BTreeMap::new();
         for &vid in insts {
             let mut op = f.ops[vid as usize];
             match op.opcode {
@@ -637,6 +640,15 @@ pub fn optimize_fn(f: &mut IrFunction) -> OptStats {
                 }
                 OpCode::Move if op.flags == 0 => {
                     op.b = resolve(op.b, &alias_of);
+                    slot_val.insert(op.a, op.b);
+                }
+                OpCode::Move if op.flags == 1 => {
+                    if alias_of[vid as usize] == vid {
+                        if let Some(&stored) = slot_val.get(&op.a) {
+                            alias_of[vid as usize] = resolve(stored, &alias_of);
+                            stats.forwarded_loads += 1;
+                        }
+                    }
                 }
                 OpCode::Add
                 | OpCode::Sub
@@ -664,6 +676,9 @@ pub fn optimize_fn(f: &mut IrFunction) -> OptStats {
                     let cidx = op.a as usize;
                     for arg in &mut f.calls[cidx].args {
                         *arg = resolve(*arg, &alias_of);
+                    }
+                    for &(_, slot) in &f.calls[cidx].inout_slots {
+                        slot_val.remove(&slot);
                     }
                 }
                 OpCode::BranchIf => {
@@ -863,7 +878,6 @@ pub fn optimize_fn(f: &mut IrFunction) -> OptStats {
                 matches!(
                     op.opcode,
                     OpCode::Param
-                        | OpCode::Move
                         | OpCode::Call
                         | OpCode::EffectCall
                         | OpCode::PushHandler
@@ -872,7 +886,7 @@ pub fn optimize_fn(f: &mut IrFunction) -> OptStats {
                         | OpCode::BranchIf
                         | OpCode::Ret
                         | OpCode::RetVoid
-                )
+                ) || (op.opcode == OpCode::Move && op.flags == 0)
             } else {
                 matches!(op.opcode, OpCode::Jump | OpCode::Ret | OpCode::RetVoid)
             };

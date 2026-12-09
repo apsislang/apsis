@@ -153,6 +153,11 @@ pub enum AssignOp {
     SubAssign,
     MulAssign,
     DivAssign,
+    BitAndAssign,
+    BitOrAssign,
+    BitXorAssign,
+    ShlAssign,
+    ShrAssign,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -183,6 +188,11 @@ pub enum Stmt {
         is_ghost: bool,
         name: String,
         ty: Option<Box<TypeExpr>>,
+        init: Box<Expr>,
+        span: Span,
+    },
+    TupleLet {
+        names: Vec<String>,
         init: Box<Expr>,
         span: Span,
     },
@@ -327,6 +337,10 @@ pub enum Expr {
         elements: Vec<Expr>,
         span: Span,
     },
+    Tuple {
+        elements: Vec<Expr>,
+        span: Span,
+    },
     Path {
         segments: Vec<String>,
         span: Span,
@@ -409,6 +423,7 @@ impl Expr {
             | Expr::StringLit { span, .. }
             | Expr::BoolLit { span, .. }
             | Expr::ArrayLit { span, .. }
+            | Expr::Tuple { span, .. }
             | Expr::Path { span, .. }
             | Expr::StructInit { span, .. }
             | Expr::Call { span, .. }

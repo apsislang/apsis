@@ -279,6 +279,11 @@ fn eval_stmts(stmts: &[Stmt], env: &mut BTreeMap<String, f64>) -> Option<f64> {
                     AssignOp::SubAssign => cur - rhs,
                     AssignOp::MulAssign => cur * rhs,
                     AssignOp::DivAssign => cur / rhs,
+                    AssignOp::BitAndAssign => ((cur as i64) & (rhs as i64)) as f64,
+                    AssignOp::BitOrAssign => ((cur as i64) | (rhs as i64)) as f64,
+                    AssignOp::BitXorAssign => ((cur as i64) ^ (rhs as i64)) as f64,
+                    AssignOp::ShlAssign => ((cur as i64).wrapping_shl((rhs as u32) & 63)) as f64,
+                    AssignOp::ShrAssign => (((cur as u64).wrapping_shr((rhs as u32) & 63)) as i64) as f64,
                 };
                 env.insert(target.clone(), next);
             }
@@ -310,6 +315,7 @@ fn eval_stmts(stmts: &[Stmt], env: &mut BTreeMap<String, f64>) -> Option<f64> {
             Stmt::While { .. }
             | Stmt::ForRange { .. }
             | Stmt::ForIn { .. }
+            | Stmt::TupleLet { .. }
             | Stmt::IndexAssign { .. }
             | Stmt::Match { .. } => return None,
         }
@@ -842,6 +848,7 @@ fn eval_stmts_interval(stmts: &[Stmt], env: &mut BTreeMap<String, Interval>) -> 
                     AssignOp::SubAssign => cur.sub(rhs),
                     AssignOp::MulAssign => cur.mul(rhs),
                     AssignOp::DivAssign => cur.div(rhs),
+                    _ => Interval::top(),
                 };
                 env.insert(target.clone(), next);
             }
@@ -901,6 +908,7 @@ fn eval_stmts_interval(stmts: &[Stmt], env: &mut BTreeMap<String, Interval>) -> 
             Stmt::While { .. }
             | Stmt::ForRange { .. }
             | Stmt::ForIn { .. }
+            | Stmt::TupleLet { .. }
             | Stmt::IndexAssign { .. }
             | Stmt::Match { .. } => return None,
         }
@@ -1428,6 +1436,9 @@ fn verify_refinement_stmts(
             Stmt::Defer { expr, .. } | Stmt::Expr { expr, .. } => {
                 check_expr_call_refinements(expr, env, ctx, diagnostics);
             }
+            Stmt::TupleLet { init, .. } => {
+                check_expr_call_refinements(init, env, ctx, diagnostics);
+            }
             Stmt::Break { .. } | Stmt::Continue { .. } | Stmt::GhostBlock { .. } => {}
             Stmt::Match { scrutinee, arms, .. } => {
                 check_expr_call_refinements(scrutinee, env, ctx, diagnostics);
@@ -1556,6 +1567,11 @@ fn check_stmts_loop_invariants(
                                 return false;
                             }
                         }
+                        AssignOp::BitAndAssign => ((cur as i64) & (v as i64)) as f64,
+                        AssignOp::BitOrAssign => ((cur as i64) | (v as i64)) as f64,
+                        AssignOp::BitXorAssign => ((cur as i64) ^ (v as i64)) as f64,
+                        AssignOp::ShlAssign => ((cur as i64).wrapping_shl((v as u32) & 63)) as f64,
+                        AssignOp::ShrAssign => (((cur as u64).wrapping_shr((v as u32) & 63)) as i64) as f64,
                     };
                     env.insert(target.clone(), next);
                 } else {
@@ -1632,6 +1648,7 @@ fn check_stmts_loop_invariants(
             Stmt::Defer { .. } | Stmt::Expr { .. } | Stmt::GhostBlock { .. } => {}
             Stmt::ForRange { .. }
             | Stmt::ForIn { .. }
+            | Stmt::TupleLet { .. }
             | Stmt::IndexAssign { .. }
             | Stmt::Match { .. } => return false,
         }

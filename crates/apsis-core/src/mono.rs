@@ -283,6 +283,9 @@ impl Monomorphizer {
                 }
                 self.rewrite_expr(init);
             }
+            Stmt::TupleLet { init, .. } => {
+                self.rewrite_expr(init);
+            }
             Stmt::Assign { value, .. } => self.rewrite_expr(value),
             Stmt::IndexAssign { index, value, .. } => {
                 self.rewrite_expr(index);
@@ -457,7 +460,7 @@ impl Monomorphizer {
                     }
                 }
             }
-            Expr::ArrayLit { elements, .. } => {
+            Expr::ArrayLit { elements, .. } | Expr::Tuple { elements, .. } => {
                 for el in elements {
                     self.rewrite_expr(el);
                 }
@@ -504,6 +507,9 @@ fn subst_stmt(stmt: &mut Stmt, subst: &BTreeMap<String, TypeExpr>) {
             if let Some(t) = ty {
                 subst_type_expr(t, subst);
             }
+            subst_expr(init, subst);
+        }
+        Stmt::TupleLet { init, .. } => {
             subst_expr(init, subst);
         }
         Stmt::Assign { value, .. } => subst_expr(value, subst),
@@ -655,7 +661,7 @@ fn subst_expr(expr: &mut Expr, subst: &BTreeMap<String, TypeExpr>) {
                 }
             }
         }
-        Expr::ArrayLit { elements, .. } => {
+        Expr::ArrayLit { elements, .. } | Expr::Tuple { elements, .. } => {
             for el in elements {
                 subst_expr(el, subst);
             }
