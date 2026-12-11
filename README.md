@@ -23,6 +23,19 @@ Apsis binds both extremes under one conserved mathematical type system—and com
 
 ---
 
+## Mission-Critical Domains & Golden Examples
+
+| Domain | What Apsis Verifies Statically | Runnable Examples |
+| :--- | :--- | :--- |
+| **Aerospace & Spaceflight** | `@profile(nasa_class_a)` / `ecss_cat_b` / `do178c_a`, `std.orbit` (vis-viva, Hohmann transfers, B-dot detumbling, CCSDS 133.0-B-2, CRC-16), radiation-hardened TMR voting, zero-heap WCET | [33_satellite_orbit_ccsds.apsis](examples/33_satellite_orbit_ccsds.apsis), [31_safety_medical_rail_space.apsis](examples/31_safety_medical_rail_space.apsis) |
+| **Robotics & Autonomous Vehicles** | Chain-canceling 3D `Pose[Camera -> Body -> World]`, counterfactual MPC rollouts, `std.world` contact physics, `std.control` PID/rate limiters, `@profile(iso26262_d)` | [04_drone_mpc.apsis](examples/04_drone_mpc.apsis), [35_os_optim_world.apsis](examples/35_os_optim_world.apsis) |
+| **Frontier AI & GPU Compute** | Static `Tensor` shapes, stateless 1st/2nd-order `grad`, `@shard(tp, dp)`, `i4`/`i2` quantization, direct NVIDIA PTX 8.0 / Metal / SPIR-V / WGSL kernels, `Claim[T]` epistemic gates & `~Budget` | [02_epistemic_triage.apsis](examples/02_epistemic_triage.apsis), [03_transformer_train.apsis](examples/03_transformer_train.apsis), [08_gpu_shader_kernel.apsis](examples/08_gpu_shader_kernel.apsis), [28_second_order_autodiff.apsis](examples/28_second_order_autodiff.apsis) |
+| **Medical, BCI & Industrial Safety** | `@profile(iec62304_c)` / `en50128_sil4` / `iec61508_sil4`, thermal `@envelope(watts, max_temp)`, Hamming(7,4) ECC, real-time `std.dsp` (EMA, FIR, biquad IIR) | [31_safety_medical_rail_space.apsis](examples/31_safety_medical_rail_space.apsis), [39_dsp_net_and_ir_opt.apsis](examples/39_dsp_net_and_ir_opt.apsis) |
+| **Bare-Metal Silicon & Kernels** | `@profile(freestanding)`, bit-exact `@layout` MMIO registers, lock-free SPSC rings, EDF RTOS scheduler, zero-heap `~Arena`, `std.net` | [01_uart_mmio.apsis](examples/01_uart_mmio.apsis), [38_baremetal_arm64_sync_arena_io.apsis](examples/38_baremetal_arm64_sync_arena_io.apsis) |
+| **Post-Quantum, ZK & Quantum** | Constant-time `Secret[T]`, NIST FIPS 203 ML-KEM NTT, `@enclave` TEEs, BN254 R1CS ZK circuits, linear `~Qubit` OpenQASM 3.0 & `adjoint_*` | [14_pqc_and_envelopes.apsis](examples/14_pqc_and_envelopes.apsis), [26_zk_r1cs_circuit.apsis](examples/26_zk_r1cs_circuit.apsis), [05_quantum_vqe.apsis](examples/05_quantum_vqe.apsis) |
+
+---
+
 ## Quickstart (`apsis` Zero-Dependency Sovereign Toolchain)
 
 Built in 100% pure Rust (`std` only—**zero external crates, zero LLVM, zero `ld`, zero `clang`, zero `nvcc`**):
