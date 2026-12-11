@@ -621,6 +621,27 @@ impl Parser {
             false
         };
 
+        // Tuple type: `(T1, T2, ...)`
+        if !is_linear && !is_dyn && self.eat(&TokenKind::LParen) {
+            let mut args = Vec::new();
+            while !matches!(self.peek().kind, TokenKind::RParen | TokenKind::Eof) {
+                let inner = self.parse_type_expr()?;
+                args.push(TypeArg::Type(Box::new(inner)));
+                if !self.eat(&TokenKind::Comma) {
+                    break;
+                }
+            }
+            let end = self.expect(&TokenKind::RParen, "`)` closing tuple type")?;
+            return Ok(TypeExpr {
+                is_linear: false,
+                is_dyn: false,
+                name: "__tuple".to_string(),
+                args,
+                refinement: None,
+                span: Span::new(start.start, end.end, start.line, start.col),
+            });
+        }
+
         let (name, mut end) = self.expect_ident("type name")?;
         let mut args = Vec::new();
 

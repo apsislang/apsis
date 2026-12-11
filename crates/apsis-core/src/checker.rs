@@ -683,6 +683,17 @@ impl Checker {
         }
 
         match te.name.as_str() {
+            "__tuple" => {
+                let elems = te
+                    .args
+                    .iter()
+                    .filter_map(|a| match a {
+                        TypeArg::Type(inner) => Some(self.lower_type(inner)),
+                        _ => None,
+                    })
+                    .collect();
+                Ty::Tuple(elems)
+            }
             "f32" | "f64" | "bf16" | "f16" | "fp8_e4m3" | "fp8_e5m2" | "mxfp4" | "i2" | "i4"
             | "i8" | "i16" | "i32" | "i64" | "u1" | "u2" | "u8" | "u13" | "u16" | "u32"
             | "u64" | "usize" => {

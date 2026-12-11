@@ -32,6 +32,26 @@ pub fn builtin_std_module(path: &[String]) -> Option<&'static str> {
             unit Hz
             unit B
             unit rad
+
+            const C_LIGHT: f64 = 299792458.0
+            const G_EARTH: f64 = 9.80665
+            const KELVIN_OFFSET: f64 = 273.15
+
+            fn ms_to_s(ms_val: f64) -> f64 {
+                return ms_val * 0.001
+            }
+            fn us_to_s(us_val: f64) -> f64 {
+                return us_val * 0.000001
+            }
+            fn km_to_m(km_val: f64) -> f64 {
+                return km_val * 1000.0
+            }
+            fn celsius_to_kelvin(c: f64) -> f64 {
+                return c + KELVIN_OFFSET
+            }
+            fn kelvin_to_celsius(k: f64) -> f64 {
+                return k - KELVIN_OFFSET
+            }
             "#,
         ),
         "std.space" => Some(

@@ -240,24 +240,83 @@ pub fn tokenize(src: &str) -> Result<Vec<Token>, Diagnostic> {
             continue;
         }
 
+        if ch == '\'' {
+            // Character literal (`'A'`, `'\n'`, `'\0'`, etc.) -> ASCII/Unicode scalar `i64`
+            i += 1;
+            col += 1;
+            if i >= bytes.len() {
+                return Err(Diagnostic::error(
+                    "E0001",
+                    "unterminated character literal",
+                    Span::new(start, i, line, start_col),
+                ));
+            }
+            let ch_val: i64 = if bytes[i] == b'\\' && i + 1 < bytes.len() {
+                i += 1;
+                col += 1;
+                let esc = bytes[i] as char;
+                i += 1;
+                col += 1;
+                match esc {
+                    'n' => b'\n' as i64,
+                    'r' => b'\r' as i64,
+                    't' => b'\t' as i64,
+                    '0' => 0,
+                    '\\' => b'\\' as i64,
+                    '\'' => b'\'' as i64,
+                    other => {
+                        return Err(Diagnostic::error(
+                            "E0001",
+                            format!("invalid escape sequence `\\{other}` in character literal"),
+                            Span::new(start, i, line, start_col),
+                        ));
+                    }
+                }
+            } else {
+                let c = bytes[i] as i64;
+                i += 1;
+                col += 1;
+                c
+            };
+            if i >= bytes.len() || bytes[i] != b'\'' {
+                return Err(Diagnostic::error(
+                    "E0001",
+                    "unterminated character literal (expected closing `'`)",
+                    Span::new(start, i, line, start_col),
+                ));
+            }
+            i += 1;
+            col += 1;
+            tokens.push(Token {
+                kind: TokenKind::IntLit {
+                    value: ch_val,
+                    unit: None,
+                },
+                span: Span::new(start, i, line, start_col),
+            });
+            continue;
+        }
+
         if ch.is_ascii_digit() {
-            // Hexadecimal (`0x1234_ABCD`) and binary (`0b1010_0101`) integer literals
-            if ch == '0' && i + 1 < bytes.len() && matches!(bytes[i + 1], b'x' | b'X' | b'b' | b'B')
+            // Hexadecimal (`0x1234_ABCD`), octal (`0o755`), and binary (`0b1010_0101`) integer literals
+            if ch == '0'
+                && i + 1 < bytes.len()
+                && matches!(bytes[i + 1], b'x' | b'X' | b'o' | b'O' | b'b' | b'B')
             {
-                let radix = if matches!(bytes[i + 1], b'x' | b'X') {
-                    16
-                } else {
-                    2
+                let radix = match bytes[i + 1] {
+                    b'x' | b'X' => 16,
+                    b'o' | b'O' => 8,
+                    _ => 2,
                 };
                 i += 2;
                 col += 2;
                 let dstart = i;
                 while i < bytes.len() {
                     let c = bytes[i] as char;
-                    let valid_digit = if radix == 16 {
-                        c.is_ascii_hexdigit()
-                    } else {
-                        matches!(c, '0' | '1')
+                    let valid_digit = match radix {
+                        16 => c.is_ascii_hexdigit(),
+                        8 => matches!(c, '0'..='7'),
+                        _ => matches!(c, '0' | '1'),
                     };
                     if valid_digit || c == '_' {
                         i += 1;

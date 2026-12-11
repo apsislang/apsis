@@ -685,5 +685,17 @@ mod tests {
         let mut vm = Vm::new(&ir, Timeline::new_live());
         let (res, _) = vm.call_fn("main", vec![]).expect("vm ok");
         assert_eq!(res, Val::Int(43));
+
+        // Store-to-load forwarding + unused-slot DSE must eliminate all Move ops in `main`!
+        let live_moves = mf
+            .blocks
+            .iter()
+            .flat_map(|bb| bb.insts.iter())
+            .filter(|&&vid| mf.ops[vid as usize].opcode == OpCode::Move)
+            .count();
+        assert_eq!(
+            live_moves, 0,
+            "inlining + forwarding + DSE must eliminate all temporary Move ops in `main`, got {live_moves}"
+        );
     }
 }

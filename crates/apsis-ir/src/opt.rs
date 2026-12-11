@@ -12,6 +12,7 @@ pub struct OptStats {
     pub algebraic_rewrites: usize,
     pub cse_eliminated: usize,
     pub forwarded_loads: usize,
+    pub dead_stores_eliminated: usize,
     pub folded_branches: usize,
     pub inlined_calls: usize,
     pub eliminated_dead_ops: usize,
@@ -26,6 +27,7 @@ pub fn optimize_module(module: &mut IrModule) -> OptStats {
         total.algebraic_rewrites += s.algebraic_rewrites;
         total.cse_eliminated += s.cse_eliminated;
         total.forwarded_loads += s.forwarded_loads;
+        total.dead_stores_eliminated += s.dead_stores_eliminated;
         total.folded_branches += s.folded_branches;
         total.eliminated_dead_ops += s.eliminated_dead_ops;
     }
@@ -685,6 +687,31 @@ pub fn optimize_fn(f: &mut IrFunction) -> OptStats {
                     let bidx = op.a as usize;
                     f.branches[bidx].cond = resolve(f.branches[bidx].cond, &alias_of);
                 }
+                OpCode::VerifyOr => {
+                    let v = &mut f.verifies[op.a as usize];
+                    v.claim = resolve(v.claim, &alias_of);
+                    for c in &mut v.captures {
+                        *c = resolve(*c, &alias_of);
+                    }
+                    v.fallback = resolve(v.fallback, &alias_of);
+                }
+                OpCode::PushHandler => {
+                    for arm in &mut f.handlers[op.a as usize].arms {
+                        for c in &mut arm.captures {
+                            *c = resolve(*c, &alias_of);
+                        }
+                    }
+                }
+                OpCode::StructInit => {
+                    for (_, fv) in &mut f.structs[op.a as usize].fields {
+                        *fv = resolve(*fv, &alias_of);
+                    }
+                }
+                OpCode::ArrayLit => {
+                    for ev in &mut f.arrays[op.a as usize] {
+                        *ev = resolve(*ev, &alias_of);
+                    }
+                }
                 _ => {}
             }
             f.ops[vid as usize] = op;
@@ -865,28 +892,57 @@ pub fn optimize_fn(f: &mut IrFunction) -> OptStats {
         }
     }
 
+    // Pass 3.5: Unused-Slot Dead-Store Elimination (DSE)
+    // Any local slot never loaded by a reachable un-forwarded `Move(flags=1)` and never mutated
+    // via `inout_slots` does not need its `Move(flags=0)` stores seeded as DCE roots.
+    let mut used_slots: BTreeSet<u32> = BTreeSet::new();
+    for (bi, bb) in f.blocks.iter().enumerate() {
+        if !reachable_bbs.contains(&bi) {
+            continue;
+        }
+        for &vid in &bb.insts {
+            let op = f.ops[vid as usize];
+            if op.opcode == OpCode::Move && op.flags == 1 && alias_of[vid as usize] == vid {
+                used_slots.insert(op.a);
+            } else if matches!(op.opcode, OpCode::Call | OpCode::EffectCall) {
+                for &(_, slot) in &f.calls[op.a as usize].inout_slots {
+                    used_slots.insert(slot);
+                }
+            }
+        }
+    }
+
     let mut live: BTreeSet<ValueId> = BTreeSet::new();
     let mut worklist: Vec<ValueId> = Vec::new();
 
-    // Seed roots: terminators, calls, slot writes, parameters in reachable blocks
+    // Seed roots: terminators, calls, live slot writes, parameters in reachable blocks
     // (For unreachable blocks, keep only their terminator so all CFG blocks remain well-formed for GPU/CPU emitters.)
     for (bi, bb) in f.blocks.iter().enumerate() {
         let is_reachable = reachable_bbs.contains(&bi);
         for &vid in &bb.insts {
             let op = f.ops[vid as usize];
             let is_root = if is_reachable {
-                matches!(
-                    op.opcode,
-                    OpCode::Param
-                        | OpCode::Call
-                        | OpCode::EffectCall
-                        | OpCode::PushHandler
-                        | OpCode::PopHandler
-                        | OpCode::Jump
-                        | OpCode::BranchIf
-                        | OpCode::Ret
-                        | OpCode::RetVoid
-                ) || (op.opcode == OpCode::Move && op.flags == 0)
+                if op.opcode == OpCode::Move && op.flags == 0 {
+                    if used_slots.contains(&op.a) {
+                        true
+                    } else {
+                        stats.dead_stores_eliminated += 1;
+                        false
+                    }
+                } else {
+                    matches!(
+                        op.opcode,
+                        OpCode::Param
+                            | OpCode::Call
+                            | OpCode::EffectCall
+                            | OpCode::PushHandler
+                            | OpCode::PopHandler
+                            | OpCode::Jump
+                            | OpCode::BranchIf
+                            | OpCode::Ret
+                            | OpCode::RetVoid
+                    )
+                }
             } else {
                 matches!(op.opcode, OpCode::Jump | OpCode::Ret | OpCode::RetVoid)
             };

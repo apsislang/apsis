@@ -3259,5 +3259,24 @@ mod tests {
             arm64_emu::execute_freestanding_arm64(&arm64_42, 200_000).unwrap(),
             133
         );
+
+        // 7. Golden example 43: SROA tuple-returning functions, char/octal literals, std.units
+        let s43 = std::fs::read_to_string(
+            workspace_root().join("examples/43_tuple_returns_char_octal_and_dse.apsis"),
+        )
+        .unwrap();
+        let (ast43, _) = apsis_core::check_source(&s43).expect("example 43 check");
+        let ir43 = apsis_ir::lower_module(&ast43);
+        let mut vm43 = apsis_ir::vm::Vm::new(&ir43, apsis_ir::vm::Timeline::new_live());
+        let (v43, _) = vm43.call_fn("main", vec![]).expect("vm 43 ok");
+        assert_eq!(v43, apsis_ir::vm::Val::Int(478));
+        assert_eq!(run_linux_x64(&s43).exit_code, 478);
+        assert_eq!(run_win_x64(&s43), 478);
+        assert_eq!(compile_and_emulate_rv64(&s43).unwrap(), 478);
+        let arm64_43 = emit_target_binary(&ir43, Target::FreestandingArm64).unwrap();
+        assert_eq!(
+            arm64_emu::execute_freestanding_arm64(&arm64_43, 200_000).unwrap(),
+            478
+        );
     }
 }

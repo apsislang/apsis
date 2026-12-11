@@ -1566,6 +1566,24 @@ fn lower_stmts(b: &mut FnBuilder<'_>, stmts: &[Stmt]) {
                         }
                     }
                 }
+                if let Some(elem_tys) = infer_tuple_return_types(b, init) {
+                    let mut dest_slots = Vec::with_capacity(elem_tys.len());
+                    for (idx, &ety) in elem_tys.iter().enumerate() {
+                        let init_v = if ety == IrType::F64 {
+                            b.const_float(0.0)
+                        } else {
+                            b.const_int(0)
+                        };
+                        let slot_name = format!("{name}__t_{idx}");
+                        b.alloc_slot(&slot_name, ety, init_v);
+                        let &(slot, _) = b.locals.get(&slot_name).unwrap();
+                        dest_slots.push((idx.to_string(), slot, ety));
+                    }
+                    if try_lower_expr_into_struct_slots(b, init, &dest_slots) {
+                        b.tuple_locals.insert(name.clone(), elem_tys);
+                        continue;
+                    }
+                }
                 // Zero-overhead struct scalarization (SROA) for flat scalar structs!
                 if let Expr::StructInit { path, fields, .. } = init.as_ref() {
                     if path.len() == 1 {
@@ -1666,7 +1684,29 @@ fn lower_stmts(b: &mut FnBuilder<'_>, stmts: &[Stmt]) {
                             }
                         }
                     }
-                    _ => {}
+                    _ => {
+                        if let Some(elem_tys) = infer_tuple_return_types(b, init) {
+                            let mut dest_slots = Vec::with_capacity(elem_tys.len());
+                            for (idx, &ety) in elem_tys.iter().enumerate() {
+                                let init_v = if ety == IrType::F64 {
+                                    b.const_float(0.0)
+                                } else {
+                                    b.const_int(0)
+                                };
+                                let bind_name = names
+                                    .get(idx)
+                                    .filter(|n| n.as_str() != "_")
+                                    .cloned()
+                                    .unwrap_or_else(|| {
+                                        format!("__tuple_discard_{}_{idx}", b.func.num_locals)
+                                    });
+                                b.alloc_slot(&bind_name, ety, init_v);
+                                let &(slot, _) = b.locals.get(&bind_name).unwrap();
+                                dest_slots.push((idx.to_string(), slot, ety));
+                            }
+                            let _ = try_lower_expr_into_struct_slots(b, init, &dest_slots);
+                        }
+                    }
                 }
             }
             Stmt::Assign {
@@ -2288,6 +2328,36 @@ fn reload_slots(b: &mut FnBuilder<'_>) {
     }
 }
 
+fn infer_tuple_return_types(b: &FnBuilder<'_>, expr: &Expr) -> Option<Vec<IrType>> {
+    if let Expr::Call { callee, .. } = expr {
+        if let Expr::Path { segments, .. } = callee.as_ref() {
+            let cname = segments.join(".");
+            if let Some(fdecl) = b.user_fns.get(&cname) {
+                if let Some(ret) = &fdecl.ret_ty {
+                    if ret.name == "__tuple" {
+                        let tys: Vec<IrType> = ret
+                            .args
+                            .iter()
+                            .filter_map(|a| match a {
+                                TypeArg::Type(inner) => Some(match inner.name.as_str() {
+                                    "f32" | "f64" | "bf16" | "f16" => IrType::F64,
+                                    "bool" => IrType::Bool,
+                                    _ => IrType::I64,
+                                }),
+                                _ => None,
+                            })
+                            .collect();
+                        if !tys.is_empty() {
+                            return Some(tys);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    None
+}
+
 fn infer_struct_return_type(b: &FnBuilder<'_>, expr: &Expr) -> Option<String> {
     match expr {
         Expr::StructInit { path, .. } if path.len() == 1 && b.scalar_structs.contains_key(&path[0]) => {
@@ -2359,6 +2429,26 @@ fn try_lower_expr_into_struct_slots(
                 };
                 b.emit(OpCode::Move, *fty, 0, *slot, fv);
                 b.slot_values.insert(*slot, fv);
+            }
+            true
+        }
+        Expr::Tuple { elements, .. } => {
+            for (idx, el) in elements.iter().enumerate() {
+                if let Some((_, slot, ety)) = dest_slots.get(idx) {
+                    let (ev, _) = lower_expr(b, el);
+                    b.emit(OpCode::Move, *ety, 0, *slot, ev);
+                    b.slot_values.insert(*slot, ev);
+                }
+            }
+            true
+        }
+        Expr::Path { segments, .. }
+            if segments.len() == 1 && b.tuple_locals.contains_key(&segments[0]) =>
+        {
+            for (idx, (_, slot, ety)) in dest_slots.iter().enumerate() {
+                let (ev, _) = b.read_var(&format!("{}__t_{idx}", segments[0]));
+                b.emit(OpCode::Move, *ety, 0, *slot, ev);
+                b.slot_values.insert(*slot, ev);
             }
             true
         }
@@ -2939,6 +3029,28 @@ fn lower_expr(b: &mut FnBuilder<'_>, expr: &Expr) -> (ValueId, IrType) {
                 if let Ok(idx) = field.parse::<usize>() {
                     if let Some(el) = elements.get(idx) {
                         return lower_expr(b, el);
+                    }
+                }
+            }
+            if let Some(elem_tys) = infer_tuple_return_types(b, receiver) {
+                if let Ok(idx) = field.parse::<usize>() {
+                    if idx < elem_tys.len() {
+                        let tmp = format!("__tmp_tup_{}", b.func.num_locals);
+                        let mut dest_slots = Vec::with_capacity(elem_tys.len());
+                        for (i, &ety) in elem_tys.iter().enumerate() {
+                            let init_v = if ety == IrType::F64 {
+                                b.const_float(0.0)
+                            } else {
+                                b.const_int(0)
+                            };
+                            let sname = format!("{tmp}__t_{i}");
+                            b.alloc_slot(&sname, ety, init_v);
+                            let &(slot, _) = b.locals.get(&sname).unwrap();
+                            dest_slots.push((i.to_string(), slot, ety));
+                        }
+                        if try_lower_expr_into_struct_slots(b, receiver, &dest_slots) {
+                            return b.read_var(&format!("{tmp}__t_{idx}"));
+                        }
                     }
                 }
             }
