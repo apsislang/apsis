@@ -28,35 +28,38 @@ Apsis binds both extremes under one conserved mathematical type system—and com
 Built in 100% pure Rust (`std` only—**zero external crates, zero LLVM, zero `ld`, zero `clang`, zero `nvcc`**):
 
 ```bash
-# 1. Verify all 43 golden .apsis examples + run `@test` suite (~22 ms)
+# 1. Verify all 43 golden .apsis examples + run `@test` suite (~24 ms)
 cargo run -p apsis-cli -- check examples --lock
 cargo run -p apsis-cli -- test examples
 
-# 2. Build & run the Stage-1 self-hosted bytecode & ARM64 compiler natively on Apple Silicon
+# 2. Execute bit-identically across 5 ISAs (VM, Linux x86_64, Windows PE32+, ARM64, RV64IMFD) with zero QEMU
+cargo run -p apsis-cli -- run examples/43_tuple_returns_char_octal_and_dse.apsis --target all
+
+# 3. Build & run the Stage-1 bytecode & ARM64 demo natively on Apple Silicon
 cargo run -p apsis-cli -- build examples/11_selfhost_bytecode_compiler.apsis -o /tmp/apsis_stage1
 /tmp/apsis_stage1
 
-# 3. Run 3D SE(3) Pose + counterfactual Drone MPC world-model rollouts
+# 4. Run 3D SE(3) Pose + counterfactual Drone MPC world-model rollouts
 cargo run -p apsis-cli -- run examples/04_drone_mpc.apsis
 
-# 3. Run exact 2^n quantum state-vector VQE simulation & emit OpenQASM 3.0 hardware circuit
+# 5. Run exact 2^n quantum state-vector VQE simulation & emit OpenQASM 3.0 hardware circuit
 cargo run -p apsis-cli -- run examples/05_quantum_vqe.apsis
 cargo run -p apsis-cli -- build examples/05_quantum_vqe.apsis --target qasm3 -o /tmp/vqe.qasm
 
-# 4. Run 2D Tensor grad_mse training + 2-bit DNA/SQL @literal validation + enum match
+# 6. Run 2D Tensor grad_mse training + 2-bit DNA/SQL @literal validation + enum match
 cargo run -p apsis-cli -- run examples/09_bio_sql_domains.apsis
 
-# 5. Emit Zero-LLVM GPU Compute Kernels (NVIDIA PTX 8.0, Apple Metal, Vulkan SPIR-V 1.6, WebGPU WGSL)
+# 7. Emit Zero-LLVM GPU Compute Kernels (NVIDIA PTX 8.0, Apple Metal, Vulkan SPIR-V 1.6, WebGPU WGSL)
 cargo run -p apsis-cli -- build examples/08_gpu_shader_kernel.apsis --target ptx -o /tmp/spring.ptx
 cargo run -p apsis-cli -- build examples/08_gpu_shader_kernel.apsis --target metal -o /tmp/spring.metal
 cargo run -p apsis-cli -- build examples/08_gpu_shader_kernel.apsis --target spirv -o /tmp/spring.spv
 cargo run -p apsis-cli -- build examples/08_gpu_shader_kernel.apsis --target wgsl -o /tmp/spring.wgsl
 
-# 6. Generate the self-contained apsislang.org WebAssembly browser playground
+# 8. Generate the self-contained apsislang.org WebAssembly browser playground
 cargo run -p apsis-cli -- playground -o /tmp/apsis_web
 
-# 7. Run full compiler test suite & strict Clippy lints
-cargo test
+# 9. Run full compiler test suite & strict Clippy lints
+cargo clippy --all-targets -- -D warnings && cargo test
 ```
 
 ---

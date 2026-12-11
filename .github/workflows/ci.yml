@@ -1,0 +1,40 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  verify:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+
+      - name: Strict Clippy lints
+        run: cargo clippy --all-targets -- -D warnings
+
+      - name: Run full compiler & codegen test suite
+        run: cargo test
+
+      - name: Verify all golden examples
+        run: cargo run -p apsis-cli -- check examples
+
+      - name: Run @test suite across examples
+        run: cargo run -p apsis-cli -- test examples
+
+      - name: Differential 5-ISA execution (VM, x86_64 ELF64, Windows PE32+, ARM64, RV64IMFD)
+        run: cargo run -p apsis-cli -- run examples/43_tuple_returns_char_octal_and_dse.apsis --target all
