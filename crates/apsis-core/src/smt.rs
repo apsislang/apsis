@@ -80,11 +80,42 @@ impl RefinementCtx {
             .map(|p| self.resolve_type_range(&p.ty))
             .collect();
         self.fn_param_ranges.insert(f.name.clone(), pranges);
+
+        let mut ret_iv = Interval::top();
         if let Some(rt) = &f.ret_ty {
-            if let Some(r) = self.resolve_type_range(rt) {
-                self.fn_ret_ranges.insert(f.name.clone(), r);
+            if let Some((lo, hi)) = self.resolve_type_range(rt) {
+                ret_iv = ret_iv.meet(Interval { lo, hi });
             }
         }
+        // Inter-procedural SPARK `ensures` postcondition bound extraction:
+        // extract static bounds on the return value (e.g. `ensures |r| r >= 1 && r <= 100`)
+        // so callers automatically inherit proved callee postconditions.
+        for ens in &f.ensures {
+            let (res_name, body) = match ens {
+                Expr::Closure { params, body, .. } => (
+                    params.first().map(String::as_str).unwrap_or("result"),
+                    body.as_ref(),
+                ),
+                other => ("result", other),
+            };
+            let mut r_env: BTreeMap<String, Interval> = self
+                .const_vals
+                .iter()
+                .map(|(k, &v)| (k.clone(), Interval::point(v)))
+                .collect();
+            r_env.insert(res_name.to_string(), ret_iv);
+            refine_interval_env(body, true, &mut r_env);
+            if let Some(&refined) = r_env.get(res_name) {
+                if !refined.is_empty() {
+                    ret_iv = ret_iv.meet(refined);
+                }
+            }
+        }
+        if !ret_iv.is_empty() && (ret_iv.lo.is_finite() || ret_iv.hi.is_finite()) {
+            self.fn_ret_ranges
+                .insert(f.name.clone(), (ret_iv.lo, ret_iv.hi));
+        }
+
         if !f.requires.is_empty() {
             let pnames: Vec<String> = f.params.iter().map(|p| p.name.clone()).collect();
             self.fn_requires
@@ -774,7 +805,7 @@ fn check_interval_contracts(f: &FnDecl, ctx: &RefinementCtx) -> IntervalVerdict 
     }
 
     let pre_env = env.clone();
-    let ret_iv = match eval_stmts_interval(&f.body, &mut env) {
+    let ret_iv = match eval_stmts_interval(&f.body, &mut env, Some(ctx)) {
         Some(iv) => iv,
         None if f.ret_ty.is_none() => Interval::point(0.0),
         None => return IntervalVerdict::Unknown,
@@ -879,18 +910,22 @@ fn refine_interval_env(expr: &Expr, truth: bool, env: &mut BTreeMap<String, Inte
     }
 }
 
-fn eval_stmts_interval(stmts: &[Stmt], env: &mut BTreeMap<String, Interval>) -> Option<Interval> {
+fn eval_stmts_interval(
+    stmts: &[Stmt],
+    env: &mut BTreeMap<String, Interval>,
+    ctx: Option<&RefinementCtx>,
+) -> Option<Interval> {
     let mut joined_ret: Option<Interval> = None;
     for stmt in stmts {
         match stmt {
             Stmt::Let { name, init, .. } => {
-                let iv = eval_expr_interval(init, env)?;
+                let iv = eval_expr_interval_inner(init, env, ctx)?;
                 env.insert(name.clone(), iv);
             }
             Stmt::Assign {
                 target, op, value, ..
             } => {
-                let rhs = eval_expr_interval(value, env)?;
+                let rhs = eval_expr_interval_inner(value, env, ctx)?;
                 let cur = env.get(target).copied().unwrap_or_else(Interval::top);
                 let next = match op {
                     AssignOp::Assign => rhs,
@@ -910,11 +945,11 @@ fn eval_stmts_interval(stmts: &[Stmt], env: &mut BTreeMap<String, Interval>) -> 
             } => {
                 let mut then_env = env.clone();
                 refine_interval_env(cond, true, &mut then_env);
-                let then_ret = eval_stmts_interval(then_body, &mut then_env);
+                let then_ret = eval_stmts_interval(then_body, &mut then_env, ctx);
 
                 let mut else_env = env.clone();
                 refine_interval_env(cond, false, &mut else_env);
-                let else_ret = eval_stmts_interval(else_body, &mut else_env);
+                let else_ret = eval_stmts_interval(else_body, &mut else_env, ctx);
 
                 for (k, v_then) in &then_env {
                     let merged = match else_env.get(k) {
@@ -942,7 +977,7 @@ fn eval_stmts_interval(stmts: &[Stmt], env: &mut BTreeMap<String, Interval>) -> 
             }
             Stmt::Return { expr, .. } => {
                 let r = match expr {
-                    Some(e) => eval_expr_interval(e, env)?,
+                    Some(e) => eval_expr_interval_inner(e, env, ctx)?,
                     None => Interval::point(0.0),
                 };
                 return Some(match joined_ret {
@@ -950,8 +985,16 @@ fn eval_stmts_interval(stmts: &[Stmt], env: &mut BTreeMap<String, Interval>) -> 
                     None => r,
                 });
             }
-            Stmt::Expr { .. }
-            | Stmt::Defer { .. }
+            Stmt::Expr { expr, .. } => {
+                if let Expr::Call { callee, args, .. } = expr.as_ref() {
+                    if let Expr::Path { segments, .. } = callee.as_ref() {
+                        if segments.len() == 1 && segments[0] == "assert" && args.len() == 1 {
+                            refine_interval_env(&args[0].expr, true, env);
+                        }
+                    }
+                }
+            }
+            Stmt::Defer { .. }
             | Stmt::Break { .. }
             | Stmt::Continue { .. }
             | Stmt::GhostBlock { .. } => {}
@@ -977,12 +1020,20 @@ fn eval_stmts_interval(stmts: &[Stmt], env: &mut BTreeMap<String, Interval>) -> 
 }
 
 fn eval_expr_interval(expr: &Expr, env: &BTreeMap<String, Interval>) -> Option<Interval> {
+    eval_expr_interval_inner(expr, env, None)
+}
+
+fn eval_expr_interval_inner(
+    expr: &Expr,
+    env: &BTreeMap<String, Interval>,
+    ctx: Option<&RefinementCtx>,
+) -> Option<Interval> {
     match expr {
         Expr::IntLit { value, .. } => Some(Interval::point(*value as f64)),
         Expr::FloatLit { value, .. } => Some(Interval::point(*value)),
         Expr::Path { segments, .. } if segments.len() == 1 => env.get(&segments[0]).copied(),
         Expr::UnaryNeg { inner, .. } => {
-            let iv = eval_expr_interval(inner, env)?;
+            let iv = eval_expr_interval_inner(inner, env, ctx)?;
             Some(Interval {
                 lo: -iv.hi,
                 hi: -iv.lo,
@@ -998,12 +1049,15 @@ fn eval_expr_interval(expr: &Expr, env: &BTreeMap<String, Interval>) -> Option<I
             refine_interval_env(cond, true, &mut te);
             let mut ee = env.clone();
             refine_interval_env(cond, false, &mut ee);
-            Some(eval_expr_interval(then_expr, &te)?.join(eval_expr_interval(else_expr, &ee)?))
+            Some(
+                eval_expr_interval_inner(then_expr, &te, ctx)?
+                    .join(eval_expr_interval_inner(else_expr, &ee, ctx)?),
+            )
         }
         Expr::MatchExpr {
             scrutinee, arms, ..
         } => {
-            let siv = eval_expr_interval(scrutinee, env).unwrap_or_else(Interval::top);
+            let siv = eval_expr_interval_inner(scrutinee, env, ctx).unwrap_or_else(Interval::top);
             let mut joined: Option<Interval> = None;
             for arm in arms {
                 let mut arm_env = env.clone();
@@ -1014,10 +1068,12 @@ fn eval_expr_interval(expr: &Expr, env: &BTreeMap<String, Interval>) -> Option<I
                     refine_interval_env(guard, true, &mut arm_env);
                 }
                 if let Some((last, init_stmts)) = arm.body.split_last() {
-                    let _ = eval_stmts_interval(init_stmts, &mut arm_env);
+                    let _ = eval_stmts_interval(init_stmts, &mut arm_env, ctx);
                     let aiv = match last {
-                        Stmt::Expr { expr, .. } => eval_expr_interval(expr, &arm_env)?,
-                        Stmt::Return { expr: Some(e), .. } => eval_expr_interval(e, &arm_env)?,
+                        Stmt::Expr { expr, .. } => eval_expr_interval_inner(expr, &arm_env, ctx)?,
+                        Stmt::Return { expr: Some(e), .. } => {
+                            eval_expr_interval_inner(e, &arm_env, ctx)?
+                        }
                         _ => return None,
                     };
                     joined = Some(match joined {
@@ -1038,42 +1094,47 @@ fn eval_expr_interval(expr: &Expr, env: &BTreeMap<String, Interval>) -> Option<I
                             old_env.insert(orig.to_string(), v);
                         }
                     }
-                    return eval_expr_interval(&args[0].expr, &old_env);
+                    return eval_expr_interval_inner(&args[0].expr, &old_env, ctx);
                 }
                 if matches!(name.as_str(), "abs" | "abs_i64" | "abs_f64") && args.len() == 1 {
-                    return Some(eval_expr_interval(&args[0].expr, env)?.abs());
+                    return Some(eval_expr_interval_inner(&args[0].expr, env, ctx)?.abs());
                 }
                 if matches!(name.as_str(), "clamp" | "clamp_i64" | "clamp_f64") && args.len() == 3 {
-                    let x = eval_expr_interval(&args[0].expr, env)?;
-                    let lo = eval_expr_interval(&args[1].expr, env)?;
-                    let hi = eval_expr_interval(&args[2].expr, env)?;
+                    let x = eval_expr_interval_inner(&args[0].expr, env, ctx)?;
+                    let lo = eval_expr_interval_inner(&args[1].expr, env, ctx)?;
+                    let hi = eval_expr_interval_inner(&args[2].expr, env, ctx)?;
                     return Some(Interval {
                         lo: x.lo.clamp(lo.lo, hi.hi),
                         hi: x.hi.clamp(lo.lo, hi.hi),
                     });
                 }
                 if matches!(name.as_str(), "min" | "min_i64" | "min_f64") && args.len() == 2 {
-                    let a = eval_expr_interval(&args[0].expr, env)?;
-                    let b = eval_expr_interval(&args[1].expr, env)?;
+                    let a = eval_expr_interval_inner(&args[0].expr, env, ctx)?;
+                    let b = eval_expr_interval_inner(&args[1].expr, env, ctx)?;
                     return Some(Interval {
                         lo: a.lo.min(b.lo),
                         hi: a.hi.min(b.hi),
                     });
                 }
                 if matches!(name.as_str(), "max" | "max_i64" | "max_f64") && args.len() == 2 {
-                    let a = eval_expr_interval(&args[0].expr, env)?;
-                    let b = eval_expr_interval(&args[1].expr, env)?;
+                    let a = eval_expr_interval_inner(&args[0].expr, env, ctx)?;
+                    let b = eval_expr_interval_inner(&args[1].expr, env, ctx)?;
                     return Some(Interval {
                         lo: a.lo.max(b.lo),
                         hi: a.hi.max(b.hi),
                     });
                 }
+                if let Some(c) = ctx {
+                    if let Some(&(lo, hi)) = c.fn_ret_ranges.get(&name) {
+                        return Some(Interval { lo, hi });
+                    }
+                }
             }
             None
         }
         Expr::Binary { op, lhs, rhs, .. } => {
-            let l = eval_expr_interval(lhs, env)?;
-            let r = eval_expr_interval(rhs, env)?;
+            let l = eval_expr_interval_inner(lhs, env, ctx)?;
+            let r = eval_expr_interval_inner(rhs, env, ctx)?;
             match op {
                 BinOp::Add => Some(l.add(r)),
                 BinOp::Sub => Some(l.sub(r)),
@@ -1098,6 +1159,15 @@ fn check_interval_predicate(expr: &Expr, env: &BTreeMap<String, Interval>) -> Op
         return match (a, b) {
             (Some(true), Some(true)) => Some(true),
             (Some(false), _) | (_, Some(false)) => Some(false),
+            _ => None,
+        };
+    }
+    if *op == BinOp::Or {
+        let a = check_interval_predicate(lhs, env);
+        let b = check_interval_predicate(rhs, env);
+        return match (a, b) {
+            (Some(true), _) | (_, Some(true)) => Some(true),
+            (Some(false), Some(false)) => Some(false),
             _ => None,
         };
     }
@@ -1140,6 +1210,24 @@ fn check_interval_predicate(expr: &Expr, env: &BTreeMap<String, Interval>) -> Op
                 None
             }
         }
+        BinOp::Eq => {
+            if l.lo == l.hi && r.lo == r.hi && (l.lo - r.lo).abs() < 1e-12 {
+                Some(true)
+            } else if l.hi < r.lo || r.hi < l.lo {
+                Some(false)
+            } else {
+                None
+            }
+        }
+        BinOp::NotEq => {
+            if l.hi < r.lo || r.hi < l.lo {
+                Some(true)
+            } else if l.lo == l.hi && r.lo == r.hi && (l.lo - r.lo).abs() < 1e-12 {
+                Some(false)
+            } else {
+                None
+            }
+        }
         _ => None,
     }
 }
@@ -1149,15 +1237,7 @@ fn eval_expr_interval_ctx(
     env: &BTreeMap<String, Interval>,
     ctx: &RefinementCtx,
 ) -> Option<Interval> {
-    if let Expr::Call { callee, .. } = expr {
-        if let Expr::Path { segments, .. } = callee.as_ref() {
-            let name = segments.join(".");
-            if let Some(&(lo, hi)) = ctx.fn_ret_ranges.get(&name) {
-                return Some(Interval { lo, hi });
-            }
-        }
-    }
-    eval_expr_interval(expr, env)
+    eval_expr_interval_inner(expr, env, Some(ctx))
 }
 
 fn verify_refinement_subtypes(
@@ -1556,6 +1636,18 @@ fn has_loop_contract(stmts: &[Stmt]) -> bool {
             Stmt::Match { arms, .. } if arms.iter().any(|a| has_loop_contract(&a.body)) => {
                 return true;
             }
+            Stmt::Expr { expr, .. } => {
+                if let Expr::Call { callee, args, .. } = expr.as_ref() {
+                    if let Expr::Path { segments, .. } = callee.as_ref() {
+                        if segments.len() == 1
+                            && matches!(segments[0].as_str(), "assert" | "ghost_assert")
+                            && args.len() == 1
+                        {
+                            return true;
+                        }
+                    }
+                }
+            }
             _ => {}
         }
     }
@@ -1563,9 +1655,9 @@ fn has_loop_contract(stmts: &[Stmt]) -> bool {
 }
 
 /// Verifies `while cond invariant inv decreases dec { ... }` base-case (entry) and inductive-step
-/// (per-iteration preservation) invariants (`E0506`) plus SPARK `decreases` termination variants
-/// (`E0512`: non-negative while condition holds, strictly decreasing on every iteration) across
-/// sampled inputs satisfying `requires`.
+/// (per-iteration preservation) invariants (`E0506`), SPARK `decreases` termination variants
+/// (`E0512`: non-negative while condition holds, strictly decreasing on every iteration), and
+/// static `assert(...)` / `ghost_assert(...)` checks (`E0513`) across sampled inputs satisfying `requires`.
 fn verify_loop_invariants(f: &FnDecl, diagnostics: &mut Vec<Diagnostic>) {
     if !has_loop_contract(&f.body) || f.params.len() > 3 {
         return;
@@ -1751,7 +1843,30 @@ fn check_stmts_loop_invariants(
                 }
             }
             Stmt::Return { .. } | Stmt::Break { .. } | Stmt::Continue { .. } => return false,
-            Stmt::Defer { .. } | Stmt::Expr { .. } | Stmt::GhostBlock { .. } => {}
+            Stmt::Expr { expr, span } => {
+                if let Expr::Call { callee, args, .. } = expr.as_ref() {
+                    if let Expr::Path { segments, .. } = callee.as_ref() {
+                        if segments.len() == 1
+                            && matches!(segments[0].as_str(), "assert" | "ghost_assert")
+                            && args.len() == 1
+                        {
+                            if let Some(v) = eval_expr(&args[0].expr, env) {
+                                if v <= 0.5 {
+                                    diagnostics.push(Diagnostic::error(
+                                        "E0513",
+                                        format!(
+                                            "SPARK static assertion violation: `assert(...)` in `{fn_name}` failed under state `{env:?}`"
+                                        ),
+                                        *span,
+                                    ));
+                                    return true;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            Stmt::Defer { .. } | Stmt::GhostBlock { .. } => {}
             Stmt::ForRange { .. }
             | Stmt::ForIn { .. }
             | Stmt::TupleLet { .. }
@@ -2125,9 +2240,36 @@ fn check_stmts_precond_bounds(
                 );
                 check_array_bounds(target, index, *span, env, array_lens, ctx, diagnostics);
             }
-            Stmt::Return { expr: Some(v), .. }
-            | Stmt::Expr { expr: v, .. }
-            | Stmt::Defer { expr: v, .. } => {
+            Stmt::Expr { expr: v, span } => {
+                check_expr_precond_bounds(
+                    v,
+                    env,
+                    array_lens,
+                    float_vars,
+                    int_types,
+                    ctx,
+                    diagnostics,
+                );
+                if let Expr::Call { callee, args, .. } = v.as_ref() {
+                    if let Expr::Path { segments, .. } = callee.as_ref() {
+                        if segments.len() == 1
+                            && matches!(segments[0].as_str(), "assert" | "ghost_assert")
+                            && args.len() == 1
+                        {
+                            if check_interval_predicate(&args[0].expr, env) == Some(false) {
+                                diagnostics.push(Diagnostic::error(
+                                    "E0513",
+                                    "SPARK static assertion violation: `assert(...)` is provably false under current interval state",
+                                    *span,
+                                ));
+                            } else {
+                                refine_interval_env(&args[0].expr, true, env);
+                            }
+                        }
+                    }
+                }
+            }
+            Stmt::Return { expr: Some(v), .. } | Stmt::Defer { expr: v, .. } => {
                 check_expr_precond_bounds(
                     v,
                     env,

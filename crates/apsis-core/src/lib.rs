@@ -1961,4 +1961,82 @@ mod tests {
             .expect_err("implicit control-flow leak must fail E0510");
         assert!(diags.iter().any(|d| d.kind == "E0510"), "got {diags:?}");
     }
+
+    #[test]
+    fn enforces_compositional_ensures_and_static_assert_e0513() {
+        // 1. Provably false `assert(...)` rejected with E0513
+        let bad_assert = r#"
+            fn boom(x: i64) -> i64
+                requires x >= 5
+            {
+                assert(x < 0)
+                return x
+            }
+        "#;
+        let diags = check_source(bad_assert).expect_err("false assert must fail E0513");
+        assert!(diags.iter().any(|d| d.kind == "E0513"), "got {diags:?}");
+
+        // 2. Compositional `ensures` propagation: callee `ensures` bounds prove caller `assert`,
+        //    downstream `requires`, array bounds, and caller's own `ensures`
+        let valid_comp = r#"
+            fn clamp_pos(x: i64) -> i64
+                ensures |r| r >= 1 && r <= 4
+            {
+                if x < 1 { return 1 }
+                if x > 4 { return 4 }
+                return x
+            }
+            fn take_pos(d: i64) -> i64
+                requires d >= 1 && d <= 4
+            {
+                return 100 / d
+            }
+            fn caller(x: i64) -> i64
+                ensures |r| r >= 2 && r <= 10
+            {
+                d := clamp_pos(x)
+                assert(d >= 1 && d <= 4)
+                _ := take_pos(d)
+                arr := [10, 20, 30, 40]
+                _ := arr[d - 1]
+                return d + 1
+            }
+        "#;
+        check_source(valid_comp).expect("compositional ensures propagation must pass");
+
+        // 3. Callee `ensures` bounds ALSO catch caller violations (`E0513`, `E0507`, `E0508`)
+        let bad_comp = r#"
+            fn clamp_pos(x: i64) -> i64
+                ensures |r| r >= 1 && r <= 4
+            {
+                if x < 1 { return 1 }
+                if x > 4 { return 4 }
+                return x
+            }
+            fn bad_caller(x: i64) -> i64 {
+                d := clamp_pos(x)
+                assert(d > 10)
+                return d
+            }
+        "#;
+        let diags = check_source(bad_comp).expect_err("assert contradicting callee ensures must fail E0513");
+        assert!(diags.iter().any(|d| d.kind == "E0513"), "got {diags:?}");
+
+        let bad_oob = r#"
+            fn clamp_pos(x: i64) -> i64
+                ensures |r| r >= 1 && r <= 4
+            {
+                if x < 1 { return 1 }
+                if x > 4 { return 4 }
+                return x
+            }
+            fn bad_idx(x: i64) -> i64 {
+                d := clamp_pos(x)
+                arr := [1, 2, 3, 4]
+                return arr[d + 4]
+            }
+        "#;
+        let diags = check_source(bad_oob).expect_err("OOB index from callee ensures must fail E0508");
+        assert!(diags.iter().any(|d| d.kind == "E0508"), "got {diags:?}");
+    }
 }

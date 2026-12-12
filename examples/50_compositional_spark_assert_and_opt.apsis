@@ -1,0 +1,53 @@
+// Example 50: Compositional Inter-Procedural SPARK `ensures` Propagation,
+// Zero-Cost Static `assert(...)` Verification (`E0513`), and Boolean/Comparison IR Folding
+
+fn clamp_divisor(x: i64) -> i64
+    ensures |r| r >= 1 && r <= 4
+{
+    if x < 1 {
+        return 1
+    }
+    if x > 4 {
+        return 4
+    }
+    return x
+}
+
+fn require_nonzero_div(num: i64, den: i64) -> i64
+    requires den >= 1 && den <= 4
+{
+    return num / den
+}
+
+// Caller inherits `clamp_divisor`'s `ensures |r| r >= 1 && r <= 4` inter-procedurally:
+// proves `assert(d >= 1 && d <= 4)`, `require_nonzero_div` precondition (`E0507`),
+// static array bounds `weights[d - 1]` (`E0508`), and its own `ensures`!
+fn compositional_pipeline(num: i64, raw: i64) -> i64
+    requires num >= 0 && num <= 100
+    ensures |r| r >= 0 && r <= 200
+{
+    d := clamp_divisor(raw)
+    assert(d >= 1 && d <= 4)
+    q := require_nonzero_div(num, d)
+    weights := [10, 20, 30, 40]
+    w := weights[d - 1]
+    // Boolean & self-comparison identities folded statically by ApsisIR optimizer
+    always_true := (d == d) && (!(!true))
+    if always_true {
+        return q + w
+    }
+    return 0
+}
+
+fn main() -> i64 {
+    a := compositional_pipeline(80, 99)   // d = 4, q = 20, w = 40 -> 60
+    b := compositional_pipeline(30, -5)   // d = 1, q = 30, w = 10 -> 40
+    return a + b                          // 100
+}
+
+@test
+fn test_compositional_spark_assert_and_opt() -> bool {
+    return compositional_pipeline(80, 99) == 60
+        && compositional_pipeline(30, -5) == 40
+        && main() == 100
+}

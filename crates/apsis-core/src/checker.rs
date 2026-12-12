@@ -2332,6 +2332,16 @@ impl Checker {
                 if callee_name == "old" && arg_tys.len() == 1 {
                     return arg_tys[0].1.clone();
                 }
+                if callee_name == "assert" && arg_tys.len() == 1 {
+                    self.verify_assignable(
+                        &Ty::Named {
+                            name: "bool".to_string(),
+                        },
+                        &arg_tys[0].1,
+                        arg_tys[0].0,
+                    );
+                    return Ty::UnitVoid;
+                }
                 if callee_name == "tx_begin" {
                     return Ty::Linear {
                         name: "Tx".to_string(),

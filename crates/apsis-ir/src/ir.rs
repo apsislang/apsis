@@ -2207,7 +2207,9 @@ fn lower_stmts(b: &mut FnBuilder<'_>, stmts: &[Stmt]) {
             Stmt::Expr { expr, .. } => {
                 if let Expr::Call { callee, .. } = expr.as_ref() {
                     if let Expr::Path { segments, .. } = callee.as_ref() {
-                        if segments.len() == 1 && segments[0] == "ghost_assert" {
+                        if segments.len() == 1
+                            && matches!(segments[0].as_str(), "ghost_assert" | "assert")
+                        {
                             continue;
                         }
                     }

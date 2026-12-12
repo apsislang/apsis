@@ -698,4 +698,42 @@ mod tests {
             "inlining + forwarding + DSE must eliminate all temporary Move ops in `main`, got {live_moves}"
         );
     }
+
+    #[test]
+    fn optimizer_erases_static_assert_and_folds_bool_and_self_comparisons() {
+        let src = r#"
+            fn compute(x: i64) -> i64 {
+                assert(x == x)
+                cond := (x == x) && (!(!true))
+                if cond {
+                    return x + 1
+                }
+                return 0
+            }
+            fn main() -> i64 {
+                return compute(41)
+            }
+        "#;
+        let ast = apsis_core::parse_source(src).expect("parse ok");
+        let ir = lower_module(&ast);
+        let cf = ir.functions.iter().find(|f| f.name == "compute").unwrap();
+        let has_assert_call = cf.blocks.iter().flat_map(|b| b.insts.iter()).any(|&vid| {
+            cf.ops[vid as usize].opcode == OpCode::Call
+                && cf.calls[cf.ops[vid as usize].a as usize].callee == "assert"
+        });
+        assert!(!has_assert_call, "static `assert` must be zero-op erased from ApsisIR");
+        let live_branches = cf
+            .blocks
+            .iter()
+            .flat_map(|b| b.insts.iter())
+            .filter(|&&vid| cf.ops[vid as usize].opcode == OpCode::BranchIf)
+            .count();
+        assert_eq!(
+            live_branches, 0,
+            "self-comparison & boolean identities must fold `BranchIf` away, got {live_branches}"
+        );
+        let mut vm = Vm::new(&ir, Timeline::new_live());
+        let (res, _) = vm.call_fn("main", vec![]).expect("vm ok");
+        assert_eq!(res, Val::Int(42));
+    }
 }

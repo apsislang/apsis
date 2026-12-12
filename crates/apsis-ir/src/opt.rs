@@ -812,6 +812,106 @@ pub fn optimize_fn(f: &mut IrFunction) -> OptStats {
                 alias_of[vid] = op.a;
                 stats.algebraic_rewrites += 1;
             }
+        } else if op.ty == IrType::Bool {
+            match op.opcode {
+                OpCode::Not => {
+                    if let Some(ba) = const_bool_of(f, op.a) {
+                        f.ops[vid] = IrOp {
+                            opcode: OpCode::ConstBool,
+                            ty: IrType::Bool,
+                            flags: 0,
+                            a: if ba { 0 } else { 1 },
+                            b: 0,
+                        };
+                        stats.folded_constants += 1;
+                    } else if (op.a as usize) < f.ops.len()
+                        && f.ops[op.a as usize].opcode == OpCode::Not
+                    {
+                        alias_of[vid] = f.ops[op.a as usize].a;
+                        stats.algebraic_rewrites += 1;
+                    }
+                }
+                OpCode::And => {
+                    let ba = const_bool_of(f, op.a);
+                    let bb = const_bool_of(f, op.b);
+                    if ba == Some(false) || bb == Some(false) {
+                        f.ops[vid] = IrOp {
+                            opcode: OpCode::ConstBool,
+                            ty: IrType::Bool,
+                            flags: 0,
+                            a: 0,
+                            b: 0,
+                        };
+                        stats.algebraic_rewrites += 1;
+                    } else if ba == Some(true) {
+                        alias_of[vid] = op.b;
+                        stats.algebraic_rewrites += 1;
+                    } else if bb == Some(true) || op.a == op.b {
+                        alias_of[vid] = op.a;
+                        stats.algebraic_rewrites += 1;
+                    }
+                }
+                OpCode::Or => {
+                    let ba = const_bool_of(f, op.a);
+                    let bb = const_bool_of(f, op.b);
+                    if ba == Some(true) || bb == Some(true) {
+                        f.ops[vid] = IrOp {
+                            opcode: OpCode::ConstBool,
+                            ty: IrType::Bool,
+                            flags: 0,
+                            a: 1,
+                            b: 0,
+                        };
+                        stats.algebraic_rewrites += 1;
+                    } else if ba == Some(false) {
+                        alias_of[vid] = op.b;
+                        stats.algebraic_rewrites += 1;
+                    } else if bb == Some(false) || op.a == op.b {
+                        alias_of[vid] = op.a;
+                        stats.algebraic_rewrites += 1;
+                    }
+                }
+                OpCode::Eq
+                | OpCode::NotEq
+                | OpCode::Lt
+                | OpCode::LtEq
+                | OpCode::Gt
+                | OpCode::GtEq => {
+                    if let (Some(va), Some(vb)) = (const_i64_of(f, op.a), const_i64_of(f, op.b)) {
+                        let res = match op.opcode {
+                            OpCode::Eq => va == vb,
+                            OpCode::NotEq => va != vb,
+                            OpCode::Lt => va < vb,
+                            OpCode::LtEq => va <= vb,
+                            OpCode::Gt => va > vb,
+                            OpCode::GtEq => va >= vb,
+                            _ => false,
+                        };
+                        f.ops[vid] = IrOp {
+                            opcode: OpCode::ConstBool,
+                            ty: IrType::Bool,
+                            flags: 0,
+                            a: u32::from(res),
+                            b: 0,
+                        };
+                        stats.folded_constants += 1;
+                    } else if op.a == op.b
+                        && (op.a as usize) < f.ops.len()
+                        && f.ops[op.a as usize].ty == IrType::I64
+                    {
+                        let res = matches!(op.opcode, OpCode::Eq | OpCode::LtEq | OpCode::GtEq);
+                        f.ops[vid] = IrOp {
+                            opcode: OpCode::ConstBool,
+                            ty: IrType::Bool,
+                            flags: 0,
+                            a: u32::from(res),
+                            b: 0,
+                        };
+                        stats.algebraic_rewrites += 1;
+                    }
+                }
+                _ => {}
+            }
         }
     }
 
