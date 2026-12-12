@@ -1507,7 +1507,7 @@ fn cmd_snap(args: &[String]) -> ExitCode {
 
 fn cmd_doc(args: &[String]) -> ExitCode {
     let Some(path) = args.first() else {
-        eprintln!("usage: apsis doc <file.apsis> [-o <out.md>]");
+        eprintln!("usage: apsis doc <file.apsis> [-o <out.md>] | apsis doc --std-json [-o <out.json>]");
         return ExitCode::FAILURE;
     };
     let mut out_path: Option<&str> = None;
@@ -1519,6 +1519,22 @@ fn cmd_doc(args: &[String]) -> ExitCode {
         } else {
             i += 1;
         }
+    }
+    if path == "--std-json" {
+        let json = docgen::render_std_reference_json();
+        if let Some(op) = out_path {
+            if let Err(e) = fs::write(op, &json) {
+                eprintln!("error: cannot write `{op}`: {e}");
+                return ExitCode::FAILURE;
+            }
+            println!(
+                "✓ Wrote live std.* reference JSON -> `{op}` ({} bytes)",
+                json.len()
+            );
+        } else {
+            println!("{json}");
+        }
+        return ExitCode::SUCCESS;
     }
     let (_, ast, _) = match check_file(Path::new(path)) {
         Ok(ok) => ok,

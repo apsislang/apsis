@@ -12,6 +12,38 @@ use crate::ast::{Item, Module};
 use crate::diag::{Diagnostic, Span};
 use crate::parse_source;
 
+/// Canonical registry of all 28 embedded `std.*` modules: `(path, category, description)`.
+pub const STD_MODULES: &[(&str, &str, &str)] = &[
+    ("std.core", "Core & Numerics", "Freestanding integer utilities: min, max, abs, sign, clamp, div_ceil, power-of-2 math."),
+    ("std.math", "Core & Numerics", "Pure scalar math primitives: abs, clamp, lerp, square, cube, polynomial helpers."),
+    ("std.bits", "Core & Numerics", "Bit manipulation, masks, rotations, byte-swap, and hardware bitfield helpers."),
+    ("std.simd", "Core & Numerics", "Zero-heap 4-lane scalarized Vec4<f64> vector algebra (splat, scale, FMA, sum, norm)."),
+    ("std.units", "Physics & Geometry", "SI dimensional units (m, s, kg, N, J, W, Hz, K, rad, ...) and unit conversion helpers."),
+    ("std.space", "Physics & Geometry", "3D coordinate spaces (World, Body, Camera, Lidar, Imu), dot/cross products, angle conversions."),
+    ("std.orbit", "Aerospace & Safety", "Orbital mechanics (vis-viva, Hohmann transfer, B-dot detumbling, eclipse power) & CCSDS/CRC-16."),
+    ("std.safety", "Aerospace & Safety", "Radiation-hardened TMR voting, Hamming(7,4) ECC, Modbus CRC-16, and watchdog timers."),
+    ("std.control", "Aerospace & Safety", "Real-time control loops: PID controller, slew-rate limiter, deadband, and hysteresis."),
+    ("std.os", "Systems & Bare Metal", "OS kernel primitives: 4K page alignment, lock-free SPSC ring-buffer math, EDF RTOS scheduler."),
+    ("std.arena", "Systems & Bare Metal", "Deterministic region sizing, 8-byte alignment, capacity checks, and utilization metrics."),
+    ("std.sync", "Systems & Bare Metal", "Freestanding synchronization: seqlock consistency, exponential backoff, and barrier checks."),
+    ("std.io", "Systems & Bare Metal", "Wire-format framing: ZigZag encoding, LEB128 varint lengths, and RFC 1071 16-bit checksums."),
+    ("std.net", "Systems & Bare Metal", "Networking primitives: IPv4 CIDR subnetting, TCP flag masks, and hton16/hton32 byte-order."),
+    ("std.dsp", "Systems & Bare Metal", "Real-time digital signal processing: EMA, 3-tap FIR, biquad IIR, RMS, and zero-crossing."),
+    ("std.tx", "Data & Distributed", "JADE-inspired deterministic transaction helpers paired with linear ~Tx handles."),
+    ("std.db", "Data & Distributed", "Storage engine primitives: 64-bit hash mixer, B-tree fanout, MVCC visibility, WAL & Bloom probes."),
+    ("std.arrow", "Data & Distributed", "Columnar memory layout: 64-byte SIMD alignment, validity bitmaps, and slice lengths."),
+    ("std.dist", "Data & Distributed", "Distributed consensus & replication: Raft quorum/term checks and CRDT merge primitives."),
+    ("std.nn", "AI & Scientific", "Neural network activations, loss primitives, and sub-byte i4/i2 quantization & dequantization."),
+    ("std.optim", "AI & Scientific", "Stateless ML optimizers: SGD, Momentum, AdamW, gradient clipping, and warmup schedules."),
+    ("std.world", "AI & Scientific", "Physics world-model primitives: spring-damper, contact impulse, Coulomb friction, Verlet, AABB."),
+    ("std.quantum", "AI & Scientific", "Quantum circuit helpers, Bloch/phase utilities, and state-vector observables."),
+    ("std.crypto", "Security & Domains", "Constant-time primitives (ct_select, ct_eq_mask), NIST FIPS 203 ML-KEM NTT, and ~SecretBuf."),
+    ("std.fin", "Security & Domains", "Fixed-point financial math: basis points, compound interest, and fee/risk calculations."),
+    ("std.bio", "Security & Domains", "Bioinformatics & genomic helpers paired with 2-bit @literal DNA/RNA sequences."),
+    ("std.chem", "Security & Domains", "Cheminformatics: CHNO molecular weight, Lipinski Rule of 5, ideal gas law, and pH/pOH."),
+    ("std.ui", "Security & Domains", "Zero-GC native GUI layout, bounding-box hit-testing, RGBA8888 packing, and GPU SDF helpers."),
+];
+
 /// Returns built-in Apsis source text for embedded `std.*` modules.
 pub fn builtin_std_module(path: &[String]) -> Option<&'static str> {
     let key = path.join(".");

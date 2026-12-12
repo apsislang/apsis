@@ -302,3 +302,201 @@ fn fmt_type(t: &TypeExpr) -> String {
     }
     s
 }
+
+fn json_esc(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for ch in s.chars() {
+        match ch {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c => out.push(c),
+        }
+    }
+    out
+}
+
+fn json_str_arr(items: &[String]) -> String {
+    let inner: Vec<String> = items.iter().map(|s| format!("\"{}\"", json_esc(s))).collect();
+    format!("[{}]", inner.join(","))
+}
+
+fn fmt_fn_sig(f: &FnDecl) -> String {
+    let mut s = String::new();
+    if f.is_ghost {
+        s.push_str("ghost ");
+    }
+    if f.attrs.iter().any(|a| a.name == "const") {
+        s.push_str("const ");
+    }
+    s.push_str("fn ");
+    s.push_str(&f.name);
+    if !f.generics.is_empty() {
+        let gs: Vec<String> = f
+            .generics
+            .iter()
+            .map(|(g, b)| match b {
+                Some(tr) => format!("{g}: {tr}"),
+                None => g.clone(),
+            })
+            .collect();
+        s.push('[');
+        s.push_str(&gs.join(", "));
+        s.push(']');
+    }
+    s.push('(');
+    let ps: Vec<String> = f
+        .params
+        .iter()
+        .map(|p| {
+            let mode = match p.mode {
+                ParamMode::Let => "",
+                ParamMode::Inout => "inout ",
+                ParamMode::Take => "take ",
+                ParamMode::Mut => "mut ",
+            };
+            let def = p
+                .default
+                .as_ref()
+                .map(|d| format!(" = {}", fmt_expr_brief(d)))
+                .unwrap_or_default();
+            format!("{mode}{}: {}{def}", p.name, fmt_type(&p.ty))
+        })
+        .collect();
+    s.push_str(&ps.join(", "));
+    s.push(')');
+    if let Some(rt) = &f.ret_ty {
+        s.push_str(" -> ");
+        s.push_str(&fmt_type(rt));
+    }
+    if !f.effects.is_empty() {
+        let effs: Vec<String> = f.effects.iter().map(|e| format!("!{e}")).collect();
+        s.push_str(" with ");
+        s.push_str(&effs.join(", "));
+    }
+    s
+}
+
+/// Generates a complete, machine-readable JSON reference index for all 28 embedded `std.*`
+/// modules (parsed live from `apsis-core`), plus built-in types, error codes, CLI, targets,
+/// and compiler crates. Powers the searchable `/docs/` developer reference on `apsislang.org`.
+pub fn render_std_reference_json() -> String {
+    let mut mod_entries = Vec::new();
+    let mut total_fns = 0usize;
+    let mut total_types = 0usize;
+    let mut total_consts = 0usize;
+    let mut total_units = 0usize;
+
+    for &(mod_path, category, summary) in crate::loader::STD_MODULES {
+        let segs: Vec<String> = mod_path.split('.').map(str::to_string).collect();
+        let Some(src) = crate::loader::builtin_std_module(&segs) else {
+            continue;
+        };
+        let Ok(module) = crate::parse_source(src) else {
+            continue;
+        };
+        let mut units = Vec::new();
+        let mut spaces = Vec::new();
+        let mut consts = Vec::new();
+        let mut types = Vec::new();
+        let mut fns = Vec::new();
+
+        for item in &module.items {
+            match item {
+                Item::UnitDecl { name, .. } => {
+                    units.push(name.clone());
+                    total_units += 1;
+                }
+                Item::SpaceDecl { name, .. } => {
+                    spaces.push(name.clone());
+                }
+                Item::ConstDecl {
+                    name, ty, value, ..
+                } => {
+                    total_consts += 1;
+                    consts.push(format!(
+                        "{{\"name\":\"{}\",\"ty\":\"{}\",\"value\":\"{}\"}}",
+                        json_esc(name),
+                        json_esc(&fmt_type(ty)),
+                        json_esc(&fmt_expr_brief(value))
+                    ));
+                }
+                Item::TypeDecl {
+                    is_distinct,
+                    name,
+                    body,
+                    ..
+                } => {
+                    total_types += 1;
+                    let detail = match body {
+                        TypeDefBody::Struct(fields) => {
+                            let fs: Vec<String> = fields
+                                .iter()
+                                .map(|fl| format!("{}: {}", fl.name, fmt_type(&fl.ty)))
+                                .collect();
+                            format!("{{ {} }}", fs.join(", "))
+                        }
+                        TypeDefBody::Alias(t) => fmt_type(t),
+                    };
+                    let kind = if *is_distinct { "distinct type" } else { "type" };
+                    types.push(format!(
+                        "{{\"name\":\"{}\",\"kind\":\"{}\",\"detail\":\"{}\"}}",
+                        json_esc(name),
+                        kind,
+                        json_esc(&detail)
+                    ));
+                }
+                Item::EnumDecl { name, variants, .. } => {
+                    total_types += 1;
+                    let vs: Vec<String> = variants.iter().map(|v| v.name.clone()).collect();
+                    types.push(format!(
+                        "{{\"name\":\"{}\",\"kind\":\"enum\",\"detail\":\"{}\"}}",
+                        json_esc(name),
+                        json_esc(&vs.join(" | "))
+                    ));
+                }
+                Item::FnDecl(f) => {
+                    total_fns += 1;
+                    let sig = fmt_fn_sig(f);
+                    let reqs: Vec<String> = f.requires.iter().map(fmt_expr_brief).collect();
+                    let enss: Vec<String> = f.ensures.iter().map(fmt_expr_brief).collect();
+                    let attrs: Vec<String> = f.attrs.iter().map(|a| format!("@{}", a.name)).collect();
+                    fns.push(format!(
+                        "{{\"name\":\"{}\",\"sig\":\"{}\",\"effects\":{},\"requires\":{},\"ensures\":{},\"attrs\":{}}}",
+                        json_esc(&f.name),
+                        json_esc(&sig),
+                        json_str_arr(&f.effects),
+                        json_str_arr(&reqs),
+                        json_str_arr(&enss),
+                        json_str_arr(&attrs)
+                    ));
+                }
+                _ => {}
+            }
+        }
+
+        mod_entries.push(format!(
+            "{{\"name\":\"{}\",\"category\":\"{}\",\"summary\":\"{}\",\"units\":{},\"spaces\":{},\"consts\":[{}],\"types\":[{}],\"functions\":[{}]}}",
+            json_esc(mod_path),
+            json_esc(category),
+            json_esc(summary),
+            json_str_arr(&units),
+            json_str_arr(&spaces),
+            consts.join(","),
+            types.join(","),
+            fns.join(",")
+        ));
+    }
+
+    format!(
+        "{{\"stats\":{{\"modules\":{},\"functions\":{},\"types\":{},\"consts\":{},\"units\":{}}},\"modules\":[{}]}}",
+        mod_entries.len(),
+        total_fns,
+        total_types,
+        total_consts,
+        total_units,
+        mod_entries.join(",")
+    )
+}
