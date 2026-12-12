@@ -1,0 +1,34 @@
+// Golden Example 44: Default Parameter Values, Named/Reordered Call Arguments,
+// Unary Bitwise NOT (`~x`), and CFG Jump-Threading
+
+fn linear_map(x: i64, scale: i64 = 2, bias: i64 = 10) -> i64 {
+    return x * scale + bias
+}
+
+fn mask_low_byte(v: i64) -> i64 {
+    // Unary bitwise NOT `~0xFF` clears the low 8 bits
+    return v & ~0xFF
+}
+
+fn main() -> i64 {
+    // 1. Default parameter values (omitting trailing args)
+    a := linear_map(6) // 6 * 2 + 10 = 22
+    b := linear_map(5, 3) // 5 * 3 + 10 = 25
+
+    // 2. Named & reordered arguments + default mixing
+    c := linear_map(bias: 5, x: 7) // 7 * 2 + 5 = 19
+    d := linear_map(4, bias: 1) // 4 * 2 + 1 = 9
+
+    // 3. Unary bitwise NOT `~x` and double-negation identity `~~x == x`
+    hi := mask_low_byte(0x01AB) >> 8 // 0x0100 >> 8 = 1
+    inv_zero := ~0 // -1
+    double_not := ~~42 // 42
+
+    // 22 + 25 + 19 + 9 + 1 + (-1) + 42 = 117
+    return a + b + c + d + hi + inv_zero + double_not
+}
+
+@test
+fn test_named_args_defaults_and_bitnot() -> bool {
+    return main() == 117
+}

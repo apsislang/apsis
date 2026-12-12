@@ -3454,6 +3454,7 @@ fn lower_expr(b: &mut FnBuilder<'_>, expr: &Expr) -> (ValueId, IrType) {
                             mode: ParamMode::Let,
                             name: params[0].clone(),
                             ty: mk_ty(pty_name),
+                            default: None,
                             span: *span,
                         }];
 
@@ -3481,6 +3482,7 @@ fn lower_expr(b: &mut FnBuilder<'_>, expr: &Expr) -> (ValueId, IrType) {
                                 mode: ParamMode::Let,
                                 name: cap_name,
                                 ty: mk_ty(cap_ty_name),
+                                default: None,
                                 span: *span,
                             });
                         }
@@ -3644,6 +3646,45 @@ fn lower_expr(b: &mut FnBuilder<'_>, expr: &Expr) -> (ValueId, IrType) {
             if matches!(callee_name.as_str(), "untrusted" | "secret") && args.len() == 1 {
                 return lower_expr(b, &args[0].expr);
             }
+
+            // Reorder named arguments and fill omitted default parameter values for user functions
+            let resolved_args_owned: Vec<CallArg>;
+            let args: &[CallArg] = if let Some(fdecl) = b.user_fns.get(&callee_name) {
+                let needs_resolve = args.iter().any(|a| a.label.is_some())
+                    || args.len() < fdecl.params.len();
+                if needs_resolve && !fdecl.params.is_empty() {
+                    let mut slots: Vec<Option<CallArg>> = vec![None; fdecl.params.len()];
+                    for (idx, a) in args.iter().enumerate() {
+                        let pidx = if let Some(lbl) = &a.label {
+                            fdecl.params.iter().position(|p| &p.name == lbl).unwrap_or(idx)
+                        } else {
+                            idx
+                        };
+                        if pidx < slots.len() {
+                            slots[pidx] = Some(a.clone());
+                        }
+                    }
+                    let mut filled = Vec::with_capacity(fdecl.params.len());
+                    for (pi, slot) in slots.into_iter().enumerate() {
+                        if let Some(arg) = slot {
+                            filled.push(arg);
+                        } else if let Some(def_expr) = &fdecl.params[pi].default {
+                            filled.push(CallArg {
+                                label: None,
+                                mode: ArgMode::Let,
+                                expr: def_expr.clone(),
+                                span: def_expr.span(),
+                            });
+                        }
+                    }
+                    resolved_args_owned = filled;
+                    &resolved_args_owned
+                } else {
+                    args
+                }
+            } else {
+                args
+            };
 
             let mut arg_vals = Vec::new();
             let mut inout_slots = Vec::new();
@@ -3941,6 +3982,7 @@ fn lower_expr(b: &mut FnBuilder<'_>, expr: &Expr) -> (ValueId, IrType) {
                         mode: ParamMode::Let,
                         name: p.clone(),
                         ty: mk_ty(default_param_ty),
+                        default: None,
                         span: arm.span,
                     })
                     .collect();
@@ -3959,6 +4001,7 @@ fn lower_expr(b: &mut FnBuilder<'_>, expr: &Expr) -> (ValueId, IrType) {
                                 mode: ParamMode::Let,
                                 name: cap_name,
                                 ty: mk_ty(ctn),
+                                default: None,
                                 span: arm.span,
                             });
                         }

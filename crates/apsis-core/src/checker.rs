@@ -68,6 +68,8 @@ impl Ty {
 #[derive(Debug, Clone)]
 struct FnSigInfo {
     params: Vec<(ParamMode, Ty)>,
+    param_names: Vec<String>,
+    has_default: Vec<bool>,
     ret: Ty,
     effects: BTreeSet<String>,
     envelope: EnvelopeSpec,
@@ -517,10 +519,14 @@ impl Checker {
             }
         }
         let effects = f.effects.iter().cloned().collect();
+        let param_names = f.params.iter().map(|p| p.name.clone()).collect();
+        let has_default = f.params.iter().map(|p| p.default.is_some()).collect();
         self.fns.insert(
             f.name.clone(),
             FnSigInfo {
                 params,
+                param_names,
+                has_default,
                 ret,
                 effects,
                 envelope,
@@ -2809,10 +2815,43 @@ impl Checker {
                             matches!(e.as_str(), "Actuator" | "DB" | "Net" | "MMIO")
                         });
 
-                    for (idx, (aspan, aty)) in arg_tys.iter().enumerate() {
+                    let mut provided = vec![false; sig.params.len()];
+                    for (idx, ((aspan, aty), call_arg)) in
+                        arg_tys.iter().zip(args.iter()).enumerate()
+                    {
+                        let pidx = if let Some(lbl) = &call_arg.label {
+                            match sig.param_names.iter().position(|n| n == lbl) {
+                                Some(pos) => pos,
+                                None => {
+                                    self.diagnostics.push(Diagnostic::error(
+                                        "E0312",
+                                        format!(
+                                            "unknown named argument `{lbl}` in call to `{callee_name}`"
+                                        ),
+                                        *aspan,
+                                    ));
+                                    continue;
+                                }
+                            }
+                        } else {
+                            idx
+                        };
+                        if pidx < provided.len() {
+                            if provided[pidx] {
+                                self.diagnostics.push(Diagnostic::error(
+                                    "E0312",
+                                    format!(
+                                        "duplicate argument for parameter `{}` in call to `{callee_name}`",
+                                        sig.param_names[pidx]
+                                    ),
+                                    *aspan,
+                                ));
+                            }
+                            provided[pidx] = true;
+                        }
                         let param_expects_claim = sig
                             .params
-                            .get(idx)
+                            .get(pidx)
                             .map(|(_, pty)| pty.is_epistemically_unverified())
                             .unwrap_or(false);
 
@@ -2829,7 +2868,7 @@ impl Checker {
 
                         let param_expects_secret = sig
                             .params
-                            .get(idx)
+                            .get(pidx)
                             .map(|(_, pty)| pty.is_secret())
                             .unwrap_or(false);
                         if aty.is_secret() && !param_expects_secret {
@@ -2840,8 +2879,23 @@ impl Checker {
                                 ),
                                 *aspan,
                             ));
-                        } else if let Some((_, pty)) = sig.params.get(idx) {
+                        } else if let Some((_, pty)) = sig.params.get(pidx) {
                             self.verify_assignable(pty, aty, *aspan);
+                        }
+                    }
+                    // Verify all required (non-defaulted) parameters were supplied
+                    if !sig.param_names.is_empty() && args.len() < sig.params.len() {
+                        for (pi, &was_set) in provided.iter().enumerate() {
+                            if !was_set && !sig.has_default.get(pi).copied().unwrap_or(false) {
+                                self.diagnostics.push(Diagnostic::error(
+                                    "E0313",
+                                    format!(
+                                        "missing required argument `{}` in call to `{callee_name}`",
+                                        sig.param_names[pi]
+                                    ),
+                                    *span,
+                                ));
+                            }
                         }
                     }
 

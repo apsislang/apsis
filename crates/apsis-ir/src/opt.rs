@@ -14,6 +14,7 @@ pub struct OptStats {
     pub forwarded_loads: usize,
     pub dead_stores_eliminated: usize,
     pub folded_branches: usize,
+    pub threaded_jumps: usize,
     pub inlined_calls: usize,
     pub eliminated_dead_ops: usize,
 }
@@ -29,6 +30,7 @@ pub fn optimize_module(module: &mut IrModule) -> OptStats {
         total.forwarded_loads += s.forwarded_loads;
         total.dead_stores_eliminated += s.dead_stores_eliminated;
         total.folded_branches += s.folded_branches;
+        total.threaded_jumps += s.threaded_jumps;
         total.eliminated_dead_ops += s.eliminated_dead_ops;
     }
 
@@ -859,6 +861,53 @@ pub fn optimize_fn(f: &mut IrFunction) -> OptStats {
             }
         }
         f.ops[vid] = op;
+    }
+
+    // Pass 2.8: CFG Jump-Threading across empty trampoline blocks (`Jump(T)` where `T` only does `Jump(U)`)
+    let mut trampolines: BTreeMap<u32, u32> = BTreeMap::new();
+    for (bi, bb) in f.blocks.iter().enumerate() {
+        if bi > 0 && bb.insts.len() == 1 {
+            let op = f.ops[bb.insts[0] as usize];
+            if op.opcode == OpCode::Jump && op.a != bi as u32 {
+                trampolines.insert(bi as u32, op.a);
+            }
+        }
+    }
+    if !trampolines.is_empty() {
+        let thread = |mut target: u32| -> u32 {
+            for _ in 0..16 {
+                if let Some(&next) = trampolines.get(&target) {
+                    if next == target {
+                        break;
+                    }
+                    target = next;
+                } else {
+                    break;
+                }
+            }
+            target
+        };
+        for op in &mut f.ops {
+            if op.opcode == OpCode::Jump {
+                let next = thread(op.a);
+                if next != op.a {
+                    op.a = next;
+                    stats.threaded_jumps += 1;
+                }
+            }
+        }
+        for br in &mut f.branches {
+            let nt = thread(br.then_bb);
+            if nt != br.then_bb {
+                br.then_bb = nt;
+                stats.threaded_jumps += 1;
+            }
+            let ne = thread(br.else_bb);
+            if ne != br.else_bb {
+                br.else_bb = ne;
+                stats.threaded_jumps += 1;
+            }
+        }
     }
 
     // Pass 3: CFG reachability + Dead-Instruction Elimination (DCE) on pure side-effect-free `ValueId`s

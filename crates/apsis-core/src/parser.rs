@@ -531,11 +531,18 @@ impl Parser {
             let (pname, _) = self.expect_ident("parameter name")?;
             self.expect(&TokenKind::Colon, "`:` after parameter name")?;
             let ty = self.parse_type_expr()?;
+            let default = if self.eat(&TokenKind::Eq) {
+                Some(self.parse_expr()?)
+            } else {
+                None
+            };
+            let end_pos = default.as_ref().map(|d| d.span().end).unwrap_or(ty.span.end);
             params.push(Param {
                 mode,
                 name: pname,
-                span: Span::new(pstart.start, ty.span.end, pstart.line, pstart.col),
+                span: Span::new(pstart.start, end_pos, pstart.line, pstart.col),
                 ty,
+                default,
             });
             if !self.eat(&TokenKind::Comma) {
                 break;
@@ -1418,6 +1425,20 @@ impl Parser {
             let s = inner.span();
             return Ok(Expr::UnaryNot {
                 inner: Box::new(inner),
+                span: s,
+            });
+        }
+        if self.eat(&TokenKind::Tilde) {
+            let inner = self.parse_unary_expr()?;
+            let s = inner.span();
+            return Ok(Expr::Binary {
+                op: BinOp::BitXor,
+                lhs: Box::new(inner),
+                rhs: Box::new(Expr::IntLit {
+                    value: -1,
+                    unit: None,
+                    span: s,
+                }),
                 span: s,
             });
         }

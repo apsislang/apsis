@@ -108,6 +108,7 @@ pub struct Param {
     pub mode: ParamMode,
     pub name: String,
     pub ty: TypeExpr,
+    pub default: Option<Expr>,
     pub span: Span,
 }
 

@@ -1658,5 +1658,20 @@ mod tests {
         "#;
         let diags = check_source(bad_tuple_idx).expect_err("tuple OOB index must fail");
         assert!(diags.iter().any(|d| d.kind == "E0308"), "got {diags:?}");
+
+        // 6. Unknown named argument (E0312) and missing required argument (E0313)
+        let bad_named_arg = r#"
+            fn affine(x: i64, scale: i64 = 2) -> i64 { return x * scale }
+            fn main() -> i64 { return affine(x: 3, nope: 4) }
+        "#;
+        let diags = check_source(bad_named_arg).expect_err("unknown named arg must fail");
+        assert!(diags.iter().any(|d| d.kind == "E0312"), "got {diags:?}");
+
+        let missing_req_arg = r#"
+            fn affine(x: i64, scale: i64 = 2) -> i64 { return x * scale }
+            fn main() -> i64 { return affine(scale: 5) }
+        "#;
+        let diags = check_source(missing_req_arg).expect_err("missing required arg must fail");
+        assert!(diags.iter().any(|d| d.kind == "E0313"), "got {diags:?}");
     }
 }

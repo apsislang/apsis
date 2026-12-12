@@ -3278,5 +3278,24 @@ mod tests {
             arm64_emu::execute_freestanding_arm64(&arm64_43, 200_000).unwrap(),
             478
         );
+
+        // 8. Golden example 44: default params, named/reordered args, unary bitwise NOT `~x`
+        let s44 = std::fs::read_to_string(
+            workspace_root().join("examples/44_named_args_defaults_bitnot.apsis"),
+        )
+        .unwrap();
+        let (ast44, _) = apsis_core::check_source(&s44).expect("example 44 check");
+        let ir44 = apsis_ir::lower_module(&ast44);
+        let mut vm44 = apsis_ir::vm::Vm::new(&ir44, apsis_ir::vm::Timeline::new_live());
+        let (v44, _) = vm44.call_fn("main", vec![]).expect("vm 44 ok");
+        assert_eq!(v44, apsis_ir::vm::Val::Int(117));
+        assert_eq!(run_linux_x64(&s44).exit_code, 117);
+        assert_eq!(run_win_x64(&s44), 117);
+        assert_eq!(compile_and_emulate_rv64(&s44).unwrap(), 117);
+        let arm64_44 = emit_target_binary(&ir44, Target::FreestandingArm64).unwrap();
+        assert_eq!(
+            arm64_emu::execute_freestanding_arm64(&arm64_44, 200_000).unwrap(),
+            117
+        );
     }
 }
