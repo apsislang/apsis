@@ -2329,6 +2329,20 @@ impl Checker {
                 if callee_name == "claim" && arg_tys.len() == 1 {
                     return Ty::Claim(Box::new(arg_tys[0].1.clone()));
                 }
+                if callee_name == "old" && arg_tys.len() == 1 {
+                    return arg_tys[0].1.clone();
+                }
+                if callee_name == "tx_begin" {
+                    return Ty::Linear {
+                        name: "Tx".to_string(),
+                    };
+                }
+                if matches!(callee_name.as_str(), "tx_commit" | "tx_rollback") {
+                    return Ty::Scalar {
+                        base: "i64".to_string(),
+                        unit: UnitMap::new(),
+                    };
+                }
                 if callee_name == "untrusted" && arg_tys.len() == 1 {
                     return Ty::Untrusted(Box::new(arg_tys[0].1.clone()));
                 }

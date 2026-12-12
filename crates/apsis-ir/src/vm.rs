@@ -806,6 +806,9 @@ impl<'a> Vm<'a> {
                 }
                 Ok(Some(Val::Void))
             }
+            "tx_begin" => Ok(Some(Val::Int(1))),
+            "tx_commit" => Ok(Some(Val::Int(1))),
+            "tx_rollback" => Ok(Some(Val::Int(0))),
             "str_len" if !args.is_empty() => {
                 let n = match &args[0] {
                     Val::Str(s) => s.len() as i64,

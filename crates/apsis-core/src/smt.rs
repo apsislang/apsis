@@ -124,8 +124,12 @@ pub fn verify_fn_contracts_with_ctx(
     // Verify `while ... invariant <expr>` loop invariants (`E0506`)
     verify_loop_invariants(f, diagnostics);
 
-    // Verify inter-procedural `requires` preconditions (`E0507`) & static array bounds (`E0508`)
+    // Verify inter-procedural `requires` preconditions (`E0507`), static array bounds (`E0508`),
+    // and SPARK AoRTE divide-by-zero (`E0509`)
     verify_callsite_preconditions_and_bounds(f, ctx, diagnostics);
+
+    // Verify SPARK `@depends(...)` information-flow contracts (`E0510`)
+    verify_depends_contracts(f, diagnostics);
 
     if f.ensures.is_empty() {
         return;
@@ -413,6 +417,9 @@ fn eval_expr(expr: &Expr, env: &BTreeMap<String, f64>) -> Option<f64> {
         Expr::Call { callee, args, .. } => {
             if let Expr::Path { segments, .. } = callee.as_ref() {
                 let name = segments.join(".");
+                if name == "old" && args.len() == 1 {
+                    return eval_expr(&args[0].expr, env);
+                }
                 if name == "clamp" && args.len() == 3 {
                     let x = eval_expr(&args[0].expr, env)?;
                     let lo = eval_expr(&args[1].expr, env)?;
@@ -998,6 +1005,9 @@ fn eval_expr_interval(expr: &Expr, env: &BTreeMap<String, Interval>) -> Option<I
         Expr::Call { callee, args, .. } => {
             if let Expr::Path { segments, .. } = callee.as_ref() {
                 let name = segments.join(".");
+                if name == "old" && args.len() == 1 {
+                    return eval_expr_interval(&args[0].expr, env);
+                }
                 if matches!(name.as_str(), "abs" | "abs_i64" | "abs_f64") && args.len() == 1 {
                     return Some(eval_expr_interval(&args[0].expr, env)?.abs());
                 }
@@ -1694,7 +1704,11 @@ fn verify_callsite_preconditions_and_bounds(
     for (k, &v) in &ctx.const_vals {
         env.insert(k.clone(), Interval::point(v));
     }
+    let mut float_vars: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
     for p in &f.params {
+        if matches!(p.ty.name.as_str(), "f64" | "f32") {
+            float_vars.insert(p.name.clone());
+        }
         if let Some((lo, hi)) = ctx.resolve_type_range(&p.ty) {
             env.insert(p.name.clone(), Interval { lo, hi });
         } else {
@@ -1711,20 +1725,26 @@ fn verify_callsite_preconditions_and_bounds(
         refine_interval_env(req, true, &mut env);
     }
     let mut array_lens: BTreeMap<String, usize> = BTreeMap::new();
-    check_stmts_precond_bounds(&f.body, &mut env, &mut array_lens, ctx, diagnostics);
+    check_stmts_precond_bounds(&f.body, &mut env, &mut array_lens, &mut float_vars, ctx, diagnostics);
 }
 
 fn check_stmts_precond_bounds(
     stmts: &[Stmt],
     env: &mut BTreeMap<String, Interval>,
     array_lens: &mut BTreeMap<String, usize>,
+    float_vars: &mut std::collections::BTreeSet<String>,
     ctx: &RefinementCtx,
     diagnostics: &mut Vec<Diagnostic>,
 ) {
     for stmt in stmts {
         match stmt {
-            Stmt::Let { name, init, .. } => {
-                check_expr_precond_bounds(init, env, array_lens, ctx, diagnostics);
+            Stmt::Let { name, ty, init, .. } => {
+                check_expr_precond_bounds(init, env, array_lens, float_vars, ctx, diagnostics);
+                if matches!(init.as_ref(), Expr::FloatLit { .. })
+                    || ty.as_deref().is_some_and(|t| matches!(t.name.as_str(), "f64" | "f32"))
+                {
+                    float_vars.insert(name.clone());
+                }
                 if let Expr::ArrayLit { elements, .. } = init.as_ref() {
                     array_lens.insert(name.clone(), elements.len());
                 } else if let Some(iv) = eval_expr_interval_ctx(init, env, ctx) {
@@ -1732,7 +1752,7 @@ fn check_stmts_precond_bounds(
                 }
             }
             Stmt::Assign { target, value, .. } => {
-                check_expr_precond_bounds(value, env, array_lens, ctx, diagnostics);
+                check_expr_precond_bounds(value, env, array_lens, float_vars, ctx, diagnostics);
                 if let Some(iv) = eval_expr_interval_ctx(value, env, ctx) {
                     env.insert(target.clone(), iv);
                 }
@@ -1744,14 +1764,14 @@ fn check_stmts_precond_bounds(
                 span,
                 ..
             } => {
-                check_expr_precond_bounds(index, env, array_lens, ctx, diagnostics);
-                check_expr_precond_bounds(value, env, array_lens, ctx, diagnostics);
+                check_expr_precond_bounds(index, env, array_lens, float_vars, ctx, diagnostics);
+                check_expr_precond_bounds(value, env, array_lens, float_vars, ctx, diagnostics);
                 check_array_bounds(target, index, *span, env, array_lens, ctx, diagnostics);
             }
             Stmt::Return { expr: Some(v), .. }
             | Stmt::Expr { expr: v, .. }
             | Stmt::Defer { expr: v, .. } => {
-                check_expr_precond_bounds(v, env, array_lens, ctx, diagnostics);
+                check_expr_precond_bounds(v, env, array_lens, float_vars, ctx, diagnostics);
             }
             Stmt::If {
                 cond,
@@ -1759,25 +1779,28 @@ fn check_stmts_precond_bounds(
                 else_body,
                 ..
             } => {
-                check_expr_precond_bounds(cond, env, array_lens, ctx, diagnostics);
+                check_expr_precond_bounds(cond, env, array_lens, float_vars, ctx, diagnostics);
                 let mut tenv = env.clone();
                 refine_interval_env(cond, true, &mut tenv);
                 let mut tarr = array_lens.clone();
-                check_stmts_precond_bounds(then_body, &mut tenv, &mut tarr, ctx, diagnostics);
+                let mut tflt = float_vars.clone();
+                check_stmts_precond_bounds(then_body, &mut tenv, &mut tarr, &mut tflt, ctx, diagnostics);
                 if !else_body.is_empty() {
                     let mut eenv = env.clone();
                     refine_interval_env(cond, false, &mut eenv);
                     let mut earr = array_lens.clone();
-                    check_stmts_precond_bounds(else_body, &mut eenv, &mut earr, ctx, diagnostics);
+                    let mut eflt = float_vars.clone();
+                    check_stmts_precond_bounds(else_body, &mut eenv, &mut earr, &mut eflt, ctx, diagnostics);
                 }
             }
             Stmt::While { cond, body, .. } => {
                 let mut wenv = env.clone();
                 widen_loop_mutated(body, &mut wenv);
-                check_expr_precond_bounds(cond, &wenv, array_lens, ctx, diagnostics);
+                check_expr_precond_bounds(cond, &wenv, array_lens, float_vars, ctx, diagnostics);
                 refine_interval_env(cond, true, &mut wenv);
                 let mut warr = array_lens.clone();
-                check_stmts_precond_bounds(body, &mut wenv, &mut warr, ctx, diagnostics);
+                let mut wflt = float_vars.clone();
+                check_stmts_precond_bounds(body, &mut wenv, &mut warr, &mut wflt, ctx, diagnostics);
                 widen_loop_mutated(body, env);
             }
             Stmt::ForRange {
@@ -1788,8 +1811,8 @@ fn check_stmts_precond_bounds(
                 body,
                 ..
             } => {
-                check_expr_precond_bounds(start, env, array_lens, ctx, diagnostics);
-                check_expr_precond_bounds(end, env, array_lens, ctx, diagnostics);
+                check_expr_precond_bounds(start, env, array_lens, float_vars, ctx, diagnostics);
+                check_expr_precond_bounds(end, env, array_lens, float_vars, ctx, diagnostics);
                 let mut fenv = env.clone();
                 widen_loop_mutated(body, &mut fenv);
                 if let (Some(s_iv), Some(e_iv)) = (
@@ -1802,27 +1825,30 @@ fn check_stmts_precond_bounds(
                     }
                 }
                 let mut farr = array_lens.clone();
-                check_stmts_precond_bounds(body, &mut fenv, &mut farr, ctx, diagnostics);
+                let mut fflt = float_vars.clone();
+                check_stmts_precond_bounds(body, &mut fenv, &mut farr, &mut fflt, ctx, diagnostics);
                 widen_loop_mutated(body, env);
             }
             Stmt::ForIn {
                 iter, body, ..
             } => {
-                check_expr_precond_bounds(iter, env, array_lens, ctx, diagnostics);
+                check_expr_precond_bounds(iter, env, array_lens, float_vars, ctx, diagnostics);
                 let mut fenv = env.clone();
                 widen_loop_mutated(body, &mut fenv);
                 let mut farr = array_lens.clone();
-                check_stmts_precond_bounds(body, &mut fenv, &mut farr, ctx, diagnostics);
+                let mut fflt = float_vars.clone();
+                check_stmts_precond_bounds(body, &mut fenv, &mut farr, &mut fflt, ctx, diagnostics);
                 widen_loop_mutated(body, env);
             }
             Stmt::Match {
                 scrutinee, arms, ..
             } => {
-                check_expr_precond_bounds(scrutinee, env, array_lens, ctx, diagnostics);
+                check_expr_precond_bounds(scrutinee, env, array_lens, float_vars, ctx, diagnostics);
                 for arm in arms {
                     let mut aenv = env.clone();
                     let mut aarr = array_lens.clone();
-                    check_stmts_precond_bounds(&arm.body, &mut aenv, &mut aarr, ctx, diagnostics);
+                    let mut aflt = float_vars.clone();
+                    check_stmts_precond_bounds(&arm.body, &mut aenv, &mut aarr, &mut aflt, ctx, diagnostics);
                 }
             }
             _ => {}
@@ -1890,10 +1916,19 @@ fn check_array_bounds(
     }
 }
 
+fn is_float_expr(expr: &Expr, float_vars: &std::collections::BTreeSet<String>) -> bool {
+    match expr {
+        Expr::FloatLit { .. } => true,
+        Expr::Path { segments, .. } => segments.len() == 1 && float_vars.contains(&segments[0]),
+        _ => false,
+    }
+}
+
 fn check_expr_precond_bounds(
     expr: &Expr,
     env: &BTreeMap<String, Interval>,
     array_lens: &BTreeMap<String, usize>,
+    float_vars: &std::collections::BTreeSet<String>,
     ctx: &RefinementCtx,
     diagnostics: &mut Vec<Diagnostic>,
 ) {
@@ -1902,7 +1937,7 @@ fn check_expr_precond_bounds(
             callee, args, span, ..
         } => {
             for a in args {
-                check_expr_precond_bounds(&a.expr, env, array_lens, ctx, diagnostics);
+                check_expr_precond_bounds(&a.expr, env, array_lens, float_vars, ctx, diagnostics);
             }
             if let Expr::Path { segments, .. } = callee.as_ref() {
                 if segments.len() == 1 {
@@ -1948,20 +1983,36 @@ fn check_expr_precond_bounds(
             index,
             span,
         } => {
-            check_expr_precond_bounds(receiver, env, array_lens, ctx, diagnostics);
-            check_expr_precond_bounds(index, env, array_lens, ctx, diagnostics);
+            check_expr_precond_bounds(receiver, env, array_lens, float_vars, ctx, diagnostics);
+            check_expr_precond_bounds(index, env, array_lens, float_vars, ctx, diagnostics);
             if let Expr::Path { segments, .. } = receiver.as_ref() {
                 if segments.len() == 1 {
                     check_array_bounds(&segments[0], index, *span, env, array_lens, ctx, diagnostics);
                 }
             }
         }
-        Expr::Binary { lhs, rhs, .. } => {
-            check_expr_precond_bounds(lhs, env, array_lens, ctx, diagnostics);
-            check_expr_precond_bounds(rhs, env, array_lens, ctx, diagnostics);
+        Expr::Binary {
+            op, lhs, rhs, span,
+        } => {
+            check_expr_precond_bounds(lhs, env, array_lens, float_vars, ctx, diagnostics);
+            check_expr_precond_bounds(rhs, env, array_lens, float_vars, ctx, diagnostics);
+            if matches!(op, BinOp::Div | BinOp::Rem)
+                && !is_float_expr(lhs, float_vars)
+                && !is_float_expr(rhs, float_vars)
+            {
+                if let Some(iv) = eval_expr_interval_ctx(rhs, env, ctx) {
+                    if iv.lo == 0.0 && iv.hi == 0.0 {
+                        diagnostics.push(Diagnostic::error(
+                            "E0509",
+                            "SPARK AoRTE violation: integer division/modulo by zero is statically guaranteed (divisor interval [0, 0])",
+                            *span,
+                        ));
+                    }
+                }
+            }
         }
         Expr::UnaryNeg { inner: e, .. } | Expr::UnaryNot { inner: e, .. } => {
-            check_expr_precond_bounds(e, env, array_lens, ctx, diagnostics);
+            check_expr_precond_bounds(e, env, array_lens, float_vars, ctx, diagnostics);
         }
         Expr::IfExpr {
             cond,
@@ -1969,19 +2020,164 @@ fn check_expr_precond_bounds(
             else_expr,
             ..
         } => {
-            check_expr_precond_bounds(cond, env, array_lens, ctx, diagnostics);
+            check_expr_precond_bounds(cond, env, array_lens, float_vars, ctx, diagnostics);
             let mut tenv = env.clone();
             refine_interval_env(cond, true, &mut tenv);
-            check_expr_precond_bounds(then_expr, &tenv, array_lens, ctx, diagnostics);
+            check_expr_precond_bounds(then_expr, &tenv, array_lens, float_vars, ctx, diagnostics);
             let mut eenv = env.clone();
             refine_interval_env(cond, false, &mut eenv);
-            check_expr_precond_bounds(else_expr, &eenv, array_lens, ctx, diagnostics);
+            check_expr_precond_bounds(else_expr, &eenv, array_lens, float_vars, ctx, diagnostics);
         }
         Expr::ArrayLit { elements, .. } | Expr::Tuple { elements, .. } => {
             for e in elements {
-                check_expr_precond_bounds(e, env, array_lens, ctx, diagnostics);
+                check_expr_precond_bounds(e, env, array_lens, float_vars, ctx, diagnostics);
             }
         }
         _ => {}
+    }
+}
+
+/// SPARK-style `@depends(p1, p2, ...)` information-flow verification (`E0510`).
+/// Proves that the return value of `f` only depends (directly or transitively through locals)
+/// on parameters explicitly allowed by `@depends(...)`.
+fn verify_depends_contracts(f: &FnDecl, diagnostics: &mut Vec<Diagnostic>) {
+    let mut allowed: Option<(std::collections::BTreeSet<String>, Span)> = None;
+    for attr in &f.attrs {
+        if attr.name == "depends" {
+            let mut set = std::collections::BTreeSet::new();
+            for (k, v) in &attr.args {
+                if let Some(lbl) = k {
+                    set.insert(lbl.clone());
+                }
+                if let Expr::Path { segments, .. } = v {
+                    if let Some(last) = segments.last() {
+                        set.insert(last.clone());
+                    }
+                }
+            }
+            allowed = Some((set, attr.span));
+        }
+    }
+    let Some((allowed_params, attr_span)) = allowed else {
+        return;
+    };
+    let param_set: std::collections::BTreeSet<String> =
+        f.params.iter().map(|p| p.name.clone()).collect();
+    let mut var_deps: BTreeMap<String, std::collections::BTreeSet<String>> = BTreeMap::new();
+    for p in &param_set {
+        let mut s = std::collections::BTreeSet::new();
+        s.insert(p.clone());
+        var_deps.insert(p.clone(), s);
+    }
+    let mut ret_deps = std::collections::BTreeSet::new();
+    collect_stmt_flow(&f.body, &mut var_deps, &mut ret_deps);
+    for dep in ret_deps {
+        if param_set.contains(&dep) && !allowed_params.contains(&dep) {
+            diagnostics.push(Diagnostic::error(
+                "E0510",
+                format!(
+                    "SPARK information-flow violation: return value of `{}` depends on undeclared parameter `{dep}` (not in `@depends`)",
+                    f.name
+                ),
+                attr_span,
+            ));
+        }
+    }
+}
+
+fn collect_expr_flow(
+    expr: &Expr,
+    var_deps: &BTreeMap<String, std::collections::BTreeSet<String>>,
+    out: &mut std::collections::BTreeSet<String>,
+) {
+    match expr {
+        Expr::Path { segments, .. } => {
+            if let Some(first) = segments.first() {
+                if let Some(ds) = var_deps.get(first) {
+                    out.extend(ds.iter().cloned());
+                }
+            }
+        }
+        Expr::Binary { lhs, rhs, .. } => {
+            collect_expr_flow(lhs, var_deps, out);
+            collect_expr_flow(rhs, var_deps, out);
+        }
+        Expr::UnaryNeg { inner, .. } | Expr::UnaryNot { inner, .. } => {
+            collect_expr_flow(inner, var_deps, out);
+        }
+        Expr::Call { args, .. } => {
+            for a in args {
+                collect_expr_flow(&a.expr, var_deps, out);
+            }
+        }
+        Expr::IfExpr {
+            cond,
+            then_expr,
+            else_expr,
+            ..
+        } => {
+            collect_expr_flow(cond, var_deps, out);
+            collect_expr_flow(then_expr, var_deps, out);
+            collect_expr_flow(else_expr, var_deps, out);
+        }
+        Expr::Index { receiver, index, .. } => {
+            collect_expr_flow(receiver, var_deps, out);
+            collect_expr_flow(index, var_deps, out);
+        }
+        Expr::FieldAccess { receiver, .. } => {
+            collect_expr_flow(receiver, var_deps, out);
+        }
+        Expr::ArrayLit { elements, .. } | Expr::Tuple { elements, .. } => {
+            for e in elements {
+                collect_expr_flow(e, var_deps, out);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn collect_stmt_flow(
+    stmts: &[Stmt],
+    var_deps: &mut BTreeMap<String, std::collections::BTreeSet<String>>,
+    ret_deps: &mut std::collections::BTreeSet<String>,
+) {
+    for s in stmts {
+        match s {
+            Stmt::Let { name, init, .. } => {
+                let mut d = std::collections::BTreeSet::new();
+                collect_expr_flow(init, var_deps, &mut d);
+                var_deps.insert(name.clone(), d);
+            }
+            Stmt::Assign { target, value, .. } => {
+                let mut d = std::collections::BTreeSet::new();
+                collect_expr_flow(value, var_deps, &mut d);
+                var_deps.entry(target.clone()).or_default().extend(d);
+            }
+            Stmt::Return { expr: Some(e), .. } => {
+                collect_expr_flow(e, var_deps, ret_deps);
+            }
+            Stmt::If {
+                cond,
+                then_body,
+                else_body,
+                ..
+            } => {
+                let mut cond_d = std::collections::BTreeSet::new();
+                collect_expr_flow(cond, var_deps, &mut cond_d);
+                let mut branch_ret = std::collections::BTreeSet::new();
+                collect_stmt_flow(then_body, var_deps, &mut branch_ret);
+                collect_stmt_flow(else_body, var_deps, &mut branch_ret);
+                if !branch_ret.is_empty() {
+                    ret_deps.extend(cond_d);
+                    ret_deps.extend(branch_ret);
+                }
+            }
+            Stmt::While { body, .. }
+            | Stmt::ForRange { body, .. }
+            | Stmt::ForIn { body, .. } => {
+                collect_stmt_flow(body, var_deps, ret_deps);
+            }
+            _ => {}
+        }
     }
 }

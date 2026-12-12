@@ -1,0 +1,43 @@
+// Example 48: AdaCore SPARK AoRTE (`E0509`), `old(x)` in `ensures`, `@depends` Information Flow (`E0510`),
+// and JADE-inspired Linear Scoped Transactions (`~Tx` + `std.tx`)
+
+import std.tx
+
+// SPARK `@depends`: proves return value depends ONLY on `thrust` and `mass` (never on `telemetry_id`)
+@depends(thrust, mass)
+fn safe_accel(thrust: i64, mass: i64, telemetry_id: i64) -> i64
+    requires thrust >= 0 && mass > 0
+    ensures |a| a >= 0 && a <= old(thrust)
+{
+    _ := telemetry_id
+    return thrust / mass
+}
+
+// JADE-inspired linear transaction: `tx: ~Tx` MUST be committed or rolled back (compile-time leak error otherwise)
+fn apply_ledger_transfer(balance: i64, delta: i64, read_ver: i64, cur_ver: i64) -> i64 {
+    tx := tx_begin()
+    iso_ok := tx_isolation_ok(read_ver, cur_ver)
+    next_bal := tx_stage_delta(balance, delta, iso_ok)
+    if iso_ok != 0 {
+        _ := tx_commit(take tx)
+        return next_bal + tx_version_bump(cur_ver)
+    } else {
+        _ := tx_rollback(take tx)
+        return balance
+    }
+}
+
+fn main() -> i64 {
+    a := safe_accel(120, 4, 9999)                     // 30
+    b := apply_ledger_transfer(100, 25, 7, 7)         // 125 + 8 = 133
+    c := apply_ledger_transfer(100, 25, 6, 7)         // conflict -> rollback -> 100
+    return a + (b - c)                                // 30 + 33 = 63
+}
+
+@test
+fn test_spark_aorte_depends_and_tx() -> bool {
+    ok1 := safe_accel(120, 4, 1) == 30
+    ok2 := apply_ledger_transfer(100, 25, 7, 7) == 133
+    ok3 := apply_ledger_transfer(100, 25, 6, 7) == 100
+    return ok1 && ok2 && ok3 && main() == 63
+}

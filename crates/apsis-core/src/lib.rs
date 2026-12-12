@@ -1721,4 +1721,35 @@ mod tests {
         "#;
         check_source(valid).expect("valid callsite and in-bounds index must pass");
     }
+
+    #[test]
+    fn enforces_spark_aorte_divzero_depends_flow_and_linear_tx() {
+        let div_zero = r#"
+            fn boom(x: i64) -> i64 {
+                d := 5 - 5
+                return x / d
+            }
+        "#;
+        let diags = check_source(div_zero).expect_err("provable divide by zero must fail E0509");
+        assert!(diags.iter().any(|d| d.kind == "E0509"), "got {diags:?}");
+
+        let bad_depends = r#"
+            @depends(public_x)
+            fn leaky(public_x: i64, secret_y: i64) -> i64 {
+                t := public_x + secret_y
+                return t
+            }
+        "#;
+        let diags = check_source(bad_depends).expect_err("undeclared @depends flow must fail E0510");
+        assert!(diags.iter().any(|d| d.kind == "E0510"), "got {diags:?}");
+
+        let leaked_tx = r#"
+            fn forgot_commit() -> i64 {
+                tx := tx_begin()
+                return 42
+            }
+        "#;
+        let diags = check_source(leaked_tx).expect_err("unconsumed linear ~Tx must fail");
+        assert!(!diags.is_empty(), "expected linear leak diagnostic");
+    }
 }

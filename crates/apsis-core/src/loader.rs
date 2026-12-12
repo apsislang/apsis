@@ -54,6 +54,26 @@ pub fn builtin_std_module(path: &[String]) -> Option<&'static str> {
             }
             "#,
         ),
+        "std.tx" => Some(
+            r#"
+            // JADE-inspired deterministic transactional primitives (paired with linear `~Tx` handles)
+            fn tx_version_bump(ver: i64) -> i64 {
+                return ver + 1
+            }
+            fn tx_isolation_ok(read_ver: i64, current_ver: i64) -> i64 {
+                if read_ver == current_ver {
+                    return 1
+                }
+                return 0
+            }
+            fn tx_stage_delta(base: i64, delta: i64, ok: i64) -> i64 {
+                if ok != 0 {
+                    return base + delta
+                }
+                return base
+            }
+            "#,
+        ),
         "std.simd" => Some(
             r#"
             type Vec4 = { x: f64, y: f64, z: f64, w: f64 }

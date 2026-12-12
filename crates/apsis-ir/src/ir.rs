@@ -3594,6 +3594,15 @@ fn lower_expr(b: &mut FnBuilder<'_>, expr: &Expr) -> (ValueId, IrType) {
                 }
             }
 
+            if callee_name == "tx_begin" {
+                return (b.const_int(1), IrType::I64);
+            }
+            if callee_name == "tx_commit" {
+                return (b.const_int(1), IrType::I64);
+            }
+            if callee_name == "tx_rollback" {
+                return (b.const_int(0), IrType::I64);
+            }
             if callee_name == "claim" && args.len() == 1 {
                 let (v, vty) = lower_expr(b, &args[0].expr);
                 return (b.emit(OpCode::ClaimWrap, vty, 0, v, 0), vty);
