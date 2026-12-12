@@ -1,0 +1,38 @@
+// Example 51: DO-178C Level A Strict Dead-Code Verification (`E0514`),
+// Module-Level Dead-Function Elimination, and Multi-ISA Linear-Scan RegAlloc (ARM64/x86_64/RV64)
+
+fn dead_unused_helper(x: i64) -> i64 {
+    return x * 999 + 13
+}
+
+@profile(do178c_a)
+fn flight_filter_sum(n: i64, bias: i64) -> i64
+    requires n >= 1 && n <= 32 && bias >= 0 && bias <= 10
+    ensures |r| r >= 0
+{
+    mut acc1 := 0
+    mut acc2 := 0
+    mut i := n
+    while i > 0 invariant i >= 0 decreases i {
+        if i > 4 {
+            acc1 += i + bias
+        } else {
+            acc2 += i * 2
+        }
+        i -= 1
+    }
+    return acc1 + acc2
+}
+
+fn main() -> i64 {
+    // n = 6, bias = 1:
+    // i = 6 -> acc1 += 7; i = 5 -> acc1 += 6  (acc1 = 13)
+    // i = 4..1 -> acc2 += (8 + 6 + 4 + 2) = 20
+    // total = 33
+    return flight_filter_sum(6, 1)
+}
+
+@test
+fn test_regalloc_dce_and_strict_profile() -> bool {
+    return flight_filter_sum(6, 1) == 33 && main() == 33
+}

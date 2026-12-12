@@ -250,7 +250,9 @@ fn compile_fn_x86_64(
     patches: &mut Vec<Rel32Patch>,
     rodata: &mut Vec<u8>,
 ) -> Result<(), String> {
-    let k0 = (f.num_locals as usize) + f.ops.len();
+    let regalloc = crate::regalloc::allocate_registers(f, &[3, 12, 13, 14, 15]);
+    let saved_regs = regalloc.used_regs.len();
+    let k0 = saved_regs + (f.num_locals as usize) + f.ops.len();
     let arr_elems: usize = f.arrays.iter().map(Vec::len).sum();
     let mut arena_qwords: usize = 0;
     for op in &f.ops {
@@ -276,15 +278,41 @@ fn compile_fn_x86_64(
     let total_qwords = (k0 + arr_elems + arena_qwords).div_ceil(2) * 2;
     let frame_bytes = (total_qwords * 8) as i32;
 
-    let slot_disp = |s: u32| -> i32 { -(((s + 1) * 8) as i32) };
-    let val_disp = |v: ValueId| -> i32 { -(((f.num_locals + v + 1) * 8) as i32) };
+    let slot_disp = |s: u32| -> i32 { -(((saved_regs + (s as usize) + 1) * 8) as i32) };
+    let val_disp =
+        |v: ValueId| -> i32 { -(((saved_regs + ((f.num_locals + v) as usize) + 1) * 8) as i32) };
     let mut arr_cursor = 0usize;
     let mut arena_cursor = arr_elems;
+
+    let load_val_reg = |code: &mut Vec<u8>, dst_reg: u8, v: ValueId| {
+        if let Some(reg) = regalloc.reg_of(v) {
+            if dst_reg != reg {
+                mov_r64_r64(code, dst_reg, reg);
+            }
+        } else {
+            load_rbp(code, dst_reg >> 3, dst_reg & 7, val_disp(v));
+        }
+    };
+    let store_val_reg = |code: &mut Vec<u8>, src_reg: u8, v: ValueId| {
+        if let Some(reg) = regalloc.reg_of(v) {
+            if reg != src_reg {
+                mov_r64_r64(code, reg, src_reg);
+            }
+        } else {
+            store_rbp(code, src_reg >> 3, src_reg & 7, val_disp(v));
+        }
+    };
+    let load_val_rax = |code: &mut Vec<u8>, v: ValueId| load_val_reg(code, 0, v);
+    let load_val_rcx = |code: &mut Vec<u8>, v: ValueId| load_val_reg(code, 1, v);
+    let store_val_rax = |code: &mut Vec<u8>, v: ValueId| store_val_reg(code, 0, v);
 
     code.push(0x55); // push rbp
     code.extend_from_slice(&[0x48, 0x89, 0xE5]); // mov rbp, rsp
     code.extend_from_slice(&[0x48, 0x81, 0xEC]); // sub rsp, imm32
     code.extend_from_slice(&frame_bytes.to_le_bytes());
+    for (idx, &reg) in regalloc.used_regs.iter().enumerate() {
+        store_rbp(code, reg >> 3, reg & 7, -(((idx + 1) * 8) as i32));
+    }
 
     // System V integer arg registers: rdi, rsi, rdx, rcx, r8, r9 as (rex_r, reg_bits)
     let arg_regs: [(u8, u8); 6] = [(0, 7), (0, 6), (0, 2), (0, 1), (1, 0), (1, 1)];
@@ -294,7 +322,7 @@ fn compile_fn_x86_64(
             let (rr, rb) = *arg_regs
                 .get(op.a as usize)
                 .ok_or_else(|| format!("`{}` has more than 6 parameters (x86_64 backend limit)", f.name))?;
-            store_rbp(code, rr, rb, val_disp(vid));
+            store_val_reg(code, (rr << 3) | rb, vid);
         }
     }
 
@@ -307,20 +335,19 @@ fn compile_fn_x86_64(
         bb_starts.insert(bb.id, code.len());
         for &vid in &bb.insts {
             let op = f.ops[vid as usize];
-            let dst = val_disp(vid);
             match op.opcode {
                 OpCode::Nop | OpCode::Param => {}
                 OpCode::ConstInt => {
                     movabs_rax(code, f.int_pool[op.a as usize] as u64);
-                    store_rax(code, dst);
+                    store_val_rax(code, vid);
                 }
                 OpCode::ConstBool => {
                     movabs_rax(code, u64::from(op.a != 0));
-                    store_rax(code, dst);
+                    store_val_rax(code, vid);
                 }
                 OpCode::ConstFloat => {
                     movabs_rax(code, f.float_pool[op.a as usize].to_bits());
-                    store_rax(code, dst);
+                    store_val_rax(code, vid);
                 }
                 OpCode::ConstStr => {
                     let off = rodata.len();
@@ -333,15 +360,15 @@ fn compile_fn_x86_64(
                         if let Some(&s) = str_vals.get(&op.b) {
                             str_vals.insert(vid, s);
                         }
-                        load_rax(code, val_disp(op.b));
+                        load_val_rax(code, op.b);
                         store_rax(code, slot_disp(op.a));
                     } else {
                         load_rax(code, slot_disp(op.a));
                     }
-                    store_rax(code, dst);
+                    store_val_rax(code, vid);
                 }
                 OpCode::Neg => {
-                    load_rax(code, val_disp(op.a));
+                    load_val_rax(code, op.a);
                     if op.ty == IrType::F64 {
                         code.extend_from_slice(&[0x48, 0xB9]); // movabs rcx, sign bit
                         code.extend_from_slice(&0x8000_0000_0000_0000u64.to_le_bytes());
@@ -349,16 +376,16 @@ fn compile_fn_x86_64(
                     } else {
                         code.extend_from_slice(&[0x48, 0xF7, 0xD8]); // neg rax
                     }
-                    store_rax(code, dst);
+                    store_val_rax(code, vid);
                 }
                 OpCode::Not => {
-                    load_rax(code, val_disp(op.a));
+                    load_val_rax(code, op.a);
                     code.extend_from_slice(&[0x48, 0x85, 0xC0, 0x0F, 0x94, 0xC0, 0x48, 0x0F, 0xB6, 0xC0]);
-                    store_rax(code, dst);
+                    store_val_rax(code, vid);
                 }
                 OpCode::Add | OpCode::Sub | OpCode::Mul | OpCode::Div | OpCode::Rem => {
-                    load_rax(code, val_disp(op.a));
-                    load_rcx(code, val_disp(op.b));
+                    load_val_rax(code, op.a);
+                    load_val_rcx(code, op.b);
                     if op.ty == IrType::F64 {
                         let sse = match op.opcode {
                             OpCode::Add => 0x58,
@@ -380,7 +407,7 @@ fn compile_fn_x86_64(
                             _ => code.extend_from_slice(&[0x48, 0x99, 0x48, 0xF7, 0xF9, 0x48, 0x89, 0xD0]),
                         }
                     }
-                    store_rax(code, dst);
+                    store_val_rax(code, vid);
                 }
                 OpCode::And
                 | OpCode::Or
@@ -389,8 +416,8 @@ fn compile_fn_x86_64(
                 | OpCode::BitXor
                 | OpCode::Shl
                 | OpCode::Shr => {
-                    load_rax(code, val_disp(op.a));
-                    load_rcx(code, val_disp(op.b));
+                    load_val_rax(code, op.a);
+                    load_val_rcx(code, op.b);
                     match op.opcode {
                         OpCode::And | OpCode::BitAnd => code.extend_from_slice(&[0x48, 0x21, 0xC8]),
                         OpCode::Or | OpCode::BitOr => code.extend_from_slice(&[0x48, 0x09, 0xC8]),
@@ -398,11 +425,11 @@ fn compile_fn_x86_64(
                         OpCode::Shl => code.extend_from_slice(&[0x48, 0xD3, 0xE0]), // shl rax, cl
                         _ => code.extend_from_slice(&[0x48, 0xD3, 0xE8]),           // shr rax, cl
                     }
-                    store_rax(code, dst);
+                    store_val_rax(code, vid);
                 }
                 OpCode::Eq | OpCode::NotEq | OpCode::Lt | OpCode::LtEq | OpCode::Gt | OpCode::GtEq => {
-                    load_rax(code, val_disp(op.a));
-                    load_rcx(code, val_disp(op.b));
+                    load_val_rax(code, op.a);
+                    load_val_rcx(code, op.b);
                     if is_f64(op.a) || is_f64(op.b) {
                         movq_xmm0_rax(code);
                         code.extend_from_slice(&[0x66, 0x48, 0x0F, 0x6E, 0xC9]); // movq xmm1, rcx
@@ -440,11 +467,11 @@ fn compile_fn_x86_64(
                         code.extend_from_slice(&[0x0F, cc, 0xC0]);
                     }
                     code.extend_from_slice(&[0x48, 0x0F, 0xB6, 0xC0]); // movzx rax, al
-                    store_rax(code, dst);
+                    store_val_rax(code, vid);
                 }
                 OpCode::ClaimWrap => {
-                    load_rax(code, val_disp(op.a));
-                    store_rax(code, dst);
+                    load_val_rax(code, op.a);
+                    store_val_rax(code, vid);
                 }
                 OpCode::VerifyOr => {
                     let v = &f.verifies[op.a as usize];
@@ -454,37 +481,37 @@ fn compile_fn_x86_64(
                             v.pred_fn
                         ));
                     }
-                    load_rbp(code, 0, 7, val_disp(v.claim)); // mov rdi, claim
+                    load_val_reg(code, 7, v.claim); // mov rdi, claim
                     for (i, &cid) in v.captures.iter().enumerate() {
                         let (rr, rb) = arg_regs[1 + i];
-                        load_rbp(code, rr, rb, val_disp(cid));
+                        load_val_reg(code, ((rr) << 3) | (rb), cid);
                     }
                     call_rel32(code, patches, PatchTarget::Func(v.pred_fn.clone()));
-                    load_rcx(code, val_disp(v.fallback));
-                    load_rbp(code, 0, 2, val_disp(v.claim)); // mov rdx, claim
+                    load_val_rcx(code, v.fallback);
+                    load_val_reg(code, 2, v.claim); // mov rdx, claim
                     code.extend_from_slice(&[0x48, 0x85, 0xC0]); // test rax, rax
                     code.extend_from_slice(&[0x48, 0x0F, 0x44, 0xD1]); // cmovz rdx, rcx
                     code.extend_from_slice(&[0x48, 0x89, 0xD0]); // mov rax, rdx
-                    store_rax(code, dst);
+                    store_val_rax(code, vid);
                 }
                 OpCode::ArrayLit => {
                     let elems = &f.arrays[op.a as usize];
                     let n = elems.len();
                     for (i, &e) in elems.iter().enumerate() {
-                        load_rax(code, val_disp(e));
+                        load_val_rax(code, e);
                         store_rax(code, -(((k0 + arr_cursor + n - i) * 8) as i32));
                     }
                     let base = -(((k0 + arr_cursor + n) * 8) as i32);
                     arr_cursor += n;
                     code.extend_from_slice(&[0x48, 0x8D, 0x85]); // lea rax, [rbp+disp32]
                     code.extend_from_slice(&base.to_le_bytes());
-                    store_rax(code, dst);
+                    store_val_rax(code, vid);
                 }
                 OpCode::ArrayGet => {
-                    load_rax(code, val_disp(op.a));
-                    load_rcx(code, val_disp(op.b));
+                    load_val_rax(code, op.a);
+                    load_val_rcx(code, op.b);
                     code.extend_from_slice(&[0x48, 0x8B, 0x04, 0xC8]); // mov rax, [rax+rcx*8]
-                    store_rax(code, dst);
+                    store_val_rax(code, vid);
                 }
                 OpCode::Call | OpCode::EffectCall => {
                     let c = &f.calls[op.a as usize];
@@ -498,49 +525,49 @@ fn compile_fn_x86_64(
                             code.extend_from_slice(&[0x48, 0x8D, 0x85]); // lea rax, [rbp+disp32]
                             code.extend_from_slice(&base.to_le_bytes());
                             code.extend_from_slice(&[0x48, 0xC7, 0x00, 0, 0, 0, 0]); // mov qword [rax], 0
-                            load_rcx(code, val_disp(c.args[0]));
+                            load_val_rcx(code, c.args[0]);
                             code.extend_from_slice(&[0x48, 0x89, 0x48, 0x08]); // mov [rax+8], rcx
-                            store_rax(code, dst);
+                            store_val_rax(code, vid);
                         }
                         "arena_push" | "place_push" if c.args.len() == 2 => {
-                            load_rax(code, val_disp(c.args[0]));
-                            load_rcx(code, val_disp(c.args[1]));
+                            load_val_rax(code, c.args[0]);
+                            load_val_rcx(code, c.args[1]);
                             code.extend_from_slice(&[0x48, 0x8B, 0x10]); // mov rdx, [rax]
                             code.extend_from_slice(&[0x48, 0x89, 0x4C, 0xD0, 0x10]); // mov [rax+rdx*8+16], rcx
                             code.extend_from_slice(&[0x48, 0x8D, 0x4A, 0x01]); // lea rcx, [rdx+1]
                             code.extend_from_slice(&[0x48, 0x89, 0x08]); // mov [rax], rcx
                             code.extend_from_slice(&[0x48, 0x89, 0xD0]); // mov rax, rdx
-                            store_rax(code, dst);
+                            store_val_rax(code, vid);
                         }
                         "arena_get" | "place_get" if c.args.len() == 2 => {
-                            load_rax(code, val_disp(c.args[0]));
-                            load_rcx(code, val_disp(c.args[1]));
+                            load_val_rax(code, c.args[0]);
+                            load_val_rcx(code, c.args[1]);
                             code.extend_from_slice(&[0x48, 0x8B, 0x44, 0xC8, 0x10]); // mov rax, [rax+rcx*8+16]
-                            store_rax(code, dst);
+                            store_val_rax(code, vid);
                         }
                         "arena_set" | "place_set" if c.args.len() == 3 => {
-                            load_rax(code, val_disp(c.args[0]));
-                            load_rcx(code, val_disp(c.args[1]));
-                            load_rbp(code, 0, 2, val_disp(c.args[2])); // mov rdx, val
+                            load_val_rax(code, c.args[0]);
+                            load_val_rcx(code, c.args[1]);
+                            load_val_reg(code, 2, c.args[2]); // mov rdx, val
                             code.extend_from_slice(&[0x48, 0x89, 0x54, 0xC8, 0x10]); // mov [rax+rcx*8+16], rdx
                         }
                         "arena_len" | "place_len" if c.args.len() == 1 => {
-                            load_rax(code, val_disp(c.args[0]));
+                            load_val_rax(code, c.args[0]);
                             code.extend_from_slice(&[0x48, 0x8B, 0x00]); // mov rax, [rax]
-                            store_rax(code, dst);
+                            store_val_rax(code, vid);
                         }
                         "arena_cap" | "place_cap" if c.args.len() == 1 => {
-                            load_rax(code, val_disp(c.args[0]));
+                            load_val_rax(code, c.args[0]);
                             code.extend_from_slice(&[0x48, 0x8B, 0x40, 0x08]); // mov rax, [rax+8]
-                            store_rax(code, dst);
+                            store_val_rax(code, vid);
                         }
                         "arena_reset" | "place_reset" if c.args.len() == 1 => {
-                            load_rax(code, val_disp(c.args[0]));
+                            load_val_rax(code, c.args[0]);
                             code.extend_from_slice(&[0x48, 0xC7, 0x00, 0, 0, 0, 0]); // mov qword [rax], 0
                         }
                         "place_dma_copy" if c.args.len() == 2 => {
-                            load_rbp(code, 1, 0, val_disp(c.args[0])); // mov r8, dst
-                            load_rbp(code, 1, 1, val_disp(c.args[1])); // mov r9, src
+                            load_val_reg(code, 8, c.args[0]); // mov r8, dst
+                            load_val_reg(code, 9, c.args[1]); // mov r9, src
                             code.extend_from_slice(&[0x49, 0x8B, 0x09]); // mov rcx, [r9] (src.len)
                             code.extend_from_slice(&[0x49, 0x8B, 0x50, 0x08]); // mov rdx, [r8+8] (dst.cap)
                             code.extend_from_slice(&[0x48, 0x39, 0xD1]); // cmp rcx, rdx
@@ -550,7 +577,7 @@ fn compile_fn_x86_64(
                             code.extend_from_slice(&[0x49, 0x8D, 0x78, 0x10]); // lea rdi, [r8+16]
                             code.extend_from_slice(&[0x49, 0x8D, 0x71, 0x10]); // lea rsi, [r9+16]
                             code.extend_from_slice(&[0xFC, 0xF3, 0x48, 0xA5]); // cld; rep movsq
-                            store_rax(code, dst);
+                            store_val_rax(code, vid);
                         }
                         "arena_free" | "place_free" if c.args.len() == 1 => {}
                         "budget_new" if c.args.len() == 1 => {
@@ -558,19 +585,19 @@ fn compile_fn_x86_64(
                             arena_cursor += 1;
                             code.extend_from_slice(&[0x48, 0x8D, 0x85]); // lea rax, [rbp+disp32]
                             code.extend_from_slice(&base.to_le_bytes());
-                            load_rcx(code, val_disp(c.args[0]));
+                            load_val_rcx(code, c.args[0]);
                             code.extend_from_slice(&[0x48, 0x89, 0x08]); // mov [rax], rcx
-                            store_rax(code, dst);
+                            store_val_rax(code, vid);
                         }
                         "budget_remaining" if c.args.len() == 1 => {
-                            load_rax(code, val_disp(c.args[0]));
+                            load_val_rax(code, c.args[0]);
                             code.extend_from_slice(&[0x48, 0x8B, 0x00]); // mov rax, [rax]
-                            store_rax(code, dst);
+                            store_val_rax(code, vid);
                         }
                         "budget_try_spend" if c.args.len() == 2 => {
                             // r8 = ptr, rcx = cost, rdx = rem
-                            load_rbp(code, 1, 0, val_disp(c.args[0])); // mov r8, ptr
-                            load_rcx(code, val_disp(c.args[1])); // mov rcx, cost
+                            load_val_reg(code, 8, c.args[0]); // mov r8, ptr
+                            load_val_rcx(code, c.args[1]); // mov rcx, cost
                             code.extend_from_slice(&[0x49, 0x8B, 0x10]); // mov rdx, [r8]
                             code.extend_from_slice(&[0x48, 0x89, 0xD0]); // mov rax, rdx
                             code.extend_from_slice(&[0x48, 0x29, 0xC8]); // sub rax, rcx (rem - cost)
@@ -579,23 +606,23 @@ fn compile_fn_x86_64(
                             code.extend_from_slice(&[0x49, 0x89, 0x00]); // mov [r8], rax
                             code.extend_from_slice(&[0x0F, 0x9E, 0xC0]); // setle al
                             code.extend_from_slice(&[0x48, 0x0F, 0xB6, 0xC0]); // movzx rax, al
-                            store_rax(code, dst);
+                            store_val_rax(code, vid);
                         }
                         "budget_close" if c.args.len() == 1 => {}
                         "i64_to_f64" if c.args.len() == 1 => {
-                            load_rax(code, val_disp(c.args[0]));
+                            load_val_rax(code, c.args[0]);
                             code.extend_from_slice(&[0xF2, 0x48, 0x0F, 0x2A, 0xC0]); // cvtsi2sd xmm0, rax
                             code.extend_from_slice(&[0x66, 0x48, 0x0F, 0x7E, 0xC0]); // movq rax, xmm0
-                            store_rax(code, dst);
+                            store_val_rax(code, vid);
                         }
                         "f64_to_i64" if c.args.len() == 1 => {
-                            load_rax(code, val_disp(c.args[0]));
+                            load_val_rax(code, c.args[0]);
                             movq_xmm0_rax(code);
                             code.extend_from_slice(&[0xF2, 0x48, 0x0F, 0x2C, 0xC0]); // cvttsd2si rax, xmm0
-                            store_rax(code, dst);
+                            store_val_rax(code, vid);
                         }
                         "print_i64" if c.args.len() == 1 => {
-                            load_rbp(code, 0, 7, val_disp(c.args[0]));
+                            load_val_reg(code, 7, c.args[0]);
                             call_rel32(code, patches, PatchTarget::Func(PRINT_I64.into()));
                         }
                         "print_str" if c.args.len() == 1 => {
@@ -617,10 +644,10 @@ fn compile_fn_x86_64(
                             }
                             for (i, &a) in c.args.iter().enumerate() {
                                 let (rr, rb) = arg_regs[i];
-                                load_rbp(code, rr, rb, val_disp(a));
+                                load_val_reg(code, ((rr) << 3) | (rb), a);
                             }
                             call_rel32(code, patches, PatchTarget::Func(callee.to_string()));
-                            store_rax(code, dst);
+                            store_val_rax(code, vid);
                         }
                     }
                 }
@@ -632,7 +659,7 @@ fn compile_fn_x86_64(
                 }
                 OpCode::BranchIf => {
                     let br = &f.branches[op.a as usize];
-                    load_rax(code, val_disp(br.cond));
+                    load_val_rax(code, br.cond);
                     code.extend_from_slice(&[0x48, 0x85, 0xC0, 0x0F, 0x84]); // test rax,rax; je rel32
                     let d = code.len();
                     code.extend_from_slice(&0i32.to_le_bytes());
@@ -643,10 +670,16 @@ fn compile_fn_x86_64(
                     br_patches.push(BranchPatch { disp32_off: d2, next_rip: code.len(), target_bb: br.then_bb });
                 }
                 OpCode::Ret => {
-                    load_rax(code, val_disp(op.a));
+                    load_val_rax(code, op.a);
+                    for (idx, &reg) in regalloc.used_regs.iter().enumerate() {
+                        load_rbp(code, reg >> 3, reg & 7, -(((idx + 1) * 8) as i32));
+                    }
                     code.extend_from_slice(&[0xC9, 0xC3]); // leave; ret
                 }
                 OpCode::RetVoid => {
+                    for (idx, &reg) in regalloc.used_regs.iter().enumerate() {
+                        load_rbp(code, reg >> 3, reg & 7, -(((idx + 1) * 8) as i32));
+                    }
                     code.extend_from_slice(&[0x48, 0x31, 0xC0, 0xC9, 0xC3]);
                 }
                 other => {
@@ -686,12 +719,14 @@ fn load_rax(code: &mut Vec<u8>, disp: i32) {
     load_rbp(code, 0, 0, disp);
 }
 
-fn load_rcx(code: &mut Vec<u8>, disp: i32) {
-    load_rbp(code, 0, 1, disp);
-}
-
 fn store_rax(code: &mut Vec<u8>, disp: i32) {
     store_rbp(code, 0, 0, disp);
+}
+
+fn mov_r64_r64(code: &mut Vec<u8>, dst_reg: u8, src_reg: u8) {
+    let rex = 0x48 | (((src_reg >> 3) & 1) << 2) | ((dst_reg >> 3) & 1);
+    let modrm = 0xC0 | ((src_reg & 7) << 3) | (dst_reg & 7);
+    code.extend_from_slice(&[rex, 0x89, modrm]);
 }
 
 fn load_rbp(code: &mut Vec<u8>, rex_r: u8, reg_bits: u8, disp: i32) {

@@ -19,6 +19,7 @@ pub struct OptStats {
     pub inlined_calls: usize,
     pub comptime_folded: usize,
     pub eliminated_dead_ops: usize,
+    pub eliminated_dead_functions: usize,
 }
 
 pub fn optimize_module(module: &mut IrModule) -> OptStats {
@@ -58,6 +59,60 @@ pub fn optimize_module(module: &mut IrModule) -> OptStats {
         }
     }
     total
+}
+
+/// Module-level Dead-Function Elimination (DCE): computes the transitive call graph
+/// (including `Call`, `EffectCall`, `VerifyOr` predicates, and `PushHandler` arms)
+/// starting from `roots` (e.g. `&["main"]`) and removes all unreachable functions.
+/// Returns the number of eliminated functions.
+pub fn prune_unreachable_functions(module: &mut IrModule, roots: &[&str]) -> usize {
+    let mut edges: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    for f in &module.functions {
+        let mut callees = Vec::new();
+        for bb in &f.blocks {
+            for &vid in &bb.insts {
+                let op = f.ops[vid as usize];
+                match op.opcode {
+                    OpCode::Call | OpCode::EffectCall => {
+                        callees.push(f.calls[op.a as usize].callee.clone());
+                    }
+                    OpCode::VerifyOr => {
+                        callees.push(f.verifies[op.a as usize].pred_fn.clone());
+                    }
+                    OpCode::PushHandler => {
+                        for arm in &f.handlers[op.a as usize].arms {
+                            callees.push(arm.handler_fn.clone());
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        edges.insert(f.name.clone(), callees);
+    }
+
+    let mut reachable: BTreeSet<String> = BTreeSet::new();
+    let mut worklist: Vec<String> = Vec::new();
+    for &r in roots {
+        if edges.contains_key(r) && reachable.insert(r.to_string()) {
+            worklist.push(r.to_string());
+        }
+    }
+    while let Some(cur) = worklist.pop() {
+        if let Some(callees) = edges.get(&cur) {
+            for callee in callees {
+                if edges.contains_key(callee) && reachable.insert(callee.clone()) {
+                    worklist.push(callee.clone());
+                }
+            }
+        }
+    }
+    if reachable.is_empty() {
+        return 0;
+    }
+    let before = module.functions.len();
+    module.functions.retain(|f| reachable.contains(&f.name));
+    before - module.functions.len()
 }
 
 fn eval_const_calls(module: &mut IrModule) -> usize {

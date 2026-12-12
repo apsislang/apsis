@@ -146,23 +146,50 @@ fn compile_fn_rv64(
             }
         }
     }
-    let total_qwords = 2 + (f.num_locals as usize) + f.ops.len() + extra_arena_qwords;
+    let regalloc =
+        crate::regalloc::allocate_registers(f, &[9, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27]);
+    let saved_reg_qwords = regalloc.used_regs.len();
+    let total_qwords =
+        2 + saved_reg_qwords + (f.num_locals as usize) + f.ops.len() + extra_arena_qwords;
     let frame_bytes = (total_qwords.div_ceil(2) * 16) as i32;
 
+    let saved_reg_base = 16i32;
+    let locals_base = saved_reg_base + (saved_reg_qwords as i32) * 8;
+    let slot_off = |s: u32| -> i32 { locals_base + (s as i32) * 8 };
+    let val_off = |v: ValueId| -> i32 { locals_base + ((f.num_locals + v) as i32) * 8 };
+    let mut cur_arena_off: i32 = locals_base + (((f.num_locals as usize) + f.ops.len()) as i32) * 8;
 
-    let slot_off = |s: u32| -> i32 { 16 + (s as i32) * 8 };
-    let val_off = |v: ValueId| -> i32 { 16 + ((f.num_locals + v) as i32) * 8 };
-    let mut cur_arena_off: i32 = 16 + (((f.num_locals as usize) + f.ops.len()) as i32) * 8;
+    let load_val = |words: &mut Vec<u32>, rd: u8, v: ValueId| {
+        if let Some(reg) = regalloc.reg_of(v) {
+            if rd != reg {
+                words.push(enc_addi(rd, reg, 0)); // mv rd, reg
+            }
+        } else {
+            emit_ld_sp(words, rd, val_off(v));
+        }
+    };
+    let store_val = |words: &mut Vec<u32>, rs: u8, v: ValueId| {
+        if let Some(reg) = regalloc.reg_of(v) {
+            if reg != rs {
+                words.push(enc_addi(reg, rs, 0)); // mv reg, rs
+            }
+        } else {
+            emit_sd_sp(words, rs, val_off(v));
+        }
+    };
 
-    // Prologue: addi sp, sp, -frame; sd ra, 0(sp); sd s0, 8(sp)
+    // Prologue: addi sp, sp, -frame; sd ra, 0(sp); sd s0, 8(sp); save callee-saved s1..s11
     emit_addi_sp(words, 2, -frame_bytes);
     words.push(enc_sd(1, 2, 0));
     words.push(enc_sd(8, 2, 8));
+    for (idx, &reg) in regalloc.used_regs.iter().enumerate() {
+        emit_sd_sp(words, reg, saved_reg_base + (idx as i32) * 8);
+    }
 
     for &vid in &f.blocks[0].insts {
         let op = f.ops[vid as usize];
         if op.opcode == OpCode::Param && op.a < 8 {
-            emit_sd_sp(words, (10 + op.a) as u8, val_off(vid));
+            store_val(words, (10 + op.a) as u8, vid);
         }
     }
 
@@ -178,30 +205,30 @@ fn compile_fn_rv64(
                 OpCode::ConstInt => {
                     let imm = f.int_pool[op.a as usize];
                     emit_li_rv64(words, 5, imm);
-                    emit_sd_sp(words, 5, val_off(vid));
+                    store_val(words, 5, vid);
                 }
                 OpCode::ConstFloat => {
                     let bits = f.float_pool[op.a as usize].to_bits() as i64;
                     emit_li_rv64(words, 5, bits);
-                    emit_sd_sp(words, 5, val_off(vid));
+                    store_val(words, 5, vid);
                 }
                 OpCode::ConstStr => {}
                 OpCode::ConstBool => {
                     words.push(enc_addi(5, 0, i32::from(op.a != 0)));
-                    emit_sd_sp(words, 5, val_off(vid));
+                    store_val(words, 5, vid);
                 }
                 OpCode::Move => {
                     if op.flags == 0 {
-                        emit_ld_sp(words, 5, val_off(op.b));
+                        load_val(words, 5, op.b);
                         emit_sd_sp(words, 5, slot_off(op.a));
-                        emit_sd_sp(words, 5, val_off(vid));
+                        store_val(words, 5, vid);
                     } else {
                         emit_ld_sp(words, 5, slot_off(op.a));
-                        emit_sd_sp(words, 5, val_off(vid));
+                        store_val(words, 5, vid);
                     }
                 }
                 OpCode::Neg => {
-                    emit_ld_sp(words, 5, val_off(op.a));
+                    load_val(words, 5, op.a);
                     if op.ty == IrType::F64 {
                         words.push(enc_r(0x79, 0, 5, 0, 0, 0x53)); // fmv.d.x f0, t0
                         words.push(enc_r(0x11, 0, 0, 1, 0, 0x53)); // fsgnjn.d f0, f0, f0
@@ -209,11 +236,11 @@ fn compile_fn_rv64(
                     } else {
                         words.push(enc_r(0x20, 5, 0, 0, 5, 0x33)); // sub t0, x0, t0
                     }
-                    emit_sd_sp(words, 5, val_off(vid));
+                    store_val(words, 5, vid);
                 }
                 OpCode::Add | OpCode::Sub | OpCode::Mul | OpCode::Div | OpCode::Rem => {
-                    emit_ld_sp(words, 5, val_off(op.a));
-                    emit_ld_sp(words, 6, val_off(op.b));
+                    load_val(words, 5, op.a);
+                    load_val(words, 6, op.b);
                     if op.ty == IrType::F64 {
                         let f7 = match op.opcode {
                             OpCode::Add => 0x01,
@@ -242,11 +269,11 @@ fn compile_fn_rv64(
                         };
                         words.push(inst);
                     }
-                    emit_sd_sp(words, 5, val_off(vid));
+                    store_val(words, 5, vid);
                 }
                 OpCode::Lt | OpCode::LtEq | OpCode::Gt | OpCode::GtEq | OpCode::Eq | OpCode::NotEq => {
-                    emit_ld_sp(words, 5, val_off(op.a));
-                    emit_ld_sp(words, 6, val_off(op.b));
+                    load_val(words, 5, op.a);
+                    load_val(words, 6, op.b);
                     if f.ops[op.a as usize].ty == IrType::F64
                         || f.ops[op.b as usize].ty == IrType::F64
                     {
@@ -287,12 +314,12 @@ fn compile_fn_rv64(
                             _ => unreachable!(),
                         }
                     }
-                    emit_sd_sp(words, 5, val_off(vid));
+                    store_val(words, 5, vid);
                 }
                 OpCode::Not => {
-                    emit_ld_sp(words, 5, val_off(op.a));
+                    load_val(words, 5, op.a);
                     words.push(0x0012_B293); // seqz t0, t0
-                    emit_sd_sp(words, 5, val_off(vid));
+                    store_val(words, 5, vid);
                 }
                 OpCode::And
                 | OpCode::Or
@@ -301,8 +328,8 @@ fn compile_fn_rv64(
                 | OpCode::BitXor
                 | OpCode::Shl
                 | OpCode::Shr => {
-                    emit_ld_sp(words, 5, val_off(op.a));
-                    emit_ld_sp(words, 6, val_off(op.b));
+                    load_val(words, 5, op.a);
+                    load_val(words, 6, op.b);
                     let f3 = match op.opcode {
                         OpCode::And | OpCode::BitAnd => 7, // and
                         OpCode::Or | OpCode::BitOr => 6,   // or
@@ -311,11 +338,11 @@ fn compile_fn_rv64(
                         _ => 5,                            // srl
                     };
                     words.push(enc_r(0x00, 6, 5, f3, 5, 0x33));
-                    emit_sd_sp(words, 5, val_off(vid));
+                    store_val(words, 5, vid);
                 }
                 OpCode::ClaimWrap => {
-                    emit_ld_sp(words, 5, val_off(op.a));
-                    emit_sd_sp(words, 5, val_off(vid));
+                    load_val(words, 5, op.a);
+                    store_val(words, 5, vid);
                 }
                 OpCode::VerifyOr => {
                     // result = pred(candidate, captures...) ? candidate : fallback
@@ -326,9 +353,9 @@ fn compile_fn_rv64(
                             v.pred_fn
                         ));
                     }
-                    emit_ld_sp(words, 10, val_off(v.claim));
+                    load_val(words, 10, v.claim);
                     for (i, &cid) in v.captures.iter().enumerate() {
-                        emit_ld_sp(words, (11 + i) as u8, val_off(cid));
+                        load_val(words, (11 + i) as u8, cid);
                     }
                     let idx = words.len();
                     words.push(0x0000_00EF);
@@ -336,31 +363,31 @@ fn compile_fn_rv64(
                         inst_idx: idx,
                         target_fn: v.pred_fn.clone(),
                     });
-                    emit_ld_sp(words, 6, val_off(v.fallback));
-                    emit_ld_sp(words, 5, val_off(v.claim));
+                    load_val(words, 6, v.fallback);
+                    load_val(words, 5, v.claim);
                     words.push(0x0005_1463); // bne a0, x0, +8
                     words.push(enc_addi(5, 6, 0)); // mv t0, t1
-                    emit_sd_sp(words, 5, val_off(vid));
+                    store_val(words, 5, vid);
                 }
                 OpCode::ArrayLit => {
                     let elems = &f.arrays[op.a as usize];
                     let base_off = cur_arena_off;
                     for (i, &e) in elems.iter().enumerate() {
-                        emit_ld_sp(words, 6, val_off(e));
+                        load_val(words, 6, e);
                         emit_sd_sp(words, 6, base_off + (i as i32) * 8);
                     }
                     emit_addi_sp(words, 5, base_off);
-                    emit_sd_sp(words, 5, val_off(vid));
+                    store_val(words, 5, vid);
                     cur_arena_off += (elems.len() * 8) as i32;
                 }
                 OpCode::ArrayGet => {
-                    emit_ld_sp(words, 5, val_off(op.a));
-                    emit_ld_sp(words, 6, val_off(op.b));
+                    load_val(words, 5, op.a);
+                    load_val(words, 6, op.b);
                     words.push(enc_addi(7, 0, 3));
                     words.push(enc_r(0x00, 7, 6, 1, 6, 0x33)); // sll t1, t1, 3
                     words.push(enc_r(0x00, 6, 5, 0, 5, 0x33)); // add t0, t0, t1
                     words.push(enc_ld(5, 5, 0));
-                    emit_sd_sp(words, 5, val_off(vid));
+                    store_val(words, 5, vid);
                 }
                 OpCode::Call | OpCode::EffectCall => {
                     let c = &f.calls[op.a as usize];
@@ -370,14 +397,14 @@ fn compile_fn_rv64(
                             let cap = f.int_pool[cap_op.a as usize].max(0) as usize;
                             emit_addi_sp(words, 5, cur_arena_off); // t0 = sp + off
                             words.push(enc_sd(0, 5, 0)); // len = 0
-                            emit_ld_sp(words, 6, val_off(c.args[0]));
+                            load_val(words, 6, c.args[0]);
                             words.push(enc_sd(6, 5, 8)); // cap
-                            emit_sd_sp(words, 5, val_off(vid));
+                            store_val(words, 5, vid);
                             cur_arena_off += ((2 + cap) * 8) as i32;
                         }
                         "arena_push" | "place_push" if c.args.len() == 2 => {
-                            emit_ld_sp(words, 5, val_off(c.args[0])); // t0 = ptr
-                            emit_ld_sp(words, 6, val_off(c.args[1])); // t1 = val
+                            load_val(words, 5, c.args[0]); // t0 = ptr
+                            load_val(words, 6, c.args[1]); // t1 = val
                             words.push(enc_ld(7, 5, 0)); // t2 = idx = len
                             words.push(enc_addi(29, 0, 3)); // t4 = 3
                             words.push(enc_r(0x00, 29, 7, 1, 28, 0x33)); // sll t3, t2, t4
@@ -385,50 +412,50 @@ fn compile_fn_rv64(
                             words.push(enc_sd(6, 28, 16)); // data[idx] = val
                             words.push(enc_addi(28, 7, 1)); // t3 = idx + 1
                             words.push(enc_sd(28, 5, 0)); // len = idx + 1
-                            emit_sd_sp(words, 7, val_off(vid)); // ret idx
+                            store_val(words, 7, vid); // ret idx
                         }
                         "arena_get" | "place_get" if c.args.len() == 2 => {
-                            emit_ld_sp(words, 5, val_off(c.args[0]));
-                            emit_ld_sp(words, 6, val_off(c.args[1]));
+                            load_val(words, 5, c.args[0]);
+                            load_val(words, 6, c.args[1]);
                             words.push(enc_addi(7, 0, 3));
                             words.push(enc_r(0x00, 7, 6, 1, 6, 0x33)); // sll t1, t1, t2
                             words.push(enc_r(0x00, 6, 5, 0, 5, 0x33)); // add t0, t0, t1
                             words.push(enc_ld(5, 5, 16));
-                            emit_sd_sp(words, 5, val_off(vid));
+                            store_val(words, 5, vid);
                         }
                         "arena_set" | "place_set" if c.args.len() == 3 => {
-                            emit_ld_sp(words, 5, val_off(c.args[0]));
-                            emit_ld_sp(words, 6, val_off(c.args[1]));
+                            load_val(words, 5, c.args[0]);
+                            load_val(words, 6, c.args[1]);
                             words.push(enc_addi(7, 0, 3));
                             words.push(enc_r(0x00, 7, 6, 1, 6, 0x33));
                             words.push(enc_r(0x00, 6, 5, 0, 5, 0x33));
-                            emit_ld_sp(words, 7, val_off(c.args[2]));
+                            load_val(words, 7, c.args[2]);
                             words.push(enc_sd(7, 5, 16));
                         }
                         "arena_len" | "place_len" if c.args.len() == 1 => {
-                            emit_ld_sp(words, 5, val_off(c.args[0]));
+                            load_val(words, 5, c.args[0]);
                             words.push(enc_ld(5, 5, 0));
-                            emit_sd_sp(words, 5, val_off(vid));
+                            store_val(words, 5, vid);
                         }
                         "arena_cap" | "place_cap" if c.args.len() == 1 => {
-                            emit_ld_sp(words, 5, val_off(c.args[0]));
+                            load_val(words, 5, c.args[0]);
                             words.push(enc_ld(5, 5, 8));
-                            emit_sd_sp(words, 5, val_off(vid));
+                            store_val(words, 5, vid);
                         }
                         "arena_reset" | "place_reset" if c.args.len() == 1 => {
-                            emit_ld_sp(words, 5, val_off(c.args[0]));
+                            load_val(words, 5, c.args[0]);
                             words.push(enc_sd(0, 5, 0));
                         }
                         "place_dma_copy" if c.args.len() == 2 => {
-                            emit_ld_sp(words, 5, val_off(c.args[0])); // t0 = dst
-                            emit_ld_sp(words, 6, val_off(c.args[1])); // t1 = src
+                            load_val(words, 5, c.args[0]); // t0 = dst
+                            load_val(words, 6, c.args[1]); // t1 = src
                             words.push(enc_ld(7, 6, 0)); // t2 = src.len
                             words.push(enc_ld(28, 5, 8)); // t3 = dst.cap
                             words.push(enc_r(0x00, 7, 28, 2, 29, 0x33)); // slt t4, t3, t2
                             words.push(0x000E_8463); // beq t4, x0, +8
                             words.push(enc_addi(7, 28, 0)); // t2 = dst.cap
                             words.push(enc_sd(7, 5, 0)); // dst.len = count
-                            emit_sd_sp(words, 7, val_off(vid)); // ret count
+                            store_val(words, 7, vid); // ret count
                             words.push(enc_addi(28, 0, 0)); // t3 = i = 0
                             words.push(enc_addi(5, 5, 16)); // dst_data
                             words.push(enc_addi(6, 6, 16)); // src_data
@@ -444,20 +471,20 @@ fn compile_fn_rv64(
                         "arena_free" | "place_free" if c.args.len() == 1 => {}
                         "budget_new" if c.args.len() == 1 => {
                             emit_addi_sp(words, 5, cur_arena_off); // t0 = sp + off
-                            emit_ld_sp(words, 6, val_off(c.args[0]));
+                            load_val(words, 6, c.args[0]);
                             words.push(enc_sd(6, 5, 0));
-                            emit_sd_sp(words, 5, val_off(vid));
+                            store_val(words, 5, vid);
                             cur_arena_off += 8;
                         }
                         "budget_remaining" if c.args.len() == 1 => {
-                            emit_ld_sp(words, 5, val_off(c.args[0]));
+                            load_val(words, 5, c.args[0]);
                             words.push(enc_ld(5, 5, 0));
-                            emit_sd_sp(words, 5, val_off(vid));
+                            store_val(words, 5, vid);
                         }
                         "budget_try_spend" if c.args.len() == 2 => {
                             // t0=ptr, t1=cost, t2=rem, t3=(rem < cost)
-                            emit_ld_sp(words, 5, val_off(c.args[0]));
-                            emit_ld_sp(words, 6, val_off(c.args[1]));
+                            load_val(words, 5, c.args[0]);
+                            load_val(words, 6, c.args[1]);
                             words.push(enc_ld(7, 5, 0));
                             words.push(enc_r(0x00, 6, 7, 2, 28, 0x33)); // slt t3, t2, t1 (rem < cost)
                             words.push(enc_xori(28, 28, 1)); // t3 = (cost <= rem)
@@ -465,20 +492,20 @@ fn compile_fn_rv64(
                             words.push(0x000E_0663); // beq t3, x0, +12
                             words.push(enc_r(0x20, 6, 7, 0, 7, 0x33)); // sub t2, t2, t1
                             words.push(enc_sd(7, 5, 0)); // sd t2, 0(t0)
-                            emit_sd_sp(words, 28, val_off(vid));
+                            store_val(words, 28, vid);
                         }
                         "budget_close" if c.args.len() == 1 => {}
                         "f64_to_i64" if c.args.len() == 1 => {
-                            emit_ld_sp(words, 5, val_off(c.args[0]));
+                            load_val(words, 5, c.args[0]);
                             words.push(enc_r(0x79, 0, 5, 0, 0, 0x53)); // fmv.d.x f0, t0
                             words.push(enc_r(0x61, 2, 0, 1, 5, 0x53)); // fcvt.l.d t0, f0, rtz
-                            emit_sd_sp(words, 5, val_off(vid));
+                            store_val(words, 5, vid);
                         }
                         "i64_to_f64" if c.args.len() == 1 => {
-                            emit_ld_sp(words, 5, val_off(c.args[0]));
+                            load_val(words, 5, c.args[0]);
                             words.push(enc_r(0x69, 2, 5, 0, 0, 0x53)); // fcvt.d.l f0, t0
                             words.push(enc_r(0x71, 0, 0, 0, 5, 0x53)); // fmv.x.d t0, f0
-                            emit_sd_sp(words, 5, val_off(vid));
+                            store_val(words, 5, vid);
                         }
                         "print_str" if c.args.len() == 1 => {
                             let sop = f.ops[c.args[0] as usize];
@@ -502,7 +529,7 @@ fn compile_fn_rv64(
                         }
                         "print_i64" if c.args.len() == 1 => {
                             // Convert signed i64 in a0 to ASCII decimal + '\n' on stack & SYS_write
-                            emit_ld_sp(words, 10, val_off(c.args[0])); // a0 = val
+                            load_val(words, 10, c.args[0]); // a0 = val
                             words.push(enc_addi(2, 2, -32)); // sp -= 32
                             words.push(enc_addi(5, 2, 31)); // t0 = p = sp + 31
                             words.push(enc_addi(6, 0, 10)); // t1 = '\n'
@@ -536,7 +563,7 @@ fn compile_fn_rv64(
                         }
                         _ => {
                             for (i, &avid) in c.args.iter().take(8).enumerate() {
-                                emit_ld_sp(words, (10 + i) as u8, val_off(avid));
+                                load_val(words, (10 + i) as u8, avid);
                             }
                             let idx = words.len();
                             words.push(0x0000_00EF); // patched jal ra
@@ -544,7 +571,7 @@ fn compile_fn_rv64(
                                 inst_idx: idx,
                                 target_fn: c.callee.clone(),
                             });
-                            emit_sd_sp(words, 10, val_off(vid));
+                            store_val(words, 10, vid);
                         }
                     }
                 }
@@ -559,7 +586,7 @@ fn compile_fn_rv64(
                 }
                 OpCode::BranchIf => {
                     let br = &f.branches[op.a as usize];
-                    emit_ld_sp(words, 5, val_off(br.cond));
+                    load_val(words, 5, br.cond);
                     // bne t0, x0, +8 (skip over jal else_bb) — gives full ±1MB branch range!
                     words.push(enc_beq(5, 0, 8) | (1 << 12));
                     let j_else = words.len();
@@ -578,12 +605,12 @@ fn compile_fn_rv64(
                     });
                 }
                 OpCode::Ret => {
-                    emit_ld_sp(words, 10, val_off(op.a));
-                    emit_rv64_epilogue(words, frame_bytes);
+                    load_val(words, 10, op.a);
+                    emit_rv64_epilogue(words, frame_bytes, &regalloc.used_regs, saved_reg_base);
                 }
                 OpCode::RetVoid => {
                     words.push(enc_addi(10, 0, 0));
-                    emit_rv64_epilogue(words, frame_bytes);
+                    emit_rv64_epilogue(words, frame_bytes, &regalloc.used_regs, saved_reg_base);
                 }
                 other => {
                     return Err(format!(
@@ -608,7 +635,15 @@ fn compile_fn_rv64(
     Ok(())
 }
 
-fn emit_rv64_epilogue(words: &mut Vec<u32>, frame_bytes: i32) {
+fn emit_rv64_epilogue(
+    words: &mut Vec<u32>,
+    frame_bytes: i32,
+    used_regs: &[u8],
+    saved_reg_base: i32,
+) {
+    for (idx, &reg) in used_regs.iter().enumerate() {
+        emit_ld_sp(words, reg, saved_reg_base + (idx as i32) * 8);
+    }
     words.push(enc_ld(1, 2, 0));
     words.push(enc_ld(8, 2, 8));
     emit_addi_sp(words, 2, frame_bytes);

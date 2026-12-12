@@ -2039,4 +2039,60 @@ mod tests {
         let diags = check_source(bad_oob).expect_err("OOB index from callee ensures must fail E0508");
         assert!(diags.iter().any(|d| d.kind == "E0508"), "got {diags:?}");
     }
+
+    #[test]
+    fn enforces_spark_vacuous_requires_and_strict_dead_branch_e0514() {
+        // 1. Contradictory `requires` precondition -> E0514
+        let vacuous = r#"
+            fn impossible(x: i64) -> i64
+                requires x > 10 && x < 5
+            {
+                return x
+            }
+        "#;
+        let diags = check_source(vacuous).expect_err("contradictory requires must fail E0514");
+        assert!(diags.iter().any(|d| d.kind == "E0514"), "got {diags:?}");
+
+        // 2. Contradictory unsigned `requires u < 0` -> E0514
+        let vacuous_u8 = r#"
+            fn impossible_u8(u: u8) -> u8
+                requires u < 0
+            {
+                return u
+            }
+        "#;
+        let diags = check_source(vacuous_u8).expect_err("u8 < 0 requires must fail E0514");
+        assert!(diags.iter().any(|d| d.kind == "E0514"), "got {diags:?}");
+
+        // 3. Unreachable `else` branch under `@profile(do178c_a)` -> E0514
+        let dead_else = r#"
+            @profile(do178c_a)
+            fn flight_dead(x: i64) -> i64
+                requires x >= 10
+            {
+                if x >= 5 {
+                    return x
+                } else {
+                    return 0
+                }
+            }
+        "#;
+        let diags = check_source(dead_else).expect_err("dead else under do178c_a must fail E0514");
+        assert!(diags.iter().any(|d| d.kind == "E0514"), "got {diags:?}");
+
+        // 4. Feasible branches under `@profile(do178c_a)` pass cleanly
+        let valid_flight = r#"
+            @profile(do178c_a)
+            fn flight_ok(x: i64) -> i64
+                requires x >= 0 && x <= 100
+            {
+                if x > 50 {
+                    return 50
+                } else {
+                    return x
+                }
+            }
+        "#;
+        check_source(valid_flight).expect("feasible branches under do178c_a must pass");
+    }
 }

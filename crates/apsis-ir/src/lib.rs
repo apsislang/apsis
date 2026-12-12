@@ -7,7 +7,7 @@ pub mod vm;
 
 pub use crystallize::{CrystallizeTable, DistilledKernel};
 pub use ir::{lower_module, BlockId, IrFunction, IrModule, IrOp, IrType, OpCode, ValueId};
-pub use opt::{optimize_module, OptStats};
+pub use opt::{optimize_module, prune_unreachable_functions, OptStats};
 pub use quantum::QuantumSimulator;
 pub use vm::{Timeline, Val, Vm};
 
@@ -732,6 +732,33 @@ mod tests {
             live_branches, 0,
             "self-comparison & boolean identities must fold `BranchIf` away, got {live_branches}"
         );
+        let mut vm = Vm::new(&ir, Timeline::new_live());
+        let (res, _) = vm.call_fn("main", vec![]).expect("vm ok");
+        assert_eq!(res, Val::Int(42));
+    }
+
+    #[test]
+    fn prune_unreachable_functions_removes_dead_helpers_after_inlining() {
+        let src = r#"
+            fn dead_helper(x: i64) -> i64 {
+                return x * 123
+            }
+            fn live_leaf(x: i64) -> i64 {
+                return x + 10
+            }
+            fn main() -> i64 {
+                return live_leaf(32)
+            }
+        "#;
+        let ast = apsis_core::parse_source(src).expect("parse ok");
+        let mut ir = lower_module(&ast);
+        let pruned = prune_unreachable_functions(&mut ir, &["main"]);
+        assert_eq!(
+            pruned, 2,
+            "both `dead_helper` and inlined `live_leaf` should be pruned when rooted at `main`"
+        );
+        assert_eq!(ir.functions.len(), 1);
+        assert_eq!(ir.functions[0].name, "main");
         let mut vm = Vm::new(&ir, Timeline::new_live());
         let (res, _) = vm.call_fn("main", vec![]).expect("vm ok");
         assert_eq!(res, Val::Int(42));

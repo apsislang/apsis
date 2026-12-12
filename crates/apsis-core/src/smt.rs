@@ -2067,6 +2067,50 @@ fn verify_callsite_preconditions_and_bounds(
     for req in &f.requires {
         refine_interval_env(req, true, &mut env);
     }
+    // SPARK vacuous-contract check (`E0514`): detect contradictory `requires` preconditions
+    // that leave no feasible input state (e.g. `requires x > 10 && x < 5` or `u < 0` on `u8`).
+    if !f.requires.is_empty() {
+        let empty_param = f
+            .params
+            .iter()
+            .find(|p| env.get(&p.name).is_some_and(|iv| iv.is_empty()));
+        let refuted_req = f
+            .requires
+            .iter()
+            .find(|req| check_interval_predicate(req, &env) == Some(false));
+        if empty_param.is_some() || refuted_req.is_some() {
+            let span = refuted_req.map(|r| r.span()).unwrap_or(f.span);
+            diagnostics.push(Diagnostic::error(
+                "E0514",
+                format!(
+                    "SPARK vacuous contract: contradictory `requires` precondition on `{}` leaves no feasible input",
+                    f.name
+                ),
+                span,
+            ));
+        }
+    }
+    let strict_profile = f.attrs.iter().any(|a| {
+        a.name == "profile"
+            && a.args.iter().any(|(_, e)| {
+                matches!(
+                    e,
+                    Expr::Path { segments, .. }
+                        if matches!(
+                            segments.last().map(String::as_str),
+                            Some(
+                                "do178c_a"
+                                    | "nasa_class_a"
+                                    | "ecss_cat_b"
+                                    | "iso26262_d"
+                                    | "iec62304_c"
+                                    | "en50128_sil4"
+                                    | "iec61508_sil4"
+                            )
+                        )
+                )
+            })
+    });
     let mut array_lens: BTreeMap<String, usize> = BTreeMap::new();
     check_stmts_precond_bounds(
         &f.body,
@@ -2074,17 +2118,20 @@ fn verify_callsite_preconditions_and_bounds(
         &mut array_lens,
         &mut float_vars,
         &mut int_types,
+        strict_profile,
         ctx,
         diagnostics,
     );
 }
 
+#[allow(clippy::too_many_arguments)]
 fn check_stmts_precond_bounds(
     stmts: &[Stmt],
     env: &mut BTreeMap<String, Interval>,
     array_lens: &mut BTreeMap<String, usize>,
     float_vars: &mut std::collections::BTreeSet<String>,
     int_types: &mut BTreeMap<String, IntTypeInfo>,
+    strict_profile: bool,
     ctx: &RefinementCtx,
     diagnostics: &mut Vec<Diagnostic>,
 ) {
@@ -2284,6 +2331,7 @@ fn check_stmts_precond_bounds(
                 cond,
                 then_body,
                 else_body,
+                span,
                 ..
             } => {
                 check_expr_precond_bounds(
@@ -2295,6 +2343,25 @@ fn check_stmts_precond_bounds(
                     ctx,
                     diagnostics,
                 );
+                if strict_profile {
+                    match check_interval_predicate(cond, env) {
+                        Some(true) if !else_body.is_empty() => {
+                            diagnostics.push(Diagnostic::error(
+                                "E0514",
+                                "SPARK certification dead-code violation: `else` branch is statically unreachable (condition is provably always true)",
+                                *span,
+                            ));
+                        }
+                        Some(false) if !then_body.is_empty() => {
+                            diagnostics.push(Diagnostic::error(
+                                "E0514",
+                                "SPARK certification dead-code violation: `then` branch is statically unreachable (condition is provably always false)",
+                                *span,
+                            ));
+                        }
+                        _ => {}
+                    }
+                }
                 let mut tenv = env.clone();
                 refine_interval_env(cond, true, &mut tenv);
                 let mut tarr = array_lens.clone();
@@ -2306,6 +2373,7 @@ fn check_stmts_precond_bounds(
                     &mut tarr,
                     &mut tflt,
                     &mut tint,
+                    strict_profile,
                     ctx,
                     diagnostics,
                 );
@@ -2321,6 +2389,7 @@ fn check_stmts_precond_bounds(
                         &mut earr,
                         &mut eflt,
                         &mut eint,
+                        strict_profile,
                         ctx,
                         diagnostics,
                     );
@@ -2356,6 +2425,7 @@ fn check_stmts_precond_bounds(
                     &mut warr,
                     &mut wflt,
                     &mut wint,
+                    strict_profile,
                     ctx,
                     diagnostics,
                 );
@@ -2411,6 +2481,7 @@ fn check_stmts_precond_bounds(
                     &mut farr,
                     &mut fflt,
                     &mut fint,
+                    strict_profile,
                     ctx,
                     diagnostics,
                 );
@@ -2437,6 +2508,7 @@ fn check_stmts_precond_bounds(
                     &mut farr,
                     &mut fflt,
                     &mut fint,
+                    strict_profile,
                     ctx,
                     diagnostics,
                 );
@@ -2465,6 +2537,7 @@ fn check_stmts_precond_bounds(
                         &mut aarr,
                         &mut aflt,
                         &mut aint,
+                        strict_profile,
                         ctx,
                         diagnostics,
                     );
