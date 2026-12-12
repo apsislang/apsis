@@ -1752,4 +1752,213 @@ mod tests {
         let diags = check_source(leaked_tx).expect_err("unconsumed linear ~Tx must fail");
         assert!(!diags.is_empty(), "expected linear leak diagnostic");
     }
+
+    #[test]
+    fn enforces_spark_aorte_overflow_and_shift_bounds_e0511() {
+        // 1. Provable `i8` addition overflow
+        let i8_ovf = r#"
+            fn add_i8(a: i8, b: i8) -> i8
+                requires a >= 100 && b >= 50
+            {
+                return a + b
+            }
+        "#;
+        let diags = check_source(i8_ovf).expect_err("i8 overflow must fail E0511");
+        assert!(diags.iter().any(|d| d.kind == "E0511"), "got {diags:?}");
+
+        // 2. Provable `u8` subtraction underflow
+        let u8_udf = r#"
+            fn sub_u8(a: u8, b: u8) -> u8
+                requires a <= 10 && b >= 20
+            {
+                return a - b
+            }
+        "#;
+        let diags = check_source(u8_udf).expect_err("u8 underflow must fail E0511");
+        assert!(diags.iter().any(|d| d.kind == "E0511"), "got {diags:?}");
+
+        // 3. Narrow typed initializer overflow
+        let init_ovf = r#"
+            fn bad_init() -> i8 {
+                x: i8 = 200
+                return x
+            }
+        "#;
+        let diags = check_source(init_ovf).expect_err("i8 init overflow must fail E0511");
+        assert!(diags.iter().any(|d| d.kind == "E0511"), "got {diags:?}");
+
+        // 4. Exact 128-bit `i64::MAX + 1` overflow
+        let i64_ovf = r#"
+            fn max_plus_one() -> i64 {
+                return 9223372036854775807 + 1
+            }
+        "#;
+        let diags = check_source(i64_ovf).expect_err("i64::MAX + 1 must fail E0511");
+        assert!(diags.iter().any(|d| d.kind == "E0511"), "got {diags:?}");
+
+        // 5. Signed `MIN / -1` division overflow on `i8`
+        let min_div = r#"
+            fn div_min(a: i8) -> i8
+                requires a == -128
+            {
+                return a / -1
+            }
+        "#;
+        let diags = check_source(min_div).expect_err("i8 MIN / -1 must fail E0511");
+        assert!(diags.iter().any(|d| d.kind == "E0511"), "got {diags:?}");
+
+        // 6. Out-of-range shift (`<< 64` on `i64`, `<<= 8` on `u8`, `>> -1`)
+        let bad_shl = r#"
+            fn shift_boom(x: i64) -> i64 {
+                return x << 64
+            }
+        "#;
+        let diags = check_source(bad_shl).expect_err("shift by 64 must fail E0511");
+        assert!(diags.iter().any(|d| d.kind == "E0511"), "got {diags:?}");
+
+        let bad_u8_shl = r#"
+            fn u8_shift_boom(mut b: u8) -> u8 {
+                b <<= 8
+                return b
+            }
+        "#;
+        let diags = check_source(bad_u8_shl).expect_err("u8 shift by 8 must fail E0511");
+        assert!(diags.iter().any(|d| d.kind == "E0511"), "got {diags:?}");
+
+        let neg_shr = r#"
+            fn neg_shift(x: i64) -> i64 {
+                return x >> -1
+            }
+        "#;
+        let diags = check_source(neg_shr).expect_err("negative shift must fail E0511");
+        assert!(diags.iter().any(|d| d.kind == "E0511"), "got {diags:?}");
+
+        // 7. Compound `/= 0` caught as E0509
+        let div_assign_zero = r#"
+            fn div_assign_boom(mut x: i64) -> i64 {
+                d := 3 - 3
+                x /= d
+                return x
+            }
+        "#;
+        let diags = check_source(div_assign_zero).expect_err("x /= 0 must fail E0509");
+        assert!(diags.iter().any(|d| d.kind == "E0509"), "got {diags:?}");
+
+        // 8. Valid bounded narrow arithmetic and shift pass cleanly
+        let valid = r#"
+            fn safe_add(a: u8, b: u8) -> u8
+                requires a <= 100 && b <= 100
+            {
+                s := a << 1
+                _ := s
+                out: u8 = a + b
+                return out
+            }
+        "#;
+        check_source(valid).expect("bounded u8 arithmetic and shift must pass");
+    }
+
+    #[test]
+    fn enforces_spark_decreases_termination_e0512_and_invariant_propagation() {
+        // 1. Variant that fails to strictly decrease -> E0512
+        let non_dec = r#"
+            fn stuck_loop(n: i64) -> i64
+                requires n >= 1 && n <= 10
+            {
+                mut i := n
+                while i > 0 decreases i {
+                    i = i + 0
+                }
+                return i
+            }
+        "#;
+        let diags = check_source(non_dec).expect_err("non-decreasing variant must fail E0512");
+        assert!(diags.iter().any(|d| d.kind == "E0512"), "got {diags:?}");
+
+        // 2. Negative variant while loop condition holds -> E0512
+        let neg_dec = r#"
+            fn neg_variant(n: i64) -> i64
+                requires n >= 1 && n <= 10
+            {
+                mut i := n
+                while i > 0 decreases 0 - i {
+                    i -= 1
+                }
+                return i
+            }
+        "#;
+        let diags = check_source(neg_dec).expect_err("negative decreases variant must fail E0512");
+        assert!(diags.iter().any(|d| d.kind == "E0512"), "got {diags:?}");
+
+        // 3. Valid `invariant` + `decreases` proves post-loop `ensures`
+        let valid = r#"
+            fn countdown(start: i64) -> i64
+                requires start >= 0 && start <= 20
+                ensures |r| r >= 0 && r <= 0
+            {
+                mut rem := start
+                while rem > 0 invariant rem >= 0 decreases rem {
+                    rem -= 1
+                }
+                return rem
+            }
+        "#;
+        check_source(valid).expect("valid invariant + decreases + post-loop ensures must pass");
+
+        // 4. False post-loop `ensures` disproved by loop invariant + !cond
+        let bad_post = r#"
+            fn bad_countdown(start: i64) -> i64
+                requires start >= 0 && start <= 20
+                ensures |r| r > 0
+            {
+                mut rem := start
+                while rem > 0 invariant rem >= 0 decreases rem {
+                    rem -= 1
+                }
+                return rem
+            }
+        "#;
+        let diags = check_source(bad_post).expect_err("false post-loop ensures must fail E0501");
+        assert!(diags.iter().any(|d| d.kind == "E0501"), "got {diags:?}");
+    }
+
+    #[test]
+    fn enforces_true_old_prestate_and_implicit_depends_flow() {
+        // 1. True pre-state `old(x)` vs mutated `inout` post-state `x`
+        let valid_old = r#"
+            fn bump(inout x: i64)
+                requires x >= 0 && x <= 100
+                ensures x > old(x)
+            {
+                x += 1
+            }
+        "#;
+        check_source(valid_old).expect("x > old(x) after x += 1 must pass");
+
+        let invalid_old = r#"
+            fn wrong_bump(inout x: i64)
+                requires x >= 0 && x <= 100
+                ensures x < old(x)
+            {
+                x += 1
+            }
+        "#;
+        let diags = check_source(invalid_old).expect_err("x < old(x) after x += 1 must fail E0501");
+        assert!(diags.iter().any(|d| d.kind == "E0501"), "got {diags:?}");
+
+        // 2. Implicit control-flow leak under `@depends` caught as E0510
+        let implicit_leak = r#"
+            @depends(public_x)
+            fn sneaky(public_x: i64, secret_y: i64) -> i64 {
+                mut res := public_x
+                if secret_y > 0 {
+                    res = 1
+                }
+                return res
+            }
+        "#;
+        let diags = check_source(implicit_leak)
+            .expect_err("implicit control-flow leak must fail E0510");
+        assert!(diags.iter().any(|d| d.kind == "E0510"), "got {diags:?}");
+    }
 }

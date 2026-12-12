@@ -1,0 +1,52 @@
+// Example 49: SPARK AoRTE Integer/Shift Overflow (`E0511`), Loop Termination `decreases` (`E0512`),
+// Hoare Loop-Invariant Propagation, True Pre-State `old(x)` on `inout`, and Implicit-Flow `@depends`
+
+// 1. Provably overflow-free narrow integer arithmetic & bounded shift
+@depends(a, b)
+fn safe_byte_mix(a: u8, b: u8, unused_tag: i64) -> i64
+    requires a <= 100 && b <= 100
+    ensures |r| r >= 0 && r <= 200
+{
+    _ := unused_tag
+    shifted := a << 1
+    _ := shifted
+    sum: u8 = a + b
+    return sum
+}
+
+// 2. Verified `while ... invariant ... decreases ...` with post-loop `ensures` proved from invariant + !cond
+fn countdown_to_floor(start: i64) -> i64
+    requires start >= 0 && start <= 50
+    ensures |r| r >= 0 && r <= 0
+{
+    mut rem := start
+    while rem > 0 invariant rem >= 0 decreases rem {
+        rem -= 1
+    }
+    return rem
+}
+
+// 3. True pre-state `old(x)` vs post-state `x` on `inout` mutation
+fn advance_counter(inout counter: i64, step: i64)
+    requires counter >= 0 && step >= 1 && step <= 10
+    ensures counter > old(counter)
+{
+    counter += step
+}
+
+fn main() -> i64 {
+    m := safe_byte_mix(40, 23, 999)        // 63
+    z := countdown_to_floor(12)            // 0
+    mut c := 10
+    advance_counter(inout c, 5)            // c = 15
+    return m + z + c                       // 78
+}
+
+@test
+fn test_spark_aorte_overflow_termination() -> bool {
+    ok1 := safe_byte_mix(40, 23, 0) == 63
+    ok2 := countdown_to_floor(12) == 0
+    mut c := 10
+    advance_counter(inout c, 5)
+    return ok1 && ok2 && c == 15 && main() == 78
+}

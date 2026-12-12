@@ -219,23 +219,27 @@ fn search_counterexample(
             }
         }
 
-        // Evaluate pure function body to obtain return value
+        // Evaluate pure function body to obtain return value (and post-state of `inout` params)
         let mut body_env = env.clone();
-        let Some(ret_val) = eval_stmts(&f.body, &mut body_env) else {
-            return false;
+        let ret_val = match eval_stmts(&f.body, &mut body_env) {
+            Some(v) => v,
+            None if f.ret_ty.is_none() => 0.0,
+            None => return false,
         };
 
         for ens in &f.ensures {
+            let mut ens_env = body_env.clone();
+            for (k, &v) in env.iter() {
+                ens_env.insert(format!("__old__{k}"), v);
+            }
             let ok = match ens {
                 Expr::Closure { params, body, .. } => {
-                    let mut ens_env = env.clone();
                     if let Some(res_name) = params.first() {
                         ens_env.insert(res_name.clone(), ret_val);
                     }
                     eval_expr(body, &ens_env)
                 }
                 other => {
-                    let mut ens_env = env.clone();
                     ens_env.insert("result".to_string(), ret_val);
                     eval_expr(other, &ens_env)
                 }
@@ -418,7 +422,13 @@ fn eval_expr(expr: &Expr, env: &BTreeMap<String, f64>) -> Option<f64> {
             if let Expr::Path { segments, .. } = callee.as_ref() {
                 let name = segments.join(".");
                 if name == "old" && args.len() == 1 {
-                    return eval_expr(&args[0].expr, env);
+                    let mut old_env = env.clone();
+                    for (k, &v) in env {
+                        if let Some(orig) = k.strip_prefix("__old__") {
+                            old_env.insert(orig.to_string(), v);
+                        }
+                    }
+                    return eval_expr(&args[0].expr, &old_env);
                 }
                 if name == "clamp" && args.len() == 3 {
                     let x = eval_expr(&args[0].expr, env)?;
@@ -763,8 +773,11 @@ fn check_interval_contracts(f: &FnDecl, ctx: &RefinementCtx) -> IntervalVerdict 
         refine_interval_env(req, true, &mut env);
     }
 
-    let Some(ret_iv) = eval_stmts_interval(&f.body, &mut env) else {
-        return IntervalVerdict::Unknown;
+    let pre_env = env.clone();
+    let ret_iv = match eval_stmts_interval(&f.body, &mut env) {
+        Some(iv) => iv,
+        None if f.ret_ty.is_none() => Interval::point(0.0),
+        None => return IntervalVerdict::Unknown,
     };
     if ret_iv.is_empty() {
         return IntervalVerdict::Unknown;
@@ -780,6 +793,9 @@ fn check_interval_contracts(f: &FnDecl, ctx: &RefinementCtx) -> IntervalVerdict 
             other => ("result", other),
         };
         let mut check_env = env.clone();
+        for (k, &v) in &pre_env {
+            check_env.insert(format!("__old__{k}"), v);
+        }
         check_env.insert(res_name.to_string(), ret_iv);
         match check_interval_predicate(body, &check_env) {
             Some(true) => {}
@@ -939,6 +955,16 @@ fn eval_stmts_interval(stmts: &[Stmt], env: &mut BTreeMap<String, Interval>) -> 
             | Stmt::Break { .. }
             | Stmt::Continue { .. }
             | Stmt::GhostBlock { .. } => {}
+            Stmt::While {
+                cond,
+                invariant: Some(inv),
+                body,
+                ..
+            } => {
+                widen_loop_mutated(body, env);
+                refine_interval_env(inv, true, env);
+                refine_interval_env(cond, false, env);
+            }
             Stmt::While { .. }
             | Stmt::ForRange { .. }
             | Stmt::ForIn { .. }
@@ -1006,7 +1032,13 @@ fn eval_expr_interval(expr: &Expr, env: &BTreeMap<String, Interval>) -> Option<I
             if let Expr::Path { segments, .. } = callee.as_ref() {
                 let name = segments.join(".");
                 if name == "old" && args.len() == 1 {
-                    return eval_expr_interval(&args[0].expr, env);
+                    let mut old_env = env.clone();
+                    for (k, &v) in env {
+                        if let Some(orig) = k.strip_prefix("__old__") {
+                            old_env.insert(orig.to_string(), v);
+                        }
+                    }
+                    return eval_expr_interval(&args[0].expr, &old_env);
                 }
                 if matches!(name.as_str(), "abs" | "abs_i64" | "abs_f64") && args.len() == 1 {
                     return Some(eval_expr_interval(&args[0].expr, env)?.abs());
@@ -1498,14 +1530,17 @@ fn verify_refinement_stmts(
     false
 }
 
-fn has_loop_invariant(stmts: &[Stmt]) -> bool {
+fn has_loop_contract(stmts: &[Stmt]) -> bool {
     for s in stmts {
         match s {
             Stmt::While {
                 invariant: Some(_), ..
+            }
+            | Stmt::While {
+                decreases: Some(_), ..
             } => return true,
             Stmt::While { body, .. } | Stmt::ForRange { body, .. } | Stmt::ForIn { body, .. } => {
-                if has_loop_invariant(body) {
+                if has_loop_contract(body) {
                     return true;
                 }
             }
@@ -1514,11 +1549,11 @@ fn has_loop_invariant(stmts: &[Stmt]) -> bool {
                 else_body,
                 ..
             } => {
-                if has_loop_invariant(then_body) || has_loop_invariant(else_body) {
+                if has_loop_contract(then_body) || has_loop_contract(else_body) {
                     return true;
                 }
             }
-            Stmt::Match { arms, .. } if arms.iter().any(|a| has_loop_invariant(&a.body)) => {
+            Stmt::Match { arms, .. } if arms.iter().any(|a| has_loop_contract(&a.body)) => {
                 return true;
             }
             _ => {}
@@ -1527,10 +1562,12 @@ fn has_loop_invariant(stmts: &[Stmt]) -> bool {
     false
 }
 
-/// Verifies `while cond invariant inv { ... }` base-case (entry) and inductive-step
-/// (per-iteration preservation) invariants across sampled inputs satisfying `requires` (`E0506`).
+/// Verifies `while cond invariant inv decreases dec { ... }` base-case (entry) and inductive-step
+/// (per-iteration preservation) invariants (`E0506`) plus SPARK `decreases` termination variants
+/// (`E0512`: non-negative while condition holds, strictly decreasing on every iteration) across
+/// sampled inputs satisfying `requires`.
 fn verify_loop_invariants(f: &FnDecl, diagnostics: &mut Vec<Diagnostic>) {
-    if !has_loop_invariant(&f.body) || f.params.len() > 3 {
+    if !has_loop_contract(&f.body) || f.params.len() > 3 {
         return;
     }
     let mut domains: Vec<(String, Vec<f64>)> = Vec::new();
@@ -1633,6 +1670,7 @@ fn check_stmts_loop_invariants(
             Stmt::While {
                 cond,
                 invariant,
+                decreases,
                 body,
                 span,
                 ..
@@ -1659,10 +1697,41 @@ fn check_stmts_loop_invariants(
                         Some(v) if v > 0.5 => {}
                         _ => break,
                     }
+                    let dec_before = if let Some(dec) = decreases {
+                        match eval_expr(dec, env) {
+                            Some(v) if v < 0.0 => {
+                                diagnostics.push(Diagnostic::error(
+                                    "E0512",
+                                    format!(
+                                        "SPARK loop termination violation: `decreases` variant in `{fn_name}` is negative (`{v}`) while loop condition holds under state `{env:?}`"
+                                    ),
+                                    dec.span(),
+                                ));
+                                return true;
+                            }
+                            other => other,
+                        }
+                    } else {
+                        None
+                    };
                     if check_stmts_loop_invariants(fn_name, body, env, diagnostics) {
                         return true;
                     }
                     iter += 1;
+                    if let (Some(dec), Some(before)) = (decreases, dec_before) {
+                        if let Some(after) = eval_expr(dec, env) {
+                            if after >= before {
+                                diagnostics.push(Diagnostic::error(
+                                    "E0512",
+                                    format!(
+                                        "SPARK loop termination violation: `decreases` variant in `{fn_name}` failed to strictly decrease on iteration {iter} (before: `{before}`, after: `{after}`) under state `{env:?}`"
+                                    ),
+                                    dec.span(),
+                                ));
+                                return true;
+                            }
+                        }
+                    }
                     if let Some(inv) = invariant {
                         match eval_expr(inv, env) {
                             Some(v) if v <= 0.5 => {
@@ -1693,8 +1762,155 @@ fn check_stmts_loop_invariants(
     false
 }
 
-/// Inter-procedural `requires` precondition verification (`E0507`) and static array bounds
-/// out-of-bounds detection (`E0508`) via sound interval abstract interpretation.
+/// Integer type bit-width and exact signed/unsigned bounds for SPARK AoRTE overflow checks (`E0511`).
+#[derive(Debug, Clone, Copy)]
+struct IntTypeInfo {
+    name: &'static str,
+    bits: u32,
+    min: i128,
+    max: i128,
+}
+
+fn int_type_info(name: &str) -> Option<IntTypeInfo> {
+    match name {
+        "i8" => Some(IntTypeInfo {
+            name: "i8",
+            bits: 8,
+            min: i8::MIN as i128,
+            max: i8::MAX as i128,
+        }),
+        "i16" => Some(IntTypeInfo {
+            name: "i16",
+            bits: 16,
+            min: i16::MIN as i128,
+            max: i16::MAX as i128,
+        }),
+        "i32" => Some(IntTypeInfo {
+            name: "i32",
+            bits: 32,
+            min: i32::MIN as i128,
+            max: i32::MAX as i128,
+        }),
+        "i64" => Some(IntTypeInfo {
+            name: "i64",
+            bits: 64,
+            min: i64::MIN as i128,
+            max: i64::MAX as i128,
+        }),
+        "u8" => Some(IntTypeInfo {
+            name: "u8",
+            bits: 8,
+            min: 0,
+            max: u8::MAX as i128,
+        }),
+        "u16" => Some(IntTypeInfo {
+            name: "u16",
+            bits: 16,
+            min: 0,
+            max: u16::MAX as i128,
+        }),
+        "u32" => Some(IntTypeInfo {
+            name: "u32",
+            bits: 32,
+            min: 0,
+            max: u32::MAX as i128,
+        }),
+        "u64" | "usize" => Some(IntTypeInfo {
+            name: "u64",
+            bits: 64,
+            min: 0,
+            max: u64::MAX as i128,
+        }),
+        _ => None,
+    }
+}
+
+fn infer_int_type(expr: &Expr, int_types: &BTreeMap<String, IntTypeInfo>) -> Option<IntTypeInfo> {
+    match expr {
+        Expr::Path { segments, .. } if segments.len() == 1 => int_types.get(&segments[0]).copied(),
+        Expr::UnaryNeg { inner, .. } => infer_int_type(inner, int_types),
+        Expr::Binary { lhs, rhs, .. } => {
+            infer_int_type(lhs, int_types).or_else(|| infer_int_type(rhs, int_types))
+        }
+        _ => None,
+    }
+}
+
+/// Evaluates constant integer expressions in exact 128-bit arithmetic to detect `i64`/`u64`
+/// overflows beyond `f64`'s 53-bit significand precision.
+fn eval_const_i128(expr: &Expr) -> Option<i128> {
+    match expr {
+        Expr::IntLit { value, .. } => Some(*value as i128),
+        Expr::UnaryNeg { inner, .. } => eval_const_i128(inner)?.checked_neg(),
+        Expr::Binary { op, lhs, rhs, .. } => {
+            let l = eval_const_i128(lhs)?;
+            let r = eval_const_i128(rhs)?;
+            match op {
+                BinOp::Add => l.checked_add(r),
+                BinOp::Sub => l.checked_sub(r),
+                BinOp::Mul => l.checked_mul(r),
+                BinOp::Div if r != 0 => l.checked_div(r),
+                BinOp::Rem if r != 0 => l.checked_rem(r),
+                _ => None,
+            }
+        }
+        _ => None,
+    }
+}
+
+fn check_int_interval_overflow(
+    iv: Option<Interval>,
+    exact: Option<i128>,
+    info: IntTypeInfo,
+    context: &str,
+    span: Span,
+    diagnostics: &mut Vec<Diagnostic>,
+) {
+    if let Some(val) = exact {
+        if val < info.min || val > info.max {
+            diagnostics.push(Diagnostic::error(
+                "E0511",
+                format!(
+                    "SPARK AoRTE integer overflow: {context} evaluates to `{val}`, outside `{}` range [{}, {}]",
+                    info.name, info.min, info.max
+                ),
+                span,
+            ));
+            return;
+        }
+    }
+    if let Some(iv) = iv {
+        // Only flag provable overflow/underflow (entire interval outside [min, max]).
+        // For 64-bit types, use exact `i128` check above for boundary values and avoid `f64` rounding
+        // false positives at `2^63`.
+        let min_f = info.min as f64;
+        let max_f = info.max as f64;
+        let provably_below = if info.bits < 64 {
+            iv.hi < min_f
+        } else {
+            iv.hi < min_f && (min_f - iv.hi) > 1024.0
+        };
+        let provably_above = if info.bits < 64 {
+            iv.lo > max_f
+        } else {
+            iv.lo > max_f && (iv.lo - max_f) > 1024.0
+        };
+        if provably_below || provably_above {
+            diagnostics.push(Diagnostic::error(
+                "E0511",
+                format!(
+                    "SPARK AoRTE integer overflow: {context} has interval [{}, {}], outside `{}` range [{}, {}]",
+                    iv.lo, iv.hi, info.name, info.min, info.max
+                ),
+                span,
+            ));
+        }
+    }
+}
+
+/// Inter-procedural `requires` precondition verification (`E0507`), static array bounds
+/// out-of-bounds detection (`E0508`), SPARK AoRTE divide-by-zero (`E0509`), and
+/// SPARK AoRTE integer/shift overflow (`E0511`) via sound interval abstract interpretation.
 fn verify_callsite_preconditions_and_bounds(
     f: &FnDecl,
     ctx: &RefinementCtx,
@@ -1705,12 +1921,24 @@ fn verify_callsite_preconditions_and_bounds(
         env.insert(k.clone(), Interval::point(v));
     }
     let mut float_vars: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
+    let mut int_types: BTreeMap<String, IntTypeInfo> = BTreeMap::new();
     for p in &f.params {
         if matches!(p.ty.name.as_str(), "f64" | "f32") {
             float_vars.insert(p.name.clone());
         }
+        if let Some(info) = int_type_info(&p.ty.name) {
+            int_types.insert(p.name.clone(), info);
+        }
         if let Some((lo, hi)) = ctx.resolve_type_range(&p.ty) {
             env.insert(p.name.clone(), Interval { lo, hi });
+        } else if let Some(info) = int_type_info(&p.ty.name) {
+            env.insert(
+                p.name.clone(),
+                Interval {
+                    lo: info.min as f64,
+                    hi: info.max as f64,
+                },
+            );
         } else {
             env.insert(
                 p.name.clone(),
@@ -1725,7 +1953,15 @@ fn verify_callsite_preconditions_and_bounds(
         refine_interval_env(req, true, &mut env);
     }
     let mut array_lens: BTreeMap<String, usize> = BTreeMap::new();
-    check_stmts_precond_bounds(&f.body, &mut env, &mut array_lens, &mut float_vars, ctx, diagnostics);
+    check_stmts_precond_bounds(
+        &f.body,
+        &mut env,
+        &mut array_lens,
+        &mut float_vars,
+        &mut int_types,
+        ctx,
+        diagnostics,
+    );
 }
 
 fn check_stmts_precond_bounds(
@@ -1733,17 +1969,53 @@ fn check_stmts_precond_bounds(
     env: &mut BTreeMap<String, Interval>,
     array_lens: &mut BTreeMap<String, usize>,
     float_vars: &mut std::collections::BTreeSet<String>,
+    int_types: &mut BTreeMap<String, IntTypeInfo>,
     ctx: &RefinementCtx,
     diagnostics: &mut Vec<Diagnostic>,
 ) {
     for stmt in stmts {
         match stmt {
-            Stmt::Let { name, ty, init, .. } => {
-                check_expr_precond_bounds(init, env, array_lens, float_vars, ctx, diagnostics);
+            Stmt::Let {
+                name,
+                ty,
+                init,
+                span,
+                ..
+            } => {
+                check_expr_precond_bounds(
+                    init,
+                    env,
+                    array_lens,
+                    float_vars,
+                    int_types,
+                    ctx,
+                    diagnostics,
+                );
                 if matches!(init.as_ref(), Expr::FloatLit { .. })
-                    || ty.as_deref().is_some_and(|t| matches!(t.name.as_str(), "f64" | "f32"))
+                    || ty
+                        .as_deref()
+                        .is_some_and(|t| matches!(t.name.as_str(), "f64" | "f32"))
                 {
                     float_vars.insert(name.clone());
+                }
+                if let Some(info) = ty
+                    .as_deref()
+                    .and_then(|t| int_type_info(&t.name))
+                    .or_else(|| infer_int_type(init, int_types))
+                {
+                    int_types.insert(name.clone(), info);
+                    if ty.as_deref().and_then(|t| int_type_info(&t.name)).is_some()
+                        && !is_float_expr(init, float_vars)
+                    {
+                        check_int_interval_overflow(
+                            eval_expr_interval_ctx(init, env, ctx),
+                            eval_const_i128(init),
+                            info,
+                            &format!("initializer for `{name}`"),
+                            *span,
+                            diagnostics,
+                        );
+                    }
                 }
                 if let Expr::ArrayLit { elements, .. } = init.as_ref() {
                     array_lens.insert(name.clone(), elements.len());
@@ -1751,10 +2023,79 @@ fn check_stmts_precond_bounds(
                     env.insert(name.clone(), iv);
                 }
             }
-            Stmt::Assign { target, value, .. } => {
-                check_expr_precond_bounds(value, env, array_lens, float_vars, ctx, diagnostics);
-                if let Some(iv) = eval_expr_interval_ctx(value, env, ctx) {
-                    env.insert(target.clone(), iv);
+            Stmt::Assign {
+                target,
+                op,
+                value,
+                span,
+                ..
+            } => {
+                check_expr_precond_bounds(
+                    value,
+                    env,
+                    array_lens,
+                    float_vars,
+                    int_types,
+                    ctx,
+                    diagnostics,
+                );
+                let is_flt =
+                    float_vars.contains(target) || is_float_expr(value, float_vars);
+                let rhs_iv = eval_expr_interval_ctx(value, env, ctx);
+                if *op == AssignOp::DivAssign && !is_flt {
+                    if let Some(iv) = rhs_iv {
+                        if iv.lo == 0.0 && iv.hi == 0.0 {
+                            diagnostics.push(Diagnostic::error(
+                                "E0509",
+                                "SPARK AoRTE violation: integer division by zero in `/=` is statically guaranteed (divisor interval [0, 0])",
+                                *span,
+                            ));
+                        }
+                    }
+                }
+                if matches!(op, AssignOp::ShlAssign | AssignOp::ShrAssign) && !is_flt {
+                    let bits = int_types.get(target).map(|i| i.bits).unwrap_or(64);
+                    if let Some(iv) = rhs_iv {
+                        if iv.hi < 0.0 || iv.lo >= (bits as f64) {
+                            diagnostics.push(Diagnostic::error(
+                                "E0511",
+                                format!(
+                                    "SPARK AoRTE shift overflow: shift count interval [{}, {}] is outside valid range [0, {bits}) for {bits}-bit integer",
+                                    iv.lo, iv.hi
+                                ),
+                                *span,
+                            ));
+                        }
+                    }
+                }
+                if let Some(rhs) = rhs_iv {
+                    let cur = env.get(target).copied().unwrap_or_else(Interval::top);
+                    let next = match op {
+                        AssignOp::Assign => rhs,
+                        AssignOp::AddAssign => cur.add(rhs),
+                        AssignOp::SubAssign => cur.sub(rhs),
+                        AssignOp::MulAssign => cur.mul(rhs),
+                        AssignOp::DivAssign => cur.div(rhs),
+                        _ => Interval::top(),
+                    };
+                    if !is_flt {
+                        if let Some(&info) = int_types.get(target) {
+                            let exact = if *op == AssignOp::Assign {
+                                eval_const_i128(value)
+                            } else {
+                                None
+                            };
+                            check_int_interval_overflow(
+                                Some(next),
+                                exact,
+                                info,
+                                &format!("assignment to `{target}`"),
+                                *span,
+                                diagnostics,
+                            );
+                        }
+                    }
+                    env.insert(target.clone(), next);
                 }
             }
             Stmt::IndexAssign {
@@ -1764,14 +2105,38 @@ fn check_stmts_precond_bounds(
                 span,
                 ..
             } => {
-                check_expr_precond_bounds(index, env, array_lens, float_vars, ctx, diagnostics);
-                check_expr_precond_bounds(value, env, array_lens, float_vars, ctx, diagnostics);
+                check_expr_precond_bounds(
+                    index,
+                    env,
+                    array_lens,
+                    float_vars,
+                    int_types,
+                    ctx,
+                    diagnostics,
+                );
+                check_expr_precond_bounds(
+                    value,
+                    env,
+                    array_lens,
+                    float_vars,
+                    int_types,
+                    ctx,
+                    diagnostics,
+                );
                 check_array_bounds(target, index, *span, env, array_lens, ctx, diagnostics);
             }
             Stmt::Return { expr: Some(v), .. }
             | Stmt::Expr { expr: v, .. }
             | Stmt::Defer { expr: v, .. } => {
-                check_expr_precond_bounds(v, env, array_lens, float_vars, ctx, diagnostics);
+                check_expr_precond_bounds(
+                    v,
+                    env,
+                    array_lens,
+                    float_vars,
+                    int_types,
+                    ctx,
+                    diagnostics,
+                );
             }
             Stmt::If {
                 cond,
@@ -1779,29 +2144,84 @@ fn check_stmts_precond_bounds(
                 else_body,
                 ..
             } => {
-                check_expr_precond_bounds(cond, env, array_lens, float_vars, ctx, diagnostics);
+                check_expr_precond_bounds(
+                    cond,
+                    env,
+                    array_lens,
+                    float_vars,
+                    int_types,
+                    ctx,
+                    diagnostics,
+                );
                 let mut tenv = env.clone();
                 refine_interval_env(cond, true, &mut tenv);
                 let mut tarr = array_lens.clone();
                 let mut tflt = float_vars.clone();
-                check_stmts_precond_bounds(then_body, &mut tenv, &mut tarr, &mut tflt, ctx, diagnostics);
+                let mut tint = int_types.clone();
+                check_stmts_precond_bounds(
+                    then_body,
+                    &mut tenv,
+                    &mut tarr,
+                    &mut tflt,
+                    &mut tint,
+                    ctx,
+                    diagnostics,
+                );
                 if !else_body.is_empty() {
                     let mut eenv = env.clone();
                     refine_interval_env(cond, false, &mut eenv);
                     let mut earr = array_lens.clone();
                     let mut eflt = float_vars.clone();
-                    check_stmts_precond_bounds(else_body, &mut eenv, &mut earr, &mut eflt, ctx, diagnostics);
+                    let mut eint = int_types.clone();
+                    check_stmts_precond_bounds(
+                        else_body,
+                        &mut eenv,
+                        &mut earr,
+                        &mut eflt,
+                        &mut eint,
+                        ctx,
+                        diagnostics,
+                    );
                 }
             }
-            Stmt::While { cond, body, .. } => {
+            Stmt::While {
+                cond,
+                invariant,
+                body,
+                ..
+            } => {
                 let mut wenv = env.clone();
                 widen_loop_mutated(body, &mut wenv);
-                check_expr_precond_bounds(cond, &wenv, array_lens, float_vars, ctx, diagnostics);
+                if let Some(inv) = invariant {
+                    refine_interval_env(inv, true, &mut wenv);
+                }
+                check_expr_precond_bounds(
+                    cond,
+                    &wenv,
+                    array_lens,
+                    float_vars,
+                    int_types,
+                    ctx,
+                    diagnostics,
+                );
                 refine_interval_env(cond, true, &mut wenv);
                 let mut warr = array_lens.clone();
                 let mut wflt = float_vars.clone();
-                check_stmts_precond_bounds(body, &mut wenv, &mut warr, &mut wflt, ctx, diagnostics);
+                let mut wint = int_types.clone();
+                check_stmts_precond_bounds(
+                    body,
+                    &mut wenv,
+                    &mut warr,
+                    &mut wflt,
+                    &mut wint,
+                    ctx,
+                    diagnostics,
+                );
                 widen_loop_mutated(body, env);
+                if let Some(inv) = invariant {
+                    refine_interval_env(inv, true, env);
+                }
+                refine_interval_env(cond, false, env);
             }
             Stmt::ForRange {
                 var,
@@ -1811,8 +2231,24 @@ fn check_stmts_precond_bounds(
                 body,
                 ..
             } => {
-                check_expr_precond_bounds(start, env, array_lens, float_vars, ctx, diagnostics);
-                check_expr_precond_bounds(end, env, array_lens, float_vars, ctx, diagnostics);
+                check_expr_precond_bounds(
+                    start,
+                    env,
+                    array_lens,
+                    float_vars,
+                    int_types,
+                    ctx,
+                    diagnostics,
+                );
+                check_expr_precond_bounds(
+                    end,
+                    env,
+                    array_lens,
+                    float_vars,
+                    int_types,
+                    ctx,
+                    diagnostics,
+                );
                 let mut fenv = env.clone();
                 widen_loop_mutated(body, &mut fenv);
                 if let (Some(s_iv), Some(e_iv)) = (
@@ -1826,29 +2262,70 @@ fn check_stmts_precond_bounds(
                 }
                 let mut farr = array_lens.clone();
                 let mut fflt = float_vars.clone();
-                check_stmts_precond_bounds(body, &mut fenv, &mut farr, &mut fflt, ctx, diagnostics);
+                let mut fint = int_types.clone();
+                check_stmts_precond_bounds(
+                    body,
+                    &mut fenv,
+                    &mut farr,
+                    &mut fflt,
+                    &mut fint,
+                    ctx,
+                    diagnostics,
+                );
                 widen_loop_mutated(body, env);
             }
-            Stmt::ForIn {
-                iter, body, ..
-            } => {
-                check_expr_precond_bounds(iter, env, array_lens, float_vars, ctx, diagnostics);
+            Stmt::ForIn { iter, body, .. } => {
+                check_expr_precond_bounds(
+                    iter,
+                    env,
+                    array_lens,
+                    float_vars,
+                    int_types,
+                    ctx,
+                    diagnostics,
+                );
                 let mut fenv = env.clone();
                 widen_loop_mutated(body, &mut fenv);
                 let mut farr = array_lens.clone();
                 let mut fflt = float_vars.clone();
-                check_stmts_precond_bounds(body, &mut fenv, &mut farr, &mut fflt, ctx, diagnostics);
+                let mut fint = int_types.clone();
+                check_stmts_precond_bounds(
+                    body,
+                    &mut fenv,
+                    &mut farr,
+                    &mut fflt,
+                    &mut fint,
+                    ctx,
+                    diagnostics,
+                );
                 widen_loop_mutated(body, env);
             }
             Stmt::Match {
                 scrutinee, arms, ..
             } => {
-                check_expr_precond_bounds(scrutinee, env, array_lens, float_vars, ctx, diagnostics);
+                check_expr_precond_bounds(
+                    scrutinee,
+                    env,
+                    array_lens,
+                    float_vars,
+                    int_types,
+                    ctx,
+                    diagnostics,
+                );
                 for arm in arms {
                     let mut aenv = env.clone();
                     let mut aarr = array_lens.clone();
                     let mut aflt = float_vars.clone();
-                    check_stmts_precond_bounds(&arm.body, &mut aenv, &mut aarr, &mut aflt, ctx, diagnostics);
+                    let mut aint = int_types.clone();
+                    check_stmts_precond_bounds(
+                        &arm.body,
+                        &mut aenv,
+                        &mut aarr,
+                        &mut aflt,
+                        &mut aint,
+                        ctx,
+                        diagnostics,
+                    );
                 }
             }
             _ => {}
@@ -1929,6 +2406,7 @@ fn check_expr_precond_bounds(
     env: &BTreeMap<String, Interval>,
     array_lens: &BTreeMap<String, usize>,
     float_vars: &std::collections::BTreeSet<String>,
+    int_types: &BTreeMap<String, IntTypeInfo>,
     ctx: &RefinementCtx,
     diagnostics: &mut Vec<Diagnostic>,
 ) {
@@ -1937,7 +2415,15 @@ fn check_expr_precond_bounds(
             callee, args, span, ..
         } => {
             for a in args {
-                check_expr_precond_bounds(&a.expr, env, array_lens, float_vars, ctx, diagnostics);
+                check_expr_precond_bounds(
+                    &a.expr,
+                    env,
+                    array_lens,
+                    float_vars,
+                    int_types,
+                    ctx,
+                    diagnostics,
+                );
             }
             if let Expr::Path { segments, .. } = callee.as_ref() {
                 if segments.len() == 1 {
@@ -1983,8 +2469,24 @@ fn check_expr_precond_bounds(
             index,
             span,
         } => {
-            check_expr_precond_bounds(receiver, env, array_lens, float_vars, ctx, diagnostics);
-            check_expr_precond_bounds(index, env, array_lens, float_vars, ctx, diagnostics);
+            check_expr_precond_bounds(
+                receiver,
+                env,
+                array_lens,
+                float_vars,
+                int_types,
+                ctx,
+                diagnostics,
+            );
+            check_expr_precond_bounds(
+                index,
+                env,
+                array_lens,
+                float_vars,
+                int_types,
+                ctx,
+                diagnostics,
+            );
             if let Expr::Path { segments, .. } = receiver.as_ref() {
                 if segments.len() == 1 {
                     check_array_bounds(&segments[0], index, *span, env, array_lens, ctx, diagnostics);
@@ -1994,25 +2496,162 @@ fn check_expr_precond_bounds(
         Expr::Binary {
             op, lhs, rhs, span,
         } => {
-            check_expr_precond_bounds(lhs, env, array_lens, float_vars, ctx, diagnostics);
-            check_expr_precond_bounds(rhs, env, array_lens, float_vars, ctx, diagnostics);
-            if matches!(op, BinOp::Div | BinOp::Rem)
-                && !is_float_expr(lhs, float_vars)
-                && !is_float_expr(rhs, float_vars)
-            {
-                if let Some(iv) = eval_expr_interval_ctx(rhs, env, ctx) {
-                    if iv.lo == 0.0 && iv.hi == 0.0 {
-                        diagnostics.push(Diagnostic::error(
-                            "E0509",
-                            "SPARK AoRTE violation: integer division/modulo by zero is statically guaranteed (divisor interval [0, 0])",
-                            *span,
-                        ));
+            check_expr_precond_bounds(
+                lhs,
+                env,
+                array_lens,
+                float_vars,
+                int_types,
+                ctx,
+                diagnostics,
+            );
+            check_expr_precond_bounds(
+                rhs,
+                env,
+                array_lens,
+                float_vars,
+                int_types,
+                ctx,
+                diagnostics,
+            );
+            let is_int = !is_float_expr(lhs, float_vars) && !is_float_expr(rhs, float_vars);
+            if is_int {
+                match op {
+                    BinOp::Div | BinOp::Rem => {
+                        if let Some(iv) = eval_expr_interval_ctx(rhs, env, ctx) {
+                            if iv.lo == 0.0 && iv.hi == 0.0 {
+                                diagnostics.push(Diagnostic::error(
+                                    "E0509",
+                                    "SPARK AoRTE violation: integer division/modulo by zero is statically guaranteed (divisor interval [0, 0])",
+                                    *span,
+                                ));
+                            } else if iv.lo == -1.0 && iv.hi == -1.0 {
+                                let info = infer_int_type(lhs, int_types)
+                                    .or_else(|| infer_int_type(rhs, int_types))
+                                    .or_else(|| int_type_info("i64"));
+                                if let Some(info) = info {
+                                    if info.min < 0 {
+                                        let is_min_exact = eval_const_i128(lhs) == Some(info.min);
+                                        let is_min_iv = info.bits < 64
+                                            && eval_expr_interval_ctx(lhs, env, ctx).is_some_and(
+                                                |l| {
+                                                    l.lo == info.min as f64
+                                                        && l.hi == info.min as f64
+                                                },
+                                            );
+                                        if is_min_exact || is_min_iv {
+                                            diagnostics.push(Diagnostic::error(
+                                                "E0511",
+                                                format!(
+                                                    "SPARK AoRTE integer overflow: signed `{}` division `MIN / -1` overflows",
+                                                    info.name
+                                                ),
+                                                *span,
+                                            ));
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    BinOp::Shl | BinOp::Shr => {
+                        let bits = infer_int_type(lhs, int_types)
+                            .map(|i| i.bits)
+                            .unwrap_or(64);
+                        if let Some(iv) = eval_expr_interval_ctx(rhs, env, ctx) {
+                            if iv.hi < 0.0 || iv.lo >= (bits as f64) {
+                                diagnostics.push(Diagnostic::error(
+                                    "E0511",
+                                    format!(
+                                        "SPARK AoRTE shift overflow: shift count interval [{}, {}] is outside valid range [0, {bits}) for {bits}-bit integer",
+                                        iv.lo, iv.hi
+                                    ),
+                                    *span,
+                                ));
+                            }
+                        }
+                    }
+                    BinOp::Add | BinOp::Sub | BinOp::Mul => {
+                        if let Some(info) = infer_int_type(lhs, int_types)
+                            .or_else(|| infer_int_type(rhs, int_types))
+                            .or_else(|| {
+                                if eval_const_i128(lhs).is_some()
+                                    && eval_const_i128(rhs).is_some()
+                                {
+                                    int_type_info("i64")
+                                } else {
+                                    None
+                                }
+                            })
+                        {
+                            let iv = eval_expr_interval_ctx(expr, env, ctx);
+                            let exact = eval_const_i128(expr);
+                            check_int_interval_overflow(
+                                iv,
+                                exact,
+                                info,
+                                "integer arithmetic expression",
+                                *span,
+                                diagnostics,
+                            );
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        Expr::UnaryNeg { inner: e, span } => {
+            check_expr_precond_bounds(
+                e,
+                env,
+                array_lens,
+                float_vars,
+                int_types,
+                ctx,
+                diagnostics,
+            );
+            if !is_float_expr(e, float_vars) {
+                if let Some(info) = infer_int_type(e, int_types) {
+                    if info.min < 0 {
+                        let is_min_exact = eval_const_i128(e) == Some(info.min);
+                        let is_min_iv = info.bits < 64
+                            && eval_expr_interval_ctx(e, env, ctx)
+                                .is_some_and(|l| l.lo == info.min as f64 && l.hi == info.min as f64);
+                        if is_min_exact || is_min_iv {
+                            diagnostics.push(Diagnostic::error(
+                                "E0511",
+                                format!(
+                                    "SPARK AoRTE integer overflow: negation of `{}` minimum value `{}` overflows",
+                                    info.name, info.min
+                                ),
+                                *span,
+                            ));
+                        }
+                    } else if let Some(iv) = eval_expr_interval_ctx(e, env, ctx) {
+                        if iv.lo > 0.0 {
+                            diagnostics.push(Diagnostic::error(
+                                "E0511",
+                                format!(
+                                    "SPARK AoRTE integer underflow: negation of positive unsigned `{}` value (interval [{}, {}])",
+                                    info.name, iv.lo, iv.hi
+                                ),
+                                *span,
+                            ));
+                        }
                     }
                 }
             }
         }
-        Expr::UnaryNeg { inner: e, .. } | Expr::UnaryNot { inner: e, .. } => {
-            check_expr_precond_bounds(e, env, array_lens, float_vars, ctx, diagnostics);
+        Expr::UnaryNot { inner: e, .. } => {
+            check_expr_precond_bounds(
+                e,
+                env,
+                array_lens,
+                float_vars,
+                int_types,
+                ctx,
+                diagnostics,
+            );
         }
         Expr::IfExpr {
             cond,
@@ -2020,17 +2659,49 @@ fn check_expr_precond_bounds(
             else_expr,
             ..
         } => {
-            check_expr_precond_bounds(cond, env, array_lens, float_vars, ctx, diagnostics);
+            check_expr_precond_bounds(
+                cond,
+                env,
+                array_lens,
+                float_vars,
+                int_types,
+                ctx,
+                diagnostics,
+            );
             let mut tenv = env.clone();
             refine_interval_env(cond, true, &mut tenv);
-            check_expr_precond_bounds(then_expr, &tenv, array_lens, float_vars, ctx, diagnostics);
+            check_expr_precond_bounds(
+                then_expr,
+                &tenv,
+                array_lens,
+                float_vars,
+                int_types,
+                ctx,
+                diagnostics,
+            );
             let mut eenv = env.clone();
             refine_interval_env(cond, false, &mut eenv);
-            check_expr_precond_bounds(else_expr, &eenv, array_lens, float_vars, ctx, diagnostics);
+            check_expr_precond_bounds(
+                else_expr,
+                &eenv,
+                array_lens,
+                float_vars,
+                int_types,
+                ctx,
+                diagnostics,
+            );
         }
         Expr::ArrayLit { elements, .. } | Expr::Tuple { elements, .. } => {
             for e in elements {
-                check_expr_precond_bounds(e, env, array_lens, float_vars, ctx, diagnostics);
+                check_expr_precond_bounds(
+                    e,
+                    env,
+                    array_lens,
+                    float_vars,
+                    int_types,
+                    ctx,
+                    diagnostics,
+                );
             }
         }
         _ => {}
@@ -2070,7 +2741,8 @@ fn verify_depends_contracts(f: &FnDecl, diagnostics: &mut Vec<Diagnostic>) {
         var_deps.insert(p.clone(), s);
     }
     let mut ret_deps = std::collections::BTreeSet::new();
-    collect_stmt_flow(&f.body, &mut var_deps, &mut ret_deps);
+    let empty_pc = std::collections::BTreeSet::new();
+    collect_stmt_flow(&f.body, &mut var_deps, &empty_pc, &mut ret_deps);
     for dep in ret_deps {
         if param_set.contains(&dep) && !allowed_params.contains(&dep) {
             diagnostics.push(Diagnostic::error(
@@ -2120,6 +2792,35 @@ fn collect_expr_flow(
             collect_expr_flow(then_expr, var_deps, out);
             collect_expr_flow(else_expr, var_deps, out);
         }
+        Expr::MatchExpr {
+            scrutinee, arms, ..
+        } => {
+            collect_expr_flow(scrutinee, var_deps, out);
+            for arm in arms {
+                if let Some(g) = &arm.guard {
+                    collect_expr_flow(g, var_deps, out);
+                }
+                let mut arm_vars = var_deps.clone();
+                let mut arm_pc = std::collections::BTreeSet::new();
+                collect_expr_flow(scrutinee, var_deps, &mut arm_pc);
+                if let Pattern::Ident(name, _) = &arm.pattern {
+                    arm_vars.insert(name.clone(), arm_pc.clone());
+                }
+                for st in &arm.body {
+                    match st {
+                        Stmt::Expr { expr: e, .. } | Stmt::Return { expr: Some(e), .. } => {
+                            collect_expr_flow(e, &arm_vars, out);
+                        }
+                        Stmt::Let { name, init, .. } => {
+                            let mut d = arm_pc.clone();
+                            collect_expr_flow(init, &arm_vars, &mut d);
+                            arm_vars.insert(name.clone(), d);
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
         Expr::Index { receiver, index, .. } => {
             collect_expr_flow(receiver, var_deps, out);
             collect_expr_flow(index, var_deps, out);
@@ -2139,21 +2840,41 @@ fn collect_expr_flow(
 fn collect_stmt_flow(
     stmts: &[Stmt],
     var_deps: &mut BTreeMap<String, std::collections::BTreeSet<String>>,
+    pc_deps: &std::collections::BTreeSet<String>,
     ret_deps: &mut std::collections::BTreeSet<String>,
 ) {
     for s in stmts {
         match s {
             Stmt::Let { name, init, .. } => {
-                let mut d = std::collections::BTreeSet::new();
+                let mut d = pc_deps.clone();
                 collect_expr_flow(init, var_deps, &mut d);
                 var_deps.insert(name.clone(), d);
             }
+            Stmt::TupleLet { names, init, .. } => {
+                let mut d = pc_deps.clone();
+                collect_expr_flow(init, var_deps, &mut d);
+                for n in names {
+                    var_deps.insert(n.clone(), d.clone());
+                }
+            }
             Stmt::Assign { target, value, .. } => {
-                let mut d = std::collections::BTreeSet::new();
+                let mut d = pc_deps.clone();
+                collect_expr_flow(value, var_deps, &mut d);
+                var_deps.entry(target.clone()).or_default().extend(d);
+            }
+            Stmt::IndexAssign {
+                target,
+                index,
+                value,
+                ..
+            } => {
+                let mut d = pc_deps.clone();
+                collect_expr_flow(index, var_deps, &mut d);
                 collect_expr_flow(value, var_deps, &mut d);
                 var_deps.entry(target.clone()).or_default().extend(d);
             }
             Stmt::Return { expr: Some(e), .. } => {
+                ret_deps.extend(pc_deps.iter().cloned());
                 collect_expr_flow(e, var_deps, ret_deps);
             }
             Stmt::If {
@@ -2162,20 +2883,52 @@ fn collect_stmt_flow(
                 else_body,
                 ..
             } => {
-                let mut cond_d = std::collections::BTreeSet::new();
-                collect_expr_flow(cond, var_deps, &mut cond_d);
-                let mut branch_ret = std::collections::BTreeSet::new();
-                collect_stmt_flow(then_body, var_deps, &mut branch_ret);
-                collect_stmt_flow(else_body, var_deps, &mut branch_ret);
-                if !branch_ret.is_empty() {
-                    ret_deps.extend(cond_d);
-                    ret_deps.extend(branch_ret);
-                }
+                let mut next_pc = pc_deps.clone();
+                collect_expr_flow(cond, var_deps, &mut next_pc);
+                collect_stmt_flow(then_body, var_deps, &next_pc, ret_deps);
+                collect_stmt_flow(else_body, var_deps, &next_pc, ret_deps);
             }
-            Stmt::While { body, .. }
-            | Stmt::ForRange { body, .. }
-            | Stmt::ForIn { body, .. } => {
-                collect_stmt_flow(body, var_deps, ret_deps);
+            Stmt::While { cond, body, .. } => {
+                let mut next_pc = pc_deps.clone();
+                collect_expr_flow(cond, var_deps, &mut next_pc);
+                collect_stmt_flow(body, var_deps, &next_pc, ret_deps);
+            }
+            Stmt::ForRange {
+                var,
+                start,
+                end,
+                body,
+                ..
+            } => {
+                let mut next_pc = pc_deps.clone();
+                collect_expr_flow(start, var_deps, &mut next_pc);
+                collect_expr_flow(end, var_deps, &mut next_pc);
+                var_deps.insert(var.clone(), next_pc.clone());
+                collect_stmt_flow(body, var_deps, &next_pc, ret_deps);
+            }
+            Stmt::ForIn {
+                var, iter, body, ..
+            } => {
+                let mut next_pc = pc_deps.clone();
+                collect_expr_flow(iter, var_deps, &mut next_pc);
+                var_deps.insert(var.clone(), next_pc.clone());
+                collect_stmt_flow(body, var_deps, &next_pc, ret_deps);
+            }
+            Stmt::Match {
+                scrutinee, arms, ..
+            } => {
+                let mut next_pc = pc_deps.clone();
+                collect_expr_flow(scrutinee, var_deps, &mut next_pc);
+                for arm in arms {
+                    let mut arm_pc = next_pc.clone();
+                    if let Some(g) = &arm.guard {
+                        collect_expr_flow(g, var_deps, &mut arm_pc);
+                    }
+                    if let Pattern::Ident(name, _) = &arm.pattern {
+                        var_deps.insert(name.clone(), arm_pc.clone());
+                    }
+                    collect_stmt_flow(&arm.body, var_deps, &arm_pc, ret_deps);
+                }
             }
             _ => {}
         }
