@@ -122,8 +122,18 @@ impl Parser {
                     items.push(self.parse_import_decl()?);
                 }
                 TokenKind::Const => {
-                    module_attrs.extend(pending_attrs);
-                    items.push(self.parse_const_decl()?);
+                    if matches!(self.peek_n(1).kind, TokenKind::Fn) {
+                        let cspan = self.bump().span;
+                        pending_attrs.push(Attribute {
+                            name: "const".to_string(),
+                            args: Vec::new(),
+                            span: cspan,
+                        });
+                        items.push(Item::FnDecl(self.parse_fn_decl(pending_attrs)?));
+                    } else {
+                        module_attrs.extend(pending_attrs);
+                        items.push(self.parse_const_decl()?);
+                    }
                 }
                 TokenKind::Unit => {
                     module_attrs.extend(pending_attrs);
@@ -1119,12 +1129,68 @@ impl Parser {
     }
 
     fn parse_pattern(&mut self) -> Result<Pattern, Diagnostic> {
+        let start = self.peek().span;
+        let first = self.parse_single_pattern()?;
+        if !matches!(self.peek().kind, TokenKind::Pipe) {
+            return Ok(first);
+        }
+        let mut alts = vec![first];
+        while self.eat(&TokenKind::Pipe) {
+            alts.push(self.parse_single_pattern()?);
+        }
+        Ok(Pattern::Or(alts, start))
+    }
+
+    fn parse_signed_pattern_int(&mut self) -> Result<(i64, Span), Diagnostic> {
         let tok = self.peek().clone();
-        match tok.kind {
-            TokenKind::IntLit { value, .. } => {
+        if self.eat(&TokenKind::Minus) {
+            let num = self.peek().clone();
+            if let TokenKind::IntLit { value, .. } = num.kind {
                 self.bump();
-                Ok(Pattern::IntLit(value, tok.span))
+                return Ok((-value, tok.span));
             }
+            return Err(Diagnostic::error(
+                "E0002",
+                "expected integer literal after `-` in pattern",
+                num.span,
+            ));
+        }
+        if let TokenKind::IntLit { value, .. } = tok.kind {
+            self.bump();
+            return Ok((value, tok.span));
+        }
+        Err(Diagnostic::error(
+            "E0002",
+            "expected integer literal in range pattern",
+            tok.span,
+        ))
+    }
+
+    fn parse_single_pattern(&mut self) -> Result<Pattern, Diagnostic> {
+        let tok = self.peek().clone();
+        if matches!(tok.kind, TokenKind::IntLit { .. } | TokenKind::Minus) {
+            let (start_val, span) = self.parse_signed_pattern_int()?;
+            if self.eat(&TokenKind::DotDotEq) {
+                let (end_val, _) = self.parse_signed_pattern_int()?;
+                return Ok(Pattern::Range {
+                    start: start_val,
+                    end: end_val,
+                    inclusive: true,
+                    span,
+                });
+            }
+            if self.eat(&TokenKind::DotDot) {
+                let (end_val, _) = self.parse_signed_pattern_int()?;
+                return Ok(Pattern::Range {
+                    start: start_val,
+                    end: end_val,
+                    inclusive: false,
+                    span,
+                });
+            }
+            return Ok(Pattern::IntLit(start_val, span));
+        }
+        match tok.kind {
             TokenKind::Ident(s) if s == "_" => {
                 self.bump();
                 Ok(Pattern::Wildcard(tok.span))
@@ -1788,6 +1854,13 @@ impl Parser {
                         span: Span::new(start.start, end.end, start.line, start.col),
                     })
                 }
+            }
+            TokenKind::Ident(s) if s == "comptime" && matches!(self.peek_n(1).kind, TokenKind::LBrace) => {
+                self.bump(); // `comptime`
+                self.bump(); // `{`
+                let inner = self.parse_expr()?;
+                self.expect(&TokenKind::RBrace, "`}` closing `comptime` block")?;
+                Ok(inner)
             }
             TokenKind::Pipe => {
                 let start = self.bump().span;

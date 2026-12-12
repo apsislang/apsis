@@ -1,0 +1,25 @@
+// Example 45: First-Class Strings, Polymorphic `println`, and Native Host Execution (`apsis run --native`)
+
+fn header_checksum() -> i64 {
+    tag_len := len("APSIS-1.0")
+    s_len := str_len("ORBITAL")
+    first_byte := str_byte_at("APSIS", 0) // 'A' == 65
+    last_byte := str_byte_at("APSIS", 4)  // 'S' == 83
+    return tag_len + s_len + (last_byte - first_byte) // 9 + 7 + 18 = 34
+}
+
+fn main() -> i64 with !IO {
+    println("Apsis Native Silicon Ready")
+    chk := header_checksum()
+    println(chk)
+    return chk
+}
+
+@test
+fn test_strings_and_println() -> bool with !IO {
+    ok1 := len("APSIS-1.0") == 9
+    ok2 := str_len("ORBITAL") == 7
+    ok3 := str_byte_at("APSIS", 0) == 65
+    ok4 := header_checksum() == 34
+    return ok1 && ok2 && ok3 && ok4
+}

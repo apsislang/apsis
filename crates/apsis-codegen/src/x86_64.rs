@@ -50,6 +50,11 @@ pub fn emit_windows_x86_64_pe(module: &IrModule) -> Result<Vec<u8>, String> {
     text.extend_from_slice(&[0x48, 0x83, 0xC4, 0x28]); // add rsp, 40
     text.push(0xC3); // ret (returns EAX exit code)
 
+    if module.functions.iter().any(|f| f.calls.iter().any(|c| c.callee == "print_i64")) {
+        fn_offsets.insert(PRINT_I64.to_string(), text.len());
+        emit_print_i64_helper(&mut text);
+    }
+
     for f in &module.functions {
         fn_offsets.insert(f.name.clone(), text.len());
         compile_fn_x86_64(f, &mut text, &mut patches, &mut rodata)?;

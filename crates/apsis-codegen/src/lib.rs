@@ -6,6 +6,7 @@ pub mod gpu;
 pub mod macho;
 pub mod qasm;
 pub mod r1cs;
+pub mod regalloc;
 pub mod riscv64;
 pub mod rv64_emu;
 pub mod sha256;

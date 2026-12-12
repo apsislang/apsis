@@ -54,6 +54,35 @@ pub fn builtin_std_module(path: &[String]) -> Option<&'static str> {
             }
             "#,
         ),
+        "std.simd" => Some(
+            r#"
+            type Vec4 = { x: f64, y: f64, z: f64, w: f64 }
+
+            fn vec4(x: f64, y: f64, z: f64, w: f64) -> Vec4 {
+                return Vec4 { x: x, y: y, z: z, w: w }
+            }
+            fn vec4_splat(s: f64) -> Vec4 {
+                return Vec4 { x: s, y: s, z: s, w: s }
+            }
+            fn vec4_scale(a: Vec4, s: f64) -> Vec4 {
+                return Vec4 { x: a.x * s, y: a.y * s, z: a.z * s, w: a.w * s }
+            }
+            fn vec4_fma_scalar(a: Vec4, s: f64, bias: f64) -> Vec4 {
+                return Vec4 {
+                    x: a.x * s + bias,
+                    y: a.y * s + bias,
+                    z: a.z * s + bias,
+                    w: a.w * s + bias,
+                }
+            }
+            fn vec4_sum(a: Vec4) -> f64 {
+                return a.x + a.y + a.z + a.w
+            }
+            fn vec4_norm_sq(a: Vec4) -> f64 {
+                return a.x * a.x + a.y * a.y + a.z * a.z + a.w * a.w
+            }
+            "#,
+        ),
         "std.space" => Some(
             r#"
             space World

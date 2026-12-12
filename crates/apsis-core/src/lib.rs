@@ -1674,4 +1674,51 @@ mod tests {
         let diags = check_source(missing_req_arg).expect_err("missing required arg must fail");
         assert!(diags.iter().any(|d| d.kind == "E0313"), "got {diags:?}");
     }
+
+    #[test]
+    fn enforces_const_fn_purity_and_interprocedural_smt_preconds_and_bounds() {
+        let impure_const = r#"
+            const fn bad_const(x: i64) -> i64 with !IO {
+                print_i64(x)
+                return x
+            }
+        "#;
+        let diags = check_source(impure_const).expect_err("const fn with !IO must fail");
+        assert!(diags.iter().any(|d| d.kind == "E0314"), "got {diags:?}");
+
+        let bad_precond = r#"
+            fn thrust(pct: i64) -> i64
+                requires pct >= 0
+            {
+                return pct * 2
+            }
+            fn main() -> i64 {
+                return thrust(-5)
+            }
+        "#;
+        let diags = check_source(bad_precond).expect_err("violated requires at callsite must fail");
+        assert!(diags.iter().any(|d| d.kind == "E0507"), "got {diags:?}");
+
+        let bad_bounds = r#"
+            fn main() -> i64 {
+                arr := [10, 20, 30]
+                return arr[5]
+            }
+        "#;
+        let diags = check_source(bad_bounds).expect_err("out-of-bounds array index must fail");
+        assert!(diags.iter().any(|d| d.kind == "E0508"), "got {diags:?}");
+
+        let valid = r#"
+            fn thrust(pct: i64) -> i64
+                requires pct >= 0
+            {
+                return pct * 2
+            }
+            fn main() -> i64 {
+                arr := [10, 20, 30]
+                return thrust(arr[2])
+            }
+        "#;
+        check_source(valid).expect("valid callsite and in-bounds index must pass");
+    }
 }

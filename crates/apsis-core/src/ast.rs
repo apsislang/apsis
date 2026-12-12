@@ -174,6 +174,13 @@ pub enum Pattern {
     Wildcard(Span),
     Ident(String, Span),
     IntLit(i64, Span),
+    Range {
+        start: i64,
+        end: i64,
+        inclusive: bool,
+        span: Span,
+    },
+    Or(Vec<Pattern>, Span),
     Variant {
         path: Vec<String>,
         bindings: Vec<String>,

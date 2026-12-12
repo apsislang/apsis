@@ -5,6 +5,7 @@ members = [
     "crates/apsis-ir",
     "crates/apsis-codegen",
     "crates/apsis-cli",
+    "crates/apsis-wasm",
 ]
 
 [workspace.package]
@@ -12,4 +13,4 @@ version = "0.1.0"
 edition = "2021"
 license = "Apache-2.0 WITH LLVM-exception"
 homepage = "https://apsislang.org"
-repository = "https://github.com/evdnx/apsislang"
+repository = "https://github.com/apsislang/apsis"

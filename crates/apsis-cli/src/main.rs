@@ -296,6 +296,7 @@ fn cmd_run(args: &[String]) -> ExitCode {
     };
     let mut record_path: Option<String> = None;
     let mut target_name: Option<String> = None;
+    let mut run_native = false;
     let mut i = 1;
     while i < args.len() {
         if args[i] == "--record" {
@@ -304,6 +305,9 @@ fn cmd_run(args: &[String]) -> ExitCode {
         } else if args[i] == "--target" {
             target_name = args.get(i + 1).cloned();
             i += 2;
+        } else if args[i] == "--native" {
+            run_native = true;
+            i += 1;
         } else {
             i += 1;
         }
@@ -329,6 +333,64 @@ fn cmd_run(args: &[String]) -> ExitCode {
     };
 
     let ir = lower_module(&ast);
+    if run_native {
+        let (host_target, host_label) = if cfg!(all(target_os = "macos", target_arch = "aarch64")) {
+            (Target::MacosArm64, "macos-arm64 (native Mach-O)")
+        } else if cfg!(all(target_os = "linux", target_arch = "x86_64")) {
+            (Target::LinuxX86_64, "linux-x86_64 (native ELF64)")
+        } else if cfg!(all(target_os = "windows", target_arch = "x86_64")) {
+            (Target::WindowsX86_64, "windows-x86_64 (native PE32+)")
+        } else {
+            eprintln!("error: `--native` is not supported on this host OS/architecture");
+            return ExitCode::FAILURE;
+        };
+        let bin = match emit_target_binary(&ir, host_target) {
+            Ok(b) => b,
+            Err(e) => {
+                eprintln!("codegen error ({host_label}): {e}");
+                return ExitCode::FAILURE;
+            }
+        };
+        let tmp_path = std::env::temp_dir().join(format!(
+            "apsis_native_{}_{}",
+            std::process::id(),
+            t0.elapsed().as_nanos()
+        ));
+        if let Err(e) = fs::write(&tmp_path, &bin) {
+            eprintln!("error: cannot write native binary `{}`: {e}", tmp_path.display());
+            return ExitCode::FAILURE;
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = fs::set_permissions(&tmp_path, fs::Permissions::from_mode(0o755));
+        }
+        let t_exec = Instant::now();
+        let output = std::process::Command::new(&tmp_path).output();
+        let _ = fs::remove_file(&tmp_path);
+        match output {
+            Ok(out) => {
+                if !out.stdout.is_empty() {
+                    print!("{}", String::from_utf8_lossy(&out.stdout));
+                }
+                if !out.stderr.is_empty() {
+                    eprint!("{}", String::from_utf8_lossy(&out.stderr));
+                }
+                let code = out.status.code().unwrap_or(0);
+                println!(
+                    "\n\x1b[1;32m✓ Executed natively on {host_label}\x1b[0m ({} bytes, compile+run {:.2} ms, exec {:.2} ms) -> exit {code}",
+                    bin.len(),
+                    t0.elapsed().as_secs_f64() * 1000.0,
+                    t_exec.elapsed().as_secs_f64() * 1000.0
+                );
+                return ExitCode::SUCCESS;
+            }
+            Err(e) => {
+                eprintln!("error: failed to execute native binary: {e}");
+                return ExitCode::FAILURE;
+            }
+        }
+    }
     if let Some(tname) = target_name.as_deref() {
         if tname == "all" {
             let mut results: Vec<(&str, i64, f64)> = Vec::new();

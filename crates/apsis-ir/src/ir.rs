@@ -134,6 +134,7 @@ pub struct IrFunction {
     pub name: String,
     pub is_shader: bool,
     pub is_test: bool,
+    pub is_const: bool,
     pub crystallize_min_traces: Option<usize>,
     pub params: Vec<(String, IrType, bool)>,
     pub ret_ty: IrType,
@@ -1373,10 +1374,13 @@ fn lower_fn(
         .unwrap_or(IrType::Void);
     let (is_shader, is_test, crystallize_min_traces) = parse_fn_ir_attrs(&f.attrs);
 
+    let is_const = f.attrs.iter().any(|a| a.name == "const");
+
     let func = IrFunction {
         name: f.name.clone(),
         is_shader,
         is_test,
+        is_const,
         crystallize_min_traces,
         params: Vec::new(),
         ret_ty,
@@ -2049,48 +2053,16 @@ fn lower_stmts(b: &mut FnBuilder<'_>, stmts: &[Stmt]) {
                     let arm_bb = b.new_block(format!("match_arm_{idx}"));
                     let next_bb = b.new_block(format!("match_next_{idx}"));
 
-                    match &arm.pattern {
-                        Pattern::Wildcard(_) | Pattern::Ident(_, _) => {
-                            b.emit(OpCode::Jump, IrType::Void, 0, arm_bb, 0);
-                        }
-                        Pattern::IntLit(v, _) => {
-                            let cv = b.const_int(*v);
-                            let cond = b.emit(OpCode::Eq, IrType::Bool, 0, scrut_v, cv);
-                            let br_idx = b.func.branches.len() as u32;
-                            b.func.branches.push(BranchExtra {
-                                cond,
-                                then_bb: arm_bb,
-                                else_bb: next_bb,
-                            });
-                            b.emit(OpCode::BranchIf, IrType::Void, 0, br_idx, 0);
-                        }
-                        Pattern::Variant { path, .. } => {
-                            let tag_name = path.join(".");
-                            let cond = if matches!(tag_name.as_str(), "Ok" | "Some") {
-                                tagged_is_ok(b, scrut_v)
-                            } else if matches!(tag_name.as_str(), "Err" | "None") {
-                                let ok = tagged_is_ok(b, scrut_v);
-                                b.emit(OpCode::Not, IrType::Bool, 0, ok, 0)
-                            } else if let Some(&(tag_id, _)) = b.tagged_enum_variants.get(&tag_name) {
-                                let mask = b.const_int(0xFF);
-                                let got_tag = b.emit(OpCode::BitAnd, IrType::I64, 0, scrut_v, mask);
-                                let cv = b.const_int(tag_id);
-                                b.emit(OpCode::Eq, IrType::Bool, 0, got_tag, cv)
-                            } else if let Some(&tag_id) = b.unit_enum_tags.get(&tag_name) {
-                                let cv = b.const_int(tag_id);
-                                b.emit(OpCode::Eq, IrType::Bool, 0, scrut_v, cv)
-                            } else {
-                                let sidx = b.intern_str(&tag_name);
-                                b.emit(OpCode::VariantTagEq, IrType::Bool, 0, scrut_v, sidx)
-                            };
-                            let br_idx = b.func.branches.len() as u32;
-                            b.func.branches.push(BranchExtra {
-                                cond,
-                                then_bb: arm_bb,
-                                else_bb: next_bb,
-                            });
-                            b.emit(OpCode::BranchIf, IrType::Void, 0, br_idx, 0);
-                        }
+                    if let Some(cond) = emit_pattern_cond(b, &arm.pattern, scrut_v) {
+                        let br_idx = b.func.branches.len() as u32;
+                        b.func.branches.push(BranchExtra {
+                            cond,
+                            then_bb: arm_bb,
+                            else_bb: next_bb,
+                        });
+                        b.emit(OpCode::BranchIf, IrType::Void, 0, br_idx, 0);
+                    } else {
+                        b.emit(OpCode::Jump, IrType::Void, 0, arm_bb, 0);
                     }
 
                     let saved_locals = b.locals.clone();
@@ -3202,48 +3174,16 @@ fn lower_expr(b: &mut FnBuilder<'_>, expr: &Expr) -> (ValueId, IrType) {
                 let arm_bb = b.new_block(format!("match_expr_arm_{idx}"));
                 let next_bb = b.new_block(format!("match_expr_next_{idx}"));
 
-                match &arm.pattern {
-                    Pattern::Wildcard(_) | Pattern::Ident(_, _) => {
-                        b.emit(OpCode::Jump, IrType::Void, 0, arm_bb, 0);
-                    }
-                    Pattern::IntLit(v, _) => {
-                        let cv = b.const_int(*v);
-                        let cond = b.emit(OpCode::Eq, IrType::Bool, 0, scrut_v, cv);
-                        let br_idx = b.func.branches.len() as u32;
-                        b.func.branches.push(BranchExtra {
-                            cond,
-                            then_bb: arm_bb,
-                            else_bb: next_bb,
-                        });
-                        b.emit(OpCode::BranchIf, IrType::Void, 0, br_idx, 0);
-                    }
-                    Pattern::Variant { path, .. } => {
-                        let tag_name = path.join(".");
-                        let cond = if matches!(tag_name.as_str(), "Ok" | "Some") {
-                            tagged_is_ok(b, scrut_v)
-                        } else if matches!(tag_name.as_str(), "Err" | "None") {
-                            let ok = tagged_is_ok(b, scrut_v);
-                            b.emit(OpCode::Not, IrType::Bool, 0, ok, 0)
-                        } else if let Some(&(tag_id, _)) = b.tagged_enum_variants.get(&tag_name) {
-                            let mask = b.const_int(0xFF);
-                            let got_tag = b.emit(OpCode::BitAnd, IrType::I64, 0, scrut_v, mask);
-                            let cv = b.const_int(tag_id);
-                            b.emit(OpCode::Eq, IrType::Bool, 0, got_tag, cv)
-                        } else if let Some(&tag_id) = b.unit_enum_tags.get(&tag_name) {
-                            let cv = b.const_int(tag_id);
-                            b.emit(OpCode::Eq, IrType::Bool, 0, scrut_v, cv)
-                        } else {
-                            let sidx = b.intern_str(&tag_name);
-                            b.emit(OpCode::VariantTagEq, IrType::Bool, 0, scrut_v, sidx)
-                        };
-                        let br_idx = b.func.branches.len() as u32;
-                        b.func.branches.push(BranchExtra {
-                            cond,
-                            then_bb: arm_bb,
-                            else_bb: next_bb,
-                        });
-                        b.emit(OpCode::BranchIf, IrType::Void, 0, br_idx, 0);
-                    }
+                if let Some(cond) = emit_pattern_cond(b, &arm.pattern, scrut_v) {
+                    let br_idx = b.func.branches.len() as u32;
+                    b.func.branches.push(BranchExtra {
+                        cond,
+                        then_bb: arm_bb,
+                        else_bb: next_bb,
+                    });
+                    b.emit(OpCode::BranchIf, IrType::Void, 0, br_idx, 0);
+                } else {
+                    b.emit(OpCode::Jump, IrType::Void, 0, arm_bb, 0);
                 }
 
                 let saved_locals = b.locals.clone();
@@ -3636,6 +3576,21 @@ fn lower_expr(b: &mut FnBuilder<'_>, expr: &Expr) -> (ValueId, IrType) {
                     }
                 } else if let Expr::ArrayLit { elements, .. } = &args[0].expr {
                     return (b.const_int(elements.len() as i64), IrType::I64);
+                } else if let Expr::StringLit { value, .. } = &args[0].expr {
+                    return (b.const_int(value.len() as i64), IrType::I64);
+                }
+            }
+            if callee_name == "str_len" && args.len() == 1 {
+                if let Expr::StringLit { value, .. } = &args[0].expr {
+                    return (b.const_int(value.len() as i64), IrType::I64);
+                }
+            }
+            if callee_name == "str_byte_at" && args.len() == 2 {
+                if let (Expr::StringLit { value, .. }, Expr::IntLit { value: idx, .. }) =
+                    (&args[0].expr, &args[1].expr)
+                {
+                    let byte = value.as_bytes().get(*idx as usize).copied().unwrap_or(0) as i64;
+                    return (b.const_int(byte), IrType::I64);
                 }
             }
 
@@ -3780,13 +3735,22 @@ fn lower_expr(b: &mut FnBuilder<'_>, expr: &Expr) -> (ValueId, IrType) {
                 arg_vals.push(av);
             }
 
-            let callee_name = match callee_name.as_str() {
-                "dp_budget_new" => "budget_new".to_string(),
-                "dp_try_spend" => "budget_try_spend".to_string(),
-                "dp_remaining" => "budget_remaining".to_string(),
-                "dp_close" => "budget_close".to_string(),
-                _ => callee_name,
-            };
+            let callee_name =
+                if matches!(callee_name.as_str(), "println" | "print") && arg_vals.len() == 1 {
+                    match b.func.ops[arg_vals[0] as usize].ty {
+                        IrType::Str => "print_str".to_string(),
+                        IrType::F64 => "print_f64".to_string(),
+                        _ => "print_i64".to_string(),
+                    }
+                } else {
+                    match callee_name.as_str() {
+                        "dp_budget_new" => "budget_new".to_string(),
+                        "dp_try_spend" => "budget_try_spend".to_string(),
+                        "dp_remaining" => "budget_remaining".to_string(),
+                        "dp_close" => "budget_close".to_string(),
+                        _ => callee_name,
+                    }
+                };
 
             let is_effect = matches!(
                 callee_name.as_str(),
@@ -4046,5 +4010,62 @@ fn lower_expr(b: &mut FnBuilder<'_>, expr: &Expr) -> (ValueId, IrType) {
             res
         }
         _ => (b.const_int(0), IrType::I64),
+    }
+}
+
+/// Emit a boolean condition SSA id for matching `pat` against `scrut_v`.
+/// Returns `None` if `pat` is irrefutable (matches unconditionally).
+fn emit_pattern_cond(b: &mut FnBuilder<'_>, pat: &Pattern, scrut_v: u32) -> Option<u32> {
+    match pat {
+        Pattern::Wildcard(_) | Pattern::Ident(_, _) => None,
+        Pattern::IntLit(v, _) => {
+            let cv = b.const_int(*v);
+            Some(b.emit(OpCode::Eq, IrType::Bool, 0, scrut_v, cv))
+        }
+        Pattern::Range {
+            start,
+            end,
+            inclusive,
+            ..
+        } => {
+            let lo = b.const_int(*start);
+            let hi = b.const_int(*end);
+            let ge_lo = b.emit(OpCode::GtEq, IrType::Bool, 0, scrut_v, lo);
+            let hi_op = if *inclusive { OpCode::LtEq } else { OpCode::Lt };
+            let cmp_hi = b.emit(hi_op, IrType::Bool, 0, scrut_v, hi);
+            Some(b.emit(OpCode::And, IrType::Bool, 0, ge_lo, cmp_hi))
+        }
+        Pattern::Or(alts, _) => {
+            let mut acc: Option<u32> = None;
+            for alt in alts {
+                let c = emit_pattern_cond(b, alt, scrut_v)?;
+                acc = Some(match acc {
+                    Some(prev) => b.emit(OpCode::Or, IrType::Bool, 0, prev, c),
+                    None => c,
+                });
+            }
+            acc
+        }
+        Pattern::Variant { path, .. } => {
+            let tag_name = path.join(".");
+            let cond = if matches!(tag_name.as_str(), "Ok" | "Some") {
+                tagged_is_ok(b, scrut_v)
+            } else if matches!(tag_name.as_str(), "Err" | "None") {
+                let ok = tagged_is_ok(b, scrut_v);
+                b.emit(OpCode::Not, IrType::Bool, 0, ok, 0)
+            } else if let Some(&(tag_id, _)) = b.tagged_enum_variants.get(&tag_name) {
+                let mask = b.const_int(0xFF);
+                let got_tag = b.emit(OpCode::BitAnd, IrType::I64, 0, scrut_v, mask);
+                let cv = b.const_int(tag_id);
+                b.emit(OpCode::Eq, IrType::Bool, 0, got_tag, cv)
+            } else if let Some(&tag_id) = b.unit_enum_tags.get(&tag_name) {
+                let cv = b.const_int(tag_id);
+                b.emit(OpCode::Eq, IrType::Bool, 0, scrut_v, cv)
+            } else {
+                let sidx = b.intern_str(&tag_name);
+                b.emit(OpCode::VariantTagEq, IrType::Bool, 0, scrut_v, sidx)
+            };
+            Some(cond)
+        }
     }
 }

@@ -1,0 +1,128 @@
+# Tour of Apsis
+
+**Apsis** is a zero-dependency, memory-safe, formally verified systems programming language that compiles directly to **16 native CPU, GPU, WebAssembly, Quantum, and Zero-Knowledge targets** — with no LLVM, no C toolchain, and no external crate dependencies.
+
+---
+
+## 1. Quick Start
+
+```bash
+# Verify types, units, effects, and SMT contracts
+apsis check examples/44_named_args_defaults_bitnot.apsis
+
+# Execute natively on your host CPU (Mach-O ARM64 / ELF x86_64 / PE x86_64)
+apsis run examples/45_native_println_strings.apsis --native
+
+# Differential bit-exact verification across all 5 ISAs (VM + x86_64 ELF + PE + ARM64 + RISC-V)
+apsis run examples/47_selfhost_stage2_and_simd.apsis --target all
+
+# Run @test functions
+apsis test examples
+```
+
+---
+
+## 2. Variables, Tuples, Named & Default Arguments
+
+```apsis
+fn thrust_impulse(force: i64, duration: i64 = 10, scale: i64 = 1) -> i64 {
+    return force * duration * scale
+}
+
+fn bounds(a: i64, b: i64) -> (i64, i64) {
+    if a <= b { return (a, b) }
+    return (b, a)
+}
+
+fn main() -> i64 with !IO {
+    (lo, hi) := bounds(42, 7)
+    imp := thrust_impulse(scale: 2, force: hi) // named + reordered + default duration=10
+    println("Impulse:")
+    println(imp + lo)
+    return 0
+}
+```
+
+---
+
+## 3. Compile-Time Execution (`const fn` & `comptime`)
+
+Pure `const fn` functions (verified effect-free with `E0314`) are evaluated at compile time by the `ApsisIR` CTFE pass and folded directly into native constants:
+
+```apsis
+const fn factorial(n: i64) -> i64 {
+    if n <= 1 { return 1 }
+    return n * factorial(n - 1)
+}
+
+fn main() -> i64 {
+    return comptime { factorial(5) } // folded to literal 120
+}
+```
+
+---
+
+## 4. Exhaustive `match`, Guards, Or-Patterns & Ranges
+
+```apsis
+enum FlightPhase { PreLaunch, Ascent, Orbit, Reentry }
+
+fn classify(temp: i64, phase: FlightPhase) -> i64 {
+    band := match temp {
+        -50..0 => 1,
+        0 | 100 => 2,
+        1..100 => 3,
+        101..=500 => 4,
+        _ => 5,
+    }
+    mode := match phase {
+        FlightPhase.PreLaunch | FlightPhase.Orbit => 10,
+        FlightPhase.Ascent | FlightPhase.Reentry => 90,
+    }
+    return band + mode
+}
+```
+
+---
+
+## 5. Formal Verification: SMT Contracts, Loop Invariants & Array Bounds
+
+Apsis ships a built-in zero-dependency SMT & interval verifier (`apsis-smt`):
+- `requires` / `ensures` function contracts (`E0501`)
+- Inter-procedural call-site `requires` verification (`E0507`)
+- Static array bounds checking (`E0508`)
+- `while ... invariant <expr>` loop invariants (`E0506`)
+- `ghost { ... }` zero-cost proof blocks (100% erased from IR and machine code)
+
+```apsis
+fn safe_throttle(pct: i64) -> i64
+    requires pct >= 0 && pct <= 100
+    ensures result >= 0 && result <= 100
+{
+    return pct
+}
+```
+
+---
+
+## 6. Physical Units, Reference Frames & Algebraic Effects
+
+- **Dimensional units:** `unit m`, `unit s`, `100_m / 10_s` (incompatible dimensions rejected statically with `E0101`).
+- **Coordinate frames:** `space World`, `space Body` (mismatched frames rejected statically).
+- **Algebraic effects:** `fn log() with !IO { ... }` — pure functions cannot call effectful functions.
+- **Constant-time secrets:** `Secret[i64]` cannot branch or leak to `!IO` (`E0406`).
+
+---
+
+## 7. Standard Library Modules
+
+Importable with `import std.<module>`:
+`std.units`, `std.space`, `std.simd`, `std.quantum`, `std.io`, `std.sync`, `std.arena`, `std.os`, `std.optim`, `std.world`, `std.dsp`, `std.net`, `std.db`, `std.chem`, `std.quant`, `std.fin`, `std.bio`, `std.dist`, `std.safety`, `std.gui`.
+
+---
+
+## 8. Editor Support
+
+- **LSP server:** `apsis lsp`
+- **Formatter:** `apsis fmt`
+- **VS Code extension:** see [editors/vscode/](../editors/vscode/package.json)

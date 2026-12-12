@@ -8,7 +8,7 @@
 
 use std::collections::BTreeMap;
 use crate::ast::*;
-use crate::diag::Diagnostic;
+use crate::diag::{Diagnostic, Span};
 
 /// Module-wide refinement subtype metadata collected from `type Alias = T in lo..=hi`
 /// and function parameter / return refinement bounds.
@@ -19,6 +19,7 @@ pub struct RefinementCtx {
     pub fn_ret_ranges: BTreeMap<String, (f64, f64)>,
     pub const_vals: BTreeMap<String, f64>,
     pub type_invariants: BTreeMap<String, Vec<Expr>>,
+    pub fn_requires: BTreeMap<String, (Vec<String>, Vec<Expr>)>,
 }
 
 impl RefinementCtx {
@@ -84,6 +85,11 @@ impl RefinementCtx {
                 self.fn_ret_ranges.insert(f.name.clone(), r);
             }
         }
+        if !f.requires.is_empty() {
+            let pnames: Vec<String> = f.params.iter().map(|p| p.name.clone()).collect();
+            self.fn_requires
+                .insert(f.name.clone(), (pnames, f.requires.clone()));
+        }
     }
 
     pub fn resolve_type_range(&self, ty: &TypeExpr) -> Option<(f64, f64)> {
@@ -117,6 +123,9 @@ pub fn verify_fn_contracts_with_ctx(
 
     // Verify `while ... invariant <expr>` loop invariants (`E0506`)
     verify_loop_invariants(f, diagnostics);
+
+    // Verify inter-procedural `requires` preconditions (`E0507`) & static array bounds (`E0508`)
+    verify_callsite_preconditions_and_bounds(f, ctx, diagnostics);
 
     if f.ensures.is_empty() {
         return;
@@ -355,11 +364,29 @@ fn eval_expr(expr: &Expr, env: &BTreeMap<String, f64>) -> Option<f64> {
         } => {
             let sv = eval_expr(scrutinee, env)?;
             for arm in arms {
-                let matched = match &arm.pattern {
-                    Pattern::Wildcard(_) | Pattern::Ident(_, _) => true,
-                    Pattern::IntLit(v, _) => (sv - (*v as f64)).abs() < 1e-9,
-                    Pattern::Variant { .. } => false,
-                };
+                fn pat_matches(pat: &Pattern, sv: f64) -> bool {
+                    match pat {
+                        Pattern::Wildcard(_) | Pattern::Ident(_, _) => true,
+                        Pattern::IntLit(v, _) => (sv - (*v as f64)).abs() < 1e-9,
+                        Pattern::Range {
+                            start,
+                            end,
+                            inclusive,
+                            ..
+                        } => {
+                            let lo = *start as f64;
+                            let hi = *end as f64;
+                            if *inclusive {
+                                sv >= lo - 1e-9 && sv <= hi + 1e-9
+                            } else {
+                                sv >= lo - 1e-9 && sv < hi - 1e-9
+                            }
+                        }
+                        Pattern::Or(alts, _) => alts.iter().any(|a| pat_matches(a, sv)),
+                        Pattern::Variant { .. } => false,
+                    }
+                }
+                let matched = pat_matches(&arm.pattern, sv);
                 if matched {
                     let mut arm_env = env.clone();
                     if let Pattern::Ident(name, _) = &arm.pattern {
@@ -1654,4 +1681,307 @@ fn check_stmts_loop_invariants(
         }
     }
     false
+}
+
+/// Inter-procedural `requires` precondition verification (`E0507`) and static array bounds
+/// out-of-bounds detection (`E0508`) via sound interval abstract interpretation.
+fn verify_callsite_preconditions_and_bounds(
+    f: &FnDecl,
+    ctx: &RefinementCtx,
+    diagnostics: &mut Vec<Diagnostic>,
+) {
+    let mut env: BTreeMap<String, Interval> = BTreeMap::new();
+    for (k, &v) in &ctx.const_vals {
+        env.insert(k.clone(), Interval::point(v));
+    }
+    for p in &f.params {
+        if let Some((lo, hi)) = ctx.resolve_type_range(&p.ty) {
+            env.insert(p.name.clone(), Interval { lo, hi });
+        } else {
+            env.insert(
+                p.name.clone(),
+                Interval {
+                    lo: f64::NEG_INFINITY,
+                    hi: f64::INFINITY,
+                },
+            );
+        }
+    }
+    for req in &f.requires {
+        refine_interval_env(req, true, &mut env);
+    }
+    let mut array_lens: BTreeMap<String, usize> = BTreeMap::new();
+    check_stmts_precond_bounds(&f.body, &mut env, &mut array_lens, ctx, diagnostics);
+}
+
+fn check_stmts_precond_bounds(
+    stmts: &[Stmt],
+    env: &mut BTreeMap<String, Interval>,
+    array_lens: &mut BTreeMap<String, usize>,
+    ctx: &RefinementCtx,
+    diagnostics: &mut Vec<Diagnostic>,
+) {
+    for stmt in stmts {
+        match stmt {
+            Stmt::Let { name, init, .. } => {
+                check_expr_precond_bounds(init, env, array_lens, ctx, diagnostics);
+                if let Expr::ArrayLit { elements, .. } = init.as_ref() {
+                    array_lens.insert(name.clone(), elements.len());
+                } else if let Some(iv) = eval_expr_interval_ctx(init, env, ctx) {
+                    env.insert(name.clone(), iv);
+                }
+            }
+            Stmt::Assign { target, value, .. } => {
+                check_expr_precond_bounds(value, env, array_lens, ctx, diagnostics);
+                if let Some(iv) = eval_expr_interval_ctx(value, env, ctx) {
+                    env.insert(target.clone(), iv);
+                }
+            }
+            Stmt::IndexAssign {
+                target,
+                index,
+                value,
+                span,
+                ..
+            } => {
+                check_expr_precond_bounds(index, env, array_lens, ctx, diagnostics);
+                check_expr_precond_bounds(value, env, array_lens, ctx, diagnostics);
+                check_array_bounds(target, index, *span, env, array_lens, ctx, diagnostics);
+            }
+            Stmt::Return { expr: Some(v), .. }
+            | Stmt::Expr { expr: v, .. }
+            | Stmt::Defer { expr: v, .. } => {
+                check_expr_precond_bounds(v, env, array_lens, ctx, diagnostics);
+            }
+            Stmt::If {
+                cond,
+                then_body,
+                else_body,
+                ..
+            } => {
+                check_expr_precond_bounds(cond, env, array_lens, ctx, diagnostics);
+                let mut tenv = env.clone();
+                refine_interval_env(cond, true, &mut tenv);
+                let mut tarr = array_lens.clone();
+                check_stmts_precond_bounds(then_body, &mut tenv, &mut tarr, ctx, diagnostics);
+                if !else_body.is_empty() {
+                    let mut eenv = env.clone();
+                    refine_interval_env(cond, false, &mut eenv);
+                    let mut earr = array_lens.clone();
+                    check_stmts_precond_bounds(else_body, &mut eenv, &mut earr, ctx, diagnostics);
+                }
+            }
+            Stmt::While { cond, body, .. } => {
+                let mut wenv = env.clone();
+                widen_loop_mutated(body, &mut wenv);
+                check_expr_precond_bounds(cond, &wenv, array_lens, ctx, diagnostics);
+                refine_interval_env(cond, true, &mut wenv);
+                let mut warr = array_lens.clone();
+                check_stmts_precond_bounds(body, &mut wenv, &mut warr, ctx, diagnostics);
+                widen_loop_mutated(body, env);
+            }
+            Stmt::ForRange {
+                var,
+                start,
+                end,
+                inclusive,
+                body,
+                ..
+            } => {
+                check_expr_precond_bounds(start, env, array_lens, ctx, diagnostics);
+                check_expr_precond_bounds(end, env, array_lens, ctx, diagnostics);
+                let mut fenv = env.clone();
+                widen_loop_mutated(body, &mut fenv);
+                if let (Some(s_iv), Some(e_iv)) = (
+                    eval_expr_interval_ctx(start, env, ctx),
+                    eval_expr_interval_ctx(end, env, ctx),
+                ) {
+                    let hi = if *inclusive { e_iv.hi } else { e_iv.hi - 1.0 };
+                    if s_iv.lo <= hi {
+                        fenv.insert(var.clone(), Interval { lo: s_iv.lo, hi });
+                    }
+                }
+                let mut farr = array_lens.clone();
+                check_stmts_precond_bounds(body, &mut fenv, &mut farr, ctx, diagnostics);
+                widen_loop_mutated(body, env);
+            }
+            Stmt::ForIn {
+                iter, body, ..
+            } => {
+                check_expr_precond_bounds(iter, env, array_lens, ctx, diagnostics);
+                let mut fenv = env.clone();
+                widen_loop_mutated(body, &mut fenv);
+                let mut farr = array_lens.clone();
+                check_stmts_precond_bounds(body, &mut fenv, &mut farr, ctx, diagnostics);
+                widen_loop_mutated(body, env);
+            }
+            Stmt::Match {
+                scrutinee, arms, ..
+            } => {
+                check_expr_precond_bounds(scrutinee, env, array_lens, ctx, diagnostics);
+                for arm in arms {
+                    let mut aenv = env.clone();
+                    let mut aarr = array_lens.clone();
+                    check_stmts_precond_bounds(&arm.body, &mut aenv, &mut aarr, ctx, diagnostics);
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+fn widen_loop_mutated(stmts: &[Stmt], env: &mut BTreeMap<String, Interval>) {
+    let top = Interval {
+        lo: f64::NEG_INFINITY,
+        hi: f64::INFINITY,
+    };
+    for s in stmts {
+        match s {
+            Stmt::Assign { target, .. } => {
+                env.insert(target.clone(), top);
+            }
+            Stmt::If {
+                then_body,
+                else_body,
+                ..
+            } => {
+                widen_loop_mutated(then_body, env);
+                widen_loop_mutated(else_body, env);
+            }
+            Stmt::While { body, .. }
+            | Stmt::ForRange { body, .. }
+            | Stmt::ForIn { body, .. } => {
+                widen_loop_mutated(body, env);
+            }
+            Stmt::Match { arms, .. } => {
+                for a in arms {
+                    widen_loop_mutated(&a.body, env);
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+fn check_array_bounds(
+    arr_name: &str,
+    index: &Expr,
+    span: Span,
+    env: &BTreeMap<String, Interval>,
+    array_lens: &BTreeMap<String, usize>,
+    ctx: &RefinementCtx,
+    diagnostics: &mut Vec<Diagnostic>,
+) {
+    let Some(&len) = array_lens.get(arr_name) else {
+        return;
+    };
+    let Some(iv) = eval_expr_interval_ctx(index, env, ctx) else {
+        return;
+    };
+    if iv.hi < 0.0 || iv.lo >= (len as f64) {
+        diagnostics.push(Diagnostic::error(
+            "E0508",
+            format!(
+                "static array bounds violation: `{arr_name}` has length {len}, but index interval [{}, {}] is out of bounds",
+                iv.lo, iv.hi
+            ),
+            span,
+        ));
+    }
+}
+
+fn check_expr_precond_bounds(
+    expr: &Expr,
+    env: &BTreeMap<String, Interval>,
+    array_lens: &BTreeMap<String, usize>,
+    ctx: &RefinementCtx,
+    diagnostics: &mut Vec<Diagnostic>,
+) {
+    match expr {
+        Expr::Call {
+            callee, args, span, ..
+        } => {
+            for a in args {
+                check_expr_precond_bounds(&a.expr, env, array_lens, ctx, diagnostics);
+            }
+            if let Expr::Path { segments, .. } = callee.as_ref() {
+                if segments.len() == 1 {
+                    let fname = &segments[0];
+                    if let Some((pnames, reqs)) = ctx.fn_requires.get(fname) {
+                        let mut cenv: BTreeMap<String, Interval> = BTreeMap::new();
+                        for (k, &v) in &ctx.const_vals {
+                            cenv.insert(k.clone(), Interval::point(v));
+                        }
+                        let mut bound_any = false;
+                        for (i, a) in args.iter().enumerate() {
+                            let target_name = if let Some(lbl) = &a.label {
+                                Some(lbl.as_str())
+                            } else {
+                                pnames.get(i).map(|s| s.as_str())
+                            };
+                            if let Some(pname) = target_name {
+                                if let Some(iv) = eval_expr_interval_ctx(&a.expr, env, ctx) {
+                                    cenv.insert(pname.to_string(), iv);
+                                    bound_any = true;
+                                }
+                            }
+                        }
+                        if bound_any {
+                            for req in reqs {
+                                if check_interval_predicate(req, &cenv) == Some(false) {
+                                    diagnostics.push(Diagnostic::error(
+                                        "E0507",
+                                        format!(
+                                            "inter-procedural precondition violation: call to `{fname}` statically violates its `requires` contract"
+                                        ),
+                                        *span,
+                                    ));
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        Expr::Index {
+            receiver,
+            index,
+            span,
+        } => {
+            check_expr_precond_bounds(receiver, env, array_lens, ctx, diagnostics);
+            check_expr_precond_bounds(index, env, array_lens, ctx, diagnostics);
+            if let Expr::Path { segments, .. } = receiver.as_ref() {
+                if segments.len() == 1 {
+                    check_array_bounds(&segments[0], index, *span, env, array_lens, ctx, diagnostics);
+                }
+            }
+        }
+        Expr::Binary { lhs, rhs, .. } => {
+            check_expr_precond_bounds(lhs, env, array_lens, ctx, diagnostics);
+            check_expr_precond_bounds(rhs, env, array_lens, ctx, diagnostics);
+        }
+        Expr::UnaryNeg { inner: e, .. } | Expr::UnaryNot { inner: e, .. } => {
+            check_expr_precond_bounds(e, env, array_lens, ctx, diagnostics);
+        }
+        Expr::IfExpr {
+            cond,
+            then_expr,
+            else_expr,
+            ..
+        } => {
+            check_expr_precond_bounds(cond, env, array_lens, ctx, diagnostics);
+            let mut tenv = env.clone();
+            refine_interval_env(cond, true, &mut tenv);
+            check_expr_precond_bounds(then_expr, &tenv, array_lens, ctx, diagnostics);
+            let mut eenv = env.clone();
+            refine_interval_env(cond, false, &mut eenv);
+            check_expr_precond_bounds(else_expr, &eenv, array_lens, ctx, diagnostics);
+        }
+        Expr::ArrayLit { elements, .. } | Expr::Tuple { elements, .. } => {
+            for e in elements {
+                check_expr_precond_bounds(e, env, array_lens, ctx, diagnostics);
+            }
+        }
+        _ => {}
+    }
 }

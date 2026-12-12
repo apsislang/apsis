@@ -806,6 +806,23 @@ impl<'a> Vm<'a> {
                 }
                 Ok(Some(Val::Void))
             }
+            "str_len" if !args.is_empty() => {
+                let n = match &args[0] {
+                    Val::Str(s) => s.len() as i64,
+                    _ => 0,
+                };
+                Ok(Some(Val::Int(n)))
+            }
+            "str_byte_at" if args.len() >= 2 => {
+                let b = match &args[0] {
+                    Val::Str(s) => {
+                        let idx = args[1].as_i64().max(0) as usize;
+                        s.as_bytes().get(idx).copied().unwrap_or(0) as i64
+                    }
+                    _ => 0,
+                };
+                Ok(Some(Val::Int(b)))
+            }
             "clock_now_us" => {
                 let ts = self.timeline.record_or_replay_i64("Clock", || {
                     std::time::SystemTime::now()

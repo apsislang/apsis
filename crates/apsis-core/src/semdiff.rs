@@ -735,19 +735,40 @@ fn fmt_expr(e: &Expr, out: &mut String) {
             fmt_expr(scrutinee, out);
             out.push_str("){");
             for arm in arms {
-                match &arm.pattern {
-                    Pattern::Wildcard(_) => out.push('_'),
-                    Pattern::Ident(s, _) => out.push_str(s),
-                    Pattern::IntLit(v, _) => out.push_str(&v.to_string()),
-                    Pattern::Variant { path, bindings, .. } => {
-                        out.push_str(&path.join("."));
-                        if !bindings.is_empty() {
-                            out.push('{');
-                            out.push_str(&bindings.join(","));
-                            out.push('}');
+                fn fmt_pat(pat: &Pattern, out: &mut String) {
+                    match pat {
+                        Pattern::Wildcard(_) => out.push('_'),
+                        Pattern::Ident(s, _) => out.push_str(s),
+                        Pattern::IntLit(v, _) => out.push_str(&v.to_string()),
+                        Pattern::Range {
+                            start,
+                            end,
+                            inclusive,
+                            ..
+                        } => {
+                            out.push_str(&start.to_string());
+                            out.push_str(if *inclusive { "..=" } else { ".." });
+                            out.push_str(&end.to_string());
+                        }
+                        Pattern::Or(alts, _) => {
+                            for (i, a) in alts.iter().enumerate() {
+                                if i > 0 {
+                                    out.push('|');
+                                }
+                                fmt_pat(a, out);
+                            }
+                        }
+                        Pattern::Variant { path, bindings, .. } => {
+                            out.push_str(&path.join("."));
+                            if !bindings.is_empty() {
+                                out.push('{');
+                                out.push_str(&bindings.join(","));
+                                out.push('}');
+                            }
                         }
                     }
                 }
+                fmt_pat(&arm.pattern, out);
                 if let Some(g) = &arm.guard {
                     out.push_str(" if ");
                     fmt_expr(g, out);

@@ -835,6 +835,17 @@ impl Checker {
                 f.span,
             ));
         }
+        if f.attrs.iter().any(|a| a.name == "const") && !f.effects.is_empty() {
+            self.diagnostics.push(Diagnostic::error(
+                "E0314",
+                format!(
+                    "`const fn {}` must be pure and cannot declare effects (`with !{}`)",
+                    f.name,
+                    f.effects.join(", !")
+                ),
+                f.span,
+            ));
+        }
         let mut scope: BTreeMap<String, VarBinding> = BTreeMap::new();
         let caller_effects: BTreeSet<String> = f.effects.iter().cloned().collect();
         let expected_ret = f
@@ -1276,26 +1287,34 @@ impl Checker {
                         _ => None,
                     };
                     for arm in arms {
-                        match &arm.pattern {
-                            Pattern::Wildcard(_) | Pattern::Ident(_, _) => {
-                                if arm.guard.is_none() {
-                                    has_wildcard = true;
-                                }
-                            }
-                            Pattern::Variant { path, .. } => {
-                                if arm.guard.is_none() {
-                                    if let Some(vname) = path.last() {
-                                        covered.insert(vname.clone());
+                        let mut stack = vec![&arm.pattern];
+                        while let Some(pat) = stack.pop() {
+                            match pat {
+                                Pattern::Wildcard(_) | Pattern::Ident(_, _) => {
+                                    if arm.guard.is_none() {
+                                        has_wildcard = true;
                                     }
                                 }
-                                if inferred_enum.is_none()
-                                    && path.len() >= 2
-                                    && self.enums.contains_key(&path[0])
-                                {
-                                    inferred_enum = Some(path[0].clone());
+                                Pattern::Variant { path, .. } => {
+                                    if arm.guard.is_none() {
+                                        if let Some(vname) = path.last() {
+                                            covered.insert(vname.clone());
+                                        }
+                                    }
+                                    if inferred_enum.is_none()
+                                        && path.len() >= 2
+                                        && self.enums.contains_key(&path[0])
+                                    {
+                                        inferred_enum = Some(path[0].clone());
+                                    }
                                 }
+                                Pattern::Or(alts, _) => {
+                                    for a in alts {
+                                        stack.push(a);
+                                    }
+                                }
+                                Pattern::IntLit(_, _) | Pattern::Range { .. } => {}
                             }
-                            Pattern::IntLit(_, _) => {}
                         }
                     }
                     if !has_wildcard {
@@ -1870,26 +1889,34 @@ impl Checker {
                     _ => None,
                 };
                 for arm in arms {
-                    match &arm.pattern {
-                        Pattern::Wildcard(_) | Pattern::Ident(_, _) => {
-                            if arm.guard.is_none() {
-                                has_wildcard = true;
-                            }
-                        }
-                        Pattern::Variant { path, .. } => {
-                            if arm.guard.is_none() {
-                                if let Some(last) = path.last() {
-                                    covered.insert(last.clone());
+                    let mut stack = vec![&arm.pattern];
+                    while let Some(pat) = stack.pop() {
+                        match pat {
+                            Pattern::Wildcard(_) | Pattern::Ident(_, _) => {
+                                if arm.guard.is_none() {
+                                    has_wildcard = true;
                                 }
                             }
-                            if inferred_enum.is_none()
-                                && path.len() >= 2
-                                && self.enums.contains_key(&path[0])
-                            {
-                                inferred_enum = Some(path[0].clone());
+                            Pattern::Variant { path, .. } => {
+                                if arm.guard.is_none() {
+                                    if let Some(last) = path.last() {
+                                        covered.insert(last.clone());
+                                    }
+                                }
+                                if inferred_enum.is_none()
+                                    && path.len() >= 2
+                                    && self.enums.contains_key(&path[0])
+                                {
+                                    inferred_enum = Some(path[0].clone());
+                                }
                             }
+                            Pattern::Or(alts, _) => {
+                                for a in alts {
+                                    stack.push(a);
+                                }
+                            }
+                            Pattern::IntLit(_, _) | Pattern::Range { .. } => {}
                         }
-                        Pattern::IntLit(_, _) => {}
                     }
                 }
                 if !has_wildcard {
@@ -2308,7 +2335,10 @@ impl Checker {
                 if callee_name == "secret" && arg_tys.len() == 1 {
                     return Ty::Secret(Box::new(arg_tys[0].1.clone()));
                 }
-                if matches!(callee_name.as_str(), "print_i64" | "print_f64" | "print") {
+                if matches!(
+                    callee_name.as_str(),
+                    "print_i64" | "print_f64" | "print_str" | "print" | "println"
+                ) {
                     for (aspan, aty) in &arg_tys {
                         if aty.is_secret() {
                             self.diagnostics.push(Diagnostic::error(
@@ -2343,7 +2373,8 @@ impl Checker {
                             name: "Arena".to_string(),
                         };
                     }
-                    "arena_push" | "arena_get" | "arena_len" | "arena_cap" | "len" => {
+                    "arena_push" | "arena_get" | "arena_len" | "arena_cap" | "len" | "str_len"
+                    | "str_byte_at" => {
                         if callee_name == "arena_get" && arg_tys.len() >= 2 && arg_tys[1].1.is_secret() {
                             self.diagnostics.push(Diagnostic::error(
                                 "E0406",

@@ -1,0 +1,13 @@
+[package]
+name = "apsis-wasm"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Zero-dependency WebAssembly bridge for running the Apsis compiler, SMT verifier, and VM in browsers."
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+apsis-core = { path = "../apsis-core" }
+apsis-ir = { path = "../apsis-ir" }

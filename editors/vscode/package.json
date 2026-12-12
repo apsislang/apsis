@@ -1,0 +1,58 @@
+{
+  "name": "apsis-lang",
+  "displayName": "Apsis Language",
+  "description": "Syntax highlighting, language configuration, and Language Server Protocol (LSP) support for the Apsis programming language.",
+  "version": "0.1.0",
+  "publisher": "apsislang",
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/apsislang/apsis"
+  },
+  "engines": {
+    "vscode": "^1.85.0"
+  },
+  "categories": [
+    "Programming Languages"
+  ],
+  "keywords": [
+    "apsis",
+    "systems",
+    "verification",
+    "smt",
+    "aerospace",
+    "quantum"
+  ],
+  "contributes": {
+    "languages": [
+      {
+        "id": "apsis",
+        "aliases": [
+          "Apsis",
+          "apsis"
+        ],
+        "extensions": [
+          ".apsis"
+        ],
+        "configuration": "./language-configuration.json"
+      }
+    ],
+    "grammars": [
+      {
+        "language": "apsis",
+        "scopeName": "source.apsis",
+        "path": "./syntaxes/apsis.tmLanguage.json"
+      }
+    ],
+    "configuration": {
+      "title": "Apsis",
+      "properties": {
+        "apsis.server.path": {
+          "type": "string",
+          "default": "apsis",
+          "description": "Path to the `apsis` compiler binary (launched with `apsis lsp`)."
+        }
+      }
+    }
+  }
+}

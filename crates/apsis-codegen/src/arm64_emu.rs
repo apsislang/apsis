@@ -315,6 +315,7 @@ pub fn execute_freestanding_arm64(image: &[u8], max_steps: usize) -> Result<i64,
             let a = read_x_zr(&x, rn);
             let b = read_x_zr(&x, rm);
             let res = match op2 {
+                0x02 => a.checked_div(b).unwrap_or(0), // UDIV
                 0x03 => {
                     // SDIV
                     if b == 0 {
@@ -394,6 +395,36 @@ pub fn execute_freestanding_arm64(image: &[u8], max_steps: usize) -> Result<i64,
                 3 => d[rn] - d[rm],
                 _ => unreachable!(),
             };
+        } else if (w & 0xFF80_0000) == 0x5280_0000 {
+            // MOVZ Wd, #imm16, LSL #(hw*16)
+            let imm16 = ((w >> 5) & 0xFFFF) as u64;
+            let hw = ((w >> 21) & 0x3) as u64;
+            if rd != 31 {
+                x[rd] = (imm16 << (hw * 16)) & 0xFFFF_FFFF;
+            }
+        } else if (w & 0xFFC0_0000) == 0x3900_0000 {
+            // STRB Wt, [Xn, #imm12]
+            let imm12 = ((w >> 10) & 0xFFF) as u64;
+            let base = if rn == 31 { sp } else { x[rn] };
+            let addr = base.wrapping_add(imm12) as usize;
+            let val = if rd == 31 { 0 } else { (x[rd] & 0xFF) as u8 };
+            if addr < mem.len() {
+                mem[addr] = val;
+            }
+        } else if (w & 0xFFE0_8000) == 0x9B00_8000 {
+            // MSUB Xd, Xn, Xm, Xa -> Xa - Xn * Xm
+            let ra = ((w >> 10) & 0x1F) as usize;
+            let a = if rn == 31 { 0 } else { x[rn] };
+            let b = if rm == 31 { 0 } else { x[rm] };
+            let acc = if ra == 31 { 0 } else { x[ra] };
+            if rd != 31 {
+                x[rd] = acc.wrapping_sub(a.wrapping_mul(b));
+            }
+        } else if w == 0xD400_0001 {
+            // SVC #0 (Linux/freestanding syscall: treat write(1, buf, len) as succeeding with x0 = x2)
+            if x[8] == 64 {
+                x[0] = x[2];
+            }
         } else {
             return Err(format!(
                 "unsupported ARM64 instruction 0x{w:08x} at pc=0x{pc:x}"

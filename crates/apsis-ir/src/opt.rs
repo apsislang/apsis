@@ -15,7 +15,9 @@ pub struct OptStats {
     pub dead_stores_eliminated: usize,
     pub folded_branches: usize,
     pub threaded_jumps: usize,
+    pub licm_hoisted: usize,
     pub inlined_calls: usize,
+    pub comptime_folded: usize,
     pub eliminated_dead_ops: usize,
 }
 
@@ -31,6 +33,7 @@ pub fn optimize_module(module: &mut IrModule) -> OptStats {
         total.dead_stores_eliminated += s.dead_stores_eliminated;
         total.folded_branches += s.folded_branches;
         total.threaded_jumps += s.threaded_jumps;
+        total.licm_hoisted += s.licm_hoisted;
         total.eliminated_dead_ops += s.eliminated_dead_ops;
     }
 
@@ -38,17 +41,124 @@ pub fn optimize_module(module: &mut IrModule) -> OptStats {
     // so constant folding, algebraic rewrites, CSE, and CFG branch folding apply across boundaries.
     let inlined = inline_leaf_calls(module);
     total.inlined_calls += inlined;
-    if inlined > 0 {
+    // Pass 1.5: Compile-Time Function Evaluation (CTFE) for `const fn` calls with constant args.
+    let ctfe = eval_const_calls(module);
+    total.comptime_folded += ctfe;
+
+    if inlined > 0 || ctfe > 0 {
         for f in &mut module.functions {
             let s = optimize_fn(f);
             total.folded_constants += s.folded_constants;
             total.algebraic_rewrites += s.algebraic_rewrites;
             total.cse_eliminated += s.cse_eliminated;
             total.folded_branches += s.folded_branches;
+            total.threaded_jumps += s.threaded_jumps;
+            total.licm_hoisted += s.licm_hoisted;
             total.eliminated_dead_ops += s.eliminated_dead_ops;
         }
     }
     total
+}
+
+fn eval_const_calls(module: &mut IrModule) -> usize {
+    let const_fns: BTreeSet<String> = module
+        .functions
+        .iter()
+        .filter(|f| f.is_const)
+        .map(|f| f.name.clone())
+        .collect();
+    if const_fns.is_empty() {
+        return 0;
+    }
+    let snapshot = module.clone();
+    let mut folded = 0usize;
+
+    for f in &mut module.functions {
+        if f.is_shader {
+            continue;
+        }
+        for bb_idx in 0..f.blocks.len() {
+            let insts = f.blocks[bb_idx].insts.clone();
+            for vid in insts {
+                let op = f.ops[vid as usize];
+                if op.opcode != OpCode::Call {
+                    continue;
+                }
+                let call = &f.calls[op.a as usize];
+                if !const_fns.contains(&call.callee) || !call.inout_slots.is_empty() {
+                    continue;
+                }
+                let mut vm_args = Vec::with_capacity(call.args.len());
+                let mut all_const = true;
+                for &aid in &call.args {
+                    let aop = f.ops[aid as usize];
+                    match aop.opcode {
+                        OpCode::ConstInt => {
+                            vm_args.push(crate::vm::Val::Int(f.int_pool[aop.a as usize]));
+                        }
+                        OpCode::ConstFloat => {
+                            vm_args.push(crate::vm::Val::Float(f.float_pool[aop.a as usize]));
+                        }
+                        OpCode::ConstBool => {
+                            vm_args.push(crate::vm::Val::Bool(aop.a != 0));
+                        }
+                        _ => {
+                            all_const = false;
+                            break;
+                        }
+                    }
+                }
+                if !all_const {
+                    continue;
+                }
+                let callee = call.callee.clone();
+                let mut vm = crate::vm::Vm::new(&snapshot, crate::vm::Timeline::new_live());
+                if let Ok((val, _)) = vm.call_fn(&callee, vm_args) {
+                    if !vm.timeline.stdout_log.is_empty() {
+                        continue;
+                    }
+                    match val {
+                        crate::vm::Val::Int(n) => {
+                            let idx = f.int_pool.len() as u32;
+                            f.int_pool.push(n);
+                            f.ops[vid as usize] = IrOp {
+                                opcode: OpCode::ConstInt,
+                                ty: IrType::I64,
+                                flags: 0,
+                                a: idx,
+                                b: 0,
+                            };
+                            folded += 1;
+                        }
+                        crate::vm::Val::Float(x) if x.is_finite() => {
+                            let idx = f.float_pool.len() as u32;
+                            f.float_pool.push(x);
+                            f.ops[vid as usize] = IrOp {
+                                opcode: OpCode::ConstFloat,
+                                ty: IrType::F64,
+                                flags: 0,
+                                a: idx,
+                                b: 0,
+                            };
+                            folded += 1;
+                        }
+                        crate::vm::Val::Bool(bv) => {
+                            f.ops[vid as usize] = IrOp {
+                                opcode: OpCode::ConstBool,
+                                ty: IrType::Bool,
+                                flags: 0,
+                                a: u32::from(bv),
+                                b: 0,
+                            };
+                            folded += 1;
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
+    }
+    folded
 }
 
 fn is_inlineable_leaf(f: &IrFunction) -> bool {
@@ -548,7 +658,86 @@ pub fn optimize_fn(f: &mut IrFunction) -> OptStats {
                         b: 0,
                     };
                     stats.algebraic_rewrites += 1;
+                } else if let Some(vb) = cb.filter(|&v| v > 2 && (v & (v - 1)) == 0) {
+                    // Strength reduction: `x * 2^k -> x << k`
+                    let shift = vb.trailing_zeros() as i64;
+                    let pidx = f.int_pool.len() as u32;
+                    f.int_pool.push(shift);
+                    let shift_vid = f.ops.len() as u32;
+                    f.ops.push(IrOp {
+                        opcode: OpCode::ConstInt,
+                        ty: IrType::I64,
+                        flags: 0,
+                        a: pidx,
+                        b: 0,
+                    });
+                    alias_of.push(shift_vid);
+                    f.blocks[0].insts.insert(0, shift_vid);
+                    f.ops[vid] = IrOp {
+                        opcode: OpCode::Shl,
+                        ty: op.ty,
+                        flags: 0,
+                        a: op.a,
+                        b: shift_vid,
+                    };
+                    stats.algebraic_rewrites += 1;
+                } else if let Some(va) = ca.filter(|&v| v > 2 && (v & (v - 1)) == 0) {
+                    let shift = va.trailing_zeros() as i64;
+                    let pidx = f.int_pool.len() as u32;
+                    f.int_pool.push(shift);
+                    let shift_vid = f.ops.len() as u32;
+                    f.ops.push(IrOp {
+                        opcode: OpCode::ConstInt,
+                        ty: IrType::I64,
+                        flags: 0,
+                        a: pidx,
+                        b: 0,
+                    });
+                    alias_of.push(shift_vid);
+                    f.blocks[0].insts.insert(0, shift_vid);
+                    f.ops[vid] = IrOp {
+                        opcode: OpCode::Shl,
+                        ty: op.ty,
+                        flags: 0,
+                        a: op.b,
+                        b: shift_vid,
+                    };
+                    stats.algebraic_rewrites += 1;
                 }
+            } else if op.opcode == OpCode::Add && cb == Some(0) {
+                alias_of[vid] = op.a;
+                stats.algebraic_rewrites += 1;
+            } else if op.opcode == OpCode::Add && ca == Some(0) {
+                alias_of[vid] = op.b;
+                stats.algebraic_rewrites += 1;
+            } else if op.opcode == OpCode::Sub && cb == Some(0) {
+                alias_of[vid] = op.a;
+                stats.algebraic_rewrites += 1;
+            } else if (op.opcode == OpCode::Sub || op.opcode == OpCode::BitXor) && op.a == op.b {
+                let pidx = f.int_pool.len() as u32;
+                f.int_pool.push(0);
+                f.ops[vid] = IrOp {
+                    opcode: OpCode::ConstInt,
+                    ty: IrType::I64,
+                    flags: 0,
+                    a: pidx,
+                    b: 0,
+                };
+                stats.algebraic_rewrites += 1;
+            } else if matches!(op.opcode, OpCode::BitOr | OpCode::Shl | OpCode::Shr) && cb == Some(0) {
+                alias_of[vid] = op.a;
+                stats.algebraic_rewrites += 1;
+            } else if op.opcode == OpCode::BitAnd && (cb == Some(0) || ca == Some(0)) {
+                let pidx = f.int_pool.len() as u32;
+                f.int_pool.push(0);
+                f.ops[vid] = IrOp {
+                    opcode: OpCode::ConstInt,
+                    ty: IrType::I64,
+                    flags: 0,
+                    a: pidx,
+                    b: 0,
+                };
+                stats.algebraic_rewrites += 1;
             } else if op.opcode == OpCode::Add {
                 if cb == Some(0) {
                     alias_of[vid] = op.a;
@@ -906,6 +1095,165 @@ pub fn optimize_fn(f: &mut IrFunction) -> OptStats {
             if ne != br.else_bb {
                 br.else_bb = ne;
                 stats.threaded_jumps += 1;
+            }
+        }
+    }
+
+    // Pass 2.9: Loop-Invariant Code Motion (LICM)
+    // Detect natural loops via back-edges (`src >= header`) with a unique dominating preheader
+    // (`preheader < header` ending in `Jump(header)`) and hoist pure invariant computations.
+    if f.blocks.len() > 2 && !f.is_shader {
+        let mut backedges: BTreeMap<usize, usize> = BTreeMap::new();
+        let mut incoming_outside: BTreeMap<usize, Vec<usize>> = BTreeMap::new();
+        for (bi, bb) in f.blocks.iter().enumerate() {
+            if let Some(&last_vid) = bb.insts.last() {
+                let op = f.ops[last_vid as usize];
+                match op.opcode {
+                    OpCode::Jump => {
+                        let dst = op.a as usize;
+                        if dst < f.blocks.len() {
+                            if bi >= dst {
+                                let entry = backedges.entry(dst).or_insert(bi);
+                                if bi > *entry {
+                                    *entry = bi;
+                                }
+                            } else {
+                                incoming_outside.entry(dst).or_default().push(bi);
+                            }
+                        }
+                    }
+                    OpCode::BranchIf => {
+                        let br = &f.branches[op.a as usize];
+                        for dst in [br.then_bb as usize, br.else_bb as usize] {
+                            if dst < f.blocks.len() {
+                                if bi >= dst {
+                                    let entry = backedges.entry(dst).or_insert(bi);
+                                    if bi > *entry {
+                                        *entry = bi;
+                                    }
+                                } else {
+                                    incoming_outside.entry(dst).or_default().push(bi);
+                                }
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        for (header, max_src) in backedges {
+            if header == 0 {
+                continue;
+            }
+            let Some(preds) = incoming_outside.get(&header) else {
+                continue;
+            };
+            if preds.len() != 1 {
+                continue;
+            }
+            let preheader = preds[0];
+            if let Some(&last_p) = f.blocks[preheader].insts.last() {
+                let pop = f.ops[last_p as usize];
+                if pop.opcode != OpCode::Jump || pop.a as usize != header {
+                    continue;
+                }
+            } else {
+                continue;
+            }
+            // Exact dominance check: `preheader` must dominate `header` (removing `preheader`
+            // makes `header` unreachable from entry block `0`).
+            if preheader != 0 {
+                let mut seen = BTreeSet::new();
+                let mut q = vec![0usize];
+                seen.insert(0);
+                let mut reaches_without_preheader = false;
+                while let Some(b) = q.pop() {
+                    if b == header {
+                        reaches_without_preheader = true;
+                        break;
+                    }
+                    if b == preheader {
+                        continue;
+                    }
+                    if let Some(&last_v) = f.blocks[b].insts.last() {
+                        let bop = f.ops[last_v as usize];
+                        match bop.opcode {
+                            OpCode::Jump => {
+                                let d = bop.a as usize;
+                                if d < f.blocks.len() && seen.insert(d) {
+                                    q.push(d);
+                                }
+                            }
+                            OpCode::BranchIf => {
+                                let br = &f.branches[bop.a as usize];
+                                for d in [br.then_bb as usize, br.else_bb as usize] {
+                                    if d < f.blocks.len() && seen.insert(d) {
+                                        q.push(d);
+                                    }
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+                if reaches_without_preheader {
+                    continue;
+                }
+            }
+            let mut avail_at_preheader: BTreeSet<u32> = BTreeSet::new();
+            for &vid in &f.blocks[0].insts {
+                avail_at_preheader.insert(vid);
+            }
+            if preheader != 0 {
+                for &vid in &f.blocks[preheader].insts {
+                    avail_at_preheader.insert(vid);
+                }
+            }
+            // Iteratively hoist pure loop-invariant ops into `preheader` before its `Jump`.
+            let mut changed = true;
+            while changed {
+                changed = false;
+                for bi in header..=max_src {
+                    let cur_insts = f.blocks[bi].insts.clone();
+                    let mut keep = Vec::with_capacity(cur_insts.len());
+                    for vid in cur_insts {
+                        let op = f.ops[vid as usize];
+                        let hoistable = match op.opcode {
+                            OpCode::ConstInt | OpCode::ConstFloat | OpCode::ConstBool => true,
+                            OpCode::Neg | OpCode::Not => avail_at_preheader.contains(&op.a),
+                            OpCode::Add
+                            | OpCode::Sub
+                            | OpCode::Mul
+                            | OpCode::BitAnd
+                            | OpCode::BitOr
+                            | OpCode::BitXor
+                            | OpCode::Shl
+                            | OpCode::Shr
+                            | OpCode::Eq
+                            | OpCode::NotEq
+                            | OpCode::Lt
+                            | OpCode::LtEq
+                            | OpCode::Gt
+                            | OpCode::GtEq
+                            | OpCode::And
+                            | OpCode::Or => {
+                                avail_at_preheader.contains(&op.a)
+                                    && avail_at_preheader.contains(&op.b)
+                            }
+                            _ => false,
+                        };
+                        if hoistable {
+                            let ins_pos = f.blocks[preheader].insts.len().saturating_sub(1);
+                            f.blocks[preheader].insts.insert(ins_pos, vid);
+                            avail_at_preheader.insert(vid);
+                            stats.licm_hoisted += 1;
+                            changed = true;
+                        } else {
+                            keep.push(vid);
+                        }
+                    }
+                    f.blocks[bi].insts = keep;
+                }
             }
         }
     }

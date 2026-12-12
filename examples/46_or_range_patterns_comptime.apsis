@@ -1,0 +1,72 @@
+// Example 46: Or-Patterns (`a | b`), Range Patterns (`lo..=hi`), and Compile-Time Evaluation (`const fn` + `comptime`)
+
+enum FlightPhase {
+    PreLaunch,
+    Ascent,
+    Orbit,
+    Reentry,
+}
+
+const fn factorial(n: i64) -> i64 {
+    if n <= 1 {
+        return 1
+    }
+    return n * factorial(n - 1)
+}
+
+const fn crc_step(acc: i64, byte: i64) -> i64 {
+    mut v := acc ^ byte
+    for _ in 0..8 {
+        if (v & 1) != 0 {
+            v = (v >> 1) ^ 0xEDB88320
+        } else {
+            v = v >> 1
+        }
+    }
+    return v & 0xFFFF
+}
+
+fn classify_temp(c: i64) -> i64 {
+    return match c {
+        -50..0 => 1,
+        0 | 100 => 2,
+        1..100 => 3,
+        101..=500 => 4,
+        _ => 5,
+    }
+}
+
+fn phase_power_mode(p: FlightPhase) -> i64 {
+    // Exhaustive `Or` pattern covers all 4 variants without needing `_`
+    return match p {
+        FlightPhase.PreLaunch | FlightPhase.Orbit => 10,
+        FlightPhase.Ascent | FlightPhase.Reentry => 90,
+    }
+}
+
+fn main() -> i64 {
+    // Folded at compile time by ApsisIR CTFE (`const fn` + `comptime`):
+    f5 := comptime { factorial(5) } // 120
+    c0 := comptime { crc_step(0, 65) } // deterministic compile-time CRC16
+
+    // Range + Or + negative patterns:
+    t_cold := classify_temp(-10)  // 1
+    t_boil := classify_temp(100)  // 2
+    t_ok := classify_temp(25)     // 3
+    t_hot := classify_temp(500)   // 4
+
+    // Exhaustive enum Or-pattern:
+    pm := phase_power_mode(FlightPhase.Orbit) + phase_power_mode(FlightPhase.Ascent) // 10 + 90 = 100
+
+    return f5 + (c0 & 7) + t_cold + t_boil + t_ok + t_hot + pm
+}
+
+@test
+fn test_patterns_and_comptime() -> bool {
+    f5 := comptime { factorial(5) }
+    ok1 := f5 == 120
+    ok2 := classify_temp(-10) == 1 && classify_temp(0) == 2 && classify_temp(100) == 2
+    ok3 := classify_temp(25) == 3 && classify_temp(500) == 4 && classify_temp(999) == 5
+    ok4 := phase_power_mode(FlightPhase.PreLaunch) == 10 && phase_power_mode(FlightPhase.Reentry) == 90
+    return ok1 && ok2 && ok3 && ok4
+}
