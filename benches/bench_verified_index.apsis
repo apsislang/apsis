@@ -1,0 +1,28 @@
+// Benchmark 6: Proof-Guided Bounds-Check Elision (`apsis-smt` E0508 vs safe Rust slice bounds checks)
+// 100M dynamic indirect table lookups where `idx` is statically verified in `0..=15`.
+
+fn verified_walk(table: ~Arena, iters: i64, seed: i64) -> i64
+    requires iters >= 0
+{
+    mut idx := seed & 15
+    mut acc := 0
+    mut i := 0
+    while i < iters {
+        val := arena_get(table, idx)
+        acc += val
+        idx = (val ^ i) & 15
+        i += 1
+    }
+    arena_free(take table)
+    return acc & 127
+}
+
+fn main() -> i64 {
+    t := arena_new(16)
+    mut k := 0
+    while k < 16 {
+        arena_set(inout t, k, (k * 7 + 3) & 15)
+        k += 1
+    }
+    return verified_walk(take t, 100000000, 5)
+}

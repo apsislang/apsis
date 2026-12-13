@@ -1,0 +1,37 @@
+// Benchmark 4: Goose-style Scoped Zero-Heap `~Arena` (500K frames x 256 elems, passed across fn boundary)
+// Safe Rust `Vec` & C++ `std::vector` must allocate/free on heap; Apsis `~Arena` is 100% zero-heap!
+
+fn reduce_arena(a: ~Arena, n: i64) -> i64 {
+    mut sum := 0
+    mut j := 0
+    while j < n {
+        v1 := arena_get(a, j)
+        v2 := arena_get(a, (n - 1) - j)
+        sum += v1 ^ v2
+        j += 1
+    }
+    arena_free(take a)
+    return sum
+}
+
+fn run_frame(seed: i64) -> i64 {
+    a := arena_new(256)
+    mut s := seed
+    mut i := 0
+    while i < 256 {
+        s = (s * 1664525) + 1013904223
+        _ := arena_push(inout a, s & 65535)
+        i += 1
+    }
+    return reduce_arena(take a, 256)
+}
+
+fn main() -> i64 {
+    mut acc := 0
+    mut f := 0
+    while f < 500000 {
+        acc += run_frame(f + 1)
+        f += 1
+    }
+    return acc & 127
+}

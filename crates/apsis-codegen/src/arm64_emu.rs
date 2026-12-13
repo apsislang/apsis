@@ -297,6 +297,32 @@ pub fn execute_freestanding_arm64(image: &[u8], max_steps: usize) -> Result<i64,
                 write_u64(&mut mem, addr, read_x_zr(&x, rd))?;
             }
         }
+        // STUR / LDUR 64-bit unscaled signed 9-bit offset (`[Xn, #simm9]`)
+        else if (w & 0xFFA0_0C00) == 0xF800_0000 {
+            let is_load = ((w >> 22) & 1) == 1;
+            let imm9 = sext((w >> 12) & 0x1FF, 9);
+            let addr = (read_x_sp(&x, sp, rn) as i64).wrapping_add(imm9) as u64;
+            if is_load {
+                let v = read_u64(&mem, addr)?;
+                if rd < 31 {
+                    x[rd] = v;
+                }
+            } else {
+                write_u64(&mut mem, addr, read_x_zr(&x, rd))?;
+            }
+        }
+        // CSNEG 64-bit (`csneg Xd, Xn, Xm, cond`)
+        else if (w & 0xFFE0_0C00) == 0xDA80_0400 {
+            let cond = (w >> 12) & 0xF;
+            let res = if flags.holds(cond) {
+                read_x_zr(&x, rn)
+            } else {
+                read_x_zr(&x, rm).wrapping_neg()
+            };
+            if rd < 31 {
+                x[rd] = res;
+            }
+        }
         // STR / LDR 64-bit register offset (`[Xn, Xm]` or `[Xn, Xm, lsl #3]`)
         else if (w & 0xFFA0_0C00) == 0xF820_0800 {
             let is_load = ((w >> 22) & 1) == 1;
