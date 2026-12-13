@@ -126,6 +126,11 @@ pub fn execute_freestanding_arm64(image: &[u8], max_steps: usize) -> Result<i64,
         if w == 0xD503_207F {
             return Ok(x[0] as i64);
         }
+        // NOP
+        if w == 0xD503_201F {
+            pc = next_pc;
+            continue;
+        }
         // RET (x30)
         if w == 0xD65F_03C0 {
             next_pc = x[30];

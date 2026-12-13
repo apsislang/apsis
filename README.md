@@ -80,6 +80,20 @@ cargo clippy --all-targets -- -D warnings && cargo test
 
 ---
 
+## Zero-LLVM Native Benchmarks (Apple Silicon ARM64)
+
+Reproducible via `bash benches/run_bench.sh` (median of 3 runs, bit-exact exit codes verified against Apple Clang 21 `clang++ -O3` and Rust 1.97 `rustc -C opt-level=3`):
+
+| Workload | Apsis (Zero-LLVM ARM64) | `clang++ -O3` | `rustc -O` | Notes |
+| :--- | :---: | :---: | :---: | :--- |
+| **`bench_arena_32`** (2M scoped frames × 32, cross-fn reduce) | **42.3 ms** | 49.4 ms | 43.4 ms | **#1 Fastest** — zero-heap linear `~Arena` + unrolling beats both `rustc -O` & `clang++ -O3` |
+| **`bench_verified_index`** (100M dynamic indirect lookups) | **27.9 ms** | 159.8 ms | 27.4 ms | **5.7× faster than `clang++ -O3`**, dead heat with `rustc -O` (4× unroll + 1-inst `ldr`) |
+| **`bench_arena`** (2M scoped frames × 16, reverse XOR) | **21.6 ms** | 65.0 ms | 18.4 ms | **3.0× faster than `clang++ -O3`** (zero `malloc`/`free`) |
+| **`bench_arena_256`** (500K frames × 256, cross-fn reduce) | **144.7 ms** | 140.6 ms | 141.0 ms | Within 2.6% of LLVM `-O3` with zero LLVM |
+| **`bench_hash_mix`** (200M-iter 64-bit LCG + branchless `CSEL`) | **198.6 ms** | 191.0 ms | 192.7 ms | **96–97% of LLVM `-O3`** (0.99 ns/iter, zero LLVM) |
+
+---
+
 ## Implementation Status (honest)
 
 Apsis is an early **Stage-0 prototype**. The compiler accepts a meaningful subset of the
@@ -104,7 +118,7 @@ specification is still design, not implementation.
 
 | Subsystem | Status | Notes |
 | :--- | :---: | :--- |
-| `ApsisIR` + optimizer + effect specialization + `@layout` + `grad_*`/`grad2_*`/`adjoint_*` | ✅ | First- and second-order reverse-mode autodiff (`grad_*`, `grad2_*` = $\partial^2 f/\partial x^2$) across CPU, Wasm & GPU; automatic reversible & quantum `adjoint_*` inverse synthesis; VM-backed Compile-Time Function Evaluation (CTFE) for `const fn` / `comptime`; active algebraic `@rewrite` strength reduction (`x * 2^k -> x << k`, `x * 2 -> x + x`, `x + 0 -> x`, `x - x -> 0`, bitwise `| 0`/`^ 0`/`^ x`/`& 0`/`<< 0`), exact-dominance Loop-Invariant Code Motion (LICM), intra-block store-to-load forwarding, unused-slot Dead-Store Elimination (DSE), Common Subexpression Elimination (CSE), pure leaf function inlining, CFG constant-branch folding (`BranchIf` -> `Jump` + dead-branch pruning), CFG jump-threading, and Poletto-Sarkar linear-scan register allocation (`x19..=x26` on ARM64, `rbx`/`r12..=r15` on `x86_64`, `s1..=s11` on RV64), module-level Dead-Function Elimination (`prune_unreachable_functions`), `handle ... with { ... }` specialization; `@layout(bits: N)` bitfields; SROA flat scalar `struct`s (`std.simd` `Vec4`) & tuples; zero-heap tagged `Result`/`Option` (`?`) & payload `enum`s; zero-cost `distinct` types; zero-op erased `ghost` proofs; linear `~PrivacyBudget`; and unit `enum match`. |
+| `ApsisIR` + optimizer + effect specialization + `@layout` + `grad_*`/`grad2_*`/`adjoint_*` | ✅ | First- and second-order reverse-mode autodiff (`grad_*`, `grad2_*` = $\partial^2 f/\partial x^2$) across CPU, Wasm & GPU; automatic reversible & quantum `adjoint_*` inverse synthesis; VM-backed Compile-Time Function Evaluation (CTFE) for `const fn` / `comptime`; active algebraic `@rewrite` strength reduction (`x * 2^k -> x << k`, `x * 2 -> x + x`, `x + 0 -> x`, `x - x -> 0`, bitwise & boolean/self-comparison folding), exact-dominance Loop-Invariant Code Motion (LICM), intra-block store-to-load forwarding, global immutable constant-slot propagation, unused-slot Dead-Store Elimination (DSE), Common Subexpression Elimination (CSE), pure leaf + multi-block RPO function inlining, constant-trip-count & 4× dynamic loop unrolling, CFG constant-branch folding (`BranchIf` -> `Jump` + dead-branch pruning), CFG jump-threading, Poletto-Sarkar linear-scan register allocation with register-promoted `mut` local slots (`x19..=x28` + leaf `x12..=x15`/`x1..=x7` on ARM64, `rbx`/`r12..=r15` on `x86_64`, `s1..=s11` on RV64), ARM64 `MADD`/`UBFX`/branchless `CSEL` if-conversion + 128-bit `LDP`/`STP` pairing + bottom-tested loop rotation, module-level Dead-Function Elimination (`prune_unreachable_functions`), `handle ... with { ... }` specialization; `@layout(bits: N)` bitfields; SROA flat scalar `struct`s (`std.simd` `Vec4`) & tuples; zero-heap tagged `Result`/`Option` (`?`) & payload `enum`s; zero-cost `distinct` types; zero-op erased `ghost`/`assert` proofs; linear `~PrivacyBudget`; and unit `enum match`. |
 | Interpreter VM, `.apsislog` replay, `~Arena`, `~Task`/`~Chan` & handlers | ✅ | Tamper-evident SHA-256 hash-chained `.apsislog` deterministic replay of `!Clock`/`!Sensor`/`!Infer`, dynamic `handle ... with { ... }`, linear `~Arena` bump/reset regions, and colorless OS-thread structured concurrency (`task_spawn`/`task_join`/`task_cancel`/`task_race`/`task_par_sum`/`task_yield`, bounded/unbounded `~Chan`, `chan_try_send`, `chan_select2`). |
 | 2D tensors, SE(3) poses, drone rollout | 🟡 | Built-in VM primitives, not a general tensor library. |
 | Quantum state-vector simulator, OpenQASM 3 | ✅ (core) | Exact $2^n$ state-vector simulator with ancilla disentanglement trapping; OpenQASM 3.0 emitter supports `h`/`x`/`y`/`z`/`s`/`t`/`rx`/`ry`/`rz`/`cx`/`cz` gates, computed constant angles, and true recursive subcircuit inlining. |

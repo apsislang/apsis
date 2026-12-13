@@ -96,6 +96,14 @@ pub fn emit_linux_riscv64_elf(module: &IrModule) -> Result<Vec<u8>, String> {
 }
 
 fn compile_rv64_words(module: &IrModule) -> Result<(Vec<u32>, BTreeMap<String, usize>), String> {
+    let mut pruned;
+    let module = if module.functions.iter().any(|f| f.name == "main") {
+        pruned = module.clone();
+        let _ = apsis_ir::prune_unreachable_functions(&mut pruned, &["main"]);
+        &pruned
+    } else {
+        module
+    };
     let mut words = Vec::new();
     let mut fn_words = BTreeMap::new();
     let mut call_patches = Vec::new();
@@ -193,10 +201,37 @@ fn compile_fn_rv64(
         }
     }
 
+    let reg_of_val = |words: &mut Vec<u32>, v: ValueId, scratch: u8| -> u8 {
+        if let Some(reg) = regalloc.reg_of(v) {
+            return reg;
+        }
+        emit_ld_sp(words, scratch, val_off(v));
+        scratch
+    };
+    let dst_of_val = |v: ValueId, scratch: u8| -> u8 { regalloc.reg_of(v).unwrap_or(scratch) };
+    let commit_val = |words: &mut Vec<u32>, rs: u8, v: ValueId| {
+        if let Some(reg) = regalloc.reg_of(v) {
+            if rs != reg {
+                words.push(enc_addi(reg, rs, 0));
+            }
+        } else {
+            emit_sd_sp(words, rs, val_off(v));
+        }
+    };
+    let const_i64 = |v: ValueId| -> Option<i64> {
+        let op = f.ops[v as usize];
+        if op.opcode == OpCode::ConstInt {
+            Some(f.int_pool[op.a as usize])
+        } else {
+            None
+        }
+    };
+
     let mut bb_starts = BTreeMap::new();
     let mut br_patches = Vec::new();
 
-    for bb in &f.blocks {
+    for (bi, bb) in f.blocks.iter().enumerate() {
+        let next_bb_id = f.blocks.get(bi + 1).map(|nb| nb.id);
         bb_starts.insert(bb.id, words.len());
         for &vid in &bb.insts {
             let op = f.ops[vid as usize];
@@ -246,9 +281,9 @@ fn compile_fn_rv64(
                     store_val(words, 5, vid);
                 }
                 OpCode::Add | OpCode::Sub | OpCode::Mul | OpCode::Div | OpCode::Rem => {
-                    load_val(words, 5, op.a);
-                    load_val(words, 6, op.b);
                     if op.ty == IrType::F64 {
+                        load_val(words, 5, op.a);
+                        load_val(words, 6, op.b);
                         let f7 = match op.opcode {
                             OpCode::Add => 0x01,
                             OpCode::Sub => 0x05,
@@ -265,18 +300,34 @@ fn compile_fn_rv64(
                         words.push(enc_r(0x79, 0, 6, 0, 1, 0x53)); // fmv.d.x f1, t1
                         words.push(enc_r(f7, 1, 0, 7, 0, 0x53)); // fop.d f0, f0, f1
                         words.push(enc_r(0x71, 0, 0, 0, 5, 0x53)); // fmv.x.d t0, f0
+                        store_val(words, 5, vid);
                     } else {
-                        let inst = match op.opcode {
-                            OpCode::Add => enc_r(0x00, 6, 5, 0, 5, 0x33), // add t0, t0, t1
-                            OpCode::Sub => enc_r(0x20, 6, 5, 0, 5, 0x33), // sub t0, t0, t1
-                            OpCode::Mul => enc_r(0x01, 6, 5, 0, 5, 0x33), // mul t0, t0, t1 (RV64M)
-                            OpCode::Div => enc_r(0x01, 6, 5, 4, 5, 0x33), // div t0, t0, t1 (RV64M)
-                            OpCode::Rem => enc_r(0x01, 6, 5, 6, 5, 0x33), // rem t0, t0, t1 (RV64M)
-                            _ => unreachable!(),
-                        };
-                        words.push(inst);
+                        let rd = dst_of_val(vid, 5);
+                        if op.opcode == OpCode::Add
+                            && const_i64(op.b).is_some_and(|v| (-2048..=2047).contains(&v))
+                        {
+                            let rs1 = reg_of_val(words, op.a, 5);
+                            words.push(enc_addi(rd, rs1, const_i64(op.b).unwrap() as i32));
+                        } else if op.opcode == OpCode::Sub
+                            && const_i64(op.b).is_some_and(|v| (-2047..=2048).contains(&v))
+                        {
+                            let rs1 = reg_of_val(words, op.a, 5);
+                            words.push(enc_addi(rd, rs1, -(const_i64(op.b).unwrap() as i32)));
+                        } else {
+                            let rs1 = reg_of_val(words, op.a, 5);
+                            let rs2 = reg_of_val(words, op.b, 6);
+                            let inst = match op.opcode {
+                                OpCode::Add => enc_r(0x00, rs2, rs1, 0, rd, 0x33),
+                                OpCode::Sub => enc_r(0x20, rs2, rs1, 0, rd, 0x33),
+                                OpCode::Mul => enc_r(0x01, rs2, rs1, 0, rd, 0x33),
+                                OpCode::Div => enc_r(0x01, rs2, rs1, 4, rd, 0x33),
+                                OpCode::Rem => enc_r(0x01, rs2, rs1, 6, rd, 0x33),
+                                _ => unreachable!(),
+                            };
+                            words.push(inst);
+                        }
+                        commit_val(words, rd, vid);
                     }
-                    store_val(words, 5, vid);
                 }
                 OpCode::Lt | OpCode::LtEq | OpCode::Gt | OpCode::GtEq | OpCode::Eq | OpCode::NotEq => {
                     load_val(words, 5, op.a);
@@ -583,19 +634,21 @@ fn compile_fn_rv64(
                     }
                 }
                 OpCode::Jump => {
-                    let idx = words.len();
-                    words.push(0x0000_006F);
-                    br_patches.push(RvBranchPatch {
-                        inst_idx: idx,
-                        target_bb: op.a,
-                        is_beq_zero: false,
-                    });
+                    if next_bb_id != Some(op.a) {
+                        let idx = words.len();
+                        words.push(0x0000_006F);
+                        br_patches.push(RvBranchPatch {
+                            inst_idx: idx,
+                            target_bb: op.a,
+                            is_beq_zero: false,
+                        });
+                    }
                 }
                 OpCode::BranchIf => {
                     let br = &f.branches[op.a as usize];
-                    load_val(words, 5, br.cond);
-                    // bne t0, x0, +8 (skip over jal else_bb) — gives full ±1MB branch range!
-                    words.push(enc_beq(5, 0, 8) | (1 << 12));
+                    let cr = reg_of_val(words, br.cond, 5);
+                    // bne cr, x0, +8 (skip over jal else_bb) — gives full ±1MB branch range!
+                    words.push(enc_beq(cr, 0, 8) | (1 << 12));
                     let j_else = words.len();
                     words.push(0x0000_006F); // jal x0, else_bb
                     br_patches.push(RvBranchPatch {
@@ -603,13 +656,15 @@ fn compile_fn_rv64(
                         target_bb: br.else_bb,
                         is_beq_zero: false,
                     });
-                    let j_then = words.len();
-                    words.push(0x0000_006F); // jal x0, then_bb
-                    br_patches.push(RvBranchPatch {
-                        inst_idx: j_then,
-                        target_bb: br.then_bb,
-                        is_beq_zero: false,
-                    });
+                    if next_bb_id != Some(br.then_bb) {
+                        let j_then = words.len();
+                        words.push(0x0000_006F); // jal x0, then_bb
+                        br_patches.push(RvBranchPatch {
+                            inst_idx: j_then,
+                            target_bb: br.then_bb,
+                            is_beq_zero: false,
+                        });
+                    }
                 }
                 OpCode::Ret => {
                     load_val(words, 10, op.a);

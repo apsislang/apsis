@@ -1621,6 +1621,44 @@ fn compile_fn_arm64(
         }
     }
 
+    // Post-emission 128-bit `STP`/`LDP` pairing peephole: fuse adjacent 64-bit `STR`/`LDR`
+    // instructions targeting consecutive qwords `[Xn, #off]` and `[Xn, #(off+8)]` (excluding
+    // branch targets) into a single 128-bit `STP`/`LDP` + 0-cycle `NOP`.
+    let target_words: std::collections::BTreeSet<usize> =
+        bb_word_starts.values().copied().collect();
+    let fn_start_w = bb_word_starts.values().copied().min().unwrap_or(words.len());
+    let mut wi = fn_start_w;
+    while wi + 1 < words.len() {
+        if !target_words.contains(&(wi + 1)) {
+            let w0 = words[wi];
+            let w1 = words[wi + 1];
+            let is_str0 = (w0 & 0xFFC0_0000) == 0xF900_0000;
+            let is_str1 = (w1 & 0xFFC0_0000) == 0xF900_0000;
+            let is_ldr0 = (w0 & 0xFFC0_0000) == 0xF940_0000;
+            let is_ldr1 = (w1 & 0xFFC0_0000) == 0xF940_0000;
+            if (is_str0 && is_str1) || (is_ldr0 && is_ldr1) {
+                let rn0 = (w0 >> 5) & 0x1F;
+                let rn1 = (w1 >> 5) & 0x1F;
+                let imm0 = (w0 >> 10) & 0xFFF;
+                let imm1 = (w1 >> 10) & 0xFFF;
+                let rt0 = w0 & 0x1F;
+                let rt1 = w1 & 0x1F;
+                let safe_pair = rn0 == rn1
+                    && imm1 == imm0 + 1
+                    && imm0 <= 63
+                    && (!is_ldr0 || (rt0 != rn0 && rt0 != rt1));
+                if safe_pair {
+                    let base = if is_str0 { 0xA900_0000 } else { 0xA940_0000 };
+                    words[wi] = base | (imm0 << 15) | (rt1 << 10) | (rn0 << 5) | rt0;
+                    words[wi + 1] = 0xD503_201F; // NOP (0-cycle rename on Apple Silicon)
+                    wi += 2;
+                    continue;
+                }
+            }
+        }
+        wi += 1;
+    }
+
     for bp in br_patches {
         let target_w = *bb_word_starts.get(&bp.target_bb).ok_or_else(|| {
             format!(

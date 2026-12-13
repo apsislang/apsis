@@ -32,6 +32,10 @@ pub fn emit_windows_x86_64_pe(module: &IrModule) -> Result<Vec<u8>, String> {
     if let Some(e) = module.lowering_errors.first() {
         return Err(e.clone());
     }
+    // Prune unreachable/inlined helpers before emitting PE32+ executable
+    let mut pruned = module.clone();
+    let _ = apsis_ir::prune_unreachable_functions(&mut pruned, &["main"]);
+    let module = &pruned;
     let mut text = Vec::new();
     let mut fn_offsets: BTreeMap<String, usize> = BTreeMap::new();
     let mut patches: Vec<Rel32Patch> = Vec::new();
@@ -135,6 +139,10 @@ pub fn emit_linux_x86_64_elf(module: &IrModule) -> Result<Vec<u8>, String> {
     if let Some(e) = module.lowering_errors.first() {
         return Err(e.clone());
     }
+    // Prune unreachable/inlined helpers before emitting PE32+ executable
+    let mut pruned = module.clone();
+    let _ = apsis_ir::prune_unreachable_functions(&mut pruned, &["main"]);
+    let module = &pruned;
     let mut text = Vec::new();
     let mut fn_offsets: BTreeMap<String, usize> = BTreeMap::new();
     let mut patches: Vec<Rel32Patch> = Vec::new();
@@ -330,10 +338,102 @@ fn compile_fn_x86_64(
     let mut br_patches: Vec<BranchPatch> = Vec::new();
     let mut str_vals: BTreeMap<ValueId, (usize, usize)> = BTreeMap::new();
     let is_f64 = |v: ValueId| f.ops[v as usize].ty == IrType::F64;
+    let const_i64 = |v: ValueId| -> Option<i64> {
+        let op = f.ops[v as usize];
+        if op.opcode == OpCode::ConstInt {
+            Some(f.int_pool[op.a as usize])
+        } else {
+            None
+        }
+    };
 
+    // Detect single-use integer `Cmp + BranchIf` pairs for fused `CMP + Jcc` lowering.
+    let mut use_counts: Vec<u32> = vec![0; f.ops.len()];
     for bb in &f.blocks {
+        for &vid in &bb.insts {
+            let op = f.ops[vid as usize];
+            let mut mark = |u: ValueId| {
+                if (u as usize) < use_counts.len() {
+                    use_counts[u as usize] += 1;
+                }
+            };
+            match op.opcode {
+                OpCode::Move if op.flags == 0 => mark(op.b),
+                OpCode::Neg | OpCode::Not | OpCode::Ret | OpCode::ClaimWrap => mark(op.a),
+                OpCode::Add
+                | OpCode::Sub
+                | OpCode::Mul
+                | OpCode::Div
+                | OpCode::Rem
+                | OpCode::BitAnd
+                | OpCode::BitOr
+                | OpCode::BitXor
+                | OpCode::Shl
+                | OpCode::Shr
+                | OpCode::Eq
+                | OpCode::NotEq
+                | OpCode::Lt
+                | OpCode::LtEq
+                | OpCode::Gt
+                | OpCode::GtEq
+                | OpCode::And
+                | OpCode::Or
+                | OpCode::ArrayGet => {
+                    mark(op.a);
+                    mark(op.b);
+                }
+                OpCode::BranchIf => mark(f.branches[op.a as usize].cond),
+                OpCode::Call | OpCode::EffectCall => {
+                    for &a in &f.calls[op.a as usize].args {
+                        mark(a);
+                    }
+                }
+                OpCode::ArrayLit => {
+                    for &e in &f.arrays[op.a as usize] {
+                        mark(e);
+                    }
+                }
+                OpCode::VerifyOr => {
+                    let v = &f.verifies[op.a as usize];
+                    mark(v.claim);
+                    mark(v.fallback);
+                    for &c in &v.captures {
+                        mark(c);
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    let mut fused_cmps: std::collections::BTreeSet<ValueId> = std::collections::BTreeSet::new();
+    for bb in &f.blocks {
+        if bb.insts.len() >= 2 {
+            let cv = bb.insts[bb.insts.len() - 2];
+            let bv = bb.insts[bb.insts.len() - 1];
+            let cop = f.ops[cv as usize];
+            let bop = f.ops[bv as usize];
+            if bop.opcode == OpCode::BranchIf
+                && f.branches[bop.a as usize].cond == cv
+                && use_counts[cv as usize] == 1
+                && matches!(
+                    cop.opcode,
+                    OpCode::Eq | OpCode::NotEq | OpCode::Lt | OpCode::LtEq | OpCode::Gt | OpCode::GtEq
+                )
+                && !is_f64(cop.a)
+                && !is_f64(cop.b)
+            {
+                fused_cmps.insert(cv);
+            }
+        }
+    }
+
+    for (bi, bb) in f.blocks.iter().enumerate() {
+        let next_bb_id = f.blocks.get(bi + 1).map(|nb| nb.id);
         bb_starts.insert(bb.id, code.len());
         for &vid in &bb.insts {
+            if fused_cmps.contains(&vid) {
+                continue;
+            }
             let op = f.ops[vid as usize];
             match op.opcode {
                 OpCode::Nop | OpCode::Param => {}
@@ -392,9 +492,9 @@ fn compile_fn_x86_64(
                     store_val_rax(code, vid);
                 }
                 OpCode::Add | OpCode::Sub | OpCode::Mul | OpCode::Div | OpCode::Rem => {
-                    load_val_rax(code, op.a);
-                    load_val_rcx(code, op.b);
                     if op.ty == IrType::F64 {
+                        load_val_rax(code, op.a);
+                        load_val_rcx(code, op.b);
                         let sse = match op.opcode {
                             OpCode::Add => 0x58,
                             OpCode::Sub => 0x5C,
@@ -406,7 +506,21 @@ fn compile_fn_x86_64(
                         code.extend_from_slice(&[0x66, 0x48, 0x0F, 0x6E, 0xC9]); // movq xmm1, rcx
                         code.extend_from_slice(&[0xF2, 0x0F, sse, 0xC1]); // op xmm0, xmm1
                         code.extend_from_slice(&[0x66, 0x48, 0x0F, 0x7E, 0xC0]); // movq rax, xmm0
+                    } else if matches!(op.opcode, OpCode::Add | OpCode::Sub)
+                        && const_i64(op.b).is_some_and(|v| i32::try_from(v).is_ok())
+                    {
+                        load_val_rax(code, op.a);
+                        let imm = const_i64(op.b).unwrap();
+                        let ext = if op.opcode == OpCode::Add { 0xC0 } else { 0xE8 };
+                        if let Ok(imm8) = i8::try_from(imm) {
+                            code.extend_from_slice(&[0x48, 0x83, ext, imm8 as u8]);
+                        } else {
+                            code.extend_from_slice(&[0x48, 0x81, ext]);
+                            code.extend_from_slice(&(imm as i32).to_le_bytes());
+                        }
                     } else {
+                        load_val_rax(code, op.a);
+                        load_val_rcx(code, op.b);
                         match op.opcode {
                             OpCode::Add => code.extend_from_slice(&[0x48, 0x01, 0xC8]),
                             OpCode::Sub => code.extend_from_slice(&[0x48, 0x29, 0xC8]),
@@ -660,22 +774,55 @@ fn compile_fn_x86_64(
                     }
                 }
                 OpCode::Jump => {
-                    code.push(0xE9);
-                    let d = code.len();
-                    code.extend_from_slice(&0i32.to_le_bytes());
-                    br_patches.push(BranchPatch { disp32_off: d, next_rip: code.len(), target_bb: op.a });
+                    if next_bb_id != Some(op.a) {
+                        code.push(0xE9);
+                        let d = code.len();
+                        code.extend_from_slice(&0i32.to_le_bytes());
+                        br_patches.push(BranchPatch { disp32_off: d, next_rip: code.len(), target_bb: op.a });
+                    }
                 }
                 OpCode::BranchIf => {
                     let br = &f.branches[op.a as usize];
-                    load_val_rax(code, br.cond);
-                    code.extend_from_slice(&[0x48, 0x85, 0xC0, 0x0F, 0x84]); // test rax,rax; je rel32
-                    let d = code.len();
-                    code.extend_from_slice(&0i32.to_le_bytes());
-                    br_patches.push(BranchPatch { disp32_off: d, next_rip: code.len(), target_bb: br.else_bb });
-                    code.push(0xE9);
-                    let d2 = code.len();
-                    code.extend_from_slice(&0i32.to_le_bytes());
-                    br_patches.push(BranchPatch { disp32_off: d2, next_rip: code.len(), target_bb: br.then_bb });
+                    if fused_cmps.contains(&br.cond) {
+                        // Fused integer `CMP + J<inv_cc> else_bb`
+                        let cop = f.ops[br.cond as usize];
+                        load_val_rax(code, cop.a);
+                        if let Some(imm) = const_i64(cop.b).filter(|v| i32::try_from(*v).is_ok()) {
+                            if let Ok(imm8) = i8::try_from(imm) {
+                                code.extend_from_slice(&[0x48, 0x83, 0xF8, imm8 as u8]); // cmp rax, imm8
+                            } else {
+                                code.extend_from_slice(&[0x48, 0x81, 0xF8]); // cmp rax, imm32
+                                code.extend_from_slice(&(imm as i32).to_le_bytes());
+                            }
+                        } else {
+                            load_val_rcx(code, cop.b);
+                            code.extend_from_slice(&[0x48, 0x39, 0xC8]); // cmp rax, rcx
+                        }
+                        let inv_jcc: u8 = match cop.opcode {
+                            OpCode::Eq => 0x85,    // jne
+                            OpCode::NotEq => 0x84, // je
+                            OpCode::Lt => 0x8D,    // jge
+                            OpCode::GtEq => 0x8C,  // jl
+                            OpCode::LtEq => 0x8F,  // jg
+                            _ => 0x8E,             // jle
+                        };
+                        code.extend_from_slice(&[0x0F, inv_jcc]);
+                        let d = code.len();
+                        code.extend_from_slice(&0i32.to_le_bytes());
+                        br_patches.push(BranchPatch { disp32_off: d, next_rip: code.len(), target_bb: br.else_bb });
+                    } else {
+                        load_val_rax(code, br.cond);
+                        code.extend_from_slice(&[0x48, 0x85, 0xC0, 0x0F, 0x84]); // test rax,rax; je rel32
+                        let d = code.len();
+                        code.extend_from_slice(&0i32.to_le_bytes());
+                        br_patches.push(BranchPatch { disp32_off: d, next_rip: code.len(), target_bb: br.else_bb });
+                    }
+                    if next_bb_id != Some(br.then_bb) {
+                        code.push(0xE9);
+                        let d2 = code.len();
+                        code.extend_from_slice(&0i32.to_le_bytes());
+                        br_patches.push(BranchPatch { disp32_off: d2, next_rip: code.len(), target_bb: br.then_bb });
+                    }
                 }
                 OpCode::Ret => {
                     load_val_rax(code, op.a);

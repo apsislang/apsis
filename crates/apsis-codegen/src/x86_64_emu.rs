@@ -473,6 +473,7 @@ impl Cpu {
                         self.set_flags_sub64(lhs, imm);
                         self.write_rm64(rm, lhs.wrapping_sub(imm))?;
                     }
+                    7 => self.set_flags_sub64(lhs, imm),
                     _ => return Err(format!("x86_64 emulator: unsupported 0x{b:02x}/{sub} at 0x{start_rip:x}")),
                 }
             }
