@@ -1278,6 +1278,7 @@ pub fn resolve_source_with_imports(
         if let Item::ImportDecl {
             path,
             members,
+            allowed_effects,
             span,
         } = item
         {
@@ -1287,7 +1288,14 @@ pub fn resolve_source_with_imports(
                     if let Some(std_src) = builtin_std_module(path) {
                         if !std_src.trim().is_empty() {
                             let std_mod = parse_source(std_src).map_err(|e| vec![e])?;
-                            merged_items.extend(filter_imported_items(std_mod.items, members));
+                            let filtered = filter_imported_items(std_mod.items, members);
+                            enforce_import_capability_firewall(
+                                path,
+                                &filtered,
+                                allowed_effects.as_deref(),
+                                *span,
+                            )?;
+                            merged_items.extend(filtered);
                         }
                     } else {
                         return Err(vec![Diagnostic::error(
@@ -1327,7 +1335,14 @@ pub fn resolve_source_with_imports(
                     })?;
                     let sub_dir = rel.parent().unwrap_or(dir);
                     let sub_mod = resolve_source_with_imports(&sub_src, Some(sub_dir), visited)?;
-                    merged_items.extend(filter_imported_items(sub_mod.items, members));
+                    let filtered = filter_imported_items(sub_mod.items, members);
+                    enforce_import_capability_firewall(
+                        path,
+                        &filtered,
+                        allowed_effects.as_deref(),
+                        *span,
+                    )?;
+                    merged_items.extend(filtered);
                 }
             }
         }
@@ -1336,6 +1351,53 @@ pub fn resolve_source_with_imports(
     merged_items.append(&mut root.items);
     root.items = deduplicate_decls(merged_items);
     Ok(root)
+}
+
+fn enforce_import_capability_firewall(
+    path: &[String],
+    items: &[Item],
+    allowed_effects: Option<&[String]>,
+    span: Span,
+) -> Result<(), Vec<Diagnostic>> {
+    let Some(allowed) = allowed_effects else {
+        return Ok(());
+    };
+    let mut diags = Vec::new();
+    for it in items {
+        if let Item::FnDecl(f) = it {
+            for eff in &f.effects {
+                let is_eff_var = f
+                    .generics
+                    .iter()
+                    .any(|(g, _)| g.strip_prefix('!') == Some(eff.as_str()));
+                if !is_eff_var && !allowed.iter().any(|a| a == eff) {
+                    let allow_desc = if allowed.is_empty() {
+                        "!Pure".to_string()
+                    } else {
+                        allowed
+                            .iter()
+                            .map(|e| format!("!{e}"))
+                            .collect::<Vec<_>>()
+                            .join(", ")
+                    };
+                    diags.push(Diagnostic::error(
+                        "E0426",
+                        format!(
+                            "Austral capability firewall violation: imported function `{}` from `{}` declares `!{eff}`, which is denied by `allow {allow_desc}`",
+                            f.name,
+                            path.join(".")
+                        ),
+                        span,
+                    ));
+                }
+            }
+        }
+    }
+    if diags.is_empty() {
+        Ok(())
+    } else {
+        Err(diags)
+    }
 }
 
 fn filter_imported_items(items: Vec<Item>, members: &[String]) -> Vec<Item> {

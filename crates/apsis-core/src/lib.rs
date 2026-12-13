@@ -2095,4 +2095,154 @@ mod tests {
         "#;
         check_source(valid_flight).expect("feasible branches under do178c_a must pass");
     }
+
+    #[test]
+    fn enforces_aura_authorization_gates_and_linear_grants() {
+        // 1. Unauthorized call to `@authorize(FlightDirector)` without `~Grant` or matching role -> E0425
+        let unauthorized = r#"
+            @authorize(FlightDirector)
+            fn fire_stage(x: i64) -> i64 {
+                return x + 1
+            }
+            fn rogue_caller() -> i64 {
+                return fire_stage(10)
+            }
+        "#;
+        let diags = check_source(unauthorized).expect_err("unauthorized call must fail E0425");
+        assert!(diags.iter().any(|d| d.kind == "E0425"), "got {diags:?}");
+
+        // 2. Authorized call via linear `~Grant` token (consumed once) -> passes
+        let with_grant = r#"
+            @authorize(FlightDirector)
+            fn fire_stage(take g: ~Grant, x: i64) -> i64 {
+                pid := grant_consume(take g)
+                return pid + x
+            }
+            fn authorized_caller() -> i64 {
+                g := grant_issue(7)
+                return fire_stage(take g, 10)
+            }
+        "#;
+        check_source(with_grant).expect("authorized call with linear ~Grant must pass");
+
+        // 3. Leaked `~Grant` token -> linear conservation error E0302
+        let leaked_grant = r#"
+            fn leak() -> i64 {
+                g := grant_issue(9)
+                return 0
+            }
+        "#;
+        let diags = check_source(leaked_grant).expect_err("leaked ~Grant must fail E0302");
+        assert!(diags.iter().any(|d| d.kind == "E0302"), "got {diags:?}");
+    }
+
+    #[test]
+    fn enforces_austral_capability_firewalls_and_no_ambient_effects() {
+        // 1. `@no_ambient_effects` forbids ambient `!Net` / `!FS` / `!Actuator` -> E0426
+        let bad_ambient = r#"
+            @no_ambient_effects
+            fn sneaky_net() -> i64 with !Net {
+                return 1
+            }
+        "#;
+        let diags = check_source(bad_ambient).expect_err("ambient !Net must fail E0426");
+        assert!(diags.iter().any(|d| d.kind == "E0426"), "got {diags:?}");
+
+        // 2. `import std.math.{clamp_i64} allow !Pure` succeeds through loader
+        let mut visited = std::collections::BTreeSet::new();
+        let pure_import = r#"
+            import std.math.{clamp_i64} allow !Pure
+            fn main() -> i64 {
+                return clamp_i64(50, 0, 10)
+            }
+        "#;
+        let m = loader::resolve_source_with_imports(pure_import, None, &mut visited)
+            .expect("pure std.core import with allow !Pure must succeed");
+        Checker::new()
+            .check_module(&m)
+            .expect("pure imported module must type-check");
+
+        // 3. Sibling module declaring `with !Net` imported with `allow !Pure` -> E0426
+        let tmp_dir = std::env::temp_dir().join("apsis_austral_firewall_test");
+        let _ = std::fs::create_dir_all(&tmp_dir);
+        let sub_path = tmp_dir.join("net_helper.apsis");
+        std::fs::write(
+            &sub_path,
+            "fn fetch_remote() -> i64 with !Net { return 42 }\n",
+        )
+        .unwrap();
+
+        let denied_src = r#"
+            import net_helper.{fetch_remote} allow !Pure
+            fn main() -> i64 with !Net { return fetch_remote() }
+        "#;
+        let mut v1 = std::collections::BTreeSet::new();
+        let err = loader::resolve_source_with_imports(denied_src, Some(&tmp_dir), &mut v1)
+            .expect_err("import with allow !Pure must reject !Net function with E0426");
+        assert!(err.iter().any(|d| d.kind == "E0426"), "got {err:?}");
+
+        // 4. Same sibling module imported with `allow !Net` -> succeeds
+        let allowed_src = r#"
+            import net_helper.{fetch_remote} allow !Net
+            fn main() -> i64 with !Net { return fetch_remote() }
+        "#;
+        let mut v2 = std::collections::BTreeSet::new();
+        let ok_mod = loader::resolve_source_with_imports(allowed_src, Some(&tmp_dir), &mut v2)
+            .expect("import with allow !Net must permit !Net function");
+        Checker::new()
+            .check_module(&ok_mod)
+            .expect("allowed !Net import must type-check");
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn supports_koka_effect_polymorphism_and_hylo_mutable_projections() {
+        // 1. Koka `with !E` effect polymorphism works in both `@profile(freestanding)` and `with !IO`
+        let koka_ok = r#"
+            fn id_poly[T, !E](x: T) -> T with !E {
+                return x
+            }
+            @profile(freestanding)
+            fn pure_use(x: i64) -> i64 {
+                return id_poly[i64](x)
+            }
+            fn io_use(x: i64) -> i64 with !IO {
+                return id_poly[i64](x)
+            }
+        "#;
+        check_source(koka_ok).expect("Koka effect-polymorphic function must work in pure & IO callers");
+
+        // 2. Hylo mutable projections: disjoint `inout arr[0], inout arr[1]` and `inout p.x, inout p.y` pass
+        let hylo_ok = r#"
+            type Pair = { x: i64, y: i64 }
+            fn swap(inout a: i64, inout b: i64) {
+                t := a
+                a = b
+                b = t
+            }
+            fn test_proj() -> i64 {
+                mut p := Pair { x: 1, y: 2 }
+                swap(inout p.x, inout p.y)
+                mut arr := [10, 20, 30]
+                swap(inout arr[0], inout arr[2])
+                return p.x + arr[0]
+            }
+        "#;
+        check_source(hylo_ok).expect("disjoint Hylo inout projections must pass");
+
+        // 3. Overlapping `inout arr[0], inout arr[0]` rejected with E0304
+        let hylo_overlap = r#"
+            fn swap(inout a: i64, inout b: i64) {
+                t := a
+                a = b
+                b = t
+            }
+            fn bad_proj() {
+                mut arr := [10, 20]
+                swap(inout arr[0], inout arr[0])
+            }
+        "#;
+        let diags = check_source(hylo_overlap).expect_err("overlapping inout arr[0] must fail E0304");
+        assert!(diags.iter().any(|d| d.kind == "E0304"), "got {diags:?}");
+    }
 }

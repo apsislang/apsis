@@ -23,6 +23,7 @@ pub enum Item {
     ImportDecl {
         path: Vec<String>,
         members: Vec<String>,
+        allowed_effects: Option<Vec<String>>,
         span: Span,
     },
     ConstDecl {

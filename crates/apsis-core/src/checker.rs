@@ -72,10 +72,12 @@ struct FnSigInfo {
     has_default: Vec<bool>,
     ret: Ty,
     effects: BTreeSet<String>,
+    effect_vars: BTreeSet<String>,
     envelope: EnvelopeSpec,
     is_enclave: bool,
     is_ghost: bool,
     safety_profile: Option<String>,
+    authorize_role: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -100,6 +102,7 @@ pub struct Checker {
     struct_fields: BTreeMap<String, BTreeMap<String, Ty>>,
     consts: BTreeMap<String, Ty>,
     module_profiles: BTreeSet<String>,
+    module_no_ambient_effects: bool,
     fns: BTreeMap<String, FnSigInfo>,
     call_graph: BTreeMap<String, BTreeSet<String>>,
     pub diagnostics: Vec<Diagnostic>,
@@ -125,6 +128,7 @@ impl Checker {
             struct_fields: BTreeMap::new(),
             consts: BTreeMap::new(),
             module_profiles: BTreeSet::new(),
+            module_no_ambient_effects: false,
             fns: BTreeMap::new(),
             call_graph: BTreeMap::new(),
             diagnostics: Vec::new(),
@@ -133,6 +137,10 @@ impl Checker {
 
     pub fn check_module(&mut self, module: &Module) -> Result<CheckSummary, Vec<Diagnostic>> {
         self.module_profiles = collect_profiles(&module.attrs);
+        self.module_no_ambient_effects = module
+            .attrs
+            .iter()
+            .any(|a| a.name == "no_ambient_effects");
         for item in &module.items {
             match item {
                 Item::UnitDecl { name, .. } => {
@@ -217,6 +225,8 @@ impl Checker {
                     has_zero_heap: true,
                     in_loop: false,
                     in_ghost: false,
+                    is_enclave: false,
+                    authorize_role: None,
                     envelope: EnvelopeSpec::default(),
                 };
                 let val_ty = self.check_expr(value, &mut empty_scope, &const_ctx);
@@ -394,6 +404,22 @@ impl Checker {
                 }
             }
         }
+        let no_ambient = self.module_no_ambient_effects
+            || f.attrs.iter().any(|a| a.name == "no_ambient_effects");
+        if no_ambient {
+            for eff in &f.effects {
+                if matches!(eff.as_str(), "Net" | "FS" | "Actuator" | "DB" | "MMIO") {
+                    self.diagnostics.push(Diagnostic::error(
+                        "E0426",
+                        format!(
+                            "Austral capability firewall violation on `{}`: ambient authority effect `!{eff}` is forbidden under `@no_ambient_effects`",
+                            f.name
+                        ),
+                        f.span,
+                    ));
+                }
+            }
+        }
         if let (Some(wcet), Some(period)) = (envelope.wcet_us, envelope.period_us()) {
             if wcet > period {
                 self.diagnostics.push(Diagnostic::error(
@@ -519,6 +545,12 @@ impl Checker {
             }
         }
         let effects = f.effects.iter().cloned().collect();
+        let effect_vars: BTreeSet<String> = f
+            .generics
+            .iter()
+            .filter_map(|(g, _)| g.strip_prefix('!').map(str::to_string))
+            .collect();
+        let authorize_role = extract_authorize_role(&f.attrs);
         let param_names = f.params.iter().map(|p| p.name.clone()).collect();
         let has_default = f.params.iter().map(|p| p.default.is_some()).collect();
         self.fns.insert(
@@ -529,10 +561,12 @@ impl Checker {
                 has_default,
                 ret,
                 effects,
+                effect_vars,
                 envelope,
                 is_enclave,
                 is_ghost: f.is_ghost,
                 safety_profile,
+                authorize_role,
             },
         );
     }
@@ -876,6 +910,8 @@ impl Checker {
             );
         }
 
+        let is_enclave = f.attrs.iter().any(|a| a.name == "enclave");
+        let authorize_role = extract_authorize_role(&f.attrs);
         let ctx = FnCheckCtx {
             fn_name: f.name.clone(),
             expected_ret,
@@ -884,6 +920,8 @@ impl Checker {
             has_zero_heap: envelope.has_zero_heap,
             in_loop: false,
             in_ghost: f.is_ghost,
+            is_enclave,
+            authorize_role,
             envelope,
         };
         self.check_stmts(&f.body, &mut scope, &ctx);
@@ -2614,6 +2652,18 @@ impl Checker {
                     "dp_close" if arg_tys.len() == 1 => {
                         return Ty::UnitVoid;
                     }
+                    // Academic AURA: linear principal authorization tokens (`~Grant`)
+                    "grant_issue" if arg_tys.len() == 1 => {
+                        return Ty::Linear {
+                            name: "Grant".to_string(),
+                        };
+                    }
+                    "grant_consume" if arg_tys.len() == 1 => {
+                        return Ty::Scalar {
+                            base: "i64".to_string(),
+                            unit: BTreeMap::new(),
+                        };
+                    }
                     // Linear token/latency conservation (`~Budget`)
                     "budget_new" if arg_tys.len() == 1 => {
                         return Ty::Linear {
@@ -2852,7 +2902,29 @@ impl Checker {
                     }
                     self.check_envelope_call(&ctx.fn_name, &ctx.envelope, &callee_name, &sig, *span);
 
+                    // Academic AURA: `@authorize(Role)` principal authorization gate (E0425)
+                    if let Some(req_role) = &sig.authorize_role {
+                        let caller_authorized = ctx.is_enclave
+                            || ctx.authorize_role.as_deref() == Some(req_role.as_str())
+                            || arg_tys.iter().any(|(_, ty)| {
+                                matches!(ty, Ty::Linear { name } if name == "Grant")
+                            });
+                        if !caller_authorized {
+                            self.diagnostics.push(Diagnostic::error(
+                                "E0425",
+                                format!(
+                                    "AURA authorization violation: calling `@authorize({req_role})` function `{callee_name}` from `{}` requires a linear `~Grant` token or matching `@authorize({req_role})` / `@enclave` context",
+                                    ctx.fn_name
+                                ),
+                                *span,
+                            ));
+                        }
+                    }
+
                     for eff in &sig.effects {
+                        if sig.effect_vars.contains(eff) {
+                            continue;
+                        }
                         if !ctx.caller_effects.contains(eff) {
                             self.diagnostics.push(Diagnostic::error(
                                 "E0401",
@@ -3388,7 +3460,28 @@ struct FnCheckCtx {
     has_zero_heap: bool,
     in_loop: bool,
     in_ghost: bool,
+    is_enclave: bool,
+    authorize_role: Option<String>,
     envelope: EnvelopeSpec,
+}
+
+fn extract_authorize_role(attrs: &[Attribute]) -> Option<String> {
+    for a in attrs {
+        if a.name == "authorize" {
+            if let Some((_, expr)) = a.args.first() {
+                match expr {
+                    Expr::Path { segments, .. } if !segments.is_empty() => {
+                        return Some(segments.join("."));
+                    }
+                    Expr::StringLit { value, .. } => {
+                        return Some(value.clone());
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+    None
 }
 
 fn expr_to_num_and_unit(v: &Expr) -> Option<(f64, Option<&str>)> {

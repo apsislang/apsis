@@ -7,6 +7,10 @@
 use std::collections::{BTreeMap, BTreeSet};
 use crate::ast::*;
 
+fn has_type_generics(f: &FnDecl) -> bool {
+    f.generics.iter().any(|(g, _)| !g.starts_with('!'))
+}
+
 pub fn monomorphize_module(module: &Module) -> Module {
     let mut generic_types: BTreeMap<String, Item> = BTreeMap::new();
     let mut generic_fns: BTreeMap<String, FnDecl> = BTreeMap::new();
@@ -18,7 +22,7 @@ pub fn monomorphize_module(module: &Module) -> Module {
             } if !generics.is_empty() => {
                 generic_types.insert(name.clone(), item.clone());
             }
-            Item::FnDecl(f) if !f.generics.is_empty() => {
+            Item::FnDecl(f) if has_type_generics(f) => {
                 generic_fns.insert(f.name.clone(), f.clone());
             }
             _ => {}
@@ -43,7 +47,7 @@ pub fn monomorphize_module(module: &Module) -> Module {
     for item in &module.items {
         match item {
             Item::TypeDecl { generics, .. } if !generics.is_empty() => {}
-            Item::FnDecl(f) if !f.generics.is_empty() => {}
+            Item::FnDecl(f) if has_type_generics(f) => {}
             other => {
                 let mut cloned = other.clone();
                 mono.rewrite_item(&mut cloned);
@@ -71,7 +75,7 @@ pub fn monomorphize_module(module: &Module) -> Module {
                 out_items.push(item.clone());
             }
             Item::FnDecl(f)
-                if !f.generics.is_empty() && !mono.used_generic_fns.contains(&f.name) =>
+                if has_type_generics(f) && !mono.used_generic_fns.contains(&f.name) =>
             {
                 out_items.push(item.clone());
             }
@@ -188,7 +192,12 @@ impl Monomorphizer {
 
     fn instantiate_fn(&mut self, name: &str, type_args: &[TypeArg]) -> Option<String> {
         let tmpl = self.generic_fns.get(name)?.clone();
-        if tmpl.generics.len() != type_args.len() {
+        let type_generics: Vec<&(String, Option<String>)> = tmpl
+            .generics
+            .iter()
+            .filter(|(g, _)| !g.starts_with('!'))
+            .collect();
+        if type_generics.len() != type_args.len() {
             return None;
         }
         let suffix = type_args
@@ -200,14 +209,15 @@ impl Monomorphizer {
         self.used_generic_fns.insert(name.to_string());
         if self.instantiated_fns.insert(mangled.clone()) {
             let mut subst = BTreeMap::new();
-            for ((g, _), a) in tmpl.generics.iter().zip(type_args.iter()) {
+            for ((g, _), a) in type_generics.iter().zip(type_args.iter()) {
                 if let TypeArg::Type(te) = a {
                     subst.insert(g.clone(), (**te).clone());
                 }
             }
             let mut f = tmpl;
             f.name = mangled.clone();
-            f.generics.clear();
+            // Retain Koka `!E` effect-variable generics so the checker preserves effect polymorphism.
+            f.generics.retain(|(g, _)| g.starts_with('!'));
             for p in &mut f.params {
                 subst_type_expr(&mut p.ty, &subst);
             }

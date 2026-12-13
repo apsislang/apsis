@@ -219,10 +219,30 @@ impl Parser {
                 path.push(seg);
             }
         }
+        // Optional Austral capability firewall: `import mod allow !Eff1, !Eff2` or `allow !Pure`
+        let allowed_effects = if matches!(&self.peek().kind, TokenKind::Ident(s) if s == "allow") {
+            self.bump();
+            let mut allowed = Vec::new();
+            loop {
+                self.expect(&TokenKind::Bang, "`!` before allowed effect capability")?;
+                let (eff, s) = self.expect_ident("allowed effect capability")?;
+                end = s;
+                if eff != "Pure" {
+                    allowed.push(eff);
+                }
+                if !self.eat(&TokenKind::Comma) {
+                    break;
+                }
+            }
+            Some(allowed)
+        } else {
+            None
+        };
         self.eat_semi();
         Ok(Item::ImportDecl {
             path,
             members,
+            allowed_effects,
             span: Span::new(start.start, end.end, start.line, start.col),
         })
     }
@@ -510,7 +530,9 @@ impl Parser {
         let mut generics = Vec::new();
         if self.eat(&TokenKind::LBracket) {
             while !matches!(self.peek().kind, TokenKind::RBracket | TokenKind::Eof) {
+                let is_effect_var = self.eat(&TokenKind::Bang);
                 let (g, _) = self.expect_ident("generic parameter")?;
+                let g = if is_effect_var { format!("!{g}") } else { g };
                 let bound = if self.eat(&TokenKind::Colon) {
                     let (b, _) = self.expect_ident("generic bound")?;
                     Some(b)

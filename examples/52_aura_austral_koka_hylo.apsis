@@ -1,0 +1,128 @@
+// Example 52: Academic AURA + Austral + Koka + Hylo Language Features
+//
+// 1. Academic AURA: `@authorize(Role)` principal authorization gates + linear `~Grant` tokens (E0425)
+// 2. Austral: Zero-ambient-authority `import ... allow !Pure` capability firewalls + `@no_ambient_effects` (E0426)
+// 3. Koka: Effect polymorphism (`fn apply[T, !E](...) -> T with !E`) callable from pure & effectful code
+// 4. Hylo (Val): Mutable value projections (`inout arr[i]` and `inout s.field`) under MVS exclusivity
+
+import std.math.{clamp_i64} allow !Pure
+
+type Telemetry = {
+    altitude: i64,
+    velocity: i64,
+}
+
+// --- 1. Academic AURA: `@authorize(FlightDirector)` + linear `~Grant` ---
+@authorize(FlightDirector)
+fn arm_thruster(take g: ~Grant, thrust_n: i64) -> i64 {
+    principal_id := grant_consume(take g)
+    return principal_id * 100 + thrust_n
+}
+
+@authorize(FlightDirector)
+fn flight_director_sequence(thrust_n: i64) -> i64 {
+    // Same `@authorize(FlightDirector)` context can also delegate with a fresh linear `~Grant`
+    g := grant_issue(7)
+    return arm_thruster(take g, thrust_n)
+}
+
+// --- 2. Austral: `@no_ambient_effects` (zero ambient !Net/!FS/!Actuator/!DB/!MMIO) ---
+@no_ambient_effects
+fn safe_telemetry_score(alt: i64, vel: i64) -> i64 {
+    return clamp_i64(alt + vel * 2, 0, 1000)
+}
+
+// --- 3. Koka: Effect Polymorphism (`with !E`) ---
+fn transform_poly[T, !E](x: T) -> T with !E {
+    return x
+}
+
+fn double_poly[!E](x: i64) -> i64 with !E {
+    return x * 2
+}
+
+@profile(freestanding)
+fn pure_caller(x: i64) -> i64 {
+    // Callable from `@profile(freestanding)` pure code without triggering E0401/E0420
+    v := transform_poly[i64](x)
+    return double_poly(v)
+}
+
+fn effectful_caller(x: i64) -> i64 with !IO {
+    // Same effect-polymorphic helpers callable from effectful `with !IO` code
+    v := transform_poly[i64](x)
+    return double_poly(v)
+}
+
+// --- 4. Hylo (Val): Mutable Value Projections (`inout arr[i]` & `inout s.field`) ---
+fn swap_i64(inout a: i64, inout b: i64) {
+    tmp := a
+    a = b
+    b = tmp
+}
+
+fn add_delta(inout x: i64, delta: i64) {
+    x += delta
+}
+
+@test
+fn test_aura_authorize_with_linear_grant() -> i64 {
+    // Issue linear `~Grant` for principal #3 and consume it inside `@authorize(FlightDirector)`
+    g := grant_issue(3)
+    armed := arm_thruster(take g, 45)
+    if armed != 345 { return 1 }
+    return 0
+}
+
+@test
+@authorize(FlightDirector)
+fn test_aura_authorize_matching_role() -> i64 {
+    // Matching `@authorize(FlightDirector)` context can invoke another `@authorize(FlightDirector)` fn
+    seq := flight_director_sequence(20)
+    if seq != 720 { return 1 }
+    return 0
+}
+
+@test
+fn test_austral_and_koka_poly() -> i64 {
+    score := safe_telemetry_score(120, 40)
+    if score != 200 { return 1 }
+
+    p := pure_caller(21)
+    if p != 42 { return 2 }
+    return 0
+}
+
+@test
+fn test_hylo_mutable_value_projections() -> i64 {
+    // 1. Disjoint struct field projections (`inout s.altitude`, `inout s.velocity`)
+    mut t := Telemetry { altitude: 100, velocity: 25 }
+    swap_i64(inout t.altitude, inout t.velocity)
+    if t.altitude != 25 || t.velocity != 100 { return 1 }
+    add_delta(inout t.altitude, 15)
+    if t.altitude != 40 { return 2 }
+
+    // 2. Disjoint array element projections (`inout arr[0]`, `inout arr[2]`)
+    mut arr := [10, 20, 30, 40]
+    swap_i64(inout arr[0], inout arr[2])
+    if arr[0] != 30 || arr[2] != 10 { return 3 }
+    add_delta(inout arr[1], 5)
+    if arr[1] != 25 { return 4 }
+    return 0
+}
+
+fn main() -> i64 with !IO {
+    g := grant_issue(3)
+    armed := arm_thruster(take g, 45)
+    eff_v := effectful_caller(11)
+
+    mut arr := [10, 20, 30]
+    swap_i64(inout arr[0], inout arr[2])
+    add_delta(inout arr[1], 5)
+
+    mut t := Telemetry { altitude: 10, velocity: 50 }
+    swap_i64(inout t.altitude, inout t.velocity)
+
+    // 345 + 22 + 30 + 25 + 10 + 50 = 482
+    return armed + eff_v + arr[0] + arr[1] + arr[2] + t.altitude
+}

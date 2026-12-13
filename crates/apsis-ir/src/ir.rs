@@ -2661,26 +2661,73 @@ fn try_inline_inout_call(
     }
 
     let mut bound = Vec::with_capacity(args.len());
+    let mut index_writebacks: Vec<(String, ValueId, u32)> = Vec::new();
     for (p, a) in target_fn.params.iter().zip(args.iter()) {
         if p.mode == ParamMode::Inout {
-            let Expr::Path { segments, .. } = &a.expr else {
-                return None;
-            };
-            if segments.len() != 1 {
-                return None;
-            }
-            let var_name = &segments[0];
-            if let Some(sname) = b.struct_locals.get(var_name).cloned() {
-                let sfields = b.scalar_structs.get(&sname)?.clone();
-                let mut fslots = Vec::with_capacity(sfields.len());
-                for (fname, _) in &sfields {
-                    let &(slot, ty) = b.locals.get(&format!("{var_name}__f_{fname}"))?;
-                    fslots.push((fname.clone(), slot, ty));
+            match &a.expr {
+                Expr::Path { segments, .. } if segments.len() == 1 => {
+                    let var_name = &segments[0];
+                    if let Some(sname) = b.struct_locals.get(var_name).cloned() {
+                        let sfields = b.scalar_structs.get(&sname)?.clone();
+                        let mut fslots = Vec::with_capacity(sfields.len());
+                        for (fname, _) in &sfields {
+                            let &(slot, ty) = b.locals.get(&format!("{var_name}__f_{fname}"))?;
+                            fslots.push((fname.clone(), slot, ty));
+                        }
+                        bound.push(BoundParam::InoutStruct(p.name.clone(), sname, fslots));
+                    } else {
+                        let &(slot, ty) = b.locals.get(var_name)?;
+                        bound.push(BoundParam::InoutScalar(p.name.clone(), slot, ty));
+                    }
                 }
-                bound.push(BoundParam::InoutStruct(p.name.clone(), sname, fslots));
-            } else {
-                let &(slot, ty) = b.locals.get(var_name)?;
-                bound.push(BoundParam::InoutScalar(p.name.clone(), slot, ty));
+                // Hylo mutable value projection: `inout s.field` (parsed as 2-segment `Expr::Path` or `Expr::FieldAccess`)
+                Expr::Path { segments, .. } if segments.len() == 2 => {
+                    if !b.struct_locals.contains_key(&segments[0]) {
+                        return None;
+                    }
+                    let slot_name = format!("{}__f_{}", segments[0], segments[1]);
+                    let &(slot, ty) = b.locals.get(&slot_name)?;
+                    bound.push(BoundParam::InoutScalar(p.name.clone(), slot, ty));
+                }
+                Expr::FieldAccess {
+                    receiver, field, ..
+                } => {
+                    let Expr::Path { segments, .. } = receiver.as_ref() else {
+                        return None;
+                    };
+                    if segments.len() != 1 || !b.struct_locals.contains_key(&segments[0]) {
+                        return None;
+                    }
+                    let slot_name = format!("{}__f_{field}", segments[0]);
+                    let &(slot, ty) = b.locals.get(&slot_name)?;
+                    bound.push(BoundParam::InoutScalar(p.name.clone(), slot, ty));
+                }
+                // Hylo mutable value projection: `inout arr[i]` (copy-in / write-back to arena)
+                Expr::Index {
+                    receiver, index, ..
+                } => {
+                    let Expr::Path { segments, .. } = receiver.as_ref() else {
+                        return None;
+                    };
+                    if segments.len() != 1 || !b.array_arenas.contains(&segments[0]) {
+                        return None;
+                    }
+                    let arr_name = segments[0].clone();
+                    let (rv, _) = b.read_var(&arr_name);
+                    let (iv, _) = lower_expr(b, index);
+                    let gidx = b.func.calls.len() as u32;
+                    b.func.calls.push(CallExtra {
+                        callee: "arena_get".to_string(),
+                        args: vec![rv, iv],
+                        inout_slots: Vec::new(),
+                    });
+                    let cur_val = b.emit(OpCode::Call, IrType::I64, 0, gidx, 0);
+                    let tmp_name = format!("__inout_proj_{}", b.func.num_locals);
+                    let tmp_slot = b.alloc_slot(&tmp_name, IrType::I64, cur_val);
+                    index_writebacks.push((arr_name, iv, tmp_slot));
+                    bound.push(BoundParam::InoutScalar(p.name.clone(), tmp_slot, IrType::I64));
+                }
+                _ => return None,
             }
         } else if let Expr::Path { segments, .. } = &a.expr {
             if segments.len() == 1 {
@@ -2783,6 +2830,23 @@ fn try_inline_inout_call(
     b.struct_locals = saved_structs;
     b.cur_bb = merge_bb;
     reload_slots(b);
+
+    // Write back mutated `inout arr[i]` projection slots to their underlying arrays
+    for (arr_name, iv, tmp_slot) in index_writebacks {
+        if let Some(&(arr_slot, _)) = b.locals.get(&arr_name) {
+            let new_val = b.emit(OpCode::Move, IrType::I64, 1, tmp_slot, 0);
+            let (cur_a, _) = b.read_var(&arr_name);
+            let sidx = b.func.calls.len() as u32;
+            b.func.calls.push(CallExtra {
+                callee: "arena_set".to_string(),
+                args: vec![cur_a, iv, new_val],
+                inout_slots: vec![(0, arr_slot)],
+            });
+            let _ = b.emit(OpCode::Call, IrType::Void, 0, sidx, 0);
+            let reloaded = b.emit(OpCode::Move, IrType::I64, 1, arr_slot, 0);
+            b.slot_values.insert(arr_slot, reloaded);
+        }
+    }
 
     if let Some(rs) = ret_slot {
         let out = b.emit(OpCode::Move, ret_ty, 1, rs, 0);
@@ -3609,7 +3673,11 @@ fn lower_expr(b: &mut FnBuilder<'_>, expr: &Expr) -> (ValueId, IrType) {
                 let (v, vty) = lower_expr(b, &args[0].expr);
                 return (b.emit(OpCode::ClaimWrap, vty, 0, v, 0), vty);
             }
-            if matches!(callee_name.as_str(), "untrusted" | "secret") && args.len() == 1 {
+            if matches!(
+                callee_name.as_str(),
+                "untrusted" | "secret" | "grant_issue" | "grant_consume"
+            ) && args.len() == 1
+            {
                 return lower_expr(b, &args[0].expr);
             }
 
@@ -3654,6 +3722,7 @@ fn lower_expr(b: &mut FnBuilder<'_>, expr: &Expr) -> (ValueId, IrType) {
 
             let mut arg_vals = Vec::new();
             let mut inout_slots = Vec::new();
+            let mut index_writebacks: Vec<(String, ValueId, u32)> = Vec::new();
             for (idx, a) in args.iter().enumerate() {
                 let is_fn_ref_arg =
                     (idx == 0 && matches!(callee_name.as_str(), "task_spawn" | "task_par_sum"))
@@ -3734,12 +3803,67 @@ fn lower_expr(b: &mut FnBuilder<'_>, expr: &Expr) -> (ValueId, IrType) {
                     }
                 }
                 if a.mode == ArgMode::Inout {
-                    if let Expr::Path { segments, .. } = &a.expr {
-                        if segments.len() == 1 {
+                    match &a.expr {
+                        Expr::Path { segments, .. } if segments.len() == 1 => {
                             if let Some(&(slot, _)) = b.locals.get(&segments[0]) {
                                 inout_slots.push((arg_vals.len(), slot));
                             }
                         }
+                        // Hylo mutable value projection: `inout s.field` (2-segment `Expr::Path` or `Expr::FieldAccess`)
+                        Expr::Path { segments, .. } if segments.len() == 2 => {
+                            if b.struct_locals.contains_key(&segments[0]) {
+                                let slot_name = format!("{}__f_{}", segments[0], segments[1]);
+                                if let Some(&(slot, _)) = b.locals.get(&slot_name) {
+                                    inout_slots.push((arg_vals.len(), slot));
+                                    let (fv, _) = b.read_var(&slot_name);
+                                    arg_vals.push(fv);
+                                    continue;
+                                }
+                            }
+                        }
+                        Expr::FieldAccess {
+                            receiver, field, ..
+                        } => {
+                            if let Expr::Path { segments, .. } = receiver.as_ref() {
+                                if segments.len() == 1
+                                    && b.struct_locals.contains_key(&segments[0])
+                                {
+                                    let slot_name = format!("{}__f_{field}", segments[0]);
+                                    if let Some(&(slot, _)) = b.locals.get(&slot_name) {
+                                        inout_slots.push((arg_vals.len(), slot));
+                                        let (fv, _) = b.read_var(&slot_name);
+                                        arg_vals.push(fv);
+                                        continue;
+                                    }
+                                }
+                            }
+                        }
+                        // Hylo mutable value projection: `inout arr[i]` (copy-in / write-back to arena)
+                        Expr::Index {
+                            receiver, index, ..
+                        } => {
+                            if let Expr::Path { segments, .. } = receiver.as_ref() {
+                                if segments.len() == 1 && b.array_arenas.contains(&segments[0]) {
+                                    let arr_name = segments[0].clone();
+                                    let (rv, _) = b.read_var(&arr_name);
+                                    let (iv, _) = lower_expr(b, index);
+                                    let gidx = b.func.calls.len() as u32;
+                                    b.func.calls.push(CallExtra {
+                                        callee: "arena_get".to_string(),
+                                        args: vec![rv, iv],
+                                        inout_slots: Vec::new(),
+                                    });
+                                    let cur_val = b.emit(OpCode::Call, IrType::I64, 0, gidx, 0);
+                                    let tmp_name = format!("__inout_proj_{}", b.func.num_locals);
+                                    let tmp_slot = b.alloc_slot(&tmp_name, IrType::I64, cur_val);
+                                    inout_slots.push((arg_vals.len(), tmp_slot));
+                                    index_writebacks.push((arr_name, iv, tmp_slot));
+                                    arg_vals.push(cur_val);
+                                    continue;
+                                }
+                            }
+                        }
+                        _ => {}
                     }
                 }
                 let (av, _) = lower_expr(b, &a.expr);
@@ -3814,6 +3938,24 @@ fn lower_expr(b: &mut FnBuilder<'_>, expr: &Expr) -> (ValueId, IrType) {
                     .unwrap_or((slot, IrType::I64));
                 let refreshed = b.emit(OpCode::Move, sty, 1, slot, 0);
                 b.slot_values.insert(slot, refreshed);
+            }
+
+            // Write back mutated `inout arr[i]` projection slots to their underlying arrays
+            for (arr_name, iv, tmp_slot) in index_writebacks {
+                if let (Some(&new_val), Some(&(arr_slot, _))) =
+                    (b.slot_values.get(&tmp_slot), b.locals.get(&arr_name))
+                {
+                    let (cur_a, _) = b.read_var(&arr_name);
+                    let sidx = b.func.calls.len() as u32;
+                    b.func.calls.push(CallExtra {
+                        callee: "arena_set".to_string(),
+                        args: vec![cur_a, iv, new_val],
+                        inout_slots: vec![(0, arr_slot)],
+                    });
+                    let _ = b.emit(OpCode::Call, IrType::Void, 0, sidx, 0);
+                    let reloaded = b.emit(OpCode::Move, IrType::I64, 1, arr_slot, 0);
+                    b.slot_values.insert(arr_slot, reloaded);
+                }
             }
 
             (res, ret_ty)
