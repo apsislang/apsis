@@ -57,10 +57,18 @@ pub fn allocate_registers_opts(
     let mut bb_start: Vec<usize> = vec![0; f.blocks.len()];
     let mut bb_end: Vec<usize> = vec![0; f.blocks.len()];
     let mut def_pos: BTreeMap<ValueId, usize> = BTreeMap::new();
+    let mut first_use: BTreeMap<ValueId, usize> = BTreeMap::new();
     let mut last_use: BTreeMap<ValueId, usize> = BTreeMap::new();
     let mut pos = 0usize;
 
-    let record_use = |v: ValueId, p: usize, last_use: &mut BTreeMap<ValueId, usize>| {
+    let record_use = |v: ValueId,
+                      p: usize,
+                      first_use: &mut BTreeMap<ValueId, usize>,
+                      last_use: &mut BTreeMap<ValueId, usize>| {
+        let f_e = first_use.entry(v).or_insert(p);
+        if p < *f_e {
+            *f_e = p;
+        }
         let e = last_use.entry(v).or_insert(p);
         if p > *e {
             *e = p;
@@ -119,11 +127,11 @@ pub fn allocate_registers_opts(
             match op.opcode {
                 OpCode::Move => {
                     if op.flags == 0 {
-                        record_use(op.b, pos, &mut last_use);
+                        record_use(op.b, pos, &mut first_use, &mut last_use);
                     }
                 }
                 OpCode::Neg | OpCode::Not | OpCode::Ret | OpCode::ClaimWrap => {
-                    record_use(op.a, pos, &mut last_use);
+                    record_use(op.a, pos, &mut first_use, &mut last_use);
                 }
                 OpCode::Add
                 | OpCode::Sub
@@ -144,30 +152,30 @@ pub fn allocate_registers_opts(
                 | OpCode::And
                 | OpCode::Or
                 | OpCode::ArrayGet => {
-                    record_use(op.a, pos, &mut last_use);
-                    record_use(op.b, pos, &mut last_use);
+                    record_use(op.a, pos, &mut first_use, &mut last_use);
+                    record_use(op.b, pos, &mut first_use, &mut last_use);
                 }
                 OpCode::BranchIf => {
                     let br = &f.branches[op.a as usize];
-                    record_use(br.cond, pos, &mut last_use);
+                    record_use(br.cond, pos, &mut first_use, &mut last_use);
                 }
                 OpCode::Call | OpCode::EffectCall => {
                     let c = &f.calls[op.a as usize];
                     for &a in &c.args {
-                        record_use(a, pos, &mut last_use);
+                        record_use(a, pos, &mut first_use, &mut last_use);
                     }
                 }
                 OpCode::ArrayLit => {
                     for &e in &f.arrays[op.a as usize] {
-                        record_use(e, pos, &mut last_use);
+                        record_use(e, pos, &mut first_use, &mut last_use);
                     }
                 }
                 OpCode::VerifyOr => {
                     let v = &f.verifies[op.a as usize];
-                    record_use(v.claim, pos, &mut last_use);
-                    record_use(v.fallback, pos, &mut last_use);
+                    record_use(v.claim, pos, &mut first_use, &mut last_use);
+                    record_use(v.fallback, pos, &mut first_use, &mut last_use);
                     for &c in &v.captures {
-                        record_use(c, pos, &mut last_use);
+                        record_use(c, pos, &mut first_use, &mut last_use);
                     }
                 }
                 _ => {}
@@ -254,11 +262,15 @@ pub fn allocate_registers_opts(
         }
     }
 
-    // 3. Build sorted live intervals (only values actually used after def).
+    // 3. Build sorted live intervals covering `[min(def, first_use), max(def, last_use)]`
+    // (sound even when multi-block inlining places continuation blocks after earlier blocks).
     let mut intervals: Vec<LiveInterval> = def_pos
         .iter()
-        .filter_map(|(&vid, &start)| {
-            let end = last_use.get(&vid).copied().unwrap_or(start);
+        .filter_map(|(&vid, &dpos)| {
+            let f_use = first_use.get(&vid).copied().unwrap_or(dpos);
+            let l_use = last_use.get(&vid).copied().unwrap_or(dpos);
+            let start = dpos.min(f_use);
+            let end = dpos.max(l_use);
             if end > start {
                 Some(LiveInterval { vid, start, end })
             } else {

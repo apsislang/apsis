@@ -1055,29 +1055,51 @@ fn compile_fn_arm64(
                         && c.args.len() == 2
                     {
                         let r_ptr = reg_of_val(words, c.args[0], 9);
-                        let r_idx = reg_of_val(words, c.args[1], 10);
                         let rd = dst_of_val(vid, 9);
-                        // Single instruction: ldr rd, [r_ptr, r_idx, lsl #3]
-                        words.push(
-                            0xF860_7800
-                                | (u32::from(r_idx & 0x1F) << 16)
-                                | (u32::from(r_ptr & 0x1F) << 5)
-                                | u32::from(rd & 0x1F),
-                        );
+                        if let Some(imm) = const_i64(c.args[1]).filter(|v| (0..=4095).contains(v))
+                        {
+                            // Single instruction immediate offset: ldr rd, [r_ptr, #(imm * 8)]
+                            words.push(
+                                0xF940_0000
+                                    | ((imm as u32) << 10)
+                                    | (u32::from(r_ptr & 0x1F) << 5)
+                                    | u32::from(rd & 0x1F),
+                            );
+                        } else {
+                            let r_idx = reg_of_val(words, c.args[1], 10);
+                            // Single instruction: ldr rd, [r_ptr, r_idx, lsl #3]
+                            words.push(
+                                0xF860_7800
+                                    | (u32::from(r_idx & 0x1F) << 16)
+                                    | (u32::from(r_ptr & 0x1F) << 5)
+                                    | u32::from(rd & 0x1F),
+                            );
+                        }
                         commit_val(words, rd, vid);
                     } else if matches!(c.callee.as_str(), "arena_set" | "place_set")
                         && c.args.len() == 3
                     {
                         let r_ptr = reg_of_val(words, c.args[0], 9);
-                        let r_idx = reg_of_val(words, c.args[1], 10);
                         let r_val = reg_of_val(words, c.args[2], 11);
-                        // Single instruction: str r_val, [r_ptr, r_idx, lsl #3]
-                        words.push(
-                            0xF820_7800
-                                | (u32::from(r_idx & 0x1F) << 16)
-                                | (u32::from(r_ptr & 0x1F) << 5)
-                                | u32::from(r_val & 0x1F),
-                        );
+                        if let Some(imm) = const_i64(c.args[1]).filter(|v| (0..=4095).contains(v))
+                        {
+                            // Single instruction immediate offset: str r_val, [r_ptr, #(imm * 8)]
+                            words.push(
+                                0xF900_0000
+                                    | ((imm as u32) << 10)
+                                    | (u32::from(r_ptr & 0x1F) << 5)
+                                    | u32::from(r_val & 0x1F),
+                            );
+                        } else {
+                            let r_idx = reg_of_val(words, c.args[1], 10);
+                            // Single instruction: str r_val, [r_ptr, r_idx, lsl #3]
+                            words.push(
+                                0xF820_7800
+                                    | (u32::from(r_idx & 0x1F) << 16)
+                                    | (u32::from(r_ptr & 0x1F) << 5)
+                                    | u32::from(r_val & 0x1F),
+                            );
+                        }
                     } else if matches!(c.callee.as_str(), "arena_len" | "place_len")
                         && c.args.len() == 1
                     {
