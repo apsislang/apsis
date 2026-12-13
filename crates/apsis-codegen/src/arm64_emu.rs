@@ -227,6 +227,42 @@ pub fn execute_freestanding_arm64(image: &[u8], max_steps: usize) -> Result<i64,
                 x[rd] = res;
             }
         }
+        // AND immediate (64-bit, N=1, immr=0 -> low-bit mask (1 << (imms + 1)) - 1)
+        else if (w & 0xFFC0_0000) == 0x9240_0000 {
+            let imms = (w >> 10) & 0x3F;
+            let k = imms + 1;
+            let mask = if k >= 64 { u64::MAX } else { (1u64 << k) - 1 };
+            let res = read_x_zr(&x, rn) & mask;
+            if rd < 31 {
+                x[rd] = res;
+            }
+        }
+        // UBFM 64-bit (LSR / LSL / UBFX)
+        else if (w & 0xFFC0_0000) == 0xD340_0000 {
+            let immr = (w >> 16) & 0x3F;
+            let imms = (w >> 10) & 0x3F;
+            let src = read_x_zr(&x, rn);
+            let res = if imms >= immr {
+                let width = imms - immr + 1;
+                let mask = if width >= 64 {
+                    u64::MAX
+                } else {
+                    (1u64 << width) - 1
+                };
+                (src >> immr) & mask
+            } else {
+                let width = imms + 1;
+                let mask = if width >= 64 {
+                    u64::MAX
+                } else {
+                    (1u64 << width) - 1
+                };
+                (src & mask) << (64 - immr)
+            };
+            if rd < 31 {
+                x[rd] = res;
+            }
+        }
         // STP / LDP 64-bit signed offset
         else if (w & 0xFFC0_0000) == 0xA900_0000 || (w & 0xFFC0_0000) == 0xA940_0000 {
             let is_load = ((w >> 22) & 1) == 1;

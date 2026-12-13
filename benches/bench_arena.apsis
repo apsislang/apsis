@@ -1,0 +1,31 @@
+// Benchmark 2: Scoped Zero-Heap `~Arena` Bump Allocation & Reduction (2M frames x 16 elems)
+fn frame_step(seed: i64) -> i64 {
+    a := arena_new(16)
+    mut s := seed
+    mut i := 0
+    while i < 16 {
+        s = ((s * 1664525) + 1013904223) & 65535
+        _ := arena_push(inout a, s)
+        i += 1
+    }
+    mut total := 0
+    mut j := 0
+    while j < 16 {
+        v1 := arena_get(a, j)
+        v2 := arena_get(a, 15 - j)
+        total += (v1 ^ v2) + j
+        j += 1
+    }
+    arena_free(take a)
+    return total
+}
+
+fn main() -> i64 {
+    mut acc := 0
+    mut frame := 0
+    while frame < 2000000 {
+        acc += frame_step(frame + 1)
+        frame += 1
+    }
+    return acc & 127
+}

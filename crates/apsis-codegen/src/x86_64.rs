@@ -360,12 +360,20 @@ fn compile_fn_x86_64(
                         if let Some(&s) = str_vals.get(&op.b) {
                             str_vals.insert(vid, s);
                         }
-                        load_val_rax(code, op.b);
-                        store_rax(code, slot_disp(op.a));
+                        if let Some(sreg) = regalloc.slot_reg_of(op.a) {
+                            load_val_reg(code, sreg, op.b);
+                            store_val_reg(code, sreg, vid);
+                        } else {
+                            load_val_rax(code, op.b);
+                            store_rax(code, slot_disp(op.a));
+                            store_val_rax(code, vid);
+                        }
+                    } else if let Some(sreg) = regalloc.slot_reg_of(op.a) {
+                        store_val_reg(code, sreg, vid);
                     } else {
                         load_rax(code, slot_disp(op.a));
+                        store_val_rax(code, vid);
                     }
-                    store_val_rax(code, vid);
                 }
                 OpCode::Neg => {
                     load_val_rax(code, op.a);

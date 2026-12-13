@@ -219,9 +219,16 @@ fn compile_fn_rv64(
                 }
                 OpCode::Move => {
                     if op.flags == 0 {
-                        load_val(words, 5, op.b);
-                        emit_sd_sp(words, 5, slot_off(op.a));
-                        store_val(words, 5, vid);
+                        if let Some(sreg) = regalloc.slot_reg_of(op.a) {
+                            load_val(words, sreg, op.b);
+                            store_val(words, sreg, vid);
+                        } else {
+                            load_val(words, 5, op.b);
+                            emit_sd_sp(words, 5, slot_off(op.a));
+                            store_val(words, 5, vid);
+                        }
+                    } else if let Some(sreg) = regalloc.slot_reg_of(op.a) {
+                        store_val(words, sreg, vid);
                     } else {
                         emit_ld_sp(words, 5, slot_off(op.a));
                         store_val(words, 5, vid);

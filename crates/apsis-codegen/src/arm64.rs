@@ -24,10 +24,17 @@ struct CallPatch {
     target_fn: String,
 }
 
+#[derive(Debug, Clone, Copy)]
+enum BranchKind {
+    Uncond,
+    Cbz(u8),
+    Cond(u32),
+}
+
 struct BranchPatch {
     inst_idx: usize,
     target_bb: BlockId,
-    is_cbz_x9: bool,
+    kind: BranchKind,
 }
 
 struct StrAdrPatch {
@@ -36,6 +43,14 @@ struct StrAdrPatch {
 }
 
 pub fn compile_module_arm64(module: &IrModule, abi: Arm64Abi) -> Result<CompiledArm64, String> {
+    let mut pruned;
+    let module = if module.functions.iter().any(|f| f.name == "main") {
+        pruned = module.clone();
+        let _ = apsis_ir::prune_unreachable_functions(&mut pruned, &["main"]);
+        &pruned
+    } else {
+        module
+    };
     let mut words: Vec<u32> = Vec::new();
     let mut fn_word_offsets: BTreeMap<String, usize> = BTreeMap::new();
     let mut call_patches: Vec<CallPatch> = Vec::new();
@@ -148,8 +163,70 @@ fn compile_fn_arm64(
             }
         }
     }
-    let regalloc = crate::regalloc::allocate_registers(f, &[19, 20, 21, 22, 23, 24, 25, 26]);
-    let saved_reg_qwords = regalloc.used_regs.len();
+    let has_calls = f.ops.iter().any(|op| match op.opcode {
+        OpCode::Call => {
+            let callee = f.calls[op.a as usize].callee.as_str();
+            !matches!(
+                callee,
+                "arena_new"
+                    | "place_sram"
+                    | "place_dram"
+                    | "arena_push"
+                    | "place_push"
+                    | "arena_get"
+                    | "place_get"
+                    | "arena_set"
+                    | "place_set"
+                    | "arena_len"
+                    | "place_len"
+                    | "arena_cap"
+                    | "place_cap"
+                    | "arena_reset"
+                    | "place_reset"
+                    | "arena_free"
+                    | "place_free"
+                    | "budget_new"
+                    | "budget_remaining"
+                    | "budget_close"
+                    | "i64_to_f64"
+                    | "f64_to_i64"
+            )
+        }
+        OpCode::EffectCall | OpCode::VerifyOr | OpCode::PushHandler => true,
+        _ => false,
+    });
+    let max_param = f.blocks[0]
+        .insts
+        .iter()
+        .filter_map(|&vid| {
+            let op = f.ops[vid as usize];
+            if op.opcode == OpCode::Param {
+                Some(op.a)
+            } else {
+                None
+            }
+        })
+        .max()
+        .map(|m| (m + 1) as u8)
+        .unwrap_or(0);
+    let mut avail_regs_vec: Vec<u8> = Vec::with_capacity(20);
+    if !has_calls {
+        // Leaf functions prefer caller-saved x12..=x15 + unused arg regs x<max_param>..=x7
+        // (zero prologue/epilogue save/restore overhead!).
+        avail_regs_vec.extend_from_slice(&[12, 13, 14, 15]);
+        for r in max_param.max(1)..=7 {
+            avail_regs_vec.push(r);
+        }
+    }
+    avail_regs_vec.extend_from_slice(&[19, 20, 21, 22, 23, 24, 25, 26, 27, 28]);
+    let regalloc = crate::regalloc::allocate_registers_opts(f, &avail_regs_vec, true);
+    let callee_saved_used: Vec<u8> = regalloc
+        .used_regs
+        .iter()
+        .copied()
+        .filter(|&r| r >= 19)
+        .collect();
+    let saved_reg_qwords = callee_saved_used.len();
     let total_qwords = 2
         + saved_reg_qwords
         + (f.num_locals as usize)
@@ -166,26 +243,374 @@ fn compile_fn_arm64(
     let mut cur_arr_byte_off = arr_base_start as u32;
     let mut cur_arena_byte_off = (arr_base_start + extra_array_elems * 8) as u32;
 
-    let load_val = |words: &mut Vec<u32>, rd: u8, v: ValueId| {
-        if let Some(reg) = regalloc.reg_of(v) {
-            // mov rd, reg  (orr xD, xzr, xR)
-            words.push(0xAA00_03E0 | (u32::from(reg & 0x1F) << 16) | u32::from(rd & 0x1F));
+    // Precompute SSA use counts and per-block use locations for zero-copy slot reads,
+    // direct slot-store targeting, and compare-and-branch fusion.
+    let mut use_counts: Vec<u32> = vec![0; f.ops.len()];
+    let mut use_blocks: Vec<Vec<(usize, usize)>> = vec![Vec::new(); f.ops.len()];
+    for (bi, bb) in f.blocks.iter().enumerate() {
+        for (ii, &vid) in bb.insts.iter().enumerate() {
+            let op = f.ops[vid as usize];
+            let mut mark = |u: ValueId| {
+                let ui = u as usize;
+                if ui < use_counts.len() {
+                    use_counts[ui] += 1;
+                    use_blocks[ui].push((bi, ii));
+                }
+            };
+            match op.opcode {
+                OpCode::Move if op.flags == 0 => mark(op.b),
+                OpCode::Neg | OpCode::Not | OpCode::Ret | OpCode::ClaimWrap => mark(op.a),
+                OpCode::Add
+                | OpCode::Sub
+                | OpCode::Mul
+                | OpCode::Div
+                | OpCode::Rem
+                | OpCode::BitAnd
+                | OpCode::BitOr
+                | OpCode::BitXor
+                | OpCode::Shl
+                | OpCode::Shr
+                | OpCode::Eq
+                | OpCode::NotEq
+                | OpCode::Lt
+                | OpCode::LtEq
+                | OpCode::Gt
+                | OpCode::GtEq
+                | OpCode::And
+                | OpCode::Or
+                | OpCode::ArrayGet => {
+                    mark(op.a);
+                    mark(op.b);
+                }
+                OpCode::BranchIf => mark(f.branches[op.a as usize].cond),
+                OpCode::Call | OpCode::EffectCall => {
+                    for &a in &f.calls[op.a as usize].args {
+                        mark(a);
+                    }
+                }
+                OpCode::ArrayLit => {
+                    for &e in &f.arrays[op.a as usize] {
+                        mark(e);
+                    }
+                }
+                OpCode::VerifyOr => {
+                    let v = &f.verifies[op.a as usize];
+                    mark(v.claim);
+                    mark(v.fallback);
+                    for &c in &v.captures {
+                        mark(c);
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    // Zero-copy `Move(flags=1)` aliasing: if a slot load reads a register-promoted slot and all
+    // its uses occur later in the same block before any write to that slot, read `sreg` directly.
+    let mut alias_slot_reg: BTreeMap<ValueId, u8> = BTreeMap::new();
+    for (bi, bb) in f.blocks.iter().enumerate() {
+        for (ii, &vid) in bb.insts.iter().enumerate() {
+            let op = f.ops[vid as usize];
+            if op.opcode == OpCode::Move && op.flags == 1 {
+                if let Some(sreg) = regalloc.slot_reg_of(op.a) {
+                    let uses = &use_blocks[vid as usize];
+                    if !uses.is_empty() && uses.iter().all(|&(ubi, uii)| ubi == bi && uii > ii) {
+                        let max_uii = uses.iter().map(|&(_, uii)| uii).max().unwrap();
+                        let clobbered = (ii + 1..max_uii).any(|k| {
+                            let kop = f.ops[bb.insts[k] as usize];
+                            kop.opcode == OpCode::Move && kop.flags == 0 && kop.a == op.a
+                        });
+                        if !clobbered {
+                            alias_slot_reg.insert(vid, sreg);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    let const_i64 = |v: ValueId| -> Option<i64> {
+        let op = f.ops[v as usize];
+        if op.opcode == OpCode::ConstInt {
+            Some(f.int_pool[op.a as usize])
         } else {
-            emit_ldr_fp(words, rd, val_off(v));
+            None
         }
     };
-    let store_val = |words: &mut Vec<u32>, rs: u8, v: ValueId| {
+    let low_mask_bits = |val: i64| -> Option<u32> {
+        if val > 0 {
+            let u = val as u64;
+            if (u & u.wrapping_add(1)) == 0 {
+                let k = u.count_ones();
+                if (1..=63).contains(&k) {
+                    return Some(k);
+                }
+            }
+        }
+        None
+    };
+
+    // Direct `Op -> Move(flags=0)` fusion, `Mul+Add -> MADD`, `Shr+BitAnd -> UBFX`,
+    // and `Cmp+BranchIf` fusion.
+    let mut direct_slot_dst: BTreeMap<ValueId, u8> = BTreeMap::new();
+    let mut madd_fusion: BTreeMap<ValueId, (ValueId, ValueId, ValueId)> = BTreeMap::new();
+    let mut ubfx_fusion: BTreeMap<ValueId, (ValueId, u32, u32)> = BTreeMap::new();
+    let mut skip_insts: std::collections::BTreeSet<ValueId> = std::collections::BTreeSet::new();
+    for bb in &f.blocks {
+        for win in bb.insts.windows(2) {
+            let v0 = win[0];
+            let v1 = win[1];
+            let op0 = f.ops[v0 as usize];
+            let op1 = f.ops[v1 as usize];
+            if op0.opcode == OpCode::Mul
+                && op0.ty != IrType::F64
+                && op1.opcode == OpCode::Add
+                && op1.ty != IrType::F64
+                && use_counts[v0 as usize] == 1
+                && (op1.a == v0 || op1.b == v0)
+            {
+                let acc = if op1.a == v0 { op1.b } else { op1.a };
+                madd_fusion.insert(v1, (op0.a, op0.b, acc));
+                skip_insts.insert(v0);
+            } else if op0.opcode == OpCode::Shr
+                && op1.opcode == OpCode::BitAnd
+                && use_counts[v0 as usize] == 1
+                && (op1.a == v0 || op1.b == v0)
+            {
+                if let Some(s) = const_i64(op0.b).filter(|s| (1..=62).contains(s)) {
+                    let mask_v = if op1.a == v0 { op1.b } else { op1.a };
+                    if let Some(w) = const_i64(mask_v).and_then(low_mask_bits) {
+                        if (s as u32) + w <= 64 {
+                            ubfx_fusion.insert(v1, (op0.a, s as u32, w));
+                            skip_insts.insert(v0);
+                        }
+                    }
+                }
+            }
+            let is_direct_op = matches!(
+                op0.opcode,
+                OpCode::ConstInt
+                    | OpCode::ConstBool
+                    | OpCode::Add
+                    | OpCode::Sub
+                    | OpCode::Mul
+                    | OpCode::BitAnd
+                    | OpCode::BitOr
+                    | OpCode::BitXor
+                    | OpCode::Shl
+                    | OpCode::Shr
+            ) && op0.ty != IrType::F64;
+            if is_direct_op
+                && op1.opcode == OpCode::Move
+                && op1.flags == 0
+                && op1.b == v0
+                && use_counts[v0 as usize] == 1
+                && use_counts[v1 as usize] == 0
+            {
+                if let Some(sreg) = regalloc.slot_reg_of(op1.a) {
+                    direct_slot_dst.insert(v0, sreg);
+                    skip_insts.insert(v1);
+                }
+            }
+        }
+        // Compare-and-branch fusion: `[..., cmp_vid, br_vid]` -> fuse integer cmp into `B.<inv_cond>`
+        if bb.insts.len() >= 2 {
+            let cmp_vid = bb.insts[bb.insts.len() - 2];
+            let br_vid = bb.insts[bb.insts.len() - 1];
+            let cmp_op = f.ops[cmp_vid as usize];
+            let br_op = f.ops[br_vid as usize];
+            if br_op.opcode == OpCode::BranchIf
+                && f.branches[br_op.a as usize].cond == cmp_vid
+                && use_counts[cmp_vid as usize] == 1
+                && matches!(
+                    cmp_op.opcode,
+                    OpCode::Eq | OpCode::NotEq | OpCode::Lt | OpCode::LtEq | OpCode::Gt | OpCode::GtEq
+                )
+                && f.ops[cmp_op.a as usize].ty != IrType::F64
+                && f.ops[cmp_op.b as usize].ty != IrType::F64
+            {
+                skip_insts.insert(cmp_vid);
+            }
+        }
+    }
+
+    // Branchless ARM64 `CSEL` diamond if-conversion:
+    // Detect `bb -> BranchIf(cond, then_bb, else_bb)` where `then_bb` and `else_bb` are tiny,
+    // single-predecessor, pure integer blocks that both assign to the same register-promoted slot
+    // and jump to the same `join_bb`.
+    let mut bb_preds: BTreeMap<BlockId, usize> = BTreeMap::new();
+    for bb in &f.blocks {
+        for &ivid in &bb.insts {
+            let lop = f.ops[ivid as usize];
+            match lop.opcode {
+                OpCode::Jump => *bb_preds.entry(lop.a).or_insert(0) += 1,
+                OpCode::BranchIf => {
+                    let br = &f.branches[lop.a as usize];
+                    *bb_preds.entry(br.then_bb).or_insert(0) += 1;
+                    *bb_preds.entry(br.else_bb).or_insert(0) += 1;
+                }
+                _ => {}
+            }
+        }
+    }
+    let bb_by_id: BTreeMap<BlockId, usize> = f
+        .blocks
+        .iter()
+        .enumerate()
+        .map(|(i, b)| (b.id, i))
+        .collect();
+    // Map `br_vid` -> `(target_slot_reg, then_bb_idx, else_bb_idx, join_bb_id)`
+    let mut csel_diamonds: BTreeMap<ValueId, (u8, usize, usize, BlockId)> = BTreeMap::new();
+    let mut csel_skipped_bbs: std::collections::BTreeSet<BlockId> =
+        std::collections::BTreeSet::new();
+    let is_pure_diamond_arm = |bb_idx: usize| -> Option<(u32, BlockId)> {
+        let arm = &f.blocks[bb_idx];
+        if arm.insts.len() < 2 || arm.insts.len() > 10 {
+            return None;
+        }
+        let jump_op = f.ops[*arm.insts.last().unwrap() as usize];
+        if jump_op.opcode != OpCode::Jump {
+            return None;
+        }
+        let join_bb = jump_op.a;
+        let mut store_slot: Option<u32> = None;
+        for &ivid in &arm.insts[..arm.insts.len() - 1] {
+            let iop = f.ops[ivid as usize];
+            if iop.ty == IrType::F64 {
+                return None;
+            }
+            match iop.opcode {
+                OpCode::Move if iop.flags == 0 => {
+                    if store_slot.is_some() || use_counts[ivid as usize] > 0 {
+                        return None;
+                    }
+                    store_slot = Some(iop.a);
+                }
+                OpCode::Move
+                | OpCode::ConstInt
+                | OpCode::ConstBool
+                | OpCode::Add
+                | OpCode::Sub
+                | OpCode::Mul
+                | OpCode::BitAnd
+                | OpCode::BitOr
+                | OpCode::BitXor
+                | OpCode::Shl
+                | OpCode::Shr
+                | OpCode::Nop => {
+                    // Values defined inside the arm must not escape outside the arm.
+                    if use_blocks[ivid as usize].iter().any(|&(ubi, _)| ubi != bb_idx) {
+                        return None;
+                    }
+                }
+                _ => return None,
+            }
+        }
+        let slot = store_slot?;
+        // The last op before Jump must be the slot store (or a direct_slot_dst fused op whose next is skipped Move).
+        Some((slot, join_bb))
+    };
+    for bb in &f.blocks {
+        if let Some(&br_vid) = bb.insts.last() {
+            let br_op = f.ops[br_vid as usize];
+            if br_op.opcode == OpCode::BranchIf {
+                let br = &f.branches[br_op.a as usize];
+                if bb_preds.get(&br.then_bb).copied().unwrap_or(0) == 1
+                    && bb_preds.get(&br.else_bb).copied().unwrap_or(0) == 1
+                    && br.then_bb != br.else_bb
+                {
+                    if let (Some(&ti), Some(&ei)) =
+                        (bb_by_id.get(&br.then_bb), bb_by_id.get(&br.else_bb))
+                    {
+                        if let (Some((tslot, tjoin)), Some((eslot, ejoin))) =
+                            (is_pure_diamond_arm(ti), is_pure_diamond_arm(ei))
+                        {
+                            if tslot == eslot && tjoin == ejoin {
+                                if let Some(sreg) = regalloc.slot_reg_of(tslot) {
+                                    csel_diamonds.insert(br_vid, (sreg, ti, ei, tjoin));
+                                    csel_skipped_bbs.insert(br.then_bb);
+                                    csel_skipped_bbs.insert(br.else_bb);
+                                    // Un-fuse `direct_slot_dst` inside the arm so we capture its result
+                                    // in `x16`/`x17` without clobbering `sreg` before `CSEL`!
+                                    for arm_idx in [ti, ei] {
+                                        for &ivid in &f.blocks[arm_idx].insts {
+                                            direct_slot_dst.remove(&ivid);
+                                            if f.ops[ivid as usize].opcode == OpCode::Move
+                                                && f.ops[ivid as usize].flags == 0
+                                            {
+                                                skip_insts.remove(&ivid);
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    let reg_of_val = |words: &mut Vec<u32>, v: ValueId, scratch: u8| -> u8 {
+        if let Some(&reg) = alias_slot_reg.get(&v) {
+            return reg;
+        }
         if let Some(reg) = regalloc.reg_of(v) {
-            words.push(0xAA00_03E0 | (u32::from(rs & 0x1F) << 16) | u32::from(reg & 0x1F));
+            return reg;
+        }
+        if let Some(imm) = const_i64(v) {
+            emit_mov_imm64(words, scratch, imm as u64);
+            return scratch;
+        }
+        emit_ldr_fp(words, scratch, val_off(v));
+        scratch
+    };
+    let dst_of_val = |v: ValueId, scratch: u8| -> u8 {
+        if let Some(&sreg) = direct_slot_dst.get(&v) {
+            return sreg;
+        }
+        regalloc.reg_of(v).unwrap_or(scratch)
+    };
+    let commit_val = |words: &mut Vec<u32>, rs: u8, v: ValueId| {
+        if let Some(&sreg) = direct_slot_dst.get(&v) {
+            if rs != sreg {
+                words.push(0xAA00_03E0 | (u32::from(rs & 0x1F) << 16) | u32::from(sreg & 0x1F));
+            }
+            return;
+        }
+        if let Some(reg) = regalloc.reg_of(v) {
+            if rs != reg {
+                words.push(0xAA00_03E0 | (u32::from(rs & 0x1F) << 16) | u32::from(reg & 0x1F));
+            }
         } else {
             emit_str_fp(words, rs, val_off(v));
         }
     };
 
+    let load_val = |words: &mut Vec<u32>, rd: u8, v: ValueId| {
+        if let Some(&reg) = alias_slot_reg.get(&v) {
+            if rd != reg {
+                words.push(0xAA00_03E0 | (u32::from(reg & 0x1F) << 16) | u32::from(rd & 0x1F));
+            }
+        } else if let Some(reg) = regalloc.reg_of(v) {
+            if rd != reg {
+                words.push(0xAA00_03E0 | (u32::from(reg & 0x1F) << 16) | u32::from(rd & 0x1F));
+            }
+        } else if let Some(imm) = const_i64(v) {
+            emit_mov_imm64(words, rd, imm as u64);
+        } else {
+            emit_ldr_fp(words, rd, val_off(v));
+        }
+    };
+    let store_val = |words: &mut Vec<u32>, rs: u8, v: ValueId| {
+        commit_val(words, rs, v);
+    };
+
     emit_sub_sp_any(words, frame_bytes as u64);
     words.push(0xA900_7BFD); // stp x29, x30, [sp]
     words.push(0x9100_03FD); // mov x29, sp
-    for (idx, &reg) in regalloc.used_regs.iter().enumerate() {
+    for (idx, &reg) in callee_saved_used.iter().enumerate() {
         emit_str_fp(words, reg, saved_reg_base + (idx as u32) * 8);
     }
 
@@ -200,9 +625,34 @@ fn compile_fn_arm64(
     let mut br_patches: Vec<BranchPatch> = Vec::new();
     let mut str_vals: BTreeMap<ValueId, (usize, usize)> = BTreeMap::new(); // vid -> (rodata_off, len)
 
-    for bb in &f.blocks {
+    // Layout basic blocks with cold return blocks pushed to the end so loop latches
+    // fall through directly without mid-loop unconditional jumps.
+    let mut emit_order: Vec<usize> = Vec::with_capacity(f.blocks.len());
+    let mut cold_rets: Vec<usize> = Vec::new();
+    for (bi, bb) in f.blocks.iter().enumerate() {
+        if csel_skipped_bbs.contains(&bb.id) {
+            continue;
+        }
+        let is_cold_ret = bi > 0
+            && bb.insts.last().is_some_and(|&v| {
+                matches!(f.ops[v as usize].opcode, OpCode::Ret | OpCode::RetVoid)
+            });
+        if is_cold_ret {
+            cold_rets.push(bi);
+        } else {
+            emit_order.push(bi);
+        }
+    }
+    emit_order.extend(cold_rets);
+
+    for (pos_idx, &bi) in emit_order.iter().enumerate() {
+        let bb = &f.blocks[bi];
+        let next_bb_id = emit_order.get(pos_idx + 1).map(|&nbi| f.blocks[nbi].id);
         bb_word_starts.insert(bb.id, words.len());
         for &vid in &bb.insts {
+            if skip_insts.contains(&vid) || alias_slot_reg.contains_key(&vid) {
+                continue;
+            }
             let op = f.ops[vid as usize];
             match op.opcode {
                 OpCode::Nop | OpCode::Param => {}
@@ -215,17 +665,23 @@ fn compile_fn_arm64(
                     str_vals.insert(vid, (off, len));
                 }
                 OpCode::ConstInt => {
-                    emit_mov_imm64(words, 9, f.int_pool[op.a as usize] as u64);
-                    store_val(words, 9, vid);
+                    if let Some(&sreg) = direct_slot_dst.get(&vid) {
+                        emit_mov_imm64(words, sreg, f.int_pool[op.a as usize] as u64);
+                    } else if let Some(reg) = regalloc.reg_of(vid) {
+                        emit_mov_imm64(words, reg, f.int_pool[op.a as usize] as u64);
+                    }
+                    // Otherwise rematerialized on demand or folded as immediate!
                 }
                 OpCode::ConstBool => {
-                    emit_mov_imm64(words, 9, u64::from(op.a != 0));
-                    store_val(words, 9, vid);
+                    let rd = dst_of_val(vid, 9);
+                    emit_mov_imm64(words, rd, u64::from(op.a != 0));
+                    commit_val(words, rd, vid);
                 }
                 OpCode::ConstFloat => {
                     let bits = f.float_pool[op.a as usize].to_bits();
-                    emit_mov_imm64(words, 9, bits);
-                    store_val(words, 9, vid);
+                    let rd = dst_of_val(vid, 9);
+                    emit_mov_imm64(words, rd, bits);
+                    commit_val(words, rd, vid);
                 }
                 OpCode::ArrayLit => {
                     let elems = &f.arrays[op.a as usize];
@@ -251,12 +707,27 @@ fn compile_fn_arm64(
                         if let Some(&sinfo) = str_vals.get(&op.b) {
                             str_vals.insert(vid, sinfo);
                         }
-                        load_val(words, 9, op.b);
-                        emit_str_fp(words, 9, slot_off(op.a));
-                        store_val(words, 9, vid);
+                        if let Some(sreg) = regalloc.slot_reg_of(op.a) {
+                            load_val(words, sreg, op.b);
+                            if use_counts[vid as usize] > 0 {
+                                store_val(words, sreg, vid);
+                            }
+                        } else {
+                            load_val(words, 9, op.b);
+                            emit_str_fp(words, 9, slot_off(op.a));
+                            if use_counts[vid as usize] > 0 {
+                                store_val(words, 9, vid);
+                            }
+                        }
+                    } else if let Some(sreg) = regalloc.slot_reg_of(op.a) {
+                        if use_counts[vid as usize] > 0 {
+                            store_val(words, sreg, vid);
+                        }
                     } else {
                         emit_ldr_fp(words, 9, slot_off(op.a));
-                        store_val(words, 9, vid);
+                        if use_counts[vid as usize] > 0 {
+                            store_val(words, 9, vid);
+                        }
                     }
                 }
                 OpCode::Neg => {
@@ -277,22 +748,89 @@ fn compile_fn_arm64(
                     store_val(words, 9, vid);
                 }
                 OpCode::BitAnd | OpCode::BitOr | OpCode::BitXor | OpCode::Shl | OpCode::Shr => {
-                    load_val(words, 9, op.a);
-                    load_val(words, 10, op.b);
-                    let inst = match op.opcode {
-                        OpCode::BitAnd => 0x8A0A_0129, // and x9, x9, x10
-                        OpCode::BitOr => 0xAA0A_0129,  // orr x9, x9, x10
-                        OpCode::BitXor => 0xCA0A_0129, // eor x9, x9, x10
-                        OpCode::Shl => 0x9ACA_2129,    // lslv x9, x9, x10
-                        _ => 0x9ACA_2529,              // lsrv x9, x9, x10
-                    };
-                    words.push(inst);
-                    store_val(words, 9, vid);
+                    let rd = dst_of_val(vid, 9);
+                    let imm_b = const_i64(op.b);
+                    let imm_a = const_i64(op.a);
+                    if let Some(&(src, s, w)) = ubfx_fusion.get(&vid) {
+                        let rn = reg_of_val(words, src, 9);
+                        let imms = s + w - 1;
+                        // UBFX Xd, Xn, #s, #w  (UBFM Xd, Xn, #s, #(s+w-1))
+                        words.push(
+                            0xD340_0000
+                                | ((s & 0x3F) << 16)
+                                | ((imms & 0x3F) << 10)
+                                | (u32::from(rn & 0x1F) << 5)
+                                | u32::from(rd & 0x1F),
+                        );
+                    } else if op.opcode == OpCode::BitAnd && imm_b.and_then(low_mask_bits).is_some()
+                    {
+                        let k = imm_b.and_then(low_mask_bits).unwrap();
+                        let rn = reg_of_val(words, op.a, 9);
+                        words.push(
+                            0x9240_0000
+                                | (((k - 1) & 0x3F) << 10)
+                                | (u32::from(rn & 0x1F) << 5)
+                                | u32::from(rd & 0x1F),
+                        );
+                    } else if op.opcode == OpCode::BitAnd && imm_a.and_then(low_mask_bits).is_some()
+                    {
+                        let k = imm_a.and_then(low_mask_bits).unwrap();
+                        let rn = reg_of_val(words, op.b, 9);
+                        words.push(
+                            0x9240_0000
+                                | (((k - 1) & 0x3F) << 10)
+                                | (u32::from(rn & 0x1F) << 5)
+                                | u32::from(rd & 0x1F),
+                        );
+                    } else if op.opcode == OpCode::Shr
+                        && imm_b.is_some_and(|s| (1..=63).contains(&s))
+                    {
+                        let s = imm_b.unwrap() as u32;
+                        let rn = reg_of_val(words, op.a, 9);
+                        // UBFM Xd, Xn, #s, #63  (LSR Xd, Xn, #s)
+                        words.push(
+                            0xD340_FC00
+                                | ((s & 0x3F) << 16)
+                                | (u32::from(rn & 0x1F) << 5)
+                                | u32::from(rd & 0x1F),
+                        );
+                    } else if op.opcode == OpCode::Shl
+                        && imm_b.is_some_and(|s| (1..=63).contains(&s))
+                    {
+                        let s = imm_b.unwrap() as u32;
+                        let immr = (64 - s) & 63;
+                        let imms = 63 - s;
+                        let rn = reg_of_val(words, op.a, 9);
+                        // UBFM Xd, Xn, #(64-s), #(63-s)  (LSL Xd, Xn, #s)
+                        words.push(
+                            0xD340_0000
+                                | (immr << 16)
+                                | (imms << 10)
+                                | (u32::from(rn & 0x1F) << 5)
+                                | u32::from(rd & 0x1F),
+                        );
+                    } else {
+                        let rn = reg_of_val(words, op.a, 9);
+                        let rm = reg_of_val(words, op.b, 10);
+                        let base = match op.opcode {
+                            OpCode::BitAnd => 0x8A00_0000,
+                            OpCode::BitOr => 0xAA00_0000,
+                            OpCode::BitXor => 0xCA00_0000,
+                            OpCode::Shl => 0x9AC0_2000,
+                            _ => 0x9AC0_2400,
+                        };
+                        words.push(
+                            base | (u32::from(rm & 0x1F) << 16)
+                                | (u32::from(rn & 0x1F) << 5)
+                                | u32::from(rd & 0x1F),
+                        );
+                    }
+                    commit_val(words, rd, vid);
                 }
                 OpCode::Add | OpCode::Sub | OpCode::Mul | OpCode::Div | OpCode::Rem => {
-                    load_val(words, 9, op.a);
-                    load_val(words, 10, op.b);
                     if op.ty == IrType::F64 {
+                        load_val(words, 9, op.a);
+                        load_val(words, 10, op.b);
                         words.push(0x9E67_0129); // fmov d9, x9
                         words.push(0x9E67_014A); // fmov d10, x10
                         match op.opcode {
@@ -308,20 +846,72 @@ fn compile_fn_arm64(
                             }
                         }
                         words.push(0x9E66_0129); // fmov x9, d9
+                        store_val(words, 9, vid);
                     } else {
-                        match op.opcode {
-                            OpCode::Add => words.push(0x8B0A_0129),
-                            OpCode::Sub => words.push(0xCB0A_0129),
-                            OpCode::Mul => words.push(0x9B0A_7D29),
-                            OpCode::Div => words.push(0x9ACA_0D29),
-                            OpCode::Rem => {
-                                words.push(0x9ACA_0D2B);
-                                words.push(0x9B0A_A569);
-                            }
-                            _ => unreachable!(),
+                        let rd = dst_of_val(vid, 9);
+                        let imm_b = const_i64(op.b);
+                        let imm_a = const_i64(op.a);
+                        if let Some(&(ma, mb, mc)) = madd_fusion.get(&vid) {
+                            let rn = reg_of_val(words, ma, 9);
+                            let rm = reg_of_val(words, mb, 10);
+                            let ra = reg_of_val(words, mc, 11);
+                            // MADD Xd, Xn, Xm, Xa -> Xn * Xm + Xa
+                            words.push(
+                                0x9B00_0000
+                                    | (u32::from(rm & 0x1F) << 16)
+                                    | (u32::from(ra & 0x1F) << 10)
+                                    | (u32::from(rn & 0x1F) << 5)
+                                    | u32::from(rd & 0x1F),
+                            );
+                        } else if op.opcode == OpCode::Add
+                            && imm_b.is_some_and(|v| (0..=4095).contains(&v))
+                        {
+                            let rn = reg_of_val(words, op.a, 9);
+                            words.push(enc_add_imm(rd, rn, imm_b.unwrap() as u32));
+                        } else if op.opcode == OpCode::Add
+                            && imm_a.is_some_and(|v| (0..=4095).contains(&v))
+                        {
+                            let rn = reg_of_val(words, op.b, 9);
+                            words.push(enc_add_imm(rd, rn, imm_a.unwrap() as u32));
+                        } else if op.opcode == OpCode::Sub
+                            && imm_b.is_some_and(|v| (0..=4095).contains(&v))
+                        {
+                            let rn = reg_of_val(words, op.a, 9);
+                            words.push(enc_sub_imm(rd, rn, imm_b.unwrap() as u32));
+                        } else if op.opcode == OpCode::Rem {
+                            let rn = reg_of_val(words, op.a, 9);
+                            let rm = reg_of_val(words, op.b, 10);
+                            // sdiv x11, rn, rm ; msub rd, x11, rm, rn
+                            words.push(
+                                0x9AC0_0C0B
+                                    | (u32::from(rm & 0x1F) << 16)
+                                    | (u32::from(rn & 0x1F) << 5),
+                            );
+                            words.push(
+                                0x9B00_8000
+                                    | (u32::from(rm & 0x1F) << 16)
+                                    | (u32::from(rn & 0x1F) << 10)
+                                    | (11u32 << 5)
+                                    | u32::from(rd & 0x1F),
+                            );
+                        } else {
+                            let rn = reg_of_val(words, op.a, 9);
+                            let rm = reg_of_val(words, op.b, 10);
+                            let base = match op.opcode {
+                                OpCode::Add => 0x8B00_0000,
+                                OpCode::Sub => 0xCB00_0000,
+                                OpCode::Mul => 0x9B00_7C00,
+                                OpCode::Div => 0x9AC0_0C00,
+                                _ => unreachable!(),
+                            };
+                            words.push(
+                                base | (u32::from(rm & 0x1F) << 16)
+                                    | (u32::from(rn & 0x1F) << 5)
+                                    | u32::from(rd & 0x1F),
+                            );
                         }
+                        commit_val(words, rd, vid);
                     }
-                    store_val(words, 9, vid);
                 }
                 OpCode::Eq | OpCode::NotEq | OpCode::Lt | OpCode::LtEq | OpCode::Gt | OpCode::GtEq
                 | OpCode::And | OpCode::Or => {
@@ -411,30 +1001,50 @@ fn compile_fn_arm64(
                     } else if matches!(c.callee.as_str(), "arena_push" | "place_push")
                         && c.args.len() == 2
                     {
-                        load_val(words, 9, c.args[0]);
-                        load_val(words, 10, c.args[1]);
-                        words.push(0xF940_012B); // ldr x11, [x9, #0] (idx = len)
-                        words.push(0x9100_412C); // add x12, x9, #16
-                        words.push(0xF82B_798A); // str x10, [x12, x11, lsl #3]
-                        words.push(0x9100_056C); // add x12, x11, #1
-                        words.push(0xF900_012C); // str x12, [x9, #0]
-                        store_val(words, 11, vid);
+                        let r_ptr = reg_of_val(words, c.args[0], 9);
+                        let r_val = reg_of_val(words, c.args[1], 10);
+                        // ldr x11, [r_ptr, #0] (idx = len)
+                        words.push(0xF940_000B | (u32::from(r_ptr & 0x1F) << 5));
+                        // add x16, r_ptr, #16
+                        words.push(0x9100_4010 | (u32::from(r_ptr & 0x1F) << 5));
+                        // str r_val, [x16, x11, lsl #3]
+                        words.push(0xF82B_7A00 | u32::from(r_val & 0x1F));
+                        // add x16, x11, #1
+                        words.push(0x9100_0570);
+                        // str x16, [r_ptr, #0]
+                        words.push(0xF900_0010 | (u32::from(r_ptr & 0x1F) << 5));
+                        if use_counts[vid as usize] > 0 {
+                            store_val(words, 11, vid);
+                        }
                     } else if matches!(c.callee.as_str(), "arena_get" | "place_get")
                         && c.args.len() == 2
                     {
-                        load_val(words, 9, c.args[0]);
-                        load_val(words, 10, c.args[1]);
-                        words.push(0x9100_412B); // add x11, x9, #16
-                        words.push(0xF86A_7969); // ldr x9, [x11, x10, lsl #3]
-                        store_val(words, 9, vid);
+                        let r_ptr = reg_of_val(words, c.args[0], 9);
+                        let r_idx = reg_of_val(words, c.args[1], 10);
+                        let rd = dst_of_val(vid, 9);
+                        // add x11, r_ptr, #16
+                        words.push(0x9100_400B | (u32::from(r_ptr & 0x1F) << 5));
+                        // ldr rd, [x11, r_idx, lsl #3]
+                        words.push(
+                            0xF860_7960
+                                | (u32::from(r_idx & 0x1F) << 16)
+                                | u32::from(rd & 0x1F),
+                        );
+                        commit_val(words, rd, vid);
                     } else if matches!(c.callee.as_str(), "arena_set" | "place_set")
                         && c.args.len() == 3
                     {
-                        load_val(words, 9, c.args[0]);
-                        load_val(words, 10, c.args[1]);
-                        load_val(words, 11, c.args[2]);
-                        words.push(0x9100_412C); // add x12, x9, #16
-                        words.push(0xF82A_798B); // str x11, [x12, x10, lsl #3]
+                        let r_ptr = reg_of_val(words, c.args[0], 9);
+                        let r_idx = reg_of_val(words, c.args[1], 10);
+                        let r_val = reg_of_val(words, c.args[2], 11);
+                        // add x16, r_ptr, #16
+                        words.push(0x9100_4010 | (u32::from(r_ptr & 0x1F) << 5));
+                        // str r_val, [x16, r_idx, lsl #3]
+                        words.push(
+                            0xF820_7A00
+                                | (u32::from(r_idx & 0x1F) << 16)
+                                | u32::from(r_val & 0x1F),
+                        );
                     } else if matches!(c.callee.as_str(), "arena_len" | "place_len")
                         && c.args.len() == 1
                     {
@@ -543,42 +1153,309 @@ fn compile_fn_arm64(
                     }
                 }
                 OpCode::Jump => {
-                    let idx = words.len();
-                    words.push(0x1400_0000);
-                    br_patches.push(BranchPatch {
-                        inst_idx: idx,
-                        target_bb: op.a,
-                        is_cbz_x9: false,
-                    });
+                    if next_bb_id != Some(op.a) {
+                        let idx = words.len();
+                        words.push(0x1400_0000);
+                        br_patches.push(BranchPatch {
+                            inst_idx: idx,
+                            target_bb: op.a,
+                            kind: BranchKind::Uncond,
+                        });
+                    }
                 }
                 OpCode::BranchIf => {
                     let br = &f.branches[op.a as usize];
-                    load_val(words, 9, br.cond);
-                    let cbz_idx = words.len();
-                    words.push(0xB400_0009);
-                    br_patches.push(BranchPatch {
-                        inst_idx: cbz_idx,
-                        target_bb: br.else_bb,
-                        is_cbz_x9: true,
-                    });
-                    let b_idx = words.len();
-                    words.push(0x1400_0000);
-                    br_patches.push(BranchPatch {
-                        inst_idx: b_idx,
-                        target_bb: br.then_bb,
-                        is_cbz_x9: false,
-                    });
+                    if let Some(&(sreg, ti, ei, join_bb)) = csel_diamonds.get(&vid) {
+                        // Emit pure `then` arm -> x16 and pure `else` arm -> x17 (zero branches!)
+                        let emit_arm = |words: &mut Vec<u32>, arm_idx: usize, out_reg: u8| {
+                            let arm = &f.blocks[arm_idx];
+                            for &avid in &arm.insts[..arm.insts.len() - 1] {
+                                if skip_insts.contains(&avid) || alias_slot_reg.contains_key(&avid)
+                                {
+                                    continue;
+                                }
+                                let aop = f.ops[avid as usize];
+                                match aop.opcode {
+                                    OpCode::Nop => {}
+                                    OpCode::ConstInt => {
+                                        if let Some(reg) = regalloc.reg_of(avid) {
+                                            emit_mov_imm64(
+                                                words,
+                                                reg,
+                                                f.int_pool[aop.a as usize] as u64,
+                                            );
+                                        }
+                                    }
+                                    OpCode::ConstBool => {
+                                        let rd = dst_of_val(avid, 9);
+                                        emit_mov_imm64(words, rd, u64::from(aop.a != 0));
+                                        commit_val(words, rd, avid);
+                                    }
+                                    OpCode::Move => {
+                                        if aop.flags == 0 {
+                                            load_val(words, out_reg, aop.b);
+                                        } else if let Some(sr) = regalloc.slot_reg_of(aop.a) {
+                                            if use_counts[avid as usize] > 0 {
+                                                store_val(words, sr, avid);
+                                            }
+                                        } else {
+                                            emit_ldr_fp(words, 9, slot_off(aop.a));
+                                            if use_counts[avid as usize] > 0 {
+                                                store_val(words, 9, avid);
+                                            }
+                                        }
+                                    }
+                                    OpCode::BitAnd
+                                    | OpCode::BitOr
+                                    | OpCode::BitXor
+                                    | OpCode::Shl
+                                    | OpCode::Shr => {
+                                        let rd = dst_of_val(avid, 9);
+                                        let imm_b = const_i64(aop.b);
+                                        let imm_a = const_i64(aop.a);
+                                        if let Some(&(src, s, w)) = ubfx_fusion.get(&avid) {
+                                            let rn = reg_of_val(words, src, 9);
+                                            let imms = s + w - 1;
+                                            words.push(
+                                                0xD340_0000
+                                                    | ((s & 0x3F) << 16)
+                                                    | ((imms & 0x3F) << 10)
+                                                    | (u32::from(rn & 0x1F) << 5)
+                                                    | u32::from(rd & 0x1F),
+                                            );
+                                        } else if aop.opcode == OpCode::BitAnd
+                                            && imm_b.and_then(low_mask_bits).is_some()
+                                        {
+                                            let k = imm_b.and_then(low_mask_bits).unwrap();
+                                            let rn = reg_of_val(words, aop.a, 9);
+                                            words.push(
+                                                0x9240_0000
+                                                    | (((k - 1) & 0x3F) << 10)
+                                                    | (u32::from(rn & 0x1F) << 5)
+                                                    | u32::from(rd & 0x1F),
+                                            );
+                                        } else if aop.opcode == OpCode::BitAnd
+                                            && imm_a.and_then(low_mask_bits).is_some()
+                                        {
+                                            let k = imm_a.and_then(low_mask_bits).unwrap();
+                                            let rn = reg_of_val(words, aop.b, 9);
+                                            words.push(
+                                                0x9240_0000
+                                                    | (((k - 1) & 0x3F) << 10)
+                                                    | (u32::from(rn & 0x1F) << 5)
+                                                    | u32::from(rd & 0x1F),
+                                            );
+                                        } else if aop.opcode == OpCode::Shr
+                                            && imm_b.is_some_and(|s| (1..=63).contains(&s))
+                                        {
+                                            let s = imm_b.unwrap() as u32;
+                                            let rn = reg_of_val(words, aop.a, 9);
+                                            words.push(
+                                                0xD340_FC00
+                                                    | ((s & 0x3F) << 16)
+                                                    | (u32::from(rn & 0x1F) << 5)
+                                                    | u32::from(rd & 0x1F),
+                                            );
+                                        } else if aop.opcode == OpCode::Shl
+                                            && imm_b.is_some_and(|s| (1..=63).contains(&s))
+                                        {
+                                            let s = imm_b.unwrap() as u32;
+                                            let immr = (64 - s) & 63;
+                                            let imms = 63 - s;
+                                            let rn = reg_of_val(words, aop.a, 9);
+                                            words.push(
+                                                0xD340_0000
+                                                    | (immr << 16)
+                                                    | (imms << 10)
+                                                    | (u32::from(rn & 0x1F) << 5)
+                                                    | u32::from(rd & 0x1F),
+                                            );
+                                        } else {
+                                            let rn = reg_of_val(words, aop.a, 9);
+                                            let rm = reg_of_val(words, aop.b, 10);
+                                            let base = match aop.opcode {
+                                                OpCode::BitAnd => 0x8A00_0000,
+                                                OpCode::BitOr => 0xAA00_0000,
+                                                OpCode::BitXor => 0xCA00_0000,
+                                                OpCode::Shl => 0x9AC0_2000,
+                                                _ => 0x9AC0_2400,
+                                            };
+                                            words.push(
+                                                base | (u32::from(rm & 0x1F) << 16)
+                                                    | (u32::from(rn & 0x1F) << 5)
+                                                    | u32::from(rd & 0x1F),
+                                            );
+                                        }
+                                        commit_val(words, rd, avid);
+                                    }
+                                    OpCode::Add | OpCode::Sub | OpCode::Mul => {
+                                        let rd = dst_of_val(avid, 9);
+                                        let imm_b = const_i64(aop.b);
+                                        let imm_a = const_i64(aop.a);
+                                        if let Some(&(ma, mb, mc)) = madd_fusion.get(&avid) {
+                                            let rn = reg_of_val(words, ma, 9);
+                                            let rm = reg_of_val(words, mb, 10);
+                                            let ra = reg_of_val(words, mc, 11);
+                                            words.push(
+                                                0x9B00_0000
+                                                    | (u32::from(rm & 0x1F) << 16)
+                                                    | (u32::from(ra & 0x1F) << 10)
+                                                    | (u32::from(rn & 0x1F) << 5)
+                                                    | u32::from(rd & 0x1F),
+                                            );
+                                        } else if aop.opcode == OpCode::Add
+                                            && imm_b.is_some_and(|v| (0..=4095).contains(&v))
+                                        {
+                                            let rn = reg_of_val(words, aop.a, 9);
+                                            words.push(enc_add_imm(rd, rn, imm_b.unwrap() as u32));
+                                        } else if aop.opcode == OpCode::Add
+                                            && imm_a.is_some_and(|v| (0..=4095).contains(&v))
+                                        {
+                                            let rn = reg_of_val(words, aop.b, 9);
+                                            words.push(enc_add_imm(rd, rn, imm_a.unwrap() as u32));
+                                        } else if aop.opcode == OpCode::Sub
+                                            && imm_b.is_some_and(|v| (0..=4095).contains(&v))
+                                        {
+                                            let rn = reg_of_val(words, aop.a, 9);
+                                            words.push(enc_sub_imm(rd, rn, imm_b.unwrap() as u32));
+                                        } else {
+                                            let rn = reg_of_val(words, aop.a, 9);
+                                            let rm = reg_of_val(words, aop.b, 10);
+                                            let base = match aop.opcode {
+                                                OpCode::Add => 0x8B00_0000,
+                                                OpCode::Sub => 0xCB00_0000,
+                                                _ => 0x9B00_7C00,
+                                            };
+                                            words.push(
+                                                base | (u32::from(rm & 0x1F) << 16)
+                                                    | (u32::from(rn & 0x1F) << 5)
+                                                    | u32::from(rd & 0x1F),
+                                            );
+                                        }
+                                        commit_val(words, rd, avid);
+                                    }
+                                    _ => {}
+                                }
+                            }
+                        };
+                        // Compute condition flags FIRST (before arms reuse condition operand regs!).
+                        // None of the pure ops in `emit_arm` modify NZCV flags (`S = 0`).
+                        let true_cond: u32 = if skip_insts.contains(&br.cond) {
+                            let cop = f.ops[br.cond as usize];
+                            let rn = reg_of_val(words, cop.a, 9);
+                            if let Some(imm) = const_i64(cop.b).filter(|v| (0..=4095).contains(v)) {
+                                words.push(
+                                    0xF100_001F
+                                        | ((imm as u32) << 10)
+                                        | (u32::from(rn & 0x1F) << 5),
+                                );
+                            } else {
+                                let rm = reg_of_val(words, cop.b, 10);
+                                words.push(
+                                    0xEB00_001F
+                                        | (u32::from(rm & 0x1F) << 16)
+                                        | (u32::from(rn & 0x1F) << 5),
+                                );
+                            }
+                            match cop.opcode {
+                                OpCode::Eq => 0x0,    // EQ
+                                OpCode::NotEq => 0x1, // NE
+                                OpCode::Lt => 0xB,    // LT
+                                OpCode::GtEq => 0xA,  // GE
+                                OpCode::Gt => 0xC,    // GT
+                                OpCode::LtEq => 0xD,  // LE
+                                _ => unreachable!(),
+                            }
+                        } else {
+                            let cr = reg_of_val(words, br.cond, 9);
+                            words.push(0xF100_001F | (u32::from(cr & 0x1F) << 5)); // cmp cr, #0
+                            0x1 // NE
+                        };
+                        emit_arm(words, ti, 16); // x16 = then value
+                        emit_arm(words, ei, 17); // x17 = else value
+                        // CSEL sreg, x16, x17, true_cond
+                        words.push(
+                            0x9A80_0000
+                                | (17u32 << 16)
+                                | ((true_cond & 0xF) << 12)
+                                | (16u32 << 5)
+                                | u32::from(sreg & 0x1F),
+                        );
+                        if next_bb_id != Some(join_bb) {
+                            let b_idx = words.len();
+                            words.push(0x1400_0000);
+                            br_patches.push(BranchPatch {
+                                inst_idx: b_idx,
+                                target_bb: join_bb,
+                                kind: BranchKind::Uncond,
+                            });
+                        }
+                        continue;
+                    } else if skip_insts.contains(&br.cond) {
+                        // Fused integer compare-and-branch (`CMP + B.<inv_cond> else_bb`)
+                        let cop = f.ops[br.cond as usize];
+                        let rn = reg_of_val(words, cop.a, 9);
+                        if let Some(imm) = const_i64(cop.b).filter(|v| (0..=4095).contains(v)) {
+                            // CMP Xn, #imm12  (SUBS XZR, Xn, #imm12)
+                            words.push(
+                                0xF100_001F
+                                    | ((imm as u32) << 10)
+                                    | (u32::from(rn & 0x1F) << 5),
+                            );
+                        } else {
+                            let rm = reg_of_val(words, cop.b, 10);
+                            words.push(
+                                0xEB00_001F
+                                    | (u32::from(rm & 0x1F) << 16)
+                                    | (u32::from(rn & 0x1F) << 5),
+                            );
+                        }
+                        let inv_cond: u32 = match cop.opcode {
+                            OpCode::Eq => 0x1,    // NE
+                            OpCode::NotEq => 0x0, // EQ
+                            OpCode::Lt => 0xA,    // GE
+                            OpCode::GtEq => 0xB,  // LT
+                            OpCode::Gt => 0xD,    // LE
+                            OpCode::LtEq => 0xC,  // GT
+                            _ => unreachable!(),
+                        };
+                        let bc_idx = words.len();
+                        words.push(0x5400_0000 | inv_cond);
+                        br_patches.push(BranchPatch {
+                            inst_idx: bc_idx,
+                            target_bb: br.else_bb,
+                            kind: BranchKind::Cond(inv_cond),
+                        });
+                    } else {
+                        let cr = reg_of_val(words, br.cond, 9);
+                        let cbz_idx = words.len();
+                        words.push(0xB400_0000 | u32::from(cr & 0x1F));
+                        br_patches.push(BranchPatch {
+                            inst_idx: cbz_idx,
+                            target_bb: br.else_bb,
+                            kind: BranchKind::Cbz(cr),
+                        });
+                    }
+                    if next_bb_id != Some(br.then_bb) {
+                        let b_idx = words.len();
+                        words.push(0x1400_0000);
+                        br_patches.push(BranchPatch {
+                            inst_idx: b_idx,
+                            target_bb: br.then_bb,
+                            kind: BranchKind::Uncond,
+                        });
+                    }
                 }
                 OpCode::Ret => {
                     load_val(words, 0, op.a);
-                    for (idx, &reg) in regalloc.used_regs.iter().enumerate() {
+                    for (idx, &reg) in callee_saved_used.iter().enumerate() {
                         emit_ldr_fp(words, reg, saved_reg_base + (idx as u32) * 8);
                     }
                     emit_epilogue_any(words, frame_bytes as u64);
                 }
                 OpCode::RetVoid => {
                     emit_mov_imm64(words, 0, 0);
-                    for (idx, &reg) in regalloc.used_regs.iter().enumerate() {
+                    for (idx, &reg) in callee_saved_used.iter().enumerate() {
                         emit_ldr_fp(words, reg, saved_reg_base + (idx as u32) * 8);
                     }
                     emit_epilogue_any(words, frame_bytes as u64);
@@ -594,14 +1471,26 @@ fn compile_fn_arm64(
     }
 
     for bp in br_patches {
-        let target_w = bb_word_starts[&bp.target_bb];
+        let target_w = *bb_word_starts.get(&bp.target_bb).ok_or_else(|| {
+            format!(
+                "missing target block {} (skipped={:?}) in `{}`",
+                bp.target_bb, csel_skipped_bbs, f.name
+            )
+        })?;
         let delta = (target_w as i64) - (bp.inst_idx as i64);
-        if bp.is_cbz_x9 {
-            let imm19 = ((delta as u32) & 0x0007_FFFF) << 5;
-            words[bp.inst_idx] = 0xB400_0009 | imm19;
-        } else {
-            let imm26 = (delta as u32) & 0x03FF_FFFF;
-            words[bp.inst_idx] = 0x1400_0000 | imm26;
+        match bp.kind {
+            BranchKind::Cbz(reg) => {
+                let imm19 = ((delta as u32) & 0x0007_FFFF) << 5;
+                words[bp.inst_idx] = 0xB400_0000 | imm19 | u32::from(reg & 0x1F);
+            }
+            BranchKind::Cond(cond) => {
+                let imm19 = ((delta as u32) & 0x0007_FFFF) << 5;
+                words[bp.inst_idx] = 0x5400_0000 | imm19 | (cond & 0xF);
+            }
+            BranchKind::Uncond => {
+                let imm26 = (delta as u32) & 0x03FF_FFFF;
+                words[bp.inst_idx] = 0x1400_0000 | imm26;
+            }
         }
     }
 

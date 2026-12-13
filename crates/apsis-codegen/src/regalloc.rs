@@ -9,8 +9,10 @@ use apsis_ir::{IrFunction, OpCode, ValueId};
 
 #[derive(Debug, Clone, Default)]
 pub struct RegAllocPlan {
-    /// SSA `ValueId` -> physical hardware register number (e.g. ARM64 `19..=26`).
+    /// SSA `ValueId` -> physical hardware register number (e.g. ARM64 `19..=28`).
     pub value_regs: BTreeMap<ValueId, u8>,
+    /// Mutable local slot index -> physical hardware register number (zero stack traffic in loops).
+    pub slot_regs: BTreeMap<u32, u8>,
     /// Sorted list of callee-saved registers actually used by this function.
     pub used_regs: Vec<u8>,
     /// Number of SSA values that spilled to stack slots.
@@ -21,6 +23,10 @@ impl RegAllocPlan {
     pub fn reg_of(&self, vid: ValueId) -> Option<u8> {
         self.value_regs.get(&vid).copied()
     }
+
+    pub fn slot_reg_of(&self, slot: u32) -> Option<u8> {
+        self.slot_regs.get(&slot).copied()
+    }
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -30,8 +36,19 @@ struct LiveInterval {
     end: usize,
 }
 
-/// Run linear-scan register allocation over `f` using `avail_regs` (e.g. `&[19, 20, 21, 22, 23, 24, 25, 26]`).
+/// Run linear-scan register allocation over `f` using `avail_regs` (e.g. `&[19..=28]`).
 pub fn allocate_registers(f: &IrFunction, avail_regs: &[u8]) -> RegAllocPlan {
+    allocate_registers_opts(f, avail_regs, false)
+}
+
+/// Like `allocate_registers`, with `skip_cheap_imms`: when true (e.g. ARM64), small immediates
+/// (`0..=4095`) and low-bit masks (`2^k - 1`) are folded directly into instructions instead of
+/// consuming callee-saved registers.
+pub fn allocate_registers_opts(
+    f: &IrFunction,
+    avail_regs: &[u8],
+    skip_cheap_imms: bool,
+) -> RegAllocPlan {
     if avail_regs.is_empty() || f.ops.is_empty() {
         return RegAllocPlan::default();
     }
@@ -86,9 +103,16 @@ pub fn allocate_registers(f: &IrFunction, avail_regs: &[u8]) -> RegAllocPlan {
             ) || (op.opcode == OpCode::Move && op.flags == 1);
 
             if is_reg_candidate {
-                let start_p = if op.opcode == OpCode::Param { 0 } else { pos };
-                def_pos.insert(vid, start_p);
-                last_use.entry(vid).or_insert(pos);
+                let is_cheap_const = skip_cheap_imms && op.opcode == OpCode::ConstInt && {
+                    let v = f.int_pool[op.a as usize];
+                    (0..=4095).contains(&v)
+                        || (v > 0 && ((v as u64) & ((v as u64).wrapping_add(1))) == 0)
+                };
+                if !is_cheap_const {
+                    let start_p = if op.opcode == OpCode::Param { 0 } else { pos };
+                    def_pos.insert(vid, start_p);
+                    last_use.entry(vid).or_insert(pos);
+                }
             }
 
             // Record operand uses
@@ -183,11 +207,50 @@ pub fn allocate_registers(f: &IrFunction, avail_regs: &[u8]) -> RegAllocPlan {
         for &(loop_start, loop_end) in &backedges {
             for (&vid, &dpos) in &def_pos {
                 let uend = last_use.get(&vid).copied().unwrap_or(dpos);
-                if dpos < loop_end && uend >= loop_start && uend < loop_end {
+                // Only values defined BEFORE the loop header that are used inside the loop
+                // must remain live across the back-edge to `loop_end`.
+                if dpos < loop_start && uend >= loop_start && uend < loop_end {
                     last_use.insert(vid, loop_end);
                     changed = true;
                 }
             }
+        }
+    }
+
+    // 2b. Promote hottest mutable local slots (`OpCode::Move`) into dedicated callee-saved registers
+    // so loop induction variables & accumulators never touch the stack frame.
+    let mut slot_weight: BTreeMap<u32, usize> = BTreeMap::new();
+    let mut scan_pos = 0usize;
+    for bb in &f.blocks {
+        for &vid in &bb.insts {
+            let op = f.ops[vid as usize];
+            if op.opcode == OpCode::Move {
+                let in_loop = backedges
+                    .iter()
+                    .any(|&(ls, le)| scan_pos >= ls && scan_pos < le);
+                let w = if in_loop { 16 } else { 1 };
+                *slot_weight.entry(op.a).or_insert(0) += w;
+            }
+            scan_pos += 1;
+        }
+    }
+    let mut ranked_slots: Vec<(u32, usize)> = slot_weight.into_iter().collect();
+    ranked_slots.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+
+    let mut slot_regs: BTreeMap<u32, u8> = BTreeMap::new();
+    let mut used_set: BTreeSet<u8> = BTreeSet::new();
+    let mut remaining_regs: Vec<u8> = avail_regs.to_vec();
+    // Keep at least 2 registers for SSA temporaries when `avail_regs` has >= 4 regs.
+    let max_slot_regs = if avail_regs.len() >= 4 {
+        avail_regs.len() - 2
+    } else {
+        avail_regs.len() / 2
+    };
+    for (slot, _weight) in ranked_slots.into_iter().take(max_slot_regs) {
+        if let Some(reg) = remaining_regs.first().copied() {
+            remaining_regs.remove(0);
+            slot_regs.insert(slot, reg);
+            used_set.insert(reg);
         }
     }
 
@@ -205,11 +268,12 @@ pub fn allocate_registers(f: &IrFunction, avail_regs: &[u8]) -> RegAllocPlan {
         .collect();
     intervals.sort_by_key(|iv| (iv.start, iv.end, iv.vid));
 
-    // 4. Linear-scan allocation over `avail_regs`.
+    // 4. Linear-scan allocation over remaining `avail_regs` (preferring front of `avail_regs`,
+    // i.e. caller-saved registers first in leaf functions so prologue/epilogue stays minimal).
     let mut active: Vec<(LiveInterval, u8)> = Vec::new();
-    let mut free_regs: Vec<u8> = avail_regs.iter().copied().rev().collect();
+    let mut free_regs: Vec<u8> = remaining_regs.into_iter().rev().collect();
+    // Wait: `Vec::pop()` pops from the back, so reversing puts front-of-`avail_regs` at the back!
     let mut value_regs: BTreeMap<ValueId, u8> = BTreeMap::new();
-    let mut used_set: BTreeSet<u8> = BTreeSet::new();
     let mut spilled = 0usize;
 
     for iv in intervals {
@@ -237,6 +301,7 @@ pub fn allocate_registers(f: &IrFunction, avail_regs: &[u8]) -> RegAllocPlan {
 
     RegAllocPlan {
         value_regs,
+        slot_regs,
         used_regs: used_set.into_iter().collect(),
         spilled,
     }
