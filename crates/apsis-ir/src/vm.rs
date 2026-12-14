@@ -819,12 +819,30 @@ impl<'a> Vm<'a> {
             "str_byte_at" if args.len() >= 2 => {
                 let b = match &args[0] {
                     Val::Str(s) => {
-                        let idx = args[1].as_i64().max(0) as usize;
-                        s.as_bytes().get(idx).copied().unwrap_or(0) as i64
+                        let raw = args[1].as_i64();
+                        if raw < 0 {
+                            0
+                        } else {
+                            s.as_bytes().get(raw as usize).copied().unwrap_or(0) as i64
+                        }
                     }
                     _ => 0,
                 };
                 Ok(Some(Val::Int(b)))
+            }
+            "str_eq" if args.len() >= 2 => {
+                let eq = match (&args[0], &args[1]) {
+                    (Val::Str(a), Val::Str(b)) => a == b,
+                    _ => false,
+                };
+                Ok(Some(Val::Bool(eq)))
+            }
+            "str_starts_with" if args.len() >= 2 => {
+                let sw = match (&args[0], &args[1]) {
+                    (Val::Str(a), Val::Str(b)) => a.starts_with(b.as_str()),
+                    _ => false,
+                };
+                Ok(Some(Val::Bool(sw)))
             }
             "clock_now_us" => {
                 let ts = self.timeline.record_or_replay_i64("Clock", || {

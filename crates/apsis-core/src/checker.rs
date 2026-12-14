@@ -2435,6 +2435,11 @@ impl Checker {
                             name: "Arena".to_string(),
                         };
                     }
+                    "str_eq" | "str_starts_with" if arg_tys.len() == 2 => {
+                        return Ty::Named {
+                            name: "bool".to_string(),
+                        };
+                    }
                     "arena_push" | "arena_get" | "arena_len" | "arena_cap" | "len" | "str_len"
                     | "str_byte_at" => {
                         if callee_name == "arena_get" && arg_tys.len() >= 2 && arg_tys[1].1.is_secret() {

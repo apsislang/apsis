@@ -1217,6 +1217,8 @@ struct FnBuilder<'a> {
     struct_locals: BTreeMap<String, String>,
     array_arenas: BTreeSet<String>,
     array_lens: BTreeMap<String, (usize, IrType)>,
+    str_lits: BTreeMap<String, String>,
+    str_indexed_vars: BTreeSet<String>,
     tuple_locals: BTreeMap<String, Vec<IrType>>,
     slot_values: BTreeMap<u32, ValueId>,
     fn_ret_types: &'a BTreeMap<String, IrType>,
@@ -1402,6 +1404,9 @@ fn lower_fn(
         num_locals: 0,
     };
 
+    let mut str_indexed_vars = BTreeSet::new();
+    collect_str_indexed_vars(&f.body, &mut str_indexed_vars);
+
     let mut b = FnBuilder {
         func,
         cur_bb: 0,
@@ -1411,6 +1416,8 @@ fn lower_fn(
         struct_locals: BTreeMap::new(),
         array_arenas: BTreeSet::new(),
         array_lens: BTreeMap::new(),
+        str_lits: BTreeMap::new(),
+        str_indexed_vars,
         tuple_locals: BTreeMap::new(),
         slot_values: BTreeMap::new(),
         fn_ret_types,
@@ -1505,7 +1512,37 @@ fn lower_stmts(b: &mut FnBuilder<'_>, stmts: &[Stmt]) {
                 // Mutable integer array literal `mut arr := [e0, e1, ...]` lowers to zero-heap
                 // `arena_new(N)` + `arena_push` so `arr[i]` and `arr[i] = v` work natively on all 6 targets!
                 if *is_mut {
-                    if let Expr::ArrayLit { elements, .. } = init.as_ref() {
+                    if let Expr::StringLit { value, .. } = init.as_ref() {
+                    b.str_lits.insert(name.clone(), value.clone());
+                    if !value.is_empty() && b.str_indexed_vars.contains(name) {
+                        let bytes = value.as_bytes();
+                        let cap_v = b.const_int(bytes.len() as i64);
+                        let cidx = b.func.calls.len() as u32;
+                        b.func.calls.push(CallExtra {
+                            callee: "arena_new".to_string(),
+                            args: vec![cap_v],
+                            inout_slots: Vec::new(),
+                        });
+                        let av = b.emit(OpCode::Call, IrType::I64, 0, cidx, 0);
+                        let buf_name = format!("__str_bytes_{name}");
+                        b.alloc_slot(&buf_name, IrType::I64, av);
+                        let &(slot, _) = b.locals.get(&buf_name).unwrap();
+                        for &byte in bytes {
+                            let bv = b.const_int(byte as i64);
+                            let (cur_a, _) = b.read_var(&buf_name);
+                            let pidx = b.func.calls.len() as u32;
+                            b.func.calls.push(CallExtra {
+                                callee: "arena_push".to_string(),
+                                args: vec![cur_a, bv],
+                                inout_slots: vec![(0, slot)],
+                            });
+                            let _ = b.emit(OpCode::Call, IrType::I64, 0, pidx, 0);
+                            let reloaded = b.emit(OpCode::Move, IrType::I64, 1, slot, 0);
+                            b.slot_values.insert(slot, reloaded);
+                        }
+                    }
+                }
+                if let Expr::ArrayLit { elements, .. } = init.as_ref() {
                         if !elements.is_empty()
                             && elements
                                 .iter()
@@ -1537,6 +1574,36 @@ fn lower_stmts(b: &mut FnBuilder<'_>, stmts: &[Stmt]) {
                                 b.slot_values.insert(slot, reloaded);
                             }
                             continue;
+                        }
+                    }
+                }
+                if let Expr::StringLit { value, .. } = init.as_ref() {
+                    b.str_lits.insert(name.clone(), value.clone());
+                    if !value.is_empty() && b.str_indexed_vars.contains(name) {
+                        let bytes = value.as_bytes();
+                        let cap_v = b.const_int(bytes.len() as i64);
+                        let cidx = b.func.calls.len() as u32;
+                        b.func.calls.push(CallExtra {
+                            callee: "arena_new".to_string(),
+                            args: vec![cap_v],
+                            inout_slots: Vec::new(),
+                        });
+                        let av = b.emit(OpCode::Call, IrType::I64, 0, cidx, 0);
+                        let buf_name = format!("__str_bytes_{name}");
+                        b.alloc_slot(&buf_name, IrType::I64, av);
+                        let &(slot, _) = b.locals.get(&buf_name).unwrap();
+                        for &byte in bytes {
+                            let bv = b.const_int(byte as i64);
+                            let (cur_a, _) = b.read_var(&buf_name);
+                            let pidx = b.func.calls.len() as u32;
+                            b.func.calls.push(CallExtra {
+                                callee: "arena_push".to_string(),
+                                args: vec![cur_a, bv],
+                                inout_slots: vec![(0, slot)],
+                            });
+                            let _ = b.emit(OpCode::Call, IrType::I64, 0, pidx, 0);
+                            let reloaded = b.emit(OpCode::Move, IrType::I64, 1, slot, 0);
+                            b.slot_values.insert(slot, reloaded);
                         }
                     }
                 }
@@ -3644,19 +3711,105 @@ fn lower_expr(b: &mut FnBuilder<'_>, expr: &Expr) -> (ValueId, IrType) {
                     return (b.const_int(elements.len() as i64), IrType::I64);
                 } else if let Expr::StringLit { value, .. } = &args[0].expr {
                     return (b.const_int(value.len() as i64), IrType::I64);
+                } else if let Expr::Path { segments, .. } = &args[0].expr {
+                    if segments.len() == 1 {
+                        if let Some(s) = b.str_lits.get(&segments[0]) {
+                            return (b.const_int(s.len() as i64), IrType::I64);
+                        }
+                    }
                 }
             }
             if callee_name == "str_len" && args.len() == 1 {
-                if let Expr::StringLit { value, .. } = &args[0].expr {
-                    return (b.const_int(value.len() as i64), IrType::I64);
+                if let Some(s) = resolve_known_str(b, &args[0].expr) {
+                    return (b.const_int(s.len() as i64), IrType::I64);
+                }
+            }
+            if callee_name == "str_eq" && args.len() == 2 {
+                if let (Some(a), Some(c)) = (
+                    resolve_known_str(b, &args[0].expr),
+                    resolve_known_str(b, &args[1].expr),
+                ) {
+                    return (
+                        b.emit(OpCode::ConstBool, IrType::Bool, 0, u32::from(a == c), 0),
+                        IrType::Bool,
+                    );
+                }
+            }
+            if callee_name == "str_starts_with" && args.len() == 2 {
+                if let (Some(a), Some(p)) = (
+                    resolve_known_str(b, &args[0].expr),
+                    resolve_known_str(b, &args[1].expr),
+                ) {
+                    return (
+                        b.emit(
+                            OpCode::ConstBool,
+                            IrType::Bool,
+                            0,
+                            u32::from(a.starts_with(p.as_str())),
+                            0,
+                        ),
+                        IrType::Bool,
+                    );
                 }
             }
             if callee_name == "str_byte_at" && args.len() == 2 {
-                if let (Expr::StringLit { value, .. }, Expr::IntLit { value: idx, .. }) =
-                    (&args[0].expr, &args[1].expr)
-                {
-                    let byte = value.as_bytes().get(*idx as usize).copied().unwrap_or(0) as i64;
-                    return (b.const_int(byte), IrType::I64);
+                if let Some(s) = resolve_known_str(b, &args[0].expr) {
+                    if let Expr::IntLit { value: idx, .. } = &args[1].expr {
+                        let byte = if *idx < 0 {
+                            0
+                        } else {
+                            s.as_bytes().get(*idx as usize).copied().unwrap_or(0) as i64
+                        };
+                        return (b.const_int(byte), IrType::I64);
+                    }
+                    if let Expr::Path { segments, .. } = &args[0].expr {
+                        if segments.len() == 1 {
+                            let buf_name = format!("__str_bytes_{}", segments[0]);
+                            if b.locals.contains_key(&buf_name) {
+                                let slen = s.len() as i64;
+                                let (iv, _) = lower_expr(b, &args[1].expr);
+                                let zero = b.const_int(0);
+                                let len_v = b.const_int(slen);
+                                let ge0 = b.emit(OpCode::GtEq, IrType::Bool, 0, iv, zero);
+                                let lt_n = b.emit(OpCode::Lt, IrType::Bool, 0, iv, len_v);
+                                let in_bounds = b.emit(OpCode::And, IrType::Bool, 0, ge0, lt_n);
+
+                                let res_slot = b.func.num_locals;
+                                b.func.num_locals += 1;
+                                let ok_bb = b.new_block("str_idx_ok");
+                                let oob_bb = b.new_block("str_idx_oob");
+                                let merge_bb = b.new_block("str_idx_merge");
+                                let br_idx = b.func.branches.len() as u32;
+                                b.func.branches.push(BranchExtra {
+                                    cond: in_bounds,
+                                    then_bb: ok_bb,
+                                    else_bb: oob_bb,
+                                });
+                                b.emit(OpCode::BranchIf, IrType::Void, 0, br_idx, 0);
+
+                                b.cur_bb = ok_bb;
+                                let (rv, _) = b.read_var(&buf_name);
+                                let gidx = b.func.calls.len() as u32;
+                                b.func.calls.push(CallExtra {
+                                    callee: "arena_get".to_string(),
+                                    args: vec![rv, iv],
+                                    inout_slots: Vec::new(),
+                                });
+                                let ch = b.emit(OpCode::Call, IrType::I64, 0, gidx, 0);
+                                b.emit(OpCode::Move, IrType::I64, 0, res_slot, ch);
+                                b.emit(OpCode::Jump, IrType::Void, 0, merge_bb, 0);
+
+                                b.cur_bb = oob_bb;
+                                let z = b.const_int(0);
+                                b.emit(OpCode::Move, IrType::I64, 0, res_slot, z);
+                                b.emit(OpCode::Jump, IrType::Void, 0, merge_bb, 0);
+
+                                b.cur_bb = merge_bb;
+                                let out = b.emit(OpCode::Move, IrType::I64, 1, res_slot, 0);
+                                return (out, IrType::I64);
+                            }
+                        }
+                    }
                 }
             }
 
@@ -4219,6 +4372,138 @@ fn emit_pattern_cond(b: &mut FnBuilder<'_>, pat: &Pattern, scrut_v: u32) -> Opti
                 b.emit(OpCode::VariantTagEq, IrType::Bool, 0, scrut_v, sidx)
             };
             Some(cond)
+        }
+    }
+}
+
+fn resolve_known_str(b: &FnBuilder<'_>, expr: &Expr) -> Option<String> {
+    match expr {
+        Expr::StringLit { value, .. } => Some(value.clone()),
+        Expr::Path { segments, .. } if segments.len() == 1 => {
+            b.str_lits.get(&segments[0]).cloned()
+        }
+        _ => None,
+    }
+}
+
+fn collect_str_indexed_vars(stmts: &[Stmt], out: &mut BTreeSet<String>) {
+    fn visit_expr(e: &Expr, out: &mut BTreeSet<String>) {
+        match e {
+            Expr::Call { callee, args, .. } => {
+                if let Expr::Path { segments, .. } = callee.as_ref() {
+                    if segments.len() == 1 && segments[0] == "str_byte_at" && !args.is_empty() {
+                        if let Expr::Path { segments: s, .. } = &args[0].expr {
+                            if s.len() == 1 {
+                                out.insert(s[0].clone());
+                            }
+                        }
+                    }
+                }
+                visit_expr(callee, out);
+                for a in args {
+                    visit_expr(&a.expr, out);
+                }
+            }
+            Expr::MethodCall { receiver, args, .. } => {
+                visit_expr(receiver, out);
+                for a in args {
+                    visit_expr(&a.expr, out);
+                }
+            }
+            Expr::Binary { lhs, rhs, .. } => {
+                visit_expr(lhs, out);
+                visit_expr(rhs, out);
+            }
+            Expr::UnaryNeg { inner: expr, .. }
+            | Expr::UnaryNot { inner: expr, .. }
+            | Expr::Try { inner: expr, .. }
+            | Expr::FieldAccess { receiver: expr, .. } => visit_expr(expr, out),
+            Expr::Index { receiver, index, .. } => {
+                visit_expr(receiver, out);
+                visit_expr(index, out);
+            }
+            Expr::IfExpr {
+                cond,
+                then_expr,
+                else_expr,
+                ..
+            } => {
+                visit_expr(cond, out);
+                visit_expr(then_expr, out);
+                visit_expr(else_expr, out);
+            }
+            Expr::MatchExpr {
+                scrutinee, arms, ..
+            } => {
+                visit_expr(scrutinee, out);
+                for arm in arms {
+                    if let Some(g) = &arm.guard {
+                        visit_expr(g, out);
+                    }
+                    collect_str_indexed_vars(&arm.body, out);
+                }
+            }
+            Expr::ArrayLit { elements, .. } | Expr::Tuple { elements, .. } => {
+                for el in elements {
+                    visit_expr(el, out);
+                }
+            }
+            Expr::StructInit { fields, .. } => {
+                for (_, fe) in fields {
+                    visit_expr(fe, out);
+                }
+            }
+            Expr::Closure { body, .. } => visit_expr(body, out),
+            _ => {}
+        }
+    }
+
+    for s in stmts {
+        match s {
+            Stmt::Let { init, .. }
+            | Stmt::Assign { value: init, .. }
+            | Stmt::IndexAssign { value: init, .. }
+            | Stmt::Expr { expr: init, .. }
+            | Stmt::Defer { expr: init, .. } => visit_expr(init, out),
+            Stmt::Return { expr: Some(e), .. } => visit_expr(e, out),
+            Stmt::If {
+                cond,
+                then_body,
+                else_body,
+                ..
+            } => {
+                visit_expr(cond, out);
+                collect_str_indexed_vars(then_body, out);
+                collect_str_indexed_vars(else_body, out);
+            }
+            Stmt::While { cond, body, .. } => {
+                visit_expr(cond, out);
+                collect_str_indexed_vars(body, out);
+            }
+            Stmt::ForRange {
+                start, end, body, ..
+            } => {
+                visit_expr(start, out);
+                visit_expr(end, out);
+                collect_str_indexed_vars(body, out);
+            }
+            Stmt::ForIn { iter, body, .. } => {
+                visit_expr(iter, out);
+                collect_str_indexed_vars(body, out);
+            }
+            Stmt::Match {
+                scrutinee, arms, ..
+            } => {
+                visit_expr(scrutinee, out);
+                for arm in arms {
+                    if let Some(g) = &arm.guard {
+                        visit_expr(g, out);
+                    }
+                    collect_str_indexed_vars(&arm.body, out);
+                }
+            }
+            Stmt::GhostBlock { body, .. } => collect_str_indexed_vars(body, out),
+            _ => {}
         }
     }
 }

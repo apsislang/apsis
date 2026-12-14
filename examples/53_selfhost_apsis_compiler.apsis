@@ -1,0 +1,241 @@
+// Example 53: Self-Hosted Apsis-to-ARM64 Compiler (Lexing Real Source Strings)
+//
+// Uses dynamic `str_byte_at(src, i)`, `str_len(src)`, `str_eq`, and `str_starts_with`
+// natively across VM, ARM64, x86_64, RISC-V, and Wasm32 to lex a real Apsis source
+// string (`"x := 10; y := 4; return x * y + 2"`), compile it to real 32-bit ARMv8-A
+// machine-code words in a linear `~Arena`, and verify execution via an in-Apsis ARM64
+// instruction decoder.
+
+// ARMv8-A 32-bit machine-code encoders
+const fn enc_movz(rd: i64, imm16: i64) -> i64 {
+    return 0xD2800000 | ((imm16 & 0xFFFF) << 5) | (rd & 31)
+}
+
+const fn enc_add(rd: i64, rn: i64, rm: i64) -> i64 {
+    return 0x8B000000 | ((rm & 31) << 16) | ((rn & 31) << 5) | (rd & 31)
+}
+
+const fn enc_sub(rd: i64, rn: i64, rm: i64) -> i64 {
+    return 0xCB000000 | ((rm & 31) << 16) | ((rn & 31) << 5) | (rd & 31)
+}
+
+const fn enc_mul(rd: i64, rn: i64, rm: i64) -> i64 {
+    return 0x9B007C00 | ((rm & 31) << 16) | ((rn & 31) << 5) | (rd & 31)
+}
+
+const fn enc_mov(rd: i64, rm: i64) -> i64 {
+    // ORR Xd, XZR, Xm
+    return 0xAA0003E0 | ((rm & 31) << 16) | (rd & 31)
+}
+
+const fn enc_ret() -> i64 {
+    return 0xD65F03C0
+}
+
+// Self-hosted ARM64 machine-code verifier/interpreter for emitted instruction streams
+fn run_emitted_arm64(inout code: ~Arena, n_insts: i64) -> i64 {
+    mut regs := [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+    for pc in 0..n_insts {
+        w := arena_get(code, pc)
+        if w == enc_ret() {
+            return regs[0]
+        }
+        rd := w & 31
+        rn := (w >> 5) & 31
+        rm := (w >> 16) & 31
+        op8 := (w >> 24) & 255
+        if op8 == 0xD2 {
+            // MOVZ Xd, #imm16
+            imm := (w >> 5) & 0xFFFF
+            if rd < 16 {
+                regs[rd] = imm
+            }
+        } else if op8 == 0x8B {
+            // ADD Xd, Xn, Xm
+            if rd < 16 && rn < 16 && rm < 16 {
+                regs[rd] = regs[rn] + regs[rm]
+            }
+        } else if op8 == 0xCB {
+            // SUB Xd, Xn, Xm
+            if rd < 16 && rn < 16 && rm < 16 {
+                regs[rd] = regs[rn] - regs[rm]
+            }
+        } else if op8 == 0x9B {
+            // MUL Xd, Xn, Xm
+            if rd < 16 && rn < 16 && rm < 16 {
+                regs[rd] = regs[rn] * regs[rm]
+            }
+        } else if op8 == 0xAA {
+            // MOV Xd, Xm
+            if rd < 16 && rm < 16 {
+                regs[rd] = regs[rm]
+            }
+        }
+    }
+    return regs[0]
+}
+
+// Compile a real Apsis source string into ARM64 machine code and execute it
+fn compile_apsis_source_to_arm64() -> i64 {
+    src := "x := 10; y := 4; return x * y + 2"
+    n := str_len(src)
+
+    // Token kinds: 1=INT, 2=IDENT(single-letter var), 3=KW_RETURN, 4=ASSIGN(:=),
+    //              5=PLUS, 6=MINUS, 7=MUL, 8=SEMI
+    mut tk := [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+    mut tv := [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+    mut nt := 0
+    mut i := 0
+
+    // 1. Lexer over real UTF-8 string bytes via dynamic `str_byte_at(src, i)`
+    while i < n {
+        ch := str_byte_at(src, i)
+        if ch == 32 || ch == 9 || ch == 10 {
+            i += 1
+            continue
+        }
+        if ch >= 48 && ch <= 57 {
+            mut num := 0
+            while i < n && str_byte_at(src, i) >= 48 && str_byte_at(src, i) <= 57 {
+                num = num * 10 + (str_byte_at(src, i) - 48)
+                i += 1
+            }
+            tk[nt] = 1
+            tv[nt] = num
+            nt += 1
+        } else if ch >= 97 && ch <= 122 {
+            // Check keyword `return` (length 6: 'r','e','t','u','r','n')
+            if ch == 114 && str_byte_at(src, i + 1) == 101 && str_byte_at(src, i + 2) == 116
+                && str_byte_at(src, i + 3) == 117 && str_byte_at(src, i + 4) == 114
+                && str_byte_at(src, i + 5) == 110
+            {
+                tk[nt] = 3
+                tv[nt] = 0
+                nt += 1
+                i += 6
+            } else {
+                // Single-letter variable identifier (`a`..`z` -> var slot 0..25)
+                tk[nt] = 2
+                tv[nt] = ch - 97
+                nt += 1
+                i += 1
+            }
+        } else if ch == 58 && str_byte_at(src, i + 1) == 61 {
+            // ':='
+            tk[nt] = 4
+            nt += 1
+            i += 2
+        } else if ch == 43 {
+            tk[nt] = 5
+            nt += 1
+            i += 1
+        } else if ch == 45 {
+            tk[nt] = 6
+            nt += 1
+            i += 1
+        } else if ch == 42 {
+            tk[nt] = 7
+            nt += 1
+            i += 1
+        } else if ch == 59 {
+            tk[nt] = 8
+            nt += 1
+            i += 1
+        } else {
+            i += 1
+        }
+    }
+
+    // 2. Direct ARM64 Codegen into linear `~Arena`
+    // Map variables `x` (23) -> r9, `y` (24) -> r10, temporaries -> r1..r4
+    mut code := arena_new(64)
+    defer arena_free(take code)
+
+    mut var_reg := [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+    mut next_var_reg := 9
+    mut pos := 0
+
+    while pos < nt {
+        if tk[pos] == 2 && pos + 2 < nt && tk[pos + 1] == 4 {
+            // `<ident> := <int>;`
+            vid := tv[pos]
+            imm := tv[pos + 2]
+            reg := next_var_reg
+            next_var_reg += 1
+            var_reg[vid] = reg
+            arena_push(inout code, enc_movz(reg, imm))
+            pos += 3
+            if pos < nt && tk[pos] == 8 {
+                pos += 1
+            }
+        } else if tk[pos] == 3 {
+            // `return <lhs> * <rhs> + <const>` (precedence-aware expression codegen)
+            pos += 1
+            // Load first operand into r1
+            if tk[pos] == 2 {
+                arena_push(inout code, enc_mov(1, var_reg[tv[pos]]))
+            } else {
+                arena_push(inout code, enc_movz(1, tv[pos]))
+            }
+            pos += 1
+
+            // Handle `*` terms first (higher precedence)
+            while pos < nt && tk[pos] == 7 {
+                pos += 1
+                if tk[pos] == 2 {
+                    arena_push(inout code, enc_mov(2, var_reg[tv[pos]]))
+                } else {
+                    arena_push(inout code, enc_movz(2, tv[pos]))
+                }
+                arena_push(inout code, enc_mul(1, 1, 2))
+                pos += 1
+            }
+
+            // Handle `+` / `-` terms
+            while pos < nt && (tk[pos] == 5 || tk[pos] == 6) {
+                op := tk[pos]
+                pos += 1
+                if tk[pos] == 2 {
+                    arena_push(inout code, enc_mov(2, var_reg[tv[pos]]))
+                } else {
+                    arena_push(inout code, enc_movz(2, tv[pos]))
+                }
+                if op == 5 {
+                    arena_push(inout code, enc_add(1, 1, 2))
+                } else {
+                    arena_push(inout code, enc_sub(1, 1, 2))
+                }
+                pos += 1
+            }
+
+            // Return value in x0 + RET
+            arena_push(inout code, enc_mov(0, 1))
+            arena_push(inout code, enc_ret())
+            pos = nt
+        } else {
+            pos += 1
+        }
+    }
+
+    n_insts := arena_len(code)
+    return run_emitted_arm64(inout code, n_insts)
+}
+
+@test
+fn test_string_builtins_and_selfhost_compiler() -> i64 {
+    header := "fn main() -> i64"
+    if !str_starts_with(header, "fn ") { return 1 }
+    if !str_eq(header, "fn main() -> i64") { return 2 }
+    if str_eq(header, "fn other()") { return 3 }
+    if str_len(header) != 16 { return 4 }
+    if str_byte_at(header, 0) != 102 { return 5 } // 'f'
+    if str_byte_at(header, 99) != 0 { return 6 }  // out-of-bounds -> 0
+
+    res := compile_apsis_source_to_arm64()
+    if res != 42 { return 7 }
+    return 0
+}
+
+fn main() -> i64 {
+    return compile_apsis_source_to_arm64()
+}

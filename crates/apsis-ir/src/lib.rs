@@ -763,4 +763,31 @@ mod tests {
         let (res, _) = vm.call_fn("main", vec![]).expect("vm ok");
         assert_eq!(res, Val::Int(42));
     }
+
+    #[test]
+    fn lowers_dynamic_str_byte_at_str_len_str_eq_and_str_starts_with() {
+        let src = r#"
+            fn main() -> i64 {
+                s := "apsis42"
+                if !str_starts_with(s, "apsis") { return 1 }
+                if !str_eq(s, "apsis42") { return 2 }
+                if str_eq(s, "other") { return 3 }
+                mut sum := 0
+                for i in 0..str_len(s) {
+                    b := str_byte_at(s, i)
+                    if b >= 48 && b <= 57 {
+                        sum = sum * 10 + (b - 48)
+                    }
+                }
+                if str_byte_at(s, 99) != 0 { return 4 }
+                return sum
+            }
+        "#;
+        let ast = apsis_core::parse_source(src).expect("parse ok");
+        apsis_core::check_source(src).expect("check ok");
+        let ir = lower_module(&ast);
+        let mut vm = Vm::new(&ir, Timeline::new_live());
+        let (res, _) = vm.call_fn("main", vec![]).expect("vm ok");
+        assert_eq!(res, Val::Int(42));
+    }
 }
