@@ -422,6 +422,15 @@ pub enum Expr {
         handler: Option<Box<Expr>>,
         span: Span,
     },
+    OrElse {
+        expr: Box<Expr>,
+        fallback: Vec<Stmt>,
+        span: Span,
+    },
+    EmbedFile {
+        path: String,
+        span: Span,
+    },
 }
 
 impl Expr {
@@ -446,7 +455,9 @@ impl Expr {
             | Expr::Closure { span, .. }
             | Expr::IfExpr { span, .. }
             | Expr::MatchExpr { span, .. }
-            | Expr::Handle { span, .. } => *span,
+            | Expr::Handle { span, .. }
+            | Expr::OrElse { span, .. }
+            | Expr::EmbedFile { span, .. } => *span,
         }
     }
 }

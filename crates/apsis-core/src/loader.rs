@@ -1425,7 +1425,201 @@ pub fn resolve_source_with_imports(
 
     merged_items.append(&mut root.items);
     root.items = deduplicate_decls(merged_items);
+    expand_embed_files(&mut root.items, base_dir)?;
     Ok(root)
+}
+
+fn expand_embed_files(items: &mut [Item], base_dir: Option<&Path>) -> Result<(), Vec<Diagnostic>> {
+    fn visit_expr(
+        expr: &mut crate::ast::Expr,
+        base_dir: Option<&Path>,
+        diags: &mut Vec<Diagnostic>,
+    ) {
+        use crate::ast::Expr;
+        match expr {
+            Expr::EmbedFile { path, span } => {
+                let resolved = if Path::new(path.as_str()).is_absolute() {
+                    PathBuf::from(path.as_str())
+                } else if let Some(dir) = base_dir {
+                    dir.join(path.as_str())
+                } else {
+                    PathBuf::from(path.as_str())
+                };
+                match fs::read_to_string(&resolved) {
+                    Ok(contents) => {
+                        let s = *span;
+                        *expr = Expr::StringLit {
+                            prefix: None,
+                            value: contents,
+                            span: s,
+                        };
+                    }
+                    Err(e) => {
+                        diags.push(Diagnostic::error(
+                            "E0023",
+                            format!(
+                                "`@embed_file(\"{path}\")` failed reading `{}`: {e}",
+                                resolved.display()
+                            ),
+                            *span,
+                        ));
+                    }
+                }
+            }
+            Expr::ArrayLit { elements, .. } | Expr::Tuple { elements, .. } => {
+                for e in elements {
+                    visit_expr(e, base_dir, diags);
+                }
+            }
+            Expr::StructInit { fields, .. } => {
+                for (_, e) in fields {
+                    visit_expr(e, base_dir, diags);
+                }
+            }
+            Expr::Call { callee, args, .. } => {
+                visit_expr(callee, base_dir, diags);
+                for a in args {
+                    visit_expr(&mut a.expr, base_dir, diags);
+                }
+            }
+            Expr::MethodCall { receiver, args, .. } => {
+                visit_expr(receiver, base_dir, diags);
+                for a in args {
+                    visit_expr(&mut a.expr, base_dir, diags);
+                }
+            }
+            Expr::FieldAccess { receiver, .. } => visit_expr(receiver, base_dir, diags),
+            Expr::Index {
+                receiver, index, ..
+            } => {
+                visit_expr(receiver, base_dir, diags);
+                visit_expr(index, base_dir, diags);
+            }
+            Expr::Try { inner, .. }
+            | Expr::UnaryNeg { inner, .. }
+            | Expr::UnaryNot { inner, .. } => visit_expr(inner, base_dir, diags),
+            Expr::Binary { lhs, rhs, .. } => {
+                visit_expr(lhs, base_dir, diags);
+                visit_expr(rhs, base_dir, diags);
+            }
+            Expr::Closure { body, .. } => visit_expr(body, base_dir, diags),
+            Expr::IfExpr {
+                cond,
+                then_expr,
+                else_expr,
+                ..
+            } => {
+                visit_expr(cond, base_dir, diags);
+                visit_expr(then_expr, base_dir, diags);
+                visit_expr(else_expr, base_dir, diags);
+            }
+            Expr::MatchExpr {
+                scrutinee, arms, ..
+            } => {
+                visit_expr(scrutinee, base_dir, diags);
+                for arm in arms {
+                    if let Some(g) = &mut arm.guard {
+                        visit_expr(g, base_dir, diags);
+                    }
+                    visit_stmts(&mut arm.body, base_dir, diags);
+                }
+            }
+            Expr::OrElse { expr: inner, fallback, .. } => {
+                visit_expr(inner, base_dir, diags);
+                visit_stmts(fallback, base_dir, diags);
+            }
+            Expr::Handle {
+                expr: inner,
+                arms,
+                handler,
+                ..
+            } => {
+                visit_expr(inner, base_dir, diags);
+                for a in arms {
+                    visit_expr(&mut a.body, base_dir, diags);
+                }
+                if let Some(h) = handler {
+                    visit_expr(h, base_dir, diags);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn visit_stmts(
+        stmts: &mut [crate::ast::Stmt],
+        base_dir: Option<&Path>,
+        diags: &mut Vec<Diagnostic>,
+    ) {
+        use crate::ast::Stmt;
+        for s in stmts {
+            match s {
+                Stmt::Let { init, .. }
+                | Stmt::Assign { value: init, .. }
+                | Stmt::IndexAssign { value: init, .. }
+                | Stmt::Expr { expr: init, .. }
+                | Stmt::Defer { expr: init, .. } => visit_expr(init, base_dir, diags),
+                Stmt::Return { expr: Some(e), .. } => visit_expr(e, base_dir, diags),
+                Stmt::If {
+                    cond,
+                    then_body,
+                    else_body,
+                    ..
+                } => {
+                    visit_expr(cond, base_dir, diags);
+                    visit_stmts(then_body, base_dir, diags);
+                    visit_stmts(else_body, base_dir, diags);
+                }
+                Stmt::While { cond, body, .. } => {
+                    visit_expr(cond, base_dir, diags);
+                    visit_stmts(body, base_dir, diags);
+                }
+                Stmt::ForRange {
+                    start, end, body, ..
+                } => {
+                    visit_expr(start, base_dir, diags);
+                    visit_expr(end, base_dir, diags);
+                    visit_stmts(body, base_dir, diags);
+                }
+                Stmt::ForIn { iter, body, .. } => {
+                    visit_expr(iter, base_dir, diags);
+                    visit_stmts(body, base_dir, diags);
+                }
+                Stmt::Match {
+                    scrutinee, arms, ..
+                } => {
+                    visit_expr(scrutinee, base_dir, diags);
+                    for arm in arms {
+                        if let Some(g) = &mut arm.guard {
+                            visit_expr(g, base_dir, diags);
+                        }
+                        visit_stmts(&mut arm.body, base_dir, diags);
+                    }
+                }
+                Stmt::GhostBlock { body, .. } => visit_stmts(body, base_dir, diags),
+                _ => {}
+            }
+        }
+    }
+
+    let mut diags = Vec::new();
+    for item in items {
+        match item {
+            Item::ConstDecl { value, .. } => visit_expr(value, base_dir, &mut diags),
+            Item::FnDecl(f) => visit_stmts(&mut f.body, base_dir, &mut diags),
+            Item::ImplDecl { methods, .. } => {
+                for m in methods {
+                    visit_stmts(&mut m.body, base_dir, &mut diags);
+                }
+            }
+            _ => {}
+        }
+    }
+    if diags.is_empty() {
+        Ok(())
+    } else {
+        Err(diags)
+    }
 }
 
 fn enforce_import_capability_firewall(

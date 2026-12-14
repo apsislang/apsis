@@ -914,6 +914,7 @@ fn collect_free_vars(
         Expr::UnaryNeg { inner, .. } | Expr::UnaryNot { inner, .. } | Expr::Try { inner, .. } => {
             rec(inner, out)
         }
+        Expr::OrElse { expr, .. } => rec(expr, out),
         Expr::Call { callee, args, .. } => {
             if !matches!(callee.as_ref(), Expr::Path { segments, .. } if segments.len() == 1) {
                 rec(callee, out);
@@ -982,7 +983,11 @@ fn collect_free_vars(
                 rec(h, out);
             }
         }
-        Expr::IntLit { .. } | Expr::FloatLit { .. } | Expr::StringLit { .. } | Expr::BoolLit { .. } => {}
+        Expr::IntLit { .. }
+        | Expr::FloatLit { .. }
+        | Expr::StringLit { .. }
+        | Expr::BoolLit { .. }
+        | Expr::EmbedFile { .. } => {}
     }
 }
 
@@ -3237,6 +3242,62 @@ fn lower_expr(b: &mut FnBuilder<'_>, expr: &Expr) -> (ValueId, IrType) {
             let (v, _) = lower_expr(b, inner);
             (b.emit(OpCode::Not, IrType::Bool, 0, v, 0), IrType::Bool)
         }
+        Expr::EmbedFile { path, .. } => {
+            let contents = std::fs::read_to_string(path).unwrap_or_default();
+            let sidx = b.intern_str(&contents);
+            (b.emit(OpCode::ConstStr, IrType::Str, 0, sidx, 0), IrType::Str)
+        }
+        Expr::OrElse { expr, fallback, .. } => {
+            let (packed, pty) = lower_expr(b, expr);
+            if pty != IrType::I64 {
+                return (packed, pty);
+            }
+            let is_ok = tagged_is_ok(b, packed);
+            let res_slot = b.func.num_locals;
+            b.func.num_locals += 1;
+            let ok_bb = b.new_block("or_ok");
+            let err_bb = b.new_block("or_err");
+            let merge_bb = b.new_block("or_merge");
+            let br_idx = b.func.branches.len() as u32;
+            b.func.branches.push(BranchExtra {
+                cond: is_ok,
+                then_bb: ok_bb,
+                else_bb: err_bb,
+            });
+            b.emit(OpCode::BranchIf, IrType::Void, 0, br_idx, 0);
+
+            b.cur_bb = ok_bb;
+            let ok_val = unpack_tagged_signed(b, packed);
+            b.emit(OpCode::Move, IrType::I64, 0, res_slot, ok_val);
+            b.emit(OpCode::Jump, IrType::Void, 0, merge_bb, 0);
+
+            b.cur_bb = err_bb;
+            if let Some((last, prefix)) = fallback.split_last() {
+                lower_stmts(b, prefix);
+                if !b.is_terminated(b.cur_bb) {
+                    if let Stmt::Expr { expr: fb_expr, .. } = last {
+                        let (fv, _) = lower_expr(b, fb_expr);
+                        b.emit(OpCode::Move, IrType::I64, 0, res_slot, fv);
+                        b.emit(OpCode::Jump, IrType::Void, 0, merge_bb, 0);
+                    } else {
+                        lower_stmts(b, std::slice::from_ref(last));
+                        if !b.is_terminated(b.cur_bb) {
+                            let z = b.const_int(0);
+                            b.emit(OpCode::Move, IrType::I64, 0, res_slot, z);
+                            b.emit(OpCode::Jump, IrType::Void, 0, merge_bb, 0);
+                        }
+                    }
+                }
+            } else {
+                let z = b.const_int(0);
+                b.emit(OpCode::Move, IrType::I64, 0, res_slot, z);
+                b.emit(OpCode::Jump, IrType::Void, 0, merge_bb, 0);
+            }
+
+            b.cur_bb = merge_bb;
+            let out = b.emit(OpCode::Move, IrType::I64, 1, res_slot, 0);
+            (out, IrType::I64)
+        }
         Expr::Try { inner, .. } => {
             let (packed, pty) = lower_expr(b, inner);
             if pty != IrType::I64 {
@@ -4481,6 +4542,10 @@ fn collect_str_indexed_vars(stmts: &[Stmt], out: &mut BTreeSet<String>) {
                 for (_, fe) in fields {
                     visit_expr(fe, out);
                 }
+            }
+            Expr::OrElse { expr, fallback, .. } => {
+                visit_expr(expr, out);
+                collect_str_indexed_vars(fallback, out);
             }
             Expr::Closure { body, .. } => visit_expr(body, out),
             _ => {}

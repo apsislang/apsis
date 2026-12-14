@@ -447,6 +447,12 @@ impl Monomorphizer {
             Expr::UnaryNeg { inner, .. }
             | Expr::UnaryNot { inner, .. }
             | Expr::Try { inner, .. } => self.rewrite_expr(inner),
+            Expr::OrElse { expr, fallback, .. } => {
+                self.rewrite_expr(expr);
+                for s in fallback {
+                    self.rewrite_stmt(s);
+                }
+            }
             Expr::IfExpr {
                 cond,
                 then_expr,
@@ -648,6 +654,12 @@ fn subst_expr(expr: &mut Expr, subst: &BTreeMap<String, TypeExpr>) {
         Expr::UnaryNeg { inner, .. }
         | Expr::UnaryNot { inner, .. }
         | Expr::Try { inner, .. } => subst_expr(inner, subst),
+        Expr::OrElse { expr, fallback, .. } => {
+            subst_expr(expr, subst);
+            for s in fallback {
+                subst_stmt(s, subst);
+            }
+        }
         Expr::IfExpr {
             cond,
             then_expr,

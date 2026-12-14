@@ -1545,6 +1545,19 @@ impl Parser {
                         span: Span::new(s.start, qspan.end, s.line, s.col),
                     };
                 }
+                TokenKind::Ident(s)
+                    if s == "or" && matches!(self.peek_n(1).kind, TokenKind::LBrace) =>
+                {
+                    self.bump();
+                    let fallback = self.parse_block_stmts()?;
+                    let end = self.tokens[self.pos.saturating_sub(1)].span;
+                    let start = expr.span();
+                    expr = Expr::OrElse {
+                        expr: Box::new(expr),
+                        fallback,
+                        span: Span::new(start.start, end.end, start.line, start.col),
+                    };
+                }
                 // Generic call `infer[TriageRoute](...)`, generic struct literal `Pair[i64] { ... }`, vs indexing `arr[i]`
                 TokenKind::LBracket => {
                     if matches!(self.peek_n(2).kind, TokenKind::RBracket)
@@ -1741,6 +1754,37 @@ impl Parser {
                     value: false,
                     span: tok.span,
                 })
+            }
+            TokenKind::At => {
+                let start = self.bump().span;
+                let (dname, dspan) = self.expect_ident("compile-time directive")?;
+                if dname == "embed_file" {
+                    self.expect(&TokenKind::LParen, "`(` after `@embed_file`")?;
+                    let path = match self.peek().kind.clone() {
+                        TokenKind::StringLit { value: s, .. } => {
+                            self.bump();
+                            s
+                        }
+                        _ => {
+                            return Err(Diagnostic::error(
+                                "E0002",
+                                "expected string literal path in `@embed_file(\"...\")`",
+                                self.peek().span,
+                            ));
+                        }
+                    };
+                    let end = self.expect(&TokenKind::RParen, "`)` closing `@embed_file`")?;
+                    Ok(Expr::EmbedFile {
+                        path,
+                        span: Span::new(start.start, end.end, start.line, start.col),
+                    })
+                } else {
+                    Err(Diagnostic::error(
+                        "E0002",
+                        format!("unknown expression directive `@{dname}`"),
+                        dspan,
+                    ))
+                }
             }
             TokenKind::LBracket => {
                 let start = self.bump().span;

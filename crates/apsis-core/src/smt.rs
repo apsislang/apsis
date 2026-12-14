@@ -1326,6 +1326,9 @@ fn check_expr_call_refinements(
         Expr::UnaryNeg { inner, .. } | Expr::UnaryNot { inner, .. } | Expr::Try { inner, .. } => {
             check_expr_call_refinements(inner, env, ctx, diagnostics);
         }
+        Expr::OrElse { expr, .. } => {
+            check_expr_call_refinements(expr, env, ctx, diagnostics);
+        }
         Expr::IfExpr {
             cond,
             then_expr,

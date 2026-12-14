@@ -938,6 +938,31 @@ impl Checker {
                 ));
             }
         }
+
+        // V-inspired strict unused-local lint (`E0515`) under `@strict_unused` or safety certification profiles
+        let strict_unused = f.attrs.iter().any(|a| a.name == "strict_unused")
+            || self
+                .fns
+                .get(&f.name)
+                .and_then(|s| s.safety_profile.as_ref())
+                .is_some();
+        if strict_unused {
+            let mut declared: Vec<(String, Span)> = Vec::new();
+            let mut referenced: BTreeSet<String> = BTreeSet::new();
+            collect_declared_and_used_locals(&f.body, &mut declared, &mut referenced);
+            for (name, span) in declared {
+                if !name.starts_with('_') && !referenced.contains(&name) {
+                    self.diagnostics.push(Diagnostic::error(
+                        "E0515",
+                        format!(
+                            "unused local variable `{name}` in `{}` (prefix with `_{name}` to opt out)",
+                            f.name
+                        ),
+                        span,
+                    ));
+                }
+            }
+        }
     }
 
     fn check_stmts(
@@ -1827,6 +1852,48 @@ impl Checker {
                     ));
                 }
                 Ty::Unknown
+            }
+            Expr::EmbedFile { .. } => Ty::Named {
+                name: "Str".to_string(),
+            },
+            Expr::OrElse {
+                expr,
+                fallback,
+                span,
+            } => {
+                let inner_ty = self.check_expr(expr, scope, ctx);
+                let ok_ty = match inner_ty {
+                    Ty::Result(ok, _) => *ok,
+                    Ty::Option(some) => *some,
+                    Ty::Unknown => Ty::Unknown,
+                    other => {
+                        self.diagnostics.push(Diagnostic::error(
+                            "E0208",
+                            format!(
+                                "`or {{ ... }}` requires `Result[T, E]` or `Option[T]`, found `{other:?}`"
+                            ),
+                            *span,
+                        ));
+                        Ty::Unknown
+                    }
+                };
+                let mut fb_scope = scope.clone();
+                if let Some((last, prefix)) = fallback.split_last() {
+                    self.check_stmts(prefix, &mut fb_scope, ctx);
+                    match last {
+                        Stmt::Expr {
+                            expr: fb_expr,
+                            span: fb_span,
+                        } => {
+                            let fb_ty = self.check_expr(fb_expr, &mut fb_scope, ctx);
+                            self.verify_assignable(&ok_ty, &fb_ty, *fb_span);
+                        }
+                        other => {
+                            self.check_stmts(std::slice::from_ref(other), &mut fb_scope, ctx);
+                        }
+                    }
+                }
+                ok_ty
             }
             Expr::Try { inner, span } => {
                 let inner_ty = self.check_expr(inner, scope, ctx);
@@ -3709,6 +3776,170 @@ fn extract_place_path(expr: &Expr) -> Option<PlacePath> {
             Some(base)
         }
         _ => None,
+    }
+}
+
+fn collect_declared_and_used_locals(
+    stmts: &[Stmt],
+    declared: &mut Vec<(String, Span)>,
+    used: &mut BTreeSet<String>,
+) {
+    fn visit_expr(e: &Expr, declared: &mut Vec<(String, Span)>, used: &mut BTreeSet<String>) {
+        match e {
+            Expr::Path { segments, .. } if !segments.is_empty() => {
+                used.insert(segments[0].clone());
+            }
+            Expr::ArrayLit { elements, .. } | Expr::Tuple { elements, .. } => {
+                for el in elements {
+                    visit_expr(el, declared, used);
+                }
+            }
+            Expr::StructInit { fields, .. } => {
+                for (_, fe) in fields {
+                    visit_expr(fe, declared, used);
+                }
+            }
+            Expr::Call { callee, args, .. } => {
+                visit_expr(callee, declared, used);
+                for a in args {
+                    visit_expr(&a.expr, declared, used);
+                }
+            }
+            Expr::MethodCall { receiver, args, .. } => {
+                visit_expr(receiver, declared, used);
+                for a in args {
+                    visit_expr(&a.expr, declared, used);
+                }
+            }
+            Expr::FieldAccess { receiver, .. } => visit_expr(receiver, declared, used),
+            Expr::Index {
+                receiver, index, ..
+            } => {
+                visit_expr(receiver, declared, used);
+                visit_expr(index, declared, used);
+            }
+            Expr::Try { inner, .. }
+            | Expr::UnaryNeg { inner, .. }
+            | Expr::UnaryNot { inner, .. } => visit_expr(inner, declared, used),
+            Expr::Binary { lhs, rhs, .. } => {
+                visit_expr(lhs, declared, used);
+                visit_expr(rhs, declared, used);
+            }
+            Expr::Closure { body, .. } => visit_expr(body, declared, used),
+            Expr::IfExpr {
+                cond,
+                then_expr,
+                else_expr,
+                ..
+            } => {
+                visit_expr(cond, declared, used);
+                visit_expr(then_expr, declared, used);
+                visit_expr(else_expr, declared, used);
+            }
+            Expr::MatchExpr {
+                scrutinee, arms, ..
+            } => {
+                visit_expr(scrutinee, declared, used);
+                for arm in arms {
+                    if let Some(g) = &arm.guard {
+                        visit_expr(g, declared, used);
+                    }
+                    collect_declared_and_used_locals(&arm.body, declared, used);
+                }
+            }
+            Expr::OrElse { expr, fallback, .. } => {
+                visit_expr(expr, declared, used);
+                collect_declared_and_used_locals(fallback, declared, used);
+            }
+            Expr::Handle {
+                expr,
+                arms,
+                handler,
+                ..
+            } => {
+                visit_expr(expr, declared, used);
+                for a in arms {
+                    visit_expr(&a.body, declared, used);
+                }
+                if let Some(h) = handler {
+                    visit_expr(h, declared, used);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    for s in stmts {
+        match s {
+            Stmt::Let {
+                is_ghost,
+                name,
+                init,
+                span,
+                ..
+            } => {
+                visit_expr(init, declared, used);
+                if !*is_ghost {
+                    declared.push((name.clone(), *span));
+                }
+            }
+            Stmt::Assign { target, value, .. } => {
+                used.insert(target.split('.').next().unwrap_or(target).to_string());
+                visit_expr(value, declared, used);
+            }
+            Stmt::IndexAssign {
+                target,
+                index,
+                value,
+                ..
+            } => {
+                used.insert(target.clone());
+                visit_expr(index, declared, used);
+                visit_expr(value, declared, used);
+            }
+            Stmt::Expr { expr, .. } | Stmt::Defer { expr, .. } => visit_expr(expr, declared, used),
+            Stmt::Return { expr: Some(e), .. } => visit_expr(e, declared, used),
+            Stmt::If {
+                cond,
+                then_body,
+                else_body,
+                ..
+            } => {
+                visit_expr(cond, declared, used);
+                collect_declared_and_used_locals(then_body, declared, used);
+                collect_declared_and_used_locals(else_body, declared, used);
+            }
+            Stmt::While { cond, body, .. } => {
+                visit_expr(cond, declared, used);
+                collect_declared_and_used_locals(body, declared, used);
+            }
+            Stmt::ForRange {
+                start, end, body, ..
+            } => {
+                visit_expr(start, declared, used);
+                visit_expr(end, declared, used);
+                collect_declared_and_used_locals(body, declared, used);
+            }
+            Stmt::ForIn { iter, body, .. } => {
+                visit_expr(iter, declared, used);
+                collect_declared_and_used_locals(body, declared, used);
+            }
+            Stmt::Match {
+                scrutinee, arms, ..
+            } => {
+                visit_expr(scrutinee, declared, used);
+                for arm in arms {
+                    if let Some(g) = &arm.guard {
+                        visit_expr(g, declared, used);
+                    }
+                    collect_declared_and_used_locals(&arm.body, declared, used);
+                }
+            }
+            Stmt::GhostBlock { body, .. } => {
+                collect_declared_and_used_locals(body, declared, used);
+            }
+            _ => {}
+        }
     }
 }
 

@@ -674,6 +674,18 @@ fn fmt_expr(e: &Expr, out: &mut String) {
             fmt_expr(inner, out);
             out.push('?');
         }
+        Expr::OrElse { expr, fallback, .. } => {
+            fmt_expr(expr, out);
+            out.push_str(" or { ");
+            for s in fallback {
+                fmt_stmt(s, out);
+                out.push_str("; ");
+            }
+            out.push('}');
+        }
+        Expr::EmbedFile { path, .. } => {
+            out.push_str(&format!("@embed_file({path:?})"));
+        }
         Expr::Binary { op, lhs, rhs, .. } => {
             out.push('(');
             fmt_expr(lhs, out);

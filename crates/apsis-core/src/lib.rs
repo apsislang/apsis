@@ -2276,4 +2276,48 @@ mod tests {
         let diags = check_source(tainted_fs).expect_err("untrusted path to !FS must fail E0403");
         assert!(diags.iter().any(|d| d.kind == "E0403"), "got {diags:?}");
     }
+
+    #[test]
+    fn enforces_vlang_or_blocks_embed_file_and_strict_unused_e0515() {
+        // 1. `or { ... }` on non-Result/Option -> E0208
+        let bad_or = r#"
+            fn f(x: i64) -> i64 {
+                return x or { 0 }
+            }
+        "#;
+        let diags = check_source(bad_or).expect_err("or on i64 must fail E0208");
+        assert!(diags.iter().any(|d| d.kind == "E0208"), "got {diags:?}");
+
+        // 2. `@strict_unused` catches unused local -> E0515, allows `_prefix`
+        let bad_unused = r#"
+            @strict_unused
+            fn f(x: i64) -> i64 {
+                dead_var := 123
+                return x
+            }
+        "#;
+        let diags = check_source(bad_unused).expect_err("unused local under @strict_unused must fail E0515");
+        assert!(diags.iter().any(|d| d.kind == "E0515"), "got {diags:?}");
+
+        let ok_unused = r#"
+            @strict_unused
+            fn f(x: i64) -> i64 {
+                _ok_ignored := 123
+                return x
+            }
+        "#;
+        check_source(ok_unused).expect("_prefixed unused local must pass @strict_unused");
+
+        // 3. `@embed_file` missing file -> E0023
+        let mut visited = std::collections::BTreeSet::new();
+        let bad_embed = r#"
+            fn main() -> i64 {
+                s := @embed_file("does_not_exist_12345.txt")
+                return str_len(s)
+            }
+        "#;
+        let err = loader::resolve_source_with_imports(bad_embed, None, &mut visited)
+            .expect_err("missing @embed_file must fail E0023");
+        assert!(err.iter().any(|d| d.kind == "E0023"), "got {err:?}");
+    }
 }
