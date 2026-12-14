@@ -227,6 +227,84 @@ fn compile_fn_rv64(
         }
     };
 
+    // Detect single-use `f64` `Mul + Add` pairs for hardware RV64D `FMADD.D` fusion!
+    let mut use_counts = vec![0u32; f.ops.len()];
+    for bb in &f.blocks {
+        for &vid in &bb.insts {
+            let op = f.ops[vid as usize];
+            let mut mark = |u: ValueId| {
+                if (u as usize) < use_counts.len() {
+                    use_counts[u as usize] += 1;
+                }
+            };
+            match op.opcode {
+                OpCode::Move if op.flags == 0 => mark(op.b),
+                OpCode::Neg | OpCode::Not | OpCode::Ret | OpCode::ClaimWrap => mark(op.a),
+                OpCode::Add
+                | OpCode::Sub
+                | OpCode::Mul
+                | OpCode::Div
+                | OpCode::Rem
+                | OpCode::BitAnd
+                | OpCode::BitOr
+                | OpCode::BitXor
+                | OpCode::Shl
+                | OpCode::Shr
+                | OpCode::Eq
+                | OpCode::NotEq
+                | OpCode::Lt
+                | OpCode::LtEq
+                | OpCode::Gt
+                | OpCode::GtEq
+                | OpCode::And
+                | OpCode::Or
+                | OpCode::ArrayGet => {
+                    mark(op.a);
+                    mark(op.b);
+                }
+                OpCode::Call | OpCode::EffectCall => {
+                    for &a in &f.calls[op.a as usize].args {
+                        mark(a);
+                    }
+                }
+                OpCode::BranchIf => mark(f.branches[op.a as usize].cond),
+                OpCode::VerifyOr => {
+                    let v = &f.verifies[op.a as usize];
+                    mark(v.claim);
+                    mark(v.fallback);
+                    for &c in &v.captures {
+                        mark(c);
+                    }
+                }
+                OpCode::ArrayLit => {
+                    for &e in &f.arrays[op.a as usize] {
+                        mark(e);
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    let mut fmadd_fusion: BTreeMap<ValueId, (ValueId, ValueId, ValueId)> = BTreeMap::new();
+    let mut skip_insts: std::collections::BTreeSet<ValueId> = std::collections::BTreeSet::new();
+    for bb in &f.blocks {
+        for win in bb.insts.windows(2) {
+            let (v0, v1) = (win[0], win[1]);
+            let (op0, op1) = (f.ops[v0 as usize], f.ops[v1 as usize]);
+            if op0.opcode == OpCode::Mul
+                && op0.ty == IrType::F64
+                && op1.opcode == OpCode::Add
+                && op1.ty == IrType::F64
+                && use_counts[v0 as usize] == 1
+                && (op1.a == v0 || op1.b == v0)
+            {
+                let acc = if op1.a == v0 { op1.b } else { op1.a };
+                fmadd_fusion.insert(v1, (op0.a, op0.b, acc));
+                skip_insts.insert(v0);
+            }
+        }
+    }
+
     let mut bb_starts = BTreeMap::new();
     let mut br_patches = Vec::new();
 
@@ -234,6 +312,9 @@ fn compile_fn_rv64(
         let next_bb_id = f.blocks.get(bi + 1).map(|nb| nb.id);
         bb_starts.insert(bb.id, words.len());
         for &vid in &bb.insts {
+            if skip_insts.contains(&vid) {
+                continue;
+            }
             let op = f.ops[vid as usize];
             match op.opcode {
                 OpCode::Nop | OpCode::Param => {}
@@ -282,25 +363,38 @@ fn compile_fn_rv64(
                 }
                 OpCode::Add | OpCode::Sub | OpCode::Mul | OpCode::Div | OpCode::Rem => {
                     if op.ty == IrType::F64 {
-                        load_val(words, 5, op.a);
-                        load_val(words, 6, op.b);
-                        let f7 = match op.opcode {
-                            OpCode::Add => 0x01,
-                            OpCode::Sub => 0x05,
-                            OpCode::Mul => 0x09,
-                            OpCode::Div => 0x0D,
-                            _ => {
-                                return Err(format!(
-                                    "`%` on f64 is not supported in RISC-V codegen (in `{}`)",
-                                    f.name
-                                ))
-                            }
-                        };
-                        words.push(enc_r(0x79, 0, 5, 0, 0, 0x53)); // fmv.d.x f0, t0
-                        words.push(enc_r(0x79, 0, 6, 0, 1, 0x53)); // fmv.d.x f1, t1
-                        words.push(enc_r(f7, 1, 0, 7, 0, 0x53)); // fop.d f0, f0, f1
-                        words.push(enc_r(0x71, 0, 0, 0, 5, 0x53)); // fmv.x.d t0, f0
-                        store_val(words, 5, vid);
+                        if let Some(&(ma, mb, mc)) = fmadd_fusion.get(&vid) {
+                            // Hardware RV64D `FMADD.D f0, f0, f1, f2` (single rounding)
+                            load_val(words, 5, ma);
+                            load_val(words, 6, mb);
+                            load_val(words, 7, mc);
+                            words.push(enc_r(0x79, 0, 5, 0, 0, 0x53)); // fmv.d.x f0, t0
+                            words.push(enc_r(0x79, 0, 6, 0, 1, 0x53)); // fmv.d.x f1, t1
+                            words.push(enc_r(0x79, 0, 7, 0, 2, 0x53)); // fmv.d.x f2, t2
+                            words.push((2u32 << 27) | (1u32 << 25) | (1u32 << 20) | (7u32 << 12) | 0x43); // fmadd.d f0, f0, f1, f2
+                            words.push(enc_r(0x71, 0, 0, 0, 5, 0x53)); // fmv.x.d t0, f0
+                            store_val(words, 5, vid);
+                        } else {
+                            load_val(words, 5, op.a);
+                            load_val(words, 6, op.b);
+                            let f7 = match op.opcode {
+                                OpCode::Add => 0x01,
+                                OpCode::Sub => 0x05,
+                                OpCode::Mul => 0x09,
+                                OpCode::Div => 0x0D,
+                                _ => {
+                                    return Err(format!(
+                                        "`%` on f64 is not supported in RISC-V codegen (in `{}`)",
+                                        f.name
+                                    ))
+                                }
+                            };
+                            words.push(enc_r(0x79, 0, 5, 0, 0, 0x53)); // fmv.d.x f0, t0
+                            words.push(enc_r(0x79, 0, 6, 0, 1, 0x53)); // fmv.d.x f1, t1
+                            words.push(enc_r(f7, 1, 0, 7, 0, 0x53)); // fop.d f0, f0, f1
+                            words.push(enc_r(0x71, 0, 0, 0, 5, 0x53)); // fmv.x.d t0, f0
+                            store_val(words, 5, vid);
+                        }
                     } else {
                         let rd = dst_of_val(vid, 5);
                         if op.opcode == OpCode::Add

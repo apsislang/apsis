@@ -261,6 +261,11 @@ impl Rv64Emu {
                         }
                     }
                 }
+                0x43 => {
+                    // RV64D FMADD.D fd, fs1, fs2, fs3 -> fs1 * fs2 + fs3 (single rounding)
+                    let rs3 = ((inst >> 27) & 0x1F) as usize;
+                    self.f[rd] = self.f[rs1].mul_add(self.f[rs2], self.f[rs3]);
+                }
                 0x73 if inst == 0x0010_0073 => return Ok(self.x[10] as i64), // ebreak
                 0x73 if inst == 0x0000_0073 => {
                     // Linux RV64 ecall: a7 (x17) = syscall number

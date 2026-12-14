@@ -3430,4 +3430,46 @@ mod tests {
             assert!(macho.len() > 4096);
         }
     }
+
+    #[test]
+    fn executes_linux_x86_64_fs_syscalls_and_rv64d_fmadd() {
+        // 1. Native Linux x86_64 ELF64 `!FS` POSIX syscalls (`SYS_open`/`write`/`read`/`close`/`access`)
+        let fs_src = r#"
+            fn main() -> i64 with !FS {
+                p := "/tmp/apsis_linux_x64_fs_test.txt"
+                if fs_write_str(p, "LINUX64") != 7 { return 1 }
+                if fs_exists(p) != 1 { return 2 }
+                if fs_read_len(p) != 7 { return 3 }
+                b0 := fs_read_byte(p, 0) // 'L' = 76
+                b6 := fs_read_byte(p, 6) // '4' = 52
+                if b0 != 76 || b6 != 52 { return 4 }
+                return 42
+            }
+        "#;
+        let (ast, _) = apsis_core::check_source(fs_src).expect("check ok");
+        let ir = apsis_ir::lower_module(&ast);
+        let elf = emit_target_binary(&ir, Target::LinuxX86_64).expect("linux x64 emit");
+        let res = x86_64_emu::run_linux_x86_64_elf(&elf, 200_000).expect("linux x64 emu");
+        let _ = std::fs::remove_file("/tmp/apsis_linux_x64_fs_test.txt");
+        assert_eq!(res.exit_code, 42, "linux x64 !FS syscalls must exit 42");
+
+        // 2. RISC-V RV64D hardware `FMADD.D` fusion (`a * b + c`)
+        let fma_src = r#"
+            fn fma_step(a: f64, b: f64, c: f64) -> f64 {
+                return a * b + c
+            }
+            fn main() -> i64 {
+                return f64_to_i64(fma_step(3.5, 4.0, 28.0))
+            }
+        "#;
+        let (ast_f, _) = apsis_core::check_source(fma_src).expect("check ok");
+        let ir_f = apsis_ir::lower_module(&ast_f);
+        let rv_elf = emit_target_binary(&ir_f, Target::FreestandingRiscv64).expect("rv64 emit");
+        assert_eq!(
+            rv64_emu::Rv64Emu::new(&rv_elf, 64 * 1024)
+                .run(100_000)
+                .expect("rv64 emu"),
+            42
+        );
+    }
 }

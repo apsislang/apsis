@@ -2,6 +2,9 @@
 //! Apsis-emitted `linux-x86_64` ELF64 and `windows-x86_64` PE32+ binaries in tests
 //! without QEMU, Wine, or Docker/Colima.
 
+use std::collections::BTreeMap;
+use std::io::{Read, Write};
+
 #[derive(Debug, Clone)]
 pub struct X86RunResult {
     pub exit_code: i64,
@@ -26,6 +29,8 @@ struct Cpu {
     code: Vec<u8>,
     stack: Vec<u8>,
     stdout: Vec<u8>,
+    open_fds: BTreeMap<u64, std::fs::File>,
+    next_fd: u64,
     exited: Option<i64>,
 }
 
@@ -46,8 +51,22 @@ impl Cpu {
             code,
             stack: vec![0u8; STACK_SIZE],
             stdout: Vec::new(),
+            open_fds: BTreeMap::new(),
+            next_fd: 3,
             exited: None,
         }
+    }
+
+    fn read_cstr(&self, addr: u64) -> Result<String, String> {
+        let mut out = Vec::new();
+        for i in 0..4096u64 {
+            let ch = self.read_u8(addr.wrapping_add(i))?;
+            if ch == 0 {
+                break;
+            }
+            out.push(ch);
+        }
+        Ok(String::from_utf8_lossy(&out).into_owned())
     }
 
     fn read_u8(&self, addr: u64) -> Result<u8, String> {
@@ -548,17 +567,86 @@ impl Cpu {
                 let op2 = self.fetch_u8()?;
                 match op2 {
                     0x05 => {
-                        // Linux x86_64 syscall
+                        // Linux x86_64 syscall (rax=nr, rdi=a0, rsi=a1, rdx=a2)
                         match self.regs[0] {
+                            0 => {
+                                // SYS_read(fd=rdi, buf=rsi, count=rdx)
+                                let fd = self.regs[7];
+                                let buf_addr = self.regs[6];
+                                let count = (self.regs[2] as usize).min(4096);
+                                if let Some(file) = self.open_fds.get_mut(&fd) {
+                                    let mut tmp = vec![0u8; count];
+                                    match file.read(&mut tmp) {
+                                        Ok(n) => {
+                                            for (i, &b) in tmp[..n].iter().enumerate() {
+                                                self.write_u8(buf_addr.wrapping_add(i as u64), b)?;
+                                            }
+                                            self.regs[0] = n as u64;
+                                        }
+                                        Err(_) => self.regs[0] = (-1i64) as u64,
+                                    }
+                                } else {
+                                    self.regs[0] = (-1i64) as u64;
+                                }
+                            }
                             1 => {
                                 // SYS_write(fd=rdi, buf=rsi, len=rdx)
+                                let fd = self.regs[7];
                                 let buf = self.regs[6];
                                 let len = self.regs[2] as usize;
+                                let mut bytes = Vec::with_capacity(len);
                                 for i in 0..len {
-                                    let ch = self.read_u8(buf.wrapping_add(i as u64))?;
-                                    self.stdout.push(ch);
+                                    bytes.push(self.read_u8(buf.wrapping_add(i as u64))?);
                                 }
-                                self.regs[0] = len as u64;
+                                if fd == 1 || fd == 2 {
+                                    self.stdout.extend_from_slice(&bytes);
+                                    self.regs[0] = len as u64;
+                                } else if let Some(file) = self.open_fds.get_mut(&fd) {
+                                    match file.write_all(&bytes) {
+                                        Ok(()) => self.regs[0] = len as u64,
+                                        Err(_) => self.regs[0] = (-1i64) as u64,
+                                    }
+                                } else {
+                                    self.regs[0] = (-1i64) as u64;
+                                }
+                            }
+                            2 => {
+                                // SYS_open(path=rdi, flags=rsi, mode=rdx)
+                                let path = self.read_cstr(self.regs[7])?;
+                                let flags = self.regs[6];
+                                let res = if (flags & 1) != 0 {
+                                    std::fs::OpenOptions::new()
+                                        .write(true)
+                                        .create(true)
+                                        .truncate(true)
+                                        .open(&path)
+                                } else {
+                                    std::fs::File::open(&path)
+                                };
+                                match res {
+                                    Ok(file) => {
+                                        let fd = self.next_fd;
+                                        self.next_fd += 1;
+                                        self.open_fds.insert(fd, file);
+                                        self.regs[0] = fd;
+                                    }
+                                    Err(_) => self.regs[0] = (-1i64) as u64,
+                                }
+                            }
+                            3 => {
+                                // SYS_close(fd=rdi)
+                                let fd = self.regs[7];
+                                self.open_fds.remove(&fd);
+                                self.regs[0] = 0;
+                            }
+                            21 => {
+                                // SYS_access(path=rdi, mode=rsi)
+                                let path = self.read_cstr(self.regs[7])?;
+                                self.regs[0] = if std::path::Path::new(&path).exists() {
+                                    0
+                                } else {
+                                    (-1i64) as u64
+                                };
                             }
                             60 => {
                                 // SYS_exit(code=rdi)
