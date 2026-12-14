@@ -2436,7 +2436,12 @@ impl Checker {
                         };
                     }
                     // Native `!FS` file I/O (capability-gated, blocked by @no_ambient_effects / @enclave / freestanding)
-                    "fs_write_str" | "fs_read_len" | "fs_read_byte" | "fs_exists" => {
+                    "fs_write_str"
+                    | "fs_read_len"
+                    | "fs_read_byte"
+                    | "fs_exists"
+                    | "fs_read_arena_u8"
+                    | "fs_write_arena_u32" => {
                         if !ctx.caller_effects.contains("FS") {
                             self.diagnostics.push(Diagnostic::error(
                                 "E0401",

@@ -4072,6 +4072,8 @@ fn lower_expr(b: &mut FnBuilder<'_>, expr: &Expr) -> (ValueId, IrType) {
                     | "fs_read_len"
                     | "fs_read_byte"
                     | "fs_exists"
+                    | "fs_read_arena_u8"
+                    | "fs_write_arena_u32"
                     | "sensor_read_f64"
                     | "clock_now_us"
                     | "infer_f64"

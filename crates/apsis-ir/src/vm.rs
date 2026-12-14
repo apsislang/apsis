@@ -907,6 +907,49 @@ impl<'a> Vm<'a> {
                 };
                 Ok(Some(Val::Int(res)))
             }
+            "fs_read_arena_u8" if args.len() >= 2 => {
+                let path_opt = match &args[0] {
+                    Val::Str(p) => Some(p.clone()),
+                    _ => None,
+                };
+                let id = args[1].as_i64() as usize;
+                let res = if let (Some(path), Some(Some(arena))) =
+                    (path_opt, self.arenas.get_mut(id))
+                {
+                    match std::fs::read(&path) {
+                        Ok(bytes) => {
+                            let take_n = bytes.len().min(arena.cap);
+                            for (i, &b) in bytes[..take_n].iter().enumerate() {
+                                arena.data[i] = b as i64;
+                            }
+                            arena.len = take_n;
+                            take_n as i64
+                        }
+                        Err(_) => -1,
+                    }
+                } else {
+                    -1
+                };
+                Ok(Some(Val::Int(res)))
+            }
+            "fs_write_arena_u32" if args.len() >= 2 => {
+                let id = args[1].as_i64() as usize;
+                let res = if let (Val::Str(path), Some(Some(arena))) =
+                    (&args[0], self.arenas.get(id))
+                {
+                    let mut bytes = Vec::with_capacity(arena.len * 4);
+                    for &w in &arena.data[..arena.len] {
+                        bytes.extend_from_slice(&(w as u32).to_le_bytes());
+                    }
+                    match std::fs::write(path, &bytes) {
+                        Ok(()) => bytes.len() as i64,
+                        Err(_) => -1,
+                    }
+                } else {
+                    -1
+                };
+                Ok(Some(Val::Int(res)))
+            }
             "clock_now_us" => {
                 let ts = self.timeline.record_or_replay_i64("Clock", || {
                     std::time::SystemTime::now()

@@ -1291,7 +1291,12 @@ fn compile_fn_arm64(
                         }
                     } else if matches!(
                         c.callee.as_str(),
-                        "fs_exists" | "fs_write_str" | "fs_read_len" | "fs_read_byte"
+                        "fs_exists"
+                            | "fs_write_str"
+                            | "fs_read_len"
+                            | "fs_read_byte"
+                            | "fs_read_arena_u8"
+                            | "fs_write_arena_u32"
                     ) && matches!(abi, Arm64Abi::Macos { .. })
                     {
                         // Native macOS ARM64 POSIX `!FS` syscalls via `SVC #0x80` (zero libc!)
@@ -1435,6 +1440,136 @@ fn compile_fn_arm64(
                                     words.push(0xD400_1001); // svc #0x80
                                     let b_done = words.len();
                                     words.push(0x1400_0000); // b done
+                                    let err_pos = words.len();
+                                    words[bcs_err] = 0x5400_0002
+                                        | ((((err_pos - bcs_err) as u32) & 0x7FFFF) << 5);
+                                    emit_mov_imm64(words, 9, (-1i64) as u64);
+                                    let done_pos = words.len();
+                                    words[b_done] =
+                                        0x1400_0000 | (((done_pos - b_done) as u32) & 0x03FF_FFFF);
+                                    store_val(words, 9, vid);
+                                } else {
+                                    emit_mov_imm64(words, 9, (-1i64) as u64);
+                                    store_val(words, 9, vid);
+                                }
+                            }
+                            "fs_read_arena_u8" if c.args.len() == 2 => {
+                                if let Some(path) = resolve_str(c.args[0]) {
+                                    load_val(words, 13, c.args[1]); // x13 = arena data ptr
+                                    let (poff, _) = intern_cstr(rodata, &path);
+                                    let adr_p = words.len();
+                                    words.push(0x1000_0000); // ADR x0, path_cstr
+                                    str_patches.push(StrAdrPatch {
+                                        inst_idx: adr_p,
+                                        rodata_off: poff,
+                                    });
+                                    emit_mov_imm64(words, 1, 0); // O_RDONLY
+                                    emit_mov_imm64(words, 2, 0);
+                                    emit_mov_imm64(words, 16, 5); // SYS_open
+                                    words.push(0xD400_1001); // svc #0x80
+                                    let bcs_err = words.len();
+                                    words.push(0x5400_0002); // b.cs err
+                                    words.push(0xAA00_03EB); // mov x11, x0 (fd)
+                                    emit_sub_sp_any(words, 4096);
+                                    words.push(0xAA0B_03E0); // mov x0, x11
+                                    words.push(0x9100_03E1); // mov x1, sp
+                                    emit_mov_imm64(words, 2, 4096);
+                                    emit_mov_imm64(words, 16, 3); // SYS_read
+                                    words.push(0xD400_1001); // svc #0x80
+                                    words.push(0xAA00_03EC); // mov x12, x0 (nread)
+                                    // Clamp x12 to arena cap (`ldur x14, [x13, #-8]`)
+                                    words.push(0xF85F_81AE); // ldur x14, [x13, #-8]
+                                    words.push(0xEB0E_019F); // cmp x12, x14
+                                    words.push(0x9A8E_B18C); // csel x12, x12, x14, lt
+                                    // Copy bytes into arena slots: for x15 in 0..x12
+                                    words.push(0x9100_03EA); // mov x10, sp
+                                    emit_mov_imm64(words, 15, 0);
+                                    let loop_hdr = words.len();
+                                    words.push(0xEB0C_01FF); // cmp x15, x12
+                                    let bge_end = words.len();
+                                    words.push(0x5400_000A); // b.ge loop_end
+                                    words.push(0x386F_6949); // ldrb w9, [x10, x15]
+                                    words.push(0xF82F_79A9); // str x9, [x13, x15, lsl #3]
+                                    words.push(enc_add_imm(15, 15, 1));
+                                    let back = (loop_hdr as i64) - (words.len() as i64);
+                                    words.push(0x1400_0000 | ((back as u32) & 0x03FF_FFFF));
+                                    let loop_end = words.len();
+                                    words[bge_end] = 0x5400_000A
+                                        | ((((loop_end - bge_end) as u32) & 0x7FFFF) << 5);
+                                    // Store new arena len (`stur x12, [x13, #-16]`)
+                                    words.push(0xF81F_01AC); // stur x12, [x13, #-16]
+                                    words.push(0xAA0C_03E9); // mov x9, x12
+                                    emit_mov_imm64(words, 16, 4096);
+                                    words.push(0x8B30_63FF); // add sp, sp, x16
+                                    words.push(0xAA0B_03E0); // mov x0, x11 (fd)
+                                    emit_mov_imm64(words, 16, 6); // SYS_close
+                                    words.push(0xD400_1001); // svc #0x80
+                                    let b_done = words.len();
+                                    words.push(0x1400_0000);
+                                    let err_pos = words.len();
+                                    words[bcs_err] = 0x5400_0002
+                                        | ((((err_pos - bcs_err) as u32) & 0x7FFFF) << 5);
+                                    emit_mov_imm64(words, 9, (-1i64) as u64);
+                                    let done_pos = words.len();
+                                    words[b_done] =
+                                        0x1400_0000 | (((done_pos - b_done) as u32) & 0x03FF_FFFF);
+                                    store_val(words, 9, vid);
+                                } else {
+                                    emit_mov_imm64(words, 9, (-1i64) as u64);
+                                    store_val(words, 9, vid);
+                                }
+                            }
+                            "fs_write_arena_u32" if c.args.len() == 2 => {
+                                if let Some(path) = resolve_str(c.args[0]) {
+                                    load_val(words, 13, c.args[1]); // x13 = arena data ptr
+                                    let (poff, _) = intern_cstr(rodata, &path);
+                                    let adr_p = words.len();
+                                    words.push(0x1000_0000); // ADR x0, path_cstr
+                                    str_patches.push(StrAdrPatch {
+                                        inst_idx: adr_p,
+                                        rodata_off: poff,
+                                    });
+                                    emit_mov_imm64(words, 1, 0x0601); // O_WRONLY|O_CREAT|O_TRUNC
+                                    emit_mov_imm64(words, 2, 0o644);
+                                    emit_mov_imm64(words, 16, 5); // SYS_open
+                                    words.push(0xD400_1001); // svc #0x80
+                                    let bcs_err = words.len();
+                                    words.push(0x5400_0002); // b.cs err
+                                    words.push(0xAA00_03EB); // mov x11, x0 (fd)
+                                    // Load arena len (`ldur x12, [x13, #-16]`), clamp to <= 1024 words
+                                    words.push(0xF85F_01AC); // ldur x12, [x13, #-16]
+                                    emit_mov_imm64(words, 14, 1024);
+                                    words.push(0xEB0E_019F); // cmp x12, x14
+                                    words.push(0x9A8E_B18C); // csel x12, x12, x14, lt
+                                    emit_sub_sp_any(words, 4096);
+                                    words.push(0x9100_03EA); // mov x10, sp
+                                    emit_mov_imm64(words, 15, 0);
+                                    let loop_hdr = words.len();
+                                    words.push(0xEB0C_01FF); // cmp x15, x12
+                                    let bge_end = words.len();
+                                    words.push(0x5400_000A); // b.ge loop_end
+                                    words.push(0xF86F_79A9); // ldr x9, [x13, x15, lsl #3]
+                                    words.push(0xB82F_7949); // str w9, [x10, x15, lsl #2]
+                                    words.push(enc_add_imm(15, 15, 1));
+                                    let back = (loop_hdr as i64) - (words.len() as i64);
+                                    words.push(0x1400_0000 | ((back as u32) & 0x03FF_FFFF));
+                                    let loop_end = words.len();
+                                    words[bge_end] = 0x5400_000A
+                                        | ((((loop_end - bge_end) as u32) & 0x7FFFF) << 5);
+                                    // SYS_write(fd, sp, x12 * 4)
+                                    words.push(0xAA0B_03E0); // mov x0, x11
+                                    words.push(0x9100_03E1); // mov x1, sp
+                                    words.push(0xD37E_F582); // lsl x2, x12, #2 (UBFM x2, x12, #62, #61)
+                                    emit_mov_imm64(words, 16, 4); // SYS_write
+                                    words.push(0xD400_1001); // svc #0x80
+                                    words.push(0xAA00_03E9); // mov x9, x0 (bytes written)
+                                    emit_mov_imm64(words, 16, 4096);
+                                    words.push(0x8B30_63FF); // add sp, sp, x16
+                                    words.push(0xAA0B_03E0); // mov x0, x11 (fd)
+                                    emit_mov_imm64(words, 16, 6); // SYS_close
+                                    words.push(0xD400_1001); // svc #0x80
+                                    let b_done = words.len();
+                                    words.push(0x1400_0000);
                                     let err_pos = words.len();
                                     words[bcs_err] = 0x5400_0002
                                         | ((((err_pos - bcs_err) as u32) & 0x7FFFF) << 5);

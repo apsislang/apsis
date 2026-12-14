@@ -427,8 +427,90 @@ fn compile_fn_x86_64(
         }
     }
 
+    // Branchless `CMOVcc` diamond if-conversion: detect `BranchIf(cond, then_bb, else_bb)` where
+    // both arms store a pure value (constant or existing local/SSA value) to the same slot and jump
+    // to `merge_bb`, converting the diamond into `CMOV<inv_cc> rax, rcx` + store + jump `merge_bb`.
+    let mut pred_counts: BTreeMap<BlockId, usize> = BTreeMap::new();
+    for bb in &f.blocks {
+        for &vid in &bb.insts {
+            let op = f.ops[vid as usize];
+            if op.opcode == OpCode::Jump {
+                *pred_counts.entry(op.a).or_insert(0) += 1;
+            } else if op.opcode == OpCode::BranchIf {
+                let br = &f.branches[op.a as usize];
+                *pred_counts.entry(br.then_bb).or_insert(0) += 1;
+                *pred_counts.entry(br.else_bb).or_insert(0) += 1;
+            }
+        }
+    }
+    // Map `branch_vid -> (slot, then_val_or_const, else_val_or_const, merge_bb)`
+    enum CmovArm {
+        Const(i64),
+        Slot(u32),
+        Val(ValueId),
+    }
+    let parse_cmov_arm = |bb_id: BlockId| -> Option<(u32, CmovArm, BlockId)> {
+        if pred_counts.get(&bb_id).copied().unwrap_or(0) != 1 {
+            return None;
+        }
+        let bb = f.blocks.get(bb_id as usize)?;
+        if bb.insts.len() == 2 {
+            let m = f.ops[bb.insts[0] as usize];
+            let j = f.ops[bb.insts[1] as usize];
+            if m.opcode == OpCode::Move && m.flags == 0 && j.opcode == OpCode::Jump {
+                return Some((m.a, CmovArm::Val(m.b), j.a));
+            }
+        } else if bb.insts.len() == 3 {
+            let p = f.ops[bb.insts[0] as usize];
+            let m = f.ops[bb.insts[1] as usize];
+            let j = f.ops[bb.insts[2] as usize];
+            if m.opcode == OpCode::Move
+                && m.flags == 0
+                && m.b == bb.insts[0]
+                && j.opcode == OpCode::Jump
+            {
+                if p.opcode == OpCode::ConstInt {
+                    return Some((m.a, CmovArm::Const(f.int_pool[p.a as usize]), j.a));
+                }
+                if p.opcode == OpCode::Move && p.flags == 1 {
+                    return Some((m.a, CmovArm::Slot(p.a), j.a));
+                }
+            }
+        }
+        None
+    };
+    let mut cmov_diamonds: BTreeMap<ValueId, (u32, CmovArm, CmovArm, BlockId)> = BTreeMap::new();
+    let mut cmov_skipped_bbs: std::collections::BTreeSet<BlockId> =
+        std::collections::BTreeSet::new();
+    for bb in &f.blocks {
+        if let Some(&bv) = bb.insts.last() {
+            let bop = f.ops[bv as usize];
+            if bop.opcode == OpCode::BranchIf {
+                let br = &f.branches[bop.a as usize];
+                if br.then_bb != br.else_bb {
+                    if let (Some((ts, tv, tm)), Some((es, ev, em))) =
+                        (parse_cmov_arm(br.then_bb), parse_cmov_arm(br.else_bb))
+                    {
+                        if ts == es && tm == em {
+                            cmov_diamonds.insert(bv, (ts, tv, ev, tm));
+                            cmov_skipped_bbs.insert(br.then_bb);
+                            cmov_skipped_bbs.insert(br.else_bb);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     for (bi, bb) in f.blocks.iter().enumerate() {
-        let next_bb_id = f.blocks.get(bi + 1).map(|nb| nb.id);
+        if cmov_skipped_bbs.contains(&bb.id) {
+            continue;
+        }
+        let next_bb_id = f
+            .blocks
+            .get(bi + 1..)
+            .and_then(|rest| rest.iter().find(|nb| !cmov_skipped_bbs.contains(&nb.id)))
+            .map(|nb| nb.id);
         bb_starts.insert(bb.id, code.len());
         for &vid in &bb.insts {
             if fused_cmps.contains(&vid) {
@@ -783,6 +865,83 @@ fn compile_fn_x86_64(
                 }
                 OpCode::BranchIf => {
                     let br = &f.branches[op.a as usize];
+                    if let Some((dst_slot, then_arm, else_arm, merge_bb)) = cmov_diamonds.get(&vid)
+                    {
+                        // Branchless `CMOV<inv_cc>` diamond if-conversion!
+                        // Load `then` into r8, `else` into r9 so `rax`/`rcx` stay free for `CMP`.
+                        let emit_arm_into_rax = |code: &mut Vec<u8>, arm: &CmovArm| match arm {
+                            CmovArm::Const(c) => movabs_rax(code, *c as u64),
+                            CmovArm::Slot(s) => {
+                                if let Some(sreg) = regalloc.slot_reg_of(*s) {
+                                    code.extend_from_slice(&[
+                                        0x48 | ((sreg >> 3) << 2),
+                                        0x89,
+                                        0xC0 | ((sreg & 7) << 3),
+                                    ]);
+                                } else {
+                                    load_rax(code, slot_disp(*s));
+                                }
+                            }
+                            CmovArm::Val(v) => load_val_rax(code, *v),
+                        };
+                        emit_arm_into_rax(code, then_arm);
+                        code.extend_from_slice(&[0x49, 0x89, 0xC0]); // mov r8, rax
+                        emit_arm_into_rax(code, else_arm);
+                        code.extend_from_slice(&[0x49, 0x89, 0xC1]); // mov r9, rax
+
+                        let inv_cmov: u8 = if fused_cmps.contains(&br.cond) {
+                            let cop = f.ops[br.cond as usize];
+                            load_val_rax(code, cop.a);
+                            if let Some(imm) =
+                                const_i64(cop.b).filter(|v| i32::try_from(*v).is_ok())
+                            {
+                                if let Ok(imm8) = i8::try_from(imm) {
+                                    code.extend_from_slice(&[0x48, 0x83, 0xF8, imm8 as u8]);
+                                } else {
+                                    code.extend_from_slice(&[0x48, 0x81, 0xF8]);
+                                    code.extend_from_slice(&(imm as i32).to_le_bytes());
+                                }
+                            } else {
+                                load_val_rcx(code, cop.b);
+                                code.extend_from_slice(&[0x48, 0x39, 0xC8]); // cmp rax, rcx
+                            }
+                            match cop.opcode {
+                                OpCode::Eq => 0x45,    // cmovne
+                                OpCode::NotEq => 0x44, // cmove
+                                OpCode::Lt => 0x4D,    // cmovge
+                                OpCode::GtEq => 0x4C,  // cmovl
+                                OpCode::LtEq => 0x4F,  // cmovg
+                                _ => 0x4E,             // cmovle
+                            }
+                        } else {
+                            load_val_rax(code, br.cond);
+                            code.extend_from_slice(&[0x48, 0x85, 0xC0]); // test rax, rax
+                            0x44 // cmove (if cond == 0, pick else)
+                        };
+                        // mov rax, r8 ; cmov<inv_cc> rax, r9
+                        code.extend_from_slice(&[0x4C, 0x89, 0xC0]);
+                        code.extend_from_slice(&[0x49, 0x0F, inv_cmov, 0xC1]);
+                        if let Some(sreg) = regalloc.slot_reg_of(*dst_slot) {
+                            code.extend_from_slice(&[
+                                0x48 | (sreg >> 3),
+                                0x89,
+                                0xC0 | (sreg & 7),
+                            ]);
+                        } else {
+                            store_rax(code, slot_disp(*dst_slot));
+                        }
+                        if next_bb_id != Some(*merge_bb) {
+                            code.push(0xE9);
+                            let d = code.len();
+                            code.extend_from_slice(&0i32.to_le_bytes());
+                            br_patches.push(BranchPatch {
+                                disp32_off: d,
+                                next_rip: code.len(),
+                                target_bb: *merge_bb,
+                            });
+                        }
+                        continue;
+                    }
                     if fused_cmps.contains(&br.cond) {
                         // Fused integer `CMP + J<inv_cc> else_bb`
                         let cop = f.ops[br.cond as usize];

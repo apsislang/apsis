@@ -1,0 +1,100 @@
+// Example 55: File-to-Binary Self-Hosted ARM64 Compiler (`fs_read_arena_u8` / `fs_write_arena_u32`)
+// & Branchless Conditional Select (`CSEL` on ARM64, `CMOVcc` on x86_64)
+
+const fn arm64_movz(rd: i64, imm16: i64) -> i64 {
+    return 0xD2800000 | ((imm16 & 0xFFFF) << 5) | (rd & 31)
+}
+
+const fn arm64_add(rd: i64, rn: i64, rm: i64) -> i64 {
+    return 0x8B000000 | ((rm & 31) << 16) | ((rn & 31) << 5) | (rd & 31)
+}
+
+const fn arm64_ret() -> i64 {
+    return 0xD65F03C0
+}
+
+// Exercises branchless diamond if-conversion (`CSEL` on ARM64, `CMOVcc` on x86_64)
+fn branchless_select_sum(n: i64) -> i64 {
+    mut acc := 0
+    for i in 0..n {
+        mut delta := 0
+        if (i & 1) == 0 {
+            delta = 10
+        } else {
+            delta = 3
+        }
+        acc += delta
+    }
+    return acc
+}
+
+// Reads a source file from disk into a linear `~Arena` via `fs_read_arena_u8`,
+// compiles `<a> + <b>` to real ARMv8-A machine-code words, and writes the `.bin` file
+// to disk via `fs_write_arena_u32` (runs both in VM and natively on macOS ARM64!).
+fn compile_file_to_arm64_bin() -> i64 with !FS {
+    src_path := "/tmp/apsis_ex55_src.apsis"
+    bin_path := "/tmp/apsis_ex55_out.bin"
+
+    if fs_write_str(src_path, "30 + 12") != 7 { return 1 }
+
+    mut src_bytes := arena_new(64)
+    defer arena_free(take src_bytes)
+    n := fs_read_arena_u8(src_path, inout src_bytes)
+    if n != 7 { return 2 }
+
+    // Parse `lhs + rhs` directly from the file bytes in `src_bytes`
+    mut nums := [0, 0]
+    mut ni := 0
+    mut i := 0
+    while i < n {
+        ch := arena_get(src_bytes, i)
+        if ch >= 48 && ch <= 57 {
+            mut v := 0
+            while i < n {
+                d := arena_get(src_bytes, i)
+                if d < 48 || d > 57 {
+                    break
+                }
+                v = v * 10 + (d - 48)
+                i += 1
+            }
+            if ni < 2 {
+                nums[ni] = v
+                ni += 1
+            }
+        } else {
+            i += 1
+        }
+    }
+
+    // Emit 4 ARM64 machine-code words (16 bytes): MOVZ x0, lhs; MOVZ x1, rhs; ADD x0, x0, x1; RET
+    mut code := arena_new(8)
+    defer arena_free(take code)
+    arena_push(inout code, arm64_movz(0, nums[0]))
+    arena_push(inout code, arm64_movz(1, nums[1]))
+    arena_push(inout code, arm64_add(0, 0, 1))
+    arena_push(inout code, arm64_ret())
+
+    written := fs_write_arena_u32(bin_path, inout code)
+    if written != 16 { return 3 }
+    if fs_read_len(bin_path) != 16 { return 4 }
+
+    // Verify last instruction is little-endian ARM64 `RET` (`0xD65F03C0`: C0 03 5F D6)
+    if fs_read_byte(bin_path, 12) != 0xC0 { return 5 }
+    if fs_read_byte(bin_path, 13) != 0x03 { return 6 }
+    if fs_read_byte(bin_path, 14) != 0x5F { return 7 }
+    if fs_read_byte(bin_path, 15) != 0xD6 { return 8 }
+    return 0
+}
+
+@test
+fn test_file_to_binary_compiler_and_cmov() -> i64 with !FS {
+    // 10 iterations: 5 even (5*10=50) + 5 odd (5*3=15) = 65
+    if branchless_select_sum(10) != 65 { return 1 }
+    if compile_file_to_arm64_bin() != 0 { return 2 }
+    return 0
+}
+
+fn main() -> i64 {
+    return branchless_select_sum(10)
+}

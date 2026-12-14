@@ -3352,4 +3352,82 @@ mod tests {
             assert!(macho.len() > 4096);
         }
     }
+
+    #[test]
+    fn executes_native_arm64_file_to_binary_compiler_and_x64_cmov() {
+        // 1. Verify branchless `CMOVcc` diamond if-conversion on Linux & Windows x86_64
+        let cmov_src = r#"
+            fn main() -> i64 {
+                mut acc := 0
+                for i in 0..10 {
+                    mut d := 0
+                    if (i & 1) == 0 {
+                        d = 10
+                    } else {
+                        d = 3
+                    }
+                    acc += d
+                }
+                return acc
+            }
+        "#;
+        let (ast_c, _) = apsis_core::check_source(cmov_src).expect("cmov check");
+        let ir_c = apsis_ir::lower_module(&ast_c);
+        let elf_c = emit_target_binary(&ir_c, Target::LinuxX86_64).expect("linux x64 emit");
+        assert_eq!(
+            x86_64_emu::run_linux_x86_64_elf(&elf_c, 200_000)
+                .expect("linux x64 emu")
+                .exit_code,
+            65
+        );
+        let pe_c = emit_target_binary(&ir_c, Target::WindowsX86_64).expect("win x64 emit");
+        assert_eq!(
+            x86_64_emu::run_windows_x86_64_pe(&pe_c, 200_000)
+                .expect("win x64 emu")
+                .exit_code,
+            65
+        );
+
+        // 2. Verify native macOS ARM64 Mach-O file-to-binary (`fs_read_arena_u8` + `fs_write_arena_u32`)
+        let fs_bin_src = r#"
+            fn main() -> i64 with !FS {
+                src_path := "/tmp/apsis_native_ex55_src.txt"
+                bin_path := "/tmp/apsis_native_ex55_out.bin"
+                if fs_write_str(src_path, "7") != 1 { return 1 }
+                mut bytes := arena_new(16)
+                defer arena_free(take bytes)
+                n := fs_read_arena_u8(src_path, inout bytes)
+                if n != 1 { return 2 }
+                val := arena_get(bytes, 0) - 48
+                mut words := arena_new(4)
+                defer arena_free(take words)
+                arena_push(inout words, 0xD65F03C0) // ARM64 RET
+                if fs_write_arena_u32(bin_path, inout words) != 4 { return 3 }
+                if fs_read_byte(bin_path, 0) != 0xC0 { return 4 }
+                if fs_read_byte(bin_path, 3) != 0xD6 { return 5 }
+                return val + 35 // 7 + 35 = 42
+            }
+        "#;
+        let (ast, _) = apsis_core::check_source(fs_bin_src).expect("check ok");
+        let ir = apsis_ir::lower_module(&ast);
+        let macho = emit_target_binary(&ir, Target::MacosArm64).expect("macho emit");
+        #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let bin = std::env::temp_dir().join("apsis_test_native_file_to_bin");
+            std::fs::write(&bin, &macho).unwrap();
+            std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+            let status = std::process::Command::new(&bin)
+                .status()
+                .expect("run native arm64 file-to-binary compiler");
+            let _ = std::fs::remove_file(&bin);
+            let _ = std::fs::remove_file("/tmp/apsis_native_ex55_src.txt");
+            let _ = std::fs::remove_file("/tmp/apsis_native_ex55_out.bin");
+            assert_eq!(status.code(), Some(42), "native file-to-bin must exit 42");
+        }
+        #[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
+        {
+            assert!(macho.len() > 4096);
+        }
+    }
 }
