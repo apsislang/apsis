@@ -25,6 +25,7 @@ pub const STD_MODULES: &[(&str, &str, &str)] = &[
     ("std.control", "Aerospace & Safety", "Real-time control loops: PID controller, slew-rate limiter, deadband, and hysteresis."),
     ("std.os", "Systems & Bare Metal", "OS kernel primitives: 4K page alignment, lock-free SPSC ring-buffer math, EDF RTOS scheduler."),
     ("std.arena", "Systems & Bare Metal", "Deterministic region sizing, 8-byte alignment, capacity checks, and utilization metrics."),
+    ("std.vec", "Systems & Bare Metal", "Zero-GC growable linear ~Arena buffer helpers: sum, max, min, dot, find, reverse, fill."),
     ("std.sync", "Systems & Bare Metal", "Freestanding synchronization: seqlock consistency, exponential backoff, and barrier checks."),
     ("std.io", "Systems & Bare Metal", "Wire-format framing: ZigZag encoding, LEB128 varint lengths, and RFC 1071 16-bit checksums."),
     ("std.net", "Systems & Bare Metal", "Networking primitives: IPv4 CIDR subnetting, TCP flag masks, and hton16/hton32 byte-order."),
@@ -1240,6 +1241,80 @@ pub fn builtin_std_module(path: &[String]) -> Option<&'static str> {
                     return 1
                 }
                 return 0
+            }
+            "#,
+        ),
+        "std.vec" => Some(
+            r#"
+            // Zero-GC growable linear `~Arena` buffer operations
+            fn vec_fill(inout buf: ~Arena, count: i64, val: i64) {
+                for _i in 0..count {
+                    arena_push(inout buf, val)
+                }
+            }
+            fn vec_sum(inout buf: ~Arena) -> i64 {
+                n := arena_len(buf)
+                mut acc := 0
+                for i in 0..n {
+                    acc += arena_get(buf, i)
+                }
+                return acc
+            }
+            fn vec_max(inout buf: ~Arena) -> i64 {
+                n := arena_len(buf)
+                if n <= 0 { return 0 }
+                mut best := arena_get(buf, 0)
+                for i in 1..n {
+                    v := arena_get(buf, i)
+                    if v > best {
+                        best = v
+                    }
+                }
+                return best
+            }
+            fn vec_min(inout buf: ~Arena) -> i64 {
+                n := arena_len(buf)
+                if n <= 0 { return 0 }
+                mut best := arena_get(buf, 0)
+                for i in 1..n {
+                    v := arena_get(buf, i)
+                    if v < best {
+                        best = v
+                    }
+                }
+                return best
+            }
+            fn vec_find(inout buf: ~Arena, target: i64) -> i64 {
+                n := arena_len(buf)
+                for i in 0..n {
+                    if arena_get(buf, i) == target {
+                        return i
+                    }
+                }
+                return -1
+            }
+            fn vec_reverse(inout buf: ~Arena) {
+                n := arena_len(buf)
+                mut lo := 0
+                mut hi := n - 1
+                while lo < hi {
+                    a := arena_get(buf, lo)
+                    b := arena_get(buf, hi)
+                    arena_set(inout buf, lo, b)
+                    arena_set(inout buf, hi, a)
+                    lo += 1
+                    hi -= 1
+                }
+            }
+            fn vec_dot(inout a: ~Arena, inout b: ~Arena) -> i64 {
+                na := arena_len(a)
+                nb := arena_len(b)
+                n := if na < nb { na } else { nb }
+                mut acc := 0
+                for i in 0..n {
+                    acc += arena_get(a, i) * arena_get(b, i)
+                }
+                return acc
             }
             "#,
         ),

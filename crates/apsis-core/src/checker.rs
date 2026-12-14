@@ -364,7 +364,7 @@ impl Checker {
 
         if is_freestanding {
             for eff in &f.effects {
-                if matches!(eff.as_str(), "IO" | "Net" | "DB" | "Infer" | "Alloc") {
+                if matches!(eff.as_str(), "IO" | "FS" | "Net" | "DB" | "Infer" | "Alloc") {
                     self.diagnostics.push(Diagnostic::error(
                         "E0420",
                         format!(
@@ -392,7 +392,7 @@ impl Checker {
         }
         if is_enclave {
             for eff in &f.effects {
-                if matches!(eff.as_str(), "IO" | "Net" | "DB" | "Infer" | "Alloc") {
+                if matches!(eff.as_str(), "IO" | "FS" | "Net" | "DB" | "Infer" | "Alloc") {
                     self.diagnostics.push(Diagnostic::error(
                         "E0422",
                         format!(
@@ -2435,9 +2435,43 @@ impl Checker {
                             name: "Arena".to_string(),
                         };
                     }
-                    "str_eq" | "str_starts_with" if arg_tys.len() == 2 => {
+                    // Native `!FS` file I/O (capability-gated, blocked by @no_ambient_effects / @enclave / freestanding)
+                    "fs_write_str" | "fs_read_len" | "fs_read_byte" | "fs_exists" => {
+                        if !ctx.caller_effects.contains("FS") {
+                            self.diagnostics.push(Diagnostic::error(
+                                "E0401",
+                                format!(
+                                    "calling `{callee_name}` requires `with !FS` capability on enclosing function `{}`",
+                                    ctx.fn_name
+                                ),
+                                *span,
+                            ));
+                        }
+                        for (aspan, aty) in &arg_tys {
+                            if aty.is_epistemically_unverified() {
+                                self.diagnostics.push(Diagnostic::error(
+                                    "E0403",
+                                    format!(
+                                        "Epistemic Gate violation: unverified `Claim`/`Untrusted` value cannot reach `!FS` sink `{callee_name}`"
+                                    ),
+                                    *aspan,
+                                ));
+                            }
+                        }
+                        return Ty::Scalar {
+                            base: "i64".to_string(),
+                            unit: BTreeMap::new(),
+                        };
+                    }
+                    "str_eq" | "str_starts_with" | "str_contains" if arg_tys.len() == 2 => {
                         return Ty::Named {
                             name: "bool".to_string(),
+                        };
+                    }
+                    "str_parse_i64" if arg_tys.len() == 1 => {
+                        return Ty::Scalar {
+                            base: "i64".to_string(),
+                            unit: BTreeMap::new(),
                         };
                     }
                     "arena_push" | "arena_get" | "arena_len" | "arena_cap" | "len" | "str_len"

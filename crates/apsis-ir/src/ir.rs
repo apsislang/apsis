@@ -3752,6 +3752,29 @@ fn lower_expr(b: &mut FnBuilder<'_>, expr: &Expr) -> (ValueId, IrType) {
                     );
                 }
             }
+            if callee_name == "str_contains" && args.len() == 2 {
+                if let (Some(a), Some(needle)) = (
+                    resolve_known_str(b, &args[0].expr),
+                    resolve_known_str(b, &args[1].expr),
+                ) {
+                    return (
+                        b.emit(
+                            OpCode::ConstBool,
+                            IrType::Bool,
+                            0,
+                            u32::from(a.contains(needle.as_str())),
+                            0,
+                        ),
+                        IrType::Bool,
+                    );
+                }
+            }
+            if callee_name == "str_parse_i64" && args.len() == 1 {
+                if let Some(s) = resolve_known_str(b, &args[0].expr) {
+                    let v = s.trim().parse::<i64>().unwrap_or(0);
+                    return (b.const_int(v), IrType::I64);
+                }
+            }
             if callee_name == "str_byte_at" && args.len() == 2 {
                 if let Some(s) = resolve_known_str(b, &args[0].expr) {
                     if let Expr::IntLit { value: idx, .. } = &args[1].expr {
@@ -4045,6 +4068,10 @@ fn lower_expr(b: &mut FnBuilder<'_>, expr: &Expr) -> (ValueId, IrType) {
                 "print_i64"
                     | "print_f64"
                     | "print_str"
+                    | "fs_write_str"
+                    | "fs_read_len"
+                    | "fs_read_byte"
+                    | "fs_exists"
                     | "sensor_read_f64"
                     | "clock_now_us"
                     | "infer_f64"

@@ -96,7 +96,8 @@ pub fn compile_module_arm64(module: &IrModule, abi: Arm64Abi) -> Result<Compiled
         let delta = target_byte - pc_byte;
         let immlo = ((delta as u32) & 0x3) << 29;
         let immhi = (((delta as u32) >> 2) & 0x7FFFF) << 5;
-        words[sp.inst_idx] = 0x1000_0001 | immlo | immhi; // ADR x1, #delta
+        let rd = words[sp.inst_idx] & 0x1F;
+        words[sp.inst_idx] = 0x1000_0000 | immlo | immhi | rd; // ADR Xd, #delta
     }
 
     let mut code = Vec::with_capacity(words.len() * 4 + rodata.len());
@@ -355,6 +356,9 @@ fn compile_fn_arm64(
     // and `Cmp+BranchIf` fusion.
     let mut direct_slot_dst: BTreeMap<ValueId, u8> = BTreeMap::new();
     let mut madd_fusion: BTreeMap<ValueId, (ValueId, ValueId, ValueId)> = BTreeMap::new();
+    let mut fmadd_fusion: BTreeMap<ValueId, (ValueId, ValueId, ValueId)> = BTreeMap::new();
+    let mut neon_f64_pairs: BTreeMap<ValueId, (ValueId, OpCode, ValueId, ValueId, ValueId, ValueId)> =
+        BTreeMap::new();
     let mut ubfx_fusion: BTreeMap<ValueId, (ValueId, u32, u32)> = BTreeMap::new();
     let mut skip_insts: std::collections::BTreeSet<ValueId> = std::collections::BTreeSet::new();
     for bb in &f.blocks {
@@ -372,6 +376,16 @@ fn compile_fn_arm64(
             {
                 let acc = if op1.a == v0 { op1.b } else { op1.a };
                 madd_fusion.insert(v1, (op0.a, op0.b, acc));
+                skip_insts.insert(v0);
+            } else if op0.opcode == OpCode::Mul
+                && op0.ty == IrType::F64
+                && op1.opcode == OpCode::Add
+                && op1.ty == IrType::F64
+                && use_counts[v0 as usize] == 1
+                && (op1.a == v0 || op1.b == v0)
+            {
+                let acc = if op1.a == v0 { op1.b } else { op1.a };
+                fmadd_fusion.insert(v1, (op0.a, op0.b, acc));
                 skip_insts.insert(v0);
             } else if op0.opcode == OpCode::Shr
                 && op1.opcode == OpCode::BitAnd
@@ -412,6 +426,34 @@ fn compile_fn_arm64(
                     direct_slot_dst.insert(v0, sreg);
                     skip_insts.insert(v1);
                 }
+            }
+        }
+        // 128-bit ARM64 NEON 2D pairing on native macOS ARM64 (`FADD.2D`/`FSUB.2D`/`FMUL.2D`):
+        // pairs consecutive independent `f64` Add/Sub/Mul ops (e.g. `std.simd.Vec4` lanes).
+        if matches!(abi, Arm64Abi::Macos { .. }) {
+            let mut idx = 0;
+            while idx + 1 < bb.insts.len() {
+                let v0 = bb.insts[idx];
+                let v1 = bb.insts[idx + 1];
+                let op0 = f.ops[v0 as usize];
+                let op1 = f.ops[v1 as usize];
+                if !skip_insts.contains(&v0)
+                    && !skip_insts.contains(&v1)
+                    && !fmadd_fusion.contains_key(&v0)
+                    && !fmadd_fusion.contains_key(&v1)
+                    && op0.ty == IrType::F64
+                    && op1.ty == IrType::F64
+                    && op0.opcode == op1.opcode
+                    && matches!(op0.opcode, OpCode::Add | OpCode::Sub | OpCode::Mul)
+                    && op1.a != v0
+                    && op1.b != v0
+                {
+                    neon_f64_pairs.insert(v0, (v1, op0.opcode, op0.a, op0.b, op1.a, op1.b));
+                    skip_insts.insert(v1);
+                    idx += 2;
+                    continue;
+                }
+                idx += 1;
             }
         }
         // Compare-and-branch fusion: `[..., cmp_vid, br_vid]` -> fuse integer cmp into `B.<inv_cond>`
@@ -624,6 +666,8 @@ fn compile_fn_arm64(
     let mut bb_word_starts: BTreeMap<BlockId, usize> = BTreeMap::new();
     let mut br_patches: Vec<BranchPatch> = Vec::new();
     let mut str_vals: BTreeMap<ValueId, (usize, usize)> = BTreeMap::new(); // vid -> (rodata_off, len)
+    let mut raw_str_vals: BTreeMap<ValueId, String> = BTreeMap::new();
+    let mut slot_raw_strs: BTreeMap<u32, String> = BTreeMap::new();
 
     // Bottom-tested loop rotation: identify pure compare-only loop headers (`header_bb` has only
     // skipped/aliased ops + a fused `BranchIf(then=body_bb, else=exit_bb)`), so `Jump(header_bb)`
@@ -688,6 +732,7 @@ fn compile_fn_arm64(
                     rodata.push(b'\n');
                     let len = rodata.len() - off;
                     str_vals.insert(vid, (off, len));
+                    raw_str_vals.insert(vid, s.clone());
                 }
                 OpCode::ConstInt => {
                     if let Some(&sreg) = direct_slot_dst.get(&vid) {
@@ -732,6 +777,10 @@ fn compile_fn_arm64(
                         if let Some(&sinfo) = str_vals.get(&op.b) {
                             str_vals.insert(vid, sinfo);
                         }
+                        if let Some(rs) = raw_str_vals.get(&op.b).cloned() {
+                            slot_raw_strs.insert(op.a, rs.clone());
+                            raw_str_vals.insert(vid, rs);
+                        }
                         if let Some(sreg) = regalloc.slot_reg_of(op.a) {
                             load_val(words, sreg, op.b);
                             if use_counts[vid as usize] > 0 {
@@ -744,14 +793,19 @@ fn compile_fn_arm64(
                                 store_val(words, 9, vid);
                             }
                         }
-                    } else if let Some(sreg) = regalloc.slot_reg_of(op.a) {
-                        if use_counts[vid as usize] > 0 {
-                            store_val(words, sreg, vid);
-                        }
                     } else {
-                        emit_ldr_fp(words, 9, slot_off(op.a));
-                        if use_counts[vid as usize] > 0 {
-                            store_val(words, 9, vid);
+                        if let Some(rs) = slot_raw_strs.get(&op.a).cloned() {
+                            raw_str_vals.insert(vid, rs);
+                        }
+                        if let Some(sreg) = regalloc.slot_reg_of(op.a) {
+                            if use_counts[vid as usize] > 0 {
+                                store_val(words, sreg, vid);
+                            }
+                        } else {
+                            emit_ldr_fp(words, 9, slot_off(op.a));
+                            if use_counts[vid as usize] > 0 {
+                                store_val(words, 9, vid);
+                            }
                         }
                     }
                 }
@@ -854,24 +908,57 @@ fn compile_fn_arm64(
                 }
                 OpCode::Add | OpCode::Sub | OpCode::Mul | OpCode::Div | OpCode::Rem => {
                     if op.ty == IrType::F64 {
-                        load_val(words, 9, op.a);
-                        load_val(words, 10, op.b);
-                        words.push(0x9E67_0129); // fmov d9, x9
-                        words.push(0x9E67_014A); // fmov d10, x10
-                        match op.opcode {
-                            OpCode::Add => words.push(0x1E6A_2929),
-                            OpCode::Sub => words.push(0x1E6A_3929),
-                            OpCode::Mul => words.push(0x1E6A_0929),
-                            OpCode::Div => words.push(0x1E6A_1929),
-                            _ => {
-                                return Err(format!(
-                                    "`%` on f64 is not supported in native ARM64 codegen (in `{}`)",
-                                    f.name
-                                ))
+                        if let Some(&(v1, nop, a0, b0, a1, b1)) = neon_f64_pairs.get(&vid) {
+                            // 128-bit ARM64 NEON 2D vector arithmetic (`FADD.2D`/`FSUB.2D`/`FMUL.2D`)
+                            load_val(words, 9, a0);
+                            load_val(words, 10, b0);
+                            load_val(words, 11, a1);
+                            load_val(words, 12, b1);
+                            words.push(0x9E67_0129); // fmov d9, x9
+                            words.push(0x4E18_1D69); // ins v9.d[1], x11
+                            words.push(0x9E67_014A); // fmov d10, x10
+                            words.push(0x4E18_1D8A); // ins v10.d[1], x12
+                            match nop {
+                                OpCode::Add => words.push(0x4E6A_D529), // fadd v9.2d, v9.2d, v10.2d
+                                OpCode::Sub => words.push(0x4EEA_D529), // fsub v9.2d, v9.2d, v10.2d
+                                OpCode::Mul => words.push(0x6E6A_DD29), // fmul v9.2d, v9.2d, v10.2d
+                                _ => unreachable!(),
                             }
+                            words.push(0x9E66_0129); // fmov x9, d9
+                            words.push(0x4E18_3D2B); // umov x11, v9.d[1]
+                            store_val(words, 9, vid);
+                            store_val(words, 11, v1);
+                        } else if let Some(&(ma, mb, mc)) = fmadd_fusion.get(&vid) {
+                            // Hardware ARM64 scalar `FMADD d9, d9, d10, d11` (single rounding)
+                            load_val(words, 9, ma);
+                            load_val(words, 10, mb);
+                            load_val(words, 11, mc);
+                            words.push(0x9E67_0129); // fmov d9, x9
+                            words.push(0x9E67_014A); // fmov d10, x10
+                            words.push(0x9E67_016B); // fmov d11, x11
+                            words.push(0x1F4A_2D29); // fmadd d9, d9, d10, d11
+                            words.push(0x9E66_0129); // fmov x9, d9
+                            store_val(words, 9, vid);
+                        } else {
+                            load_val(words, 9, op.a);
+                            load_val(words, 10, op.b);
+                            words.push(0x9E67_0129); // fmov d9, x9
+                            words.push(0x9E67_014A); // fmov d10, x10
+                            match op.opcode {
+                                OpCode::Add => words.push(0x1E6A_2929),
+                                OpCode::Sub => words.push(0x1E6A_3929),
+                                OpCode::Mul => words.push(0x1E6A_0929),
+                                OpCode::Div => words.push(0x1E6A_1929),
+                                _ => {
+                                    return Err(format!(
+                                        "`%` on f64 is not supported in native ARM64 codegen (in `{}`)",
+                                        f.name
+                                    ))
+                                }
+                            }
+                            words.push(0x9E66_0129); // fmov x9, d9
+                            store_val(words, 9, vid);
                         }
-                        words.push(0x9E66_0129); // fmov x9, d9
-                        store_val(words, 9, vid);
                     } else {
                         let rd = dst_of_val(vid, 9);
                         let imm_b = const_i64(op.b);
@@ -1201,6 +1288,167 @@ fn compile_fn_arm64(
                             });
                             emit_mov_imm64(words, 2, rlen as u64);
                             emit_os_write_call(words, abi);
+                        }
+                    } else if matches!(
+                        c.callee.as_str(),
+                        "fs_exists" | "fs_write_str" | "fs_read_len" | "fs_read_byte"
+                    ) && matches!(abi, Arm64Abi::Macos { .. })
+                    {
+                        // Native macOS ARM64 POSIX `!FS` syscalls via `SVC #0x80` (zero libc!)
+                        let resolve_str = |v: ValueId| -> Option<String> {
+                            if let Some(s) = raw_str_vals.get(&v) {
+                                return Some(s.clone());
+                            }
+                            let sop = f.ops[v as usize];
+                            if sop.opcode == OpCode::ConstStr {
+                                return Some(f.str_pool[sop.a as usize].clone());
+                            }
+                            if sop.opcode == OpCode::Move && sop.flags == 1 {
+                                return slot_raw_strs.get(&sop.a).cloned();
+                            }
+                            None
+                        };
+                        let intern_cstr = |rodata: &mut Vec<u8>, s: &str| -> (usize, usize) {
+                            let off = rodata.len();
+                            rodata.extend_from_slice(s.as_bytes());
+                            rodata.push(0);
+                            (off, s.len())
+                        };
+                        match c.callee.as_str() {
+                            "fs_exists" if c.args.len() == 1 => {
+                                if let Some(path) = resolve_str(c.args[0]) {
+                                    let (poff, _) = intern_cstr(rodata, &path);
+                                    let adr_idx = words.len();
+                                    words.push(0x1000_0000); // ADR x0, path_cstr
+                                    str_patches.push(StrAdrPatch {
+                                        inst_idx: adr_idx,
+                                        rodata_off: poff,
+                                    });
+                                    emit_mov_imm64(words, 1, 0); // F_OK
+                                    emit_mov_imm64(words, 16, 33); // SYS_access
+                                    words.push(0xD400_1001); // svc #0x80
+                                    words.push(0x9A9F_27E9); // cset x9, cc (C==0 -> 1)
+                                    store_val(words, 9, vid);
+                                } else {
+                                    emit_mov_imm64(words, 9, 0);
+                                    store_val(words, 9, vid);
+                                }
+                            }
+                            "fs_write_str" if c.args.len() == 2 => {
+                                if let (Some(path), Some(content)) = (
+                                    resolve_str(c.args[0]),
+                                    resolve_str(c.args[1]),
+                                ) {
+                                    let (poff, _) = intern_cstr(rodata, &path);
+                                    let (coff, clen) = intern_cstr(rodata, &content);
+                                    let adr_p = words.len();
+                                    words.push(0x1000_0000); // ADR x0, path_cstr
+                                    str_patches.push(StrAdrPatch {
+                                        inst_idx: adr_p,
+                                        rodata_off: poff,
+                                    });
+                                    emit_mov_imm64(words, 1, 0x0601); // O_WRONLY|O_CREAT|O_TRUNC
+                                    emit_mov_imm64(words, 2, 0o644);
+                                    emit_mov_imm64(words, 16, 5); // SYS_open
+                                    words.push(0xD400_1001); // svc #0x80
+                                    let bcs_err = words.len();
+                                    words.push(0x5400_0002); // b.cs err (patched below)
+                                    words.push(0xAA00_03EB); // mov x11, x0 (fd)
+                                    let adr_c = words.len();
+                                    words.push(0x1000_0001); // ADR x1, content
+                                    str_patches.push(StrAdrPatch {
+                                        inst_idx: adr_c,
+                                        rodata_off: coff,
+                                    });
+                                    emit_mov_imm64(words, 2, clen as u64);
+                                    emit_mov_imm64(words, 16, 4); // SYS_write
+                                    words.push(0xD400_1001); // svc #0x80
+                                    words.push(0xAA00_03EC); // mov x12, x0 (written)
+                                    words.push(0xAA0B_03E0); // mov x0, x11 (fd)
+                                    emit_mov_imm64(words, 16, 6); // SYS_close
+                                    words.push(0xD400_1001); // svc #0x80
+                                    words.push(0xAA0C_03E9); // mov x9, x12
+                                    let b_done = words.len();
+                                    words.push(0x1400_0000); // b done (patched)
+                                    let err_pos = words.len();
+                                    words[bcs_err] = 0x5400_0002
+                                        | ((((err_pos - bcs_err) as u32) & 0x7FFFF) << 5);
+                                    emit_mov_imm64(words, 9, (-1i64) as u64);
+                                    let done_pos = words.len();
+                                    words[b_done] =
+                                        0x1400_0000 | (((done_pos - b_done) as u32) & 0x03FF_FFFF);
+                                    store_val(words, 9, vid);
+                                } else {
+                                    emit_mov_imm64(words, 9, (-1i64) as u64);
+                                    store_val(words, 9, vid);
+                                }
+                            }
+                            "fs_read_len" | "fs_read_byte" if !c.args.is_empty() => {
+                                let want_byte = c.callee == "fs_read_byte";
+                                if let Some(path) = resolve_str(c.args[0]) {
+                                    if want_byte && c.args.len() >= 2 {
+                                        load_val(words, 13, c.args[1]); // x13 = target idx
+                                    }
+                                    let (poff, _) = intern_cstr(rodata, &path);
+                                    let adr_p = words.len();
+                                    words.push(0x1000_0000); // ADR x0, path_cstr
+                                    str_patches.push(StrAdrPatch {
+                                        inst_idx: adr_p,
+                                        rodata_off: poff,
+                                    });
+                                    emit_mov_imm64(words, 1, 0); // O_RDONLY
+                                    emit_mov_imm64(words, 2, 0);
+                                    emit_mov_imm64(words, 16, 5); // SYS_open
+                                    words.push(0xD400_1001); // svc #0x80
+                                    let bcs_err = words.len();
+                                    words.push(0x5400_0002); // b.cs err
+                                    words.push(0xAA00_03EB); // mov x11, x0 (fd)
+                                    emit_sub_sp_any(words, 4096);
+                                    words.push(0xAA0B_03E0); // mov x0, x11
+                                    words.push(0x9100_03E1); // mov x1, sp
+                                    emit_mov_imm64(words, 2, 4096);
+                                    emit_mov_imm64(words, 16, 3); // SYS_read
+                                    words.push(0xD400_1001); // svc #0x80
+                                    words.push(0xAA00_03EC); // mov x12, x0 (nread)
+                                    if want_byte {
+                                        emit_mov_imm64(words, 9, (-1i64) as u64);
+                                        words.push(0xF100_01BF); // cmp x13, #0
+                                        let blt_skip = words.len();
+                                        words.push(0x5400_000B); // b.lt skip
+                                        words.push(0xEB0C_01BF); // cmp x13, x12
+                                        let bge_skip = words.len();
+                                        words.push(0x5400_000A); // b.ge skip
+                                        words.push(0x9100_03EA); // mov x10, sp
+                                        words.push(0x386D_6949); // ldrb w9, [x10, x13]
+                                        let skip_pos = words.len();
+                                        words[blt_skip] = 0x5400_000B
+                                            | ((((skip_pos - blt_skip) as u32) & 0x7FFFF) << 5);
+                                        words[bge_skip] = 0x5400_000A
+                                            | ((((skip_pos - bge_skip) as u32) & 0x7FFFF) << 5);
+                                    } else {
+                                        words.push(0xAA0C_03E9); // mov x9, x12 (nread)
+                                    }
+                                    emit_mov_imm64(words, 16, 4096);
+                                    words.push(0x8B30_63FF); // add sp, sp, x16
+                                    words.push(0xAA0B_03E0); // mov x0, x11 (fd)
+                                    emit_mov_imm64(words, 16, 6); // SYS_close
+                                    words.push(0xD400_1001); // svc #0x80
+                                    let b_done = words.len();
+                                    words.push(0x1400_0000); // b done
+                                    let err_pos = words.len();
+                                    words[bcs_err] = 0x5400_0002
+                                        | ((((err_pos - bcs_err) as u32) & 0x7FFFF) << 5);
+                                    emit_mov_imm64(words, 9, (-1i64) as u64);
+                                    let done_pos = words.len();
+                                    words[b_done] =
+                                        0x1400_0000 | (((done_pos - b_done) as u32) & 0x03FF_FFFF);
+                                    store_val(words, 9, vid);
+                                } else {
+                                    emit_mov_imm64(words, 9, (-1i64) as u64);
+                                    store_val(words, 9, vid);
+                                }
+                            }
+                            _ => {}
                         }
                     } else {
                         for (i, &arg_vid) in c.args.iter().take(8).enumerate() {

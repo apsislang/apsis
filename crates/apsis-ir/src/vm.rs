@@ -844,6 +844,69 @@ impl<'a> Vm<'a> {
                 };
                 Ok(Some(Val::Bool(sw)))
             }
+            "str_contains" if args.len() >= 2 => {
+                let c = match (&args[0], &args[1]) {
+                    (Val::Str(a), Val::Str(b)) => a.contains(b.as_str()),
+                    _ => false,
+                };
+                Ok(Some(Val::Bool(c)))
+            }
+            "str_parse_i64" if !args.is_empty() => {
+                let n = match &args[0] {
+                    Val::Str(s) => s.trim().parse::<i64>().unwrap_or(0),
+                    other => other.as_i64(),
+                };
+                Ok(Some(Val::Int(n)))
+            }
+            "fs_write_str" if args.len() >= 2 => {
+                let res = match (&args[0], &args[1]) {
+                    (Val::Str(path), Val::Str(content)) => {
+                        match std::fs::write(path, content.as_bytes()) {
+                            Ok(()) => content.len() as i64,
+                            Err(_) => -1,
+                        }
+                    }
+                    _ => -1,
+                };
+                Ok(Some(Val::Int(res)))
+            }
+            "fs_read_len" if !args.is_empty() => {
+                let res = match &args[0] {
+                    Val::Str(path) => match std::fs::metadata(path) {
+                        Ok(m) => m.len() as i64,
+                        Err(_) => -1,
+                    },
+                    _ => -1,
+                };
+                Ok(Some(Val::Int(res)))
+            }
+            "fs_read_byte" if args.len() >= 2 => {
+                let res = match &args[0] {
+                    Val::Str(path) => {
+                        let idx = args[1].as_i64();
+                        if idx < 0 {
+                            -1
+                        } else {
+                            match std::fs::read(path) {
+                                Ok(bytes) => bytes
+                                    .get(idx as usize)
+                                    .map(|&b| b as i64)
+                                    .unwrap_or(-1),
+                                Err(_) => -1,
+                            }
+                        }
+                    }
+                    _ => -1,
+                };
+                Ok(Some(Val::Int(res)))
+            }
+            "fs_exists" if !args.is_empty() => {
+                let res = match &args[0] {
+                    Val::Str(path) => i64::from(std::path::Path::new(path).exists()),
+                    _ => 0,
+                };
+                Ok(Some(Val::Int(res)))
+            }
             "clock_now_us" => {
                 let ts = self.timeline.record_or_replay_i64("Clock", || {
                     std::time::SystemTime::now()

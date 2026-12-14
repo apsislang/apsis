@@ -2245,4 +2245,35 @@ mod tests {
         let diags = check_source(hylo_overlap).expect_err("overlapping inout arr[0] must fail E0304");
         assert!(diags.iter().any(|d| d.kind == "E0304"), "got {diags:?}");
     }
+
+    #[test]
+    fn enforces_fs_capability_and_epistemic_gates() {
+        // 1. Calling `fs_write_str` without `with !FS` -> E0401
+        let no_fs = r#"
+            fn bad() -> i64 {
+                return fs_write_str("/tmp/x", "hi")
+            }
+        "#;
+        let diags = check_source(no_fs).expect_err("fs_write_str without !FS must fail E0401");
+        assert!(diags.iter().any(|d| d.kind == "E0401"), "got {diags:?}");
+
+        // 2. `@no_ambient_effects` forbids `with !FS` -> E0426
+        let no_ambient = r#"
+            @no_ambient_effects
+            fn bad_ambient() -> i64 with !FS {
+                return fs_exists("/tmp/x")
+            }
+        "#;
+        let diags = check_source(no_ambient).expect_err("@no_ambient_effects with !FS must fail E0426");
+        assert!(diags.iter().any(|d| d.kind == "E0426"), "got {diags:?}");
+
+        // 3. `Untrusted[Str]` path into `fs_exists` -> E0403
+        let tainted_fs = r#"
+            fn bad_taint(p: Untrusted[Str]) -> i64 with !FS {
+                return fs_exists(p)
+            }
+        "#;
+        let diags = check_source(tainted_fs).expect_err("untrusted path to !FS must fail E0403");
+        assert!(diags.iter().any(|d| d.kind == "E0403"), "got {diags:?}");
+    }
 }

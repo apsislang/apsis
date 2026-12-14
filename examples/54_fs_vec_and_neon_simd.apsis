@@ -1,0 +1,62 @@
+// Example 54: `std.vec` Growable Linear Buffers, `str_parse_i64`, `!FS` File I/O,
+// and ARM64 Hardware `FMADD` + 128-bit NEON 2D SIMD (`std.simd.Vec4`)
+
+import std.vec allow !Pure
+import std.simd allow !Pure
+
+fn compute_vec_and_simd_score() -> i64 {
+    // 1. `std.vec` zero-GC linear `~Arena` buffer operations
+    mut a := arena_new(8)
+    defer arena_free(take a)
+    arena_push(inout a, 10)
+    arena_push(inout a, 20)
+    arena_push(inout a, 30)
+    arena_push(inout a, 40)
+
+    sum_a := vec_sum(inout a)        // 100
+    max_a := vec_max(inout a)        // 40
+    idx_30 := vec_find(inout a, 30)  // 2
+
+    vec_reverse(inout a)             // [40, 30, 20, 10]
+    first_rev := arena_get(a, 0)     // 40
+
+    mut b := arena_new(4)
+    defer arena_free(take b)
+    vec_fill(inout b, 4, 2)          // [2, 2, 2, 2]
+    dot_ab := vec_dot(inout a, inout b) // 200
+
+    // 2. String parsing & substring search
+    cfg := "port=8080;workers=4"
+    has_port := if str_contains(cfg, "port=8080") { 1 } else { 0 }
+    parsed := str_parse_i64("42")
+
+    // 3. `std.simd.Vec4` -> lowers to ARM64 hardware `FMADD` + 128-bit NEON `FADD.2D`/`FMUL.2D`
+    v := vec4(1.0, 2.0, 3.0, 4.0)
+    scaled := vec4_fma_scalar(v, 2.0, 1.0) // (3, 5, 7, 9) -> sum = 24.0
+    simd_sum := f64_to_i64(vec4_sum(scaled))
+
+    // 100 + 40 + 2 + 40 + 200 + 1 + 42 + 24 = 449
+    return sum_a + max_a + idx_30 + first_rev + dot_ab + has_port + parsed + simd_sum
+}
+
+fn verify_fs_roundtrip() -> i64 with !FS {
+    path := "/tmp/apsis_ex54_fs_test.txt"
+    written := fs_write_str(path, "apsis-fs-ok")
+    if written != 11 { return 1 }
+    if fs_exists(path) != 1 { return 2 }
+    if fs_read_len(path) != 11 { return 3 }
+    if fs_read_byte(path, 0) != 97 { return 4 }   // 'a'
+    if fs_read_byte(path, 10) != 107 { return 5 } // 'k'
+    return 0
+}
+
+@test
+fn test_std_vec_simd_and_fs() -> i64 with !FS {
+    if compute_vec_and_simd_score() != 449 { return 1 }
+    if verify_fs_roundtrip() != 0 { return 2 }
+    return 0
+}
+
+fn main() -> i64 {
+    return compute_vec_and_simd_score()
+}

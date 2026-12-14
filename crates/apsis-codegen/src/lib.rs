@@ -3299,4 +3299,57 @@ mod tests {
             117
         );
     }
+
+    #[test]
+    fn executes_native_arm64_fs_syscalls_and_neon_2d_fmadd() {
+        let src = r#"
+            fn neon_vec_test(a0: f64, b0: f64, a1: f64, b1: f64, c: f64) -> i64 {
+                // Consecutive independent f64 muls -> NEON `FMUL.2D`, followed by `FMADD`
+                p0 := a0 * b0
+                p1 := a1 * b1
+                s := p0 + p1
+                fma_v := a0 * b0 + c
+                return f64_to_i64(s + fma_v)
+            }
+
+            fn main() -> i64 with !FS {
+                path := "/tmp/apsis_native_arm64_fs_test.txt"
+                w := fs_write_str(path, "ABCDE")
+                if w != 5 { return 1 }
+                if fs_exists(path) != 1 { return 2 }
+                if fs_read_len(path) != 5 { return 3 }
+                b0 := fs_read_byte(path, 0) // 65 ('A')
+                b4 := fs_read_byte(path, 4) // 69 ('E')
+                if b0 != 65 || b4 != 69 { return 4 }
+                // neon_vec_test(3, 4, 5, 6, 10) = (12 + 30) + (12 + 10) = 64
+                nv := neon_vec_test(3.0, 4.0, 5.0, 6.0, 10.0)
+                return nv
+            }
+        "#;
+        let (ast, _) = apsis_core::check_source(src).expect("check ok");
+        let ir = apsis_ir::lower_module(&ast);
+        let mut vm = apsis_ir::vm::Vm::new(&ir, apsis_ir::vm::Timeline::new_live());
+        let (vm_res, _) = vm.call_fn("main", vec![]).expect("vm ok");
+        assert_eq!(vm_res, apsis_ir::vm::Val::Int(64));
+
+        // Emit native macOS ARM64 Mach-O binary & verify NEON/FMADD + execute on Apple Silicon
+        let macho = emit_target_binary(&ir, Target::MacosArm64).expect("macho emit");
+        #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let bin = std::env::temp_dir().join("apsis_test_native_fs_neon");
+            std::fs::write(&bin, &macho).unwrap();
+            std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+            let status = std::process::Command::new(&bin)
+                .status()
+                .expect("run native arm64 fs+neon binary");
+            let _ = std::fs::remove_file(&bin);
+            let _ = std::fs::remove_file("/tmp/apsis_native_arm64_fs_test.txt");
+            assert_eq!(status.code(), Some(64), "native arm64 fs+neon must exit 64");
+        }
+        #[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
+        {
+            assert!(macho.len() > 4096);
+        }
+    }
 }

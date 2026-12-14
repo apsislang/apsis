@@ -452,6 +452,10 @@ pub fn execute_freestanding_arm64(image: &[u8], max_steps: usize) -> Result<i64,
         } else if (w & 0xFFE0_FC1F) == 0x1E60_2000 {
             // FCMP Dn, Dm
             flags.set_fcmp(d[rn], d[rm]);
+        } else if (w & 0xFFE0_8000) == 0x1F40_0000 {
+            // FMADD Dd, Dn, Dm, Da -> Dn * Dm + Da (single rounding)
+            let ra = ((w >> 10) & 0x1F) as usize;
+            d[rd] = d[rn].mul_add(d[rm], d[ra]);
         } else if (w & 0xFFE0_0C00) == 0x1E60_0800 {
             // FP64 arithmetic: FMUL (0), FDIV (1), FADD (2), FSUB (3)
             let op = (w >> 12) & 0x3;
