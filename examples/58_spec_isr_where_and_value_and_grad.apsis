@@ -1,0 +1,59 @@
+// Example 58: Spec Completion — `@isr(irq: N)` Interrupt Service Routines (`E0427`),
+// `where` Generic Bound Clauses, & `value_and_grad_<fn>` Functional Autodiff Tuples
+
+trait Scalable {
+    fn scale_by(self: Self, factor: i64) -> i64
+}
+
+type SensorSample = {
+    raw: i64,
+}
+
+impl Scalable for SensorSample {
+    fn scale_by(self: SensorSample, factor: i64) -> i64 {
+        return self.raw * factor
+    }
+}
+
+// 1. Spec Section 4.2: Generic `where` clause
+fn identity_bounded[T](x: T) -> T where T: Scalable {
+    return x
+}
+
+// 2. Spec Section 3.4: Hardware Interrupt Service Routine (`@isr`)
+// Automatically enforces zero-heap, WCET acyclicity, and forbids blocking/host effects (E0427).
+@isr(irq: 14)
+fn timer_tick_isr(ticks: i64) -> i64 {
+    return (ticks + 1) & 0xFFFF
+}
+
+// 3. Spec Section 6: Functional `value_and_grad_<fn>` returning `(f(x), f'(x))` tuple
+fn quad_energy(x: f64) -> f64 {
+    // f(x) = 2x^2 + 3x + 1 => f(3) = 28, f'(x) = 4x + 3 => f'(3) = 15
+    return 2.0 * x * x + 3.0 * x + 1.0
+}
+
+@test
+fn test_spec_isr_where_and_value_and_grad() -> i64 {
+    next_tick := timer_tick_isr(41)
+    if next_tick != 42 { return 1 }
+
+    s := identity_bounded[SensorSample](SensorSample { raw: 7 })
+    if s.scale_by(3) != 21 { return 2 }
+
+    (val, deriv) := value_and_grad_quad_energy(3.0)
+    if f64_to_i64(val) != 28 { return 3 }
+    if f64_to_i64(deriv) != 15 { return 4 }
+
+    pair := value_and_grad_quad_energy(2.0)
+    // f(2) = 15, f'(2) = 11
+    if f64_to_i64(pair.0) != 15 || f64_to_i64(pair.1) != 11 { return 5 }
+    return 0
+}
+
+fn main() -> i64 {
+    t := timer_tick_isr(41) // 42
+    (val, deriv) := value_and_grad_quad_energy(3.0) // 28, 15
+    // 42 + 28 + 15 = 85
+    return t + f64_to_i64(val) + f64_to_i64(deriv)
+}

@@ -2378,6 +2378,9 @@ fn infer_tuple_return_types(b: &FnBuilder<'_>, expr: &Expr) -> Option<Vec<IrType
     if let Expr::Call { callee, .. } = expr {
         if let Expr::Path { segments, .. } = callee.as_ref() {
             let cname = segments.join(".");
+            if cname.starts_with("value_and_grad_") {
+                return Some(vec![IrType::F64, IrType::F64]);
+            }
             if let Some(fdecl) = b.user_fns.get(&cname) {
                 if let Some(ret) = &fdecl.ret_ty {
                     if ret.name == "__tuple" {
@@ -2565,6 +2568,33 @@ fn try_lower_expr_into_struct_slots(
                 Expr::Path { segments, .. } => segments.join("."),
                 _ => return false,
             };
+            if let Some(base) = callee_name.strip_prefix("value_and_grad_") {
+                if dest_slots.len() == 2 && b.user_fns.contains_key(base) {
+                    let arg_vals: Vec<ValueId> =
+                        args.iter().map(|a| lower_expr(b, &a.expr).0).collect();
+                    let c0 = b.func.calls.len() as u32;
+                    b.func.calls.push(CallExtra {
+                        callee: base.to_string(),
+                        args: arg_vals.clone(),
+                        inout_slots: Vec::new(),
+                    });
+                    let primal_v = b.emit(OpCode::Call, IrType::F64, 0, c0, 0);
+                    let c1 = b.func.calls.len() as u32;
+                    b.func.calls.push(CallExtra {
+                        callee: format!("grad_{base}"),
+                        args: arg_vals,
+                        inout_slots: Vec::new(),
+                    });
+                    let grad_v = b.emit(OpCode::Call, IrType::F64, 0, c1, 0);
+                    let (_, slot0, ty0) = dest_slots[0];
+                    let (_, slot1, ty1) = dest_slots[1];
+                    b.emit(OpCode::Move, ty0, 0, slot0, primal_v);
+                    b.slot_values.insert(slot0, primal_v);
+                    b.emit(OpCode::Move, ty1, 0, slot1, grad_v);
+                    b.slot_values.insert(slot1, grad_v);
+                    return true;
+                }
+            }
             let Some(target_fn) = b.user_fns.get(&callee_name).cloned() else {
                 return false;
             };

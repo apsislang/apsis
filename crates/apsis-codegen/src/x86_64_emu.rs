@@ -511,6 +511,19 @@ impl Cpu {
                 // cqo: sign-extend rax into rdx:rax
                 self.regs[2] = if (self.regs[0] as i64) < 0 { u64::MAX } else { 0 };
             }
+            0xC1 => {
+                // shl/shr/sar r/m64, imm8
+                let (sub, rm) = self.decode_modrm(rex)?;
+                let shift = (self.fetch_u8()? & 63) as u32;
+                let v = self.read_rm64(rm)?;
+                let out = match sub {
+                    4 => v.wrapping_shl(shift),
+                    5 => v.wrapping_shr(shift),
+                    7 => ((v as i64).wrapping_shr(shift)) as u64,
+                    _ => return Err(format!("x86_64 emulator: unsupported 0xC1/{sub} at 0x{start_rip:x}")),
+                };
+                self.write_rm64(rm, out)?;
+            }
             0xD3 => {
                 // shl/shr r/m64, cl
                 let (sub, rm) = self.decode_modrm(rex)?;

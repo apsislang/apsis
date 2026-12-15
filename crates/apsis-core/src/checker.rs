@@ -207,6 +207,7 @@ impl Checker {
             }
         }
 
+        let mut const_vals: BTreeMap<String, i64> = BTreeMap::new();
         for item in &module.items {
             if let Item::ConstDecl {
                 name,
@@ -232,6 +233,34 @@ impl Checker {
                 let val_ty = self.check_expr(value, &mut empty_scope, &const_ctx);
                 self.verify_assignable(&declared_ty, &val_ty, *span);
                 self.consts.insert(name.clone(), declared_ty);
+                if let Some(v) = eval_static_const_i64(value, &const_vals) {
+                    const_vals.insert(name.clone(), v);
+                }
+            }
+        }
+
+        // Module-level compile-time `@static_assert(cond)` verification (E0516)
+        for attr in &module.attrs {
+            if attr.name == "static_assert" {
+                if let Some((_, cond)) = attr.args.first() {
+                    match eval_static_const_bool(cond, &const_vals) {
+                        Some(true) => {}
+                        Some(false) => {
+                            self.diagnostics.push(Diagnostic::error(
+                                "E0516",
+                                "compile-time `@static_assert` condition evaluated to `false`",
+                                attr.span,
+                            ));
+                        }
+                        None => {
+                            self.diagnostics.push(Diagnostic::error(
+                                "E0516",
+                                "compile-time `@static_assert` condition is not a constant boolean expression",
+                                attr.span,
+                            ));
+                        }
+                    }
+                }
             }
         }
 
@@ -341,6 +370,8 @@ impl Checker {
         let mut profiles = self.module_profiles.clone();
         profiles.extend(collect_profiles(&f.attrs));
         let is_enclave = f.attrs.iter().any(|a| a.name == "enclave");
+        let isr_attr = f.attrs.iter().find(|a| a.name == "isr");
+        let is_isr = isr_attr.is_some();
         let is_freestanding = profiles.contains("freestanding");
         let safety_profile = [
             "do178c_a",      // Aerospace & Space (DO-178C DAL-A)
@@ -355,11 +386,44 @@ impl Checker {
         .find(|p| profiles.contains(*p))
         .map(str::to_string);
 
-        if is_freestanding || safety_profile.is_some() || is_enclave {
+        if is_freestanding || safety_profile.is_some() || is_enclave || is_isr {
             envelope.has_zero_heap = true;
         }
-        if safety_profile.is_some() {
+        if safety_profile.is_some() || is_isr {
             envelope.has_wcet = true;
+        }
+        if let Some(isr) = isr_attr {
+            for (k, v) in &isr.args {
+                if k.as_deref() == Some("irq") || k.is_none() {
+                    if let Some(value) = eval_static_const_i64(v, &BTreeMap::new()) {
+                        if value < 0 {
+                            self.diagnostics.push(Diagnostic::error(
+                                "E0427",
+                                format!(
+                                    "`@isr` violation on `{}`: IRQ line `{value}` must be non-negative",
+                                    f.name
+                                ),
+                                isr.span,
+                            ));
+                        }
+                    }
+                }
+            }
+            for eff in &f.effects {
+                if matches!(
+                    eff.as_str(),
+                    "IO" | "FS" | "Net" | "DB" | "Infer" | "Alloc" | "GPU" | "QPU"
+                ) {
+                    self.diagnostics.push(Diagnostic::error(
+                        "E0427",
+                        format!(
+                            "`@isr` interrupt-safety violation on `{}`: blocking or host effect `!{eff}` is forbidden inside an interrupt service routine",
+                            f.name
+                        ),
+                        f.span,
+                    ));
+                }
+            }
         }
 
         if is_freestanding {
@@ -2988,6 +3052,11 @@ impl Checker {
                         return sig.ret;
                     }
                 }
+                if let Some(base) = callee_name.strip_prefix("value_and_grad_") {
+                    if let Some(sig) = self.fns.get(base).cloned() {
+                        return Ty::Tuple(vec![sig.ret.clone(), sig.ret]);
+                    }
+                }
                 if let Some(sig) = self.fns.get(&callee_name).cloned() {
                     if sig.is_ghost && !ctx.in_ghost {
                         self.diagnostics.push(Diagnostic::error(
@@ -3775,6 +3844,59 @@ fn extract_place_path(expr: &Expr) -> Option<PlacePath> {
             }
             Some(base)
         }
+        _ => None,
+    }
+}
+
+fn eval_static_const_i64(expr: &Expr, env: &BTreeMap<String, i64>) -> Option<i64> {
+    match expr {
+        Expr::IntLit { value, .. } => Some(*value),
+        Expr::BoolLit { value, .. } => Some(i64::from(*value)),
+        Expr::Path { segments, .. } if segments.len() == 1 => env.get(&segments[0]).copied(),
+        Expr::UnaryNeg { inner, .. } => eval_static_const_i64(inner, env)?.checked_neg(),
+        Expr::Binary { op, lhs, rhs, .. } => {
+            let l = eval_static_const_i64(lhs, env)?;
+            let r = eval_static_const_i64(rhs, env)?;
+            match op {
+                BinOp::Add => l.checked_add(r),
+                BinOp::Sub => l.checked_sub(r),
+                BinOp::Mul => l.checked_mul(r),
+                BinOp::Div => if r == 0 { None } else { l.checked_div(r) },
+                BinOp::Rem => if r == 0 { None } else { l.checked_rem(r) },
+                BinOp::BitAnd => Some(l & r),
+                BinOp::BitOr => Some(l | r),
+                BinOp::BitXor => Some(l ^ r),
+                BinOp::Shl => Some(l.wrapping_shl(r as u32)),
+                BinOp::Shr => Some(l.wrapping_shr(r as u32)),
+                _ => None,
+            }
+        }
+        _ => None,
+    }
+}
+
+fn eval_static_const_bool(expr: &Expr, env: &BTreeMap<String, i64>) -> Option<bool> {
+    match expr {
+        Expr::BoolLit { value, .. } => Some(*value),
+        Expr::UnaryNot { inner, .. } => Some(!eval_static_const_bool(inner, env)?),
+        Expr::Binary { op, lhs, rhs, .. } => match op {
+            BinOp::And => Some(eval_static_const_bool(lhs, env)? && eval_static_const_bool(rhs, env)?),
+            BinOp::Or => Some(eval_static_const_bool(lhs, env)? || eval_static_const_bool(rhs, env)?),
+            BinOp::Eq | BinOp::NotEq | BinOp::Lt | BinOp::LtEq | BinOp::Gt | BinOp::GtEq => {
+                let l = eval_static_const_i64(lhs, env)?;
+                let r = eval_static_const_i64(rhs, env)?;
+                Some(match op {
+                    BinOp::Eq => l == r,
+                    BinOp::NotEq => l != r,
+                    BinOp::Lt => l < r,
+                    BinOp::LtEq => l <= r,
+                    BinOp::Gt => l > r,
+                    BinOp::GtEq => l >= r,
+                    _ => unreachable!(),
+                })
+            }
+            _ => None,
+        },
         _ => None,
     }
 }

@@ -42,6 +42,7 @@ fn print_usage() {
          USAGE:\n\
          \x20 apsis check [file | dir]... [--lock]                      Verify MVS, linearity, SI units, Pose frames, WCET & contracts\n\
          \x20 apsis test [file | dir]...                                Execute `@test` functions across .apsis modules\n\
+         \x20 apsis watch [file | dir]... [--test] [--once]             Watch .apsis files and re-verify (or re-test) on save\n\
          \x20 apsis init <project_dir>                                  Scaffold a new Apsis workspace (`apsis.toml` + `src/`)\n\
          \x20 apsis fmt [file | dir]... [--check]                       Format .apsis source files deterministically\n\
          \x20 apsis run <file.apsis> [--record <trace.apsislog>]        Compile to ApsisIR (with autodiff & @crystallize) and run `main`\n\
@@ -77,6 +78,7 @@ fn main() -> ExitCode {
     match args[0].as_str() {
         "check" => cmd_check(&args[1..]),
         "test" => cmd_test(&args[1..]),
+        "watch" => cmd_watch(&args[1..]),
         "init" => cmd_init(&args[1..]),
         "fmt" => cmd_fmt(&args[1..]),
         "run" => cmd_run(&args[1..]),
@@ -112,6 +114,67 @@ fn main() -> ExitCode {
             eprintln!("error: unknown subcommand `{other}`\n");
             print_usage();
             ExitCode::FAILURE
+        }
+    }
+}
+
+fn cmd_watch(args: &[String]) -> ExitCode {
+    let mut run_tests = false;
+    let mut once = false;
+    let mut target_paths: Vec<String> = Vec::new();
+    for a in args {
+        match a.as_str() {
+            "--test" => run_tests = true,
+            "--once" => once = true,
+            _ => target_paths.push(a.clone()),
+        }
+    }
+    if target_paths.is_empty() {
+        target_paths.push(".".to_string());
+    }
+
+    let snapshot_mtimes = |roots: &[String]| -> std::collections::BTreeMap<PathBuf, u128> {
+        let mut files = Vec::new();
+        for r in roots {
+            let _ = collect_apsis_files(Path::new(r), &mut files);
+        }
+        let mut map = std::collections::BTreeMap::new();
+        for f in files {
+            let mtime = fs::metadata(&f)
+                .and_then(|m| m.modified())
+                .ok()
+                .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                .map(|d| d.as_nanos())
+                .unwrap_or(0);
+            map.insert(f, mtime);
+        }
+        map
+    };
+
+    let mut last_state = snapshot_mtimes(&target_paths);
+    let mut cycle = 1usize;
+    loop {
+        eprintln!(
+            "[apsis watch #{cycle}] {} {} path(s)...",
+            if run_tests { "testing" } else { "checking" },
+            last_state.len()
+        );
+        let code = if run_tests {
+            cmd_test(&target_paths)
+        } else {
+            cmd_check(&target_paths)
+        };
+        if once {
+            return code;
+        }
+        loop {
+            std::thread::sleep(std::time::Duration::from_millis(250));
+            let cur = snapshot_mtimes(&target_paths);
+            if cur != last_state {
+                last_state = cur;
+                cycle += 1;
+                break;
+            }
         }
     }
 }

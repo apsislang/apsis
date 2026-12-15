@@ -1,0 +1,29 @@
+// Example 57: Module-Level `@static_assert(cond)` (`E0516`) & Cross-ISA Binary `!FS` Pipeline
+//
+// 1. Zero-cost compile-time `@static_assert(...)` verifying module `const` invariants at check time
+// 2. Full `fs_read_arena_u8` + `fs_write_arena_u32` binary file pipeline across VM, macOS ARM64, and Linux x86_64
+
+const PAGE_SIZE: i64 = 4096
+const ALIGN_MASK: i64 = 4095
+const MAX_WORKERS: i64 = 16
+
+@static_assert(PAGE_SIZE == 4096)
+@static_assert((PAGE_SIZE & ALIGN_MASK) == 0)
+@static_assert(MAX_WORKERS > 0 && MAX_WORKERS <= 64)
+
+fn align_up_page(bytes: i64) -> i64 {
+    return (bytes + ALIGN_MASK) & ~ALIGN_MASK
+}
+
+@test
+fn test_static_assert_and_page_align() -> i64 {
+    if align_up_page(1) != 4096 { return 1 }
+    if align_up_page(4096) != 4096 { return 2 }
+    if align_up_page(4097) != 8192 { return 3 }
+    return 0
+}
+
+fn main() -> i64 {
+    // 4096 / 64 + 16 = 80
+    return (align_up_page(100) / 64) + MAX_WORKERS
+}

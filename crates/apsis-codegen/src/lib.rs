@@ -3453,6 +3453,33 @@ mod tests {
         let _ = std::fs::remove_file("/tmp/apsis_linux_x64_fs_test.txt");
         assert_eq!(res.exit_code, 42, "linux x64 !FS syscalls must exit 42");
 
+        // 1b. Native Linux x86_64 ELF64 binary arena `!FS` (`fs_read_arena_u8` + `fs_write_arena_u32`)
+        let bin_fs_src = r#"
+            fn main() -> i64 with !FS {
+                sp := "/tmp/apsis_linux_x64_bin_src.txt"
+                bp := "/tmp/apsis_linux_x64_bin_out.bin"
+                if fs_write_str(sp, "9") != 1 { return 1 }
+                mut src := arena_new(16)
+                defer arena_free(take src)
+                if fs_read_arena_u8(sp, inout src) != 1 { return 2 }
+                digit := arena_get(src, 0) - 48
+                mut words := arena_new(4)
+                defer arena_free(take words)
+                arena_push(inout words, 0xD65F03C0)
+                if fs_write_arena_u32(bp, inout words) != 4 { return 3 }
+                if fs_read_byte(bp, 0) != 0xC0 { return 4 }
+                if fs_read_byte(bp, 3) != 0xD6 { return 5 }
+                return digit + 33 // 9 + 33 = 42
+            }
+        "#;
+        let (ast_b, _) = apsis_core::check_source(bin_fs_src).expect("check ok");
+        let ir_b = apsis_ir::lower_module(&ast_b);
+        let elf_b = emit_target_binary(&ir_b, Target::LinuxX86_64).expect("linux x64 bin fs emit");
+        let res_b = x86_64_emu::run_linux_x86_64_elf(&elf_b, 200_000).expect("linux x64 bin fs emu");
+        let _ = std::fs::remove_file("/tmp/apsis_linux_x64_bin_src.txt");
+        let _ = std::fs::remove_file("/tmp/apsis_linux_x64_bin_out.bin");
+        assert_eq!(res_b.exit_code, 42, "linux x64 binary arena !FS must exit 42");
+
         // 2. RISC-V RV64D hardware `FMADD.D` fusion (`a * b + c`)
         let fma_src = r#"
             fn fma_step(a: f64, b: f64, c: f64) -> f64 {

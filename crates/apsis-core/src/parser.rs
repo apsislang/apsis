@@ -112,7 +112,12 @@ impl Parser {
 
             let mut pending_attrs = Vec::new();
             while matches!(self.peek().kind, TokenKind::At) {
-                pending_attrs.push(self.parse_attribute()?);
+                let attr = self.parse_attribute()?;
+                if attr.name == "static_assert" {
+                    module_attrs.push(attr);
+                } else {
+                    pending_attrs.push(attr);
+                }
                 self.eat_semi();
             }
 
@@ -594,6 +599,23 @@ impl Parser {
                 self.expect(&TokenKind::Bang, "`!` before effect capability")?;
                 let (eff, _) = self.expect_ident("effect capability")?;
                 effects.push(eff);
+                if !self.eat(&TokenKind::Comma) {
+                    break;
+                }
+            }
+        }
+
+        // Optional `where T: Trait, U: Trait2` generic bound clauses (Spec Section 4.2)
+        if self.eat(&TokenKind::Where) {
+            loop {
+                let (gname, _) = self.expect_ident("generic parameter in `where` clause")?;
+                self.expect(&TokenKind::Colon, "`:` in `where` clause")?;
+                let (bound, _) = self.expect_ident("trait bound in `where` clause")?;
+                if let Some(entry) = generics.iter_mut().find(|(g, _)| g == &gname) {
+                    entry.1 = Some(bound);
+                } else {
+                    generics.push((gname, Some(bound)));
+                }
                 if !self.eat(&TokenKind::Comma) {
                     break;
                 }

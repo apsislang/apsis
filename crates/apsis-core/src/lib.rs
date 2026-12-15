@@ -2319,5 +2319,60 @@ mod tests {
         let err = loader::resolve_source_with_imports(bad_embed, None, &mut visited)
             .expect_err("missing @embed_file must fail E0023");
         assert!(err.iter().any(|d| d.kind == "E0023"), "got {err:?}");
+
+        // 4. Module-level `@static_assert(cond)` passes on true and fails E0516 on false
+        let good_sa = r#"
+            const PAGE: i64 = 4096
+            @static_assert(PAGE == 4096 && (PAGE & 4095) == 0)
+            fn main() -> i64 { return PAGE }
+        "#;
+        check_source(good_sa).expect("valid @static_assert must pass");
+
+        let bad_sa = r#"
+            const PAGE: i64 = 1000
+            @static_assert((PAGE & 4095) == 0)
+            fn main() -> i64 { return PAGE }
+        "#;
+        let diags = check_source(bad_sa).expect_err("false @static_assert must fail E0516");
+        assert!(diags.iter().any(|d| d.kind == "E0516"), "got {diags:?}");
+    }
+
+    #[test]
+    fn enforces_isr_where_clauses_and_value_and_grad_spec_features() {
+        // 1. `@isr` forbids blocking host effects (`!IO`, `!FS`, `!Net`) -> E0427
+        let bad_isr_io = r#"
+            @isr(irq: 5)
+            fn bad_handler(x: i64) -> i64 with !IO {
+                return x
+            }
+        "#;
+        let diags = check_source(bad_isr_io).expect_err("@isr with !IO must fail E0427");
+        assert!(diags.iter().any(|d| d.kind == "E0427"), "got {diags:?}");
+
+        // 2. `@isr` rejects negative IRQ line -> E0427
+        let bad_isr_irq = r#"
+            @isr(irq: -1)
+            fn bad_irq(x: i64) -> i64 {
+                return x
+            }
+        "#;
+        let diags = check_source(bad_isr_irq).expect_err("@isr with negative irq must fail E0427");
+        assert!(diags.iter().any(|d| d.kind == "E0427"), "got {diags:?}");
+
+        // 3. Valid `@isr`, `where` clause, and `value_and_grad_*` tuple destructuring pass
+        let ok_spec = r#"
+            @isr(irq: 14)
+            fn ok_isr(x: i64) -> i64 { return x + 1 }
+
+            fn id_w[T](x: T) -> T where T: Copy { return x }
+
+            fn sq(x: f64) -> f64 { return x * x }
+
+            fn main() -> i64 {
+                (v, dv) := value_and_grad_sq(3.0)
+                return ok_isr(0) + id_w[i64](1) + f64_to_i64(v + dv)
+            }
+        "#;
+        check_source(ok_spec).expect("valid @isr, where clause, and value_and_grad_* must pass");
     }
 }
