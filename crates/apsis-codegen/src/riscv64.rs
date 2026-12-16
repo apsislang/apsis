@@ -670,8 +670,8 @@ fn compile_fn_rv64(
                                 }
                                 // `jal a1, +(4 + bytes.len())` sets a1 = PC + 4 (string start) and jumps over data
                                 words.push(enc_jal(11, (4 + bytes.len()) as i32));
-                                for chunk in bytes.chunks_exact(4) {
-                                    words.push(u32::from_le_bytes(chunk.try_into().unwrap()));
+                                for chunk in bytes.as_chunks::<4>().0 {
+                                    words.push(u32::from_le_bytes(*chunk));
                                 }
                                 words.push(enc_addi(10, 0, 1)); // a0 = fd 1 (stdout)
                                 emit_li_rv64(words, 12, raw_len as i64); // a2 = len
