@@ -4230,7 +4230,14 @@ fn lower_expr(b: &mut FnBuilder<'_>, expr: &Expr) -> (ValueId, IrType) {
             let ret_ty = match callee_name.as_str() {
                 "tensor_2d" | "matmul" | "elem_mul" | "grad_mse" => IrType::Tensor,
                 "pose_translate" | "pose_rot_z" | "point3" | "vec3" => IrType::Record,
-                "mse_loss" | "tensor_sum" | "vec3_x" | "vec3_y" | "vec3_z" => IrType::F64,
+                "mse_loss"
+                | "tensor_sum"
+                | "tensor_reduce_sum"
+                | "tensor_reduce_mean"
+                | "tensor_get"
+                | "vec3_x"
+                | "vec3_y"
+                | "vec3_z" => IrType::F64,
                 "infer_f64" | "measure_z_expectation" | "simulate_best_thrust" => IrType::Claim,
                 _ if callee_name.starts_with("grad_")
                     || callee_name.starts_with("grad2_")

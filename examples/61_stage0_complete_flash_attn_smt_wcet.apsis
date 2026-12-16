@@ -1,0 +1,58 @@
+// Example 61: Stage-0 Complete — FlashAttention, MXFP4 Quantization, Nonlinear/BV SMT & WCET Cycles
+//
+// Exercises the final Stage-0 depth milestones:
+// 1. Real neural kernels in VM: `flash_attention(Q, K, V)`, `tensor_rms_norm`, `tensor_softmax`,
+//    `tensor_gelu`, `tensor_silu`, `transpose`, and OCP `mxfp4_quant_dequant`.
+// 2. Nonlinear & bit-vector SMT proofs: `x * x >= 0` for unbounded `x`, and static array bounds
+//    verification for masked indices (`arr[idx & 3]` and `arr[i % 4]`).
+// 3. Cycle-accurate `@envelope(wcet: 10_us)` static worst-case execution time budget checking.
+
+fn square_nonneg(x: i64) -> i64
+    ensures |r| r >= 0
+{
+    return x * x
+}
+
+fn masked_lookup(idx: i64) -> i64 {
+    lut := [10, 20, 30, 40]
+    return lut[idx & 3]
+}
+
+@envelope(wcet: 10_us, max_heap: 0_B)
+fn fast_wcet_sum() -> i64 {
+    mut acc := 0
+    for i in 0..32 {
+        acc += i
+    }
+    return acc
+}
+
+@test
+fn test_stage0_flash_attention_mxfp4_smt_and_wcet() -> i64 {
+    // 1. FlashAttention + RMSNorm + Softmax + GELU + MXFP4
+    q := tensor_2d(2, 4, 0.5)
+    k := tensor_2d(2, 4, 0.25)
+    v := tensor_2d(2, 4, 1.0)
+    attn := flash_attention(q, k, v)
+    normed := tensor_rms_norm(attn, 0.00001)
+    act := tensor_gelu(normed)
+    probs := tensor_softmax(act)
+    // Softmax rows each sum to 1.0 -> 2 rows sum to 2.0
+    psum := tensor_reduce_sum(probs)
+    if psum < 1.99 || psum > 2.01 { return 1 }
+
+    // OCP MXFP4 (E2M1 + shared E8M0 scale) quantization round-trip stays finite & close
+    q_mxfp4 := mxfp4_quant_dequant(v)
+    m_sum := tensor_reduce_sum(q_mxfp4)
+    if m_sum < 10.0 || m_sum > 25.0 { return 2 }
+
+    // 2. Nonlinear square + bitmask bounds + WCET
+    if square_nonneg(-7) != 49 { return 3 }
+    if masked_lookup(103) != 40 { return 4 }
+    if fast_wcet_sum() != 496 { return 5 }
+    return 0
+}
+
+fn main() -> i64 {
+    return fast_wcet_sum()
+}

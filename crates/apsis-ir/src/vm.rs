@@ -716,6 +716,228 @@ impl<'a> Vm<'a> {
                 }
                 Ok(None)
             }
+            "transpose" if args.len() == 1 => {
+                if let Val::Tensor { rows, cols, data } = &args[0] {
+                    let mut out = vec![0.0; rows * cols];
+                    for r in 0..*rows {
+                        for c in 0..*cols {
+                            out[c * rows + r] = data[r * cols + c];
+                        }
+                    }
+                    return Ok(Some(Val::Tensor {
+                        rows: *cols,
+                        cols: *rows,
+                        data: out,
+                    }));
+                }
+                Ok(None)
+            }
+            "tensor_add" | "tensor_sub" if args.len() == 2 => {
+                if let (
+                    Val::Tensor { rows, cols, data: a },
+                    Val::Tensor { data: b, .. },
+                ) = (&args[0], &args[1])
+                {
+                    let is_sub = name == "tensor_sub";
+                    let out = a
+                        .iter()
+                        .enumerate()
+                        .map(|(i, &av)| {
+                            let bv = b[i % b.len().max(1)];
+                            if is_sub { av - bv } else { av + bv }
+                        })
+                        .collect();
+                    return Ok(Some(Val::Tensor {
+                        rows: *rows,
+                        cols: *cols,
+                        data: out,
+                    }));
+                }
+                Ok(None)
+            }
+            "tensor_scale" if args.len() == 2 => {
+                if let Val::Tensor { rows, cols, data } = &args[0] {
+                    let s = args[1].as_f64();
+                    return Ok(Some(Val::Tensor {
+                        rows: *rows,
+                        cols: *cols,
+                        data: data.iter().map(|&v| v * s).collect(),
+                    }));
+                }
+                Ok(None)
+            }
+            "tensor_relu" | "tensor_gelu" | "tensor_silu" if args.len() == 1 => {
+                if let Val::Tensor { rows, cols, data } = &args[0] {
+                    let out = data
+                        .iter()
+                        .map(|&x| match name {
+                            "tensor_relu" => x.max(0.0),
+                            "tensor_silu" => x / (1.0 + (-x).exp()),
+                            _ => {
+                                // Exact tanh GELU approximation
+                                let c = (2.0 / std::f64::consts::PI).sqrt();
+                                0.5 * x * (1.0 + (c * (x + 0.044715 * x * x * x)).tanh())
+                            }
+                        })
+                        .collect();
+                    return Ok(Some(Val::Tensor {
+                        rows: *rows,
+                        cols: *cols,
+                        data: out,
+                    }));
+                }
+                Ok(None)
+            }
+            "tensor_softmax" if args.len() == 1 => {
+                if let Val::Tensor { rows, cols, data } = &args[0] {
+                    let mut out = vec![0.0; rows * cols];
+                    for r in 0..*rows {
+                        let row = &data[r * cols..(r + 1) * cols];
+                        let max_v = row.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+                        let exps: Vec<f64> = row.iter().map(|&x| (x - max_v).exp()).collect();
+                        let sum: f64 = exps.iter().sum::<f64>().max(1e-15);
+                        for c in 0..*cols {
+                            out[r * cols + c] = exps[c] / sum;
+                        }
+                    }
+                    return Ok(Some(Val::Tensor {
+                        rows: *rows,
+                        cols: *cols,
+                        data: out,
+                    }));
+                }
+                Ok(None)
+            }
+            "tensor_rms_norm" if args.len() == 2 => {
+                if let Val::Tensor { rows, cols, data } = &args[0] {
+                    let eps = args[1].as_f64().max(1e-12);
+                    let mut out = vec![0.0; rows * cols];
+                    for r in 0..*rows {
+                        let row = &data[r * cols..(r + 1) * cols];
+                        let ms = row.iter().map(|&x| x * x).sum::<f64>() / (*cols).max(1) as f64;
+                        let inv_rms = 1.0 / (ms + eps).sqrt();
+                        for c in 0..*cols {
+                            out[r * cols + c] = row[c] * inv_rms;
+                        }
+                    }
+                    return Ok(Some(Val::Tensor {
+                        rows: *rows,
+                        cols: *cols,
+                        data: out,
+                    }));
+                }
+                Ok(None)
+            }
+            "flash_attention" if args.len() == 3 => {
+                // Scaled dot-product attention: softmax((Q @ K^T) / sqrt(d_k)) @ V
+                let (
+                    Val::Tensor { rows: sq, cols: dk, data: q },
+                    Val::Tensor { rows: sk, cols: dk2, data: k },
+                    Val::Tensor { rows: sv, cols: dv, data: v },
+                ) = (&args[0], &args[1], &args[2])
+                else {
+                    return Err("`flash_attention` expects three 2D Tensor arguments (Q, K, V)".to_string());
+                };
+                if dk != dk2 || sk != sv {
+                    return Err(format!(
+                        "`flash_attention` shape mismatch: Q[{sq},{dk}] K[{sk},{dk2}] V[{sv},{dv}]"
+                    ));
+                }
+                let scale = 1.0 / (*dk as f64).sqrt();
+                let mut out = vec![0.0; sq * dv];
+                for i in 0..*sq {
+                    let mut scores = vec![0.0; *sk];
+                    let mut max_s = f64::NEG_INFINITY;
+                    for j in 0..*sk {
+                        let mut dot = 0.0;
+                        for d in 0..*dk {
+                            dot += q[i * dk + d] * k[j * dk + d];
+                        }
+                        let s = dot * scale;
+                        scores[j] = s;
+                        if s > max_s {
+                            max_s = s;
+                        }
+                    }
+                    let mut denom = 0.0;
+                    for s in &mut scores {
+                        *s = (*s - max_s).exp();
+                        denom += *s;
+                    }
+                    for j in 0..*sk {
+                        let w = scores[j] / denom.max(1e-15);
+                        for d in 0..*dv {
+                            out[i * dv + d] += w * v[j * dv + d];
+                        }
+                    }
+                }
+                Ok(Some(Val::Tensor {
+                    rows: *sq,
+                    cols: *dv,
+                    data: out,
+                }))
+            }
+            "mxfp4_quant_dequant" if args.len() == 1 => {
+                // OCP MXFP4 (E2M1: {0, 0.5, 1, 1.5, 2, 3, 4, 6} with shared E8M0 power-of-2 block scale)
+                const E2M1: [f64; 8] = [0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0];
+                if let Val::Tensor { rows, cols, data } = &args[0] {
+                    let mut out = vec![0.0; data.len()];
+                    for chunk_start in (0..data.len()).step_by(32) {
+                        let chunk_end = (chunk_start + 32).min(data.len());
+                        let amax = data[chunk_start..chunk_end]
+                            .iter()
+                            .map(|x| x.abs())
+                            .fold(0.0f64, f64::max);
+                        let exp = if amax > 0.0 {
+                            (amax / 6.0).log2().ceil()
+                        } else {
+                            0.0
+                        };
+                        let scale = 2.0f64.powf(exp);
+                        for i in chunk_start..chunk_end {
+                            let val = data[i];
+                            let sign = if val < 0.0 { -1.0 } else { 1.0 };
+                            let scaled = (val.abs() / scale).min(6.0);
+                            let mut best = E2M1[0];
+                            let mut best_err = (scaled - best).abs();
+                            for &q in &E2M1[1..] {
+                                let err = (scaled - q).abs();
+                                if err < best_err {
+                                    best = q;
+                                    best_err = err;
+                                }
+                            }
+                            out[i] = sign * best * scale;
+                        }
+                    }
+                    return Ok(Some(Val::Tensor {
+                        rows: *rows,
+                        cols: *cols,
+                        data: out,
+                    }));
+                }
+                Ok(None)
+            }
+            "tensor_reduce_sum" | "tensor_reduce_mean" if args.len() == 1 => {
+                if let Val::Tensor { data, .. } = &args[0] {
+                    let sum: f64 = data.iter().sum();
+                    let val = if name == "tensor_reduce_mean" {
+                        sum / data.len().max(1) as f64
+                    } else {
+                        sum
+                    };
+                    return Ok(Some(Val::Float(val)));
+                }
+                Ok(None)
+            }
+            "tensor_get" if args.len() == 3 => {
+                if let Val::Tensor { rows, cols, data } = &args[0] {
+                    let r = (args[1].as_i64().max(0) as usize).min(rows.saturating_sub(1));
+                    let c = (args[2].as_i64().max(0) as usize).min(cols.saturating_sub(1));
+                    return Ok(Some(Val::Float(data[r * cols + c])));
+                }
+                Ok(None)
+            }
             "mse_loss" if args.len() == 3 => {
                 // MSE(X @ W, Y)
                 let pred = self

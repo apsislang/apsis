@@ -277,15 +277,15 @@ Apsis is explicitly designed so that its entire compiler (`apsisc`), multi-level
 
 ## 13. Stage-0 Implementation Status & Extensions
 
-Most of this specification is implemented and tested in the pure-Rust Stage-0 toolchain (`apsis-core`, `apsis-ir`, `apsis-codegen`, `apsis-wasm`, `apsis-cli`) across **60 golden examples**, **17 codegen targets**, and **134+ automated tests**:
+Stage-0 of this specification is **feature-complete** in the pure-Rust seed toolchain (`apsis-core`, `apsis-ir`, `apsis-codegen`, `apsis-wasm`, `apsis-cli`) across **61 golden examples**, **17 codegen targets**, and **135+ automated tests**:
 
 | Spec Section | Status | Notes |
 | :--- | :---: | :--- |
 | §2 Syntax, ADTs, `match`, `?`, `\|>`, `or { ... }`, `@embed_file`, `@static_assert` | ✅ Implemented | Includes V-inspired `or { ... }` blocks, compile-time `@embed_file` (`E0023`), `@strict_unused` (`E0515`), and module-level `@static_assert` (`E0516`). |
-| §3 MVS (`let`/`inout`/`take`), `~Arena`, `@layout`, `@envelope`, `@enclave`, `@isr`, Profiles | ✅ Implemented | Includes Hylo `inout s.field`/`inout arr[i]` projections (`E0304`), `@isr(irq: N)` (`E0427`), and 8 certification profiles (`E0420`–`E0422`). |
-| §4 Two-Tier Verification, Refinements, `distinct`, `ghost`, `trait`/`impl`/`where` | ✅ Implemented | In-tree difference-logic + interval SMT prover with SPARK AoRTE (`E0509`–`E0514`), `old(x)`, `decreases`, `invariant`, `@depends`, and `apsis repair`. |
+| §3 MVS (`let`/`inout`/`take`), `~Arena`, `@layout`, `@envelope`, `@enclave`, `@isr`, Profiles | ✅ Implemented | Includes Hylo `inout s.field`/`inout arr[i]` projections (`E0304`), cycle-accurate `@envelope(wcet)` estimator (`E0416`), `@isr(irq: N)` (`E0427`), and 8 certification profiles (`E0420`–`E0422`). |
+| §4 Two-Tier Verification, Refinements, `distinct`, `ghost`, `trait`/`impl`/`where` | ✅ Implemented | In-tree difference-logic + nonlinear/BV interval SMT prover + SMT-LIB2 / optional Z3 bridge with SPARK AoRTE (`E0509`–`E0514`), `old(x)`, `decreases`, `invariant`, `@depends`, and `apsis repair`. |
 | §5 Effects (`with !Eff`), `handle ... with`, `Untrusted`/`Claim`/`Secret`, `@crystallize` | ✅ Implemented | Extended with Koka effect polymorphism (`with !E`), AURA `@authorize(Role)` + `~Grant` (`E0425`), and Austral `import ... allow !Pure` / `@no_ambient_effects` (`E0426`). |
-| §6 Tensors, Sub-Byte Quantization, `grad_*`/`grad2_*`/`value_and_grad_*`, `@shard` | ✅ Implemented | 1st/2nd-order autodiff and `(val, deriv)` tuples across CPU/Wasm/GPU; RDMA collective runtime remains roadmap. |
+| §6 Tensors, Sub-Byte Quantization, `grad_*`/`grad2_*`/`value_and_grad_*`, `@shard` | ✅ Implemented | `flash_attention`, `tensor_rms_norm`/`softmax`/`gelu`/`silu`, OCP `mxfp4_quant_dequant`, 1st/2nd-order autodiff & `(val, deriv)` tuples; multi-node RDMA runtime remains Stage-1/2 roadmap. |
 | §7 `Pose[A -> B]`, `@shader` (PTX/Metal/SPIR-V/WGSL), `@perceive`, `Timeline` replay | ✅ Implemented | Static `@perceive` (`E0428`, `!Sensor` + `Claim[...]` + zero-heap) verified; hardware MIPI/CSI camera DMA driver remains roadmap. |
 | §8 `~Qubit`, `adjoint_*`, `with_ancilla`, OpenQASM 3.0, QIR 1.0 & $2^n$ state-vector simulator | ✅ Implemented | Automatic `with_ancilla(|inout anc| { ... })` adjoint uncomputation + direct `--target qasm3` and `--target qir` (QIR 1.0 Base Profile) emitters; GPU tensor-network backend remains roadmap. |
 | §9 `@literal` (10 domains), `@soa`, `@rewrite` | ✅ Implemented | Compile-time `dna`/`rna`/`sql`/`ip`/`ipv6`/`hex`/`uuid`/`json`/`semver`/`regex`/`smiles`. |

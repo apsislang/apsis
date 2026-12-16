@@ -3571,7 +3571,7 @@ mod tests {
             assert_eq!(verified, 42, "{target:?} lifted value mismatch");
         }
 
-        // 2. Branching + loop control flow on Mach-O ARM64 and ELF64 ARM64
+        // 2. Branching + loop control flow on Mach-O ARM64, ELF64 ARM64, AND ELF64 x86_64
         let loop_src = r#"
             fn main() -> i64 {
                 mut acc := 0
@@ -3585,13 +3585,35 @@ mod tests {
         "#;
         let (ast_l, _) = apsis_core::check_source(loop_src).expect("loop check ok");
         let ir_l = apsis_ir::lower_module(&ast_l);
-        for target in [Target::MacosArm64, Target::LinuxArm64] {
+        for target in [Target::MacosArm64, Target::LinuxArm64, Target::LinuxX86_64] {
             let bin = emit_target_binary(&ir_l, target).expect("emit loop bin");
             let lifted = bin_lift::lift_binary_to_apsis(&bin)
                 .unwrap_or_else(|e| panic!("loop lift {target:?} failed: {e}"));
             let verified = bin_lift::verify_binary_lift_equivalence(&bin, &lifted)
                 .unwrap_or_else(|e| panic!("loop verify {target:?} failed: {e}\n{}", lifted.apsis_source));
             assert_eq!(verified, 55, "{target:?} loop lifted value mismatch");
+        }
+
+        // 3. Multi-function ARM64 `bl` call-graph lifting (`fib(8) == 21`)
+        let call_src = r#"
+            fn fib(n: i64) -> i64 {
+                if n <= 1 { return n }
+                return fib(n - 1) + fib(n - 2)
+            }
+            fn main() -> i64 {
+                return fib(8)
+            }
+        "#;
+        let (ast_c, _) = apsis_core::check_source(call_src).expect("call check ok");
+        let ir_c = apsis_ir::lower_module(&ast_c);
+        for target in [Target::MacosArm64, Target::LinuxArm64] {
+            let bin = emit_target_binary(&ir_c, target).expect("emit call bin");
+            let lifted = bin_lift::lift_binary_to_apsis(&bin)
+                .unwrap_or_else(|e| panic!("call lift {target:?} failed: {e}"));
+            assert!(lifted.fn_count >= 2, "expected >= 2 lifted fns, got {}", lifted.fn_count);
+            let verified = bin_lift::verify_binary_lift_equivalence(&bin, &lifted)
+                .unwrap_or_else(|e| panic!("call verify {target:?} failed: {e}\n{}", lifted.apsis_source));
+            assert_eq!(verified, 21, "{target:?} recursive fib lifted value mismatch");
         }
     }
 

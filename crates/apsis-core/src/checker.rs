@@ -456,6 +456,21 @@ impl Checker {
             }
         }
 
+        if let Some(wcet_us) = envelope.wcet_us {
+            let cycles = estimate_stmts_wcet_cycles(&f.body);
+            let est_us = (cycles as f64) / 1_000.0; // 1 GHz baseline = 1000 cycles/us
+            if est_us > wcet_us {
+                self.diagnostics.push(Diagnostic::error(
+                    "E0416",
+                    format!(
+                        "`@envelope(wcet)` budget exceeded in `{}`: estimated worst-case {cycles} cycles ({est_us:.2} us @ 1 GHz) exceeds declared limit {wcet_us:.2} us",
+                        f.name
+                    ),
+                    f.span,
+                ));
+            }
+        }
+
         if is_freestanding {
             for eff in &f.effects {
                 if matches!(eff.as_str(), "IO" | "FS" | "Net" | "DB" | "Infer" | "Alloc") {
@@ -4151,4 +4166,155 @@ fn place_paths_may_overlap(a: &PlacePath, b: &PlacePath) -> bool {
         }
     }
     true
+}
+
+/// Static worst-case execution time (WCET) cycle estimator (1 GHz baseline = 1000 cycles/us).
+/// Sums worst-case path ALU/FPU/branch/call costs and multiplies bounded `for` loop bodies
+/// by their static trip counts; `ghost` blocks cost 0 cycles.
+pub fn estimate_stmts_wcet_cycles(stmts: &[Stmt]) -> u64 {
+    let mut total: u64 = 0;
+    for st in stmts {
+        total = total.saturating_add(estimate_stmt_cycles(st));
+    }
+    total
+}
+
+fn estimate_stmt_cycles(st: &Stmt) -> u64 {
+    match st {
+        Stmt::GhostBlock { .. } => 0,
+        Stmt::Let { init, .. } | Stmt::TupleLet { init, .. } => 1 + estimate_expr_cycles(init),
+        Stmt::Assign { value, .. } => 1 + estimate_expr_cycles(value),
+        Stmt::IndexAssign { index, value, .. } => {
+            2 + estimate_expr_cycles(index) + estimate_expr_cycles(value)
+        }
+        Stmt::Return { expr, .. } => 2 + expr.as_ref().map_or(0, |e| estimate_expr_cycles(e)),
+        Stmt::Defer { expr, .. } | Stmt::Expr { expr, .. } => estimate_expr_cycles(expr),
+        Stmt::Break { .. } | Stmt::Continue { .. } => 1,
+        Stmt::If {
+            cond,
+            then_body,
+            else_body,
+            ..
+        } => {
+            let tc = estimate_stmts_wcet_cycles(then_body);
+            let ec = estimate_stmts_wcet_cycles(else_body);
+            2 + estimate_expr_cycles(cond) + tc.max(ec)
+        }
+        Stmt::While { cond, body, .. } => {
+            let iter_cost = 2 + estimate_expr_cycles(cond) + estimate_stmts_wcet_cycles(body);
+            iter_cost.saturating_mul(16)
+        }
+        Stmt::ForRange {
+            start,
+            end,
+            inclusive,
+            body,
+            ..
+        } => {
+            let trips: u64 = match (
+                eval_static_const_i64(start, &BTreeMap::new()),
+                eval_static_const_i64(end, &BTreeMap::new()),
+            ) {
+                (Some(lo), Some(hi)) => {
+                    let span = if *inclusive { hi - lo + 1 } else { hi - lo };
+                    span.max(0) as u64
+                }
+                _ => 16,
+            };
+            let iter_cost = 2 + estimate_stmts_wcet_cycles(body);
+            trips.saturating_mul(iter_cost)
+        }
+        Stmt::ForIn { iter, body, .. } => {
+            let trips: u64 = match iter.as_ref() {
+                Expr::ArrayLit { elements, .. } => elements.len() as u64,
+                _ => 16,
+            };
+            trips.saturating_mul(2 + estimate_stmts_wcet_cycles(body))
+        }
+        Stmt::Match {
+            scrutinee, arms, ..
+        } => {
+            let max_arm = arms
+                .iter()
+                .map(|a| {
+                    a.guard.as_ref().map_or(0, |g| estimate_expr_cycles(g))
+                        + estimate_stmts_wcet_cycles(&a.body)
+                })
+                .max()
+                .unwrap_or(0);
+            2 + estimate_expr_cycles(scrutinee) + max_arm
+        }
+    }
+}
+
+fn estimate_expr_cycles(expr: &Expr) -> u64 {
+    match expr {
+        Expr::IntLit { .. }
+        | Expr::FloatLit { .. }
+        | Expr::StringLit { .. }
+        | Expr::BoolLit { .. }
+        | Expr::Path { .. }
+        | Expr::EmbedFile { .. } => 1,
+        Expr::UnaryNeg { inner, .. }
+        | Expr::UnaryNot { inner, .. }
+        | Expr::Try { inner, .. } => 1 + estimate_expr_cycles(inner),
+        Expr::Binary { op, lhs, rhs, .. } => {
+            let op_cost = match op {
+                BinOp::Mul => 3,
+                BinOp::Div | BinOp::Rem => 12,
+                _ => 1,
+            };
+            op_cost + estimate_expr_cycles(lhs) + estimate_expr_cycles(rhs)
+        }
+        Expr::Call { callee, args, .. } => {
+            let is_ghost = matches!(
+                callee.as_ref(),
+                Expr::Path { segments, .. } if segments.len() == 1 && segments[0] == "ghost_assert"
+            );
+            if is_ghost {
+                return 0;
+            }
+            let arg_cost: u64 = args.iter().map(|a| estimate_expr_cycles(&a.expr)).sum();
+            8 + arg_cost
+        }
+        Expr::MethodCall { receiver, args, .. } => {
+            let arg_cost: u64 = args.iter().map(|a| estimate_expr_cycles(&a.expr)).sum();
+            8 + estimate_expr_cycles(receiver) + arg_cost
+        }
+        Expr::FieldAccess { receiver, .. } => 1 + estimate_expr_cycles(receiver),
+        Expr::Index {
+            receiver, index, ..
+        } => 2 + estimate_expr_cycles(receiver) + estimate_expr_cycles(index),
+        Expr::IfExpr {
+            cond,
+            then_expr,
+            else_expr,
+            ..
+        } => {
+            2 + estimate_expr_cycles(cond)
+                + estimate_expr_cycles(then_expr).max(estimate_expr_cycles(else_expr))
+        }
+        Expr::MatchExpr {
+            scrutinee, arms, ..
+        } => {
+            let max_arm = arms
+                .iter()
+                .map(|a| estimate_stmts_wcet_cycles(&a.body))
+                .max()
+                .unwrap_or(0);
+            2 + estimate_expr_cycles(scrutinee) + max_arm
+        }
+        Expr::ArrayLit { elements, .. } | Expr::Tuple { elements, .. } => {
+            elements.iter().map(estimate_expr_cycles).sum()
+        }
+        Expr::StructInit { fields, .. } => {
+            fields.iter().map(|(_, e)| estimate_expr_cycles(e)).sum()
+        }
+        Expr::Block { stmts, .. } => estimate_stmts_wcet_cycles(stmts),
+        Expr::Closure { body, .. } => estimate_expr_cycles(body),
+        Expr::Handle { expr, .. } => 4 + estimate_expr_cycles(expr),
+        Expr::OrElse { expr, fallback, .. } => {
+            2 + estimate_expr_cycles(expr) + estimate_stmts_wcet_cycles(fallback)
+        }
+    }
 }

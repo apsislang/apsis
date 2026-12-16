@@ -272,10 +272,70 @@ fn lift_arm64_code(arch: BinaryArch, text: &[u8], entry: usize) -> Result<Lifted
         return Err("ARM64 code section is empty".to_string());
     }
 
+    let mut fn_queue: Vec<usize> = vec![entry];
+    let mut lifted_fns: BTreeMap<usize, (String, usize)> = BTreeMap::new();
+
+    while let Some(fn_entry) = fn_queue.pop() {
+        if lifted_fns.contains_key(&fn_entry) {
+            continue;
+        }
+        let is_main = fn_entry == entry;
+        let fn_name = if is_main {
+            "main".to_string()
+        } else {
+            format!("sub_0x{fn_entry:04x}")
+        };
+        let (fn_src, insts, callees) = lift_single_arm64_fn(text, fn_entry, &fn_name, is_main)?;
+        lifted_fns.insert(fn_entry, (fn_src, insts));
+        for c in callees {
+            if !lifted_fns.contains_key(&c) {
+                fn_queue.push(c);
+            }
+        }
+    }
+
+    let fn_count = lifted_fns.len();
+    let total_insts: usize = lifted_fns.values().map(|(_, n)| *n).sum();
+    let mut out = format!(
+        "// Lifted from {} binary by `apsis lift` ({fn_count} fn(s), {total_insts} instruction(s))\n",
+        arch.label()
+    );
+    // Emit helper functions first, then `main`
+    for (&off, (src, _)) in &lifted_fns {
+        if off != entry {
+            out.push_str(src);
+            out.push('\n');
+        }
+    }
+    if let Some((main_src, _)) = lifted_fns.get(&entry) {
+        out.push_str(main_src);
+    }
+
+    Ok(LiftedBinary {
+        arch,
+        fn_count,
+        inst_count: total_insts,
+        apsis_source: out,
+        arm64_text: Some((text.to_vec(), entry)),
+    })
+}
+
+fn lift_single_arm64_fn(
+    text: &[u8],
+    entry: usize,
+    fn_name: &str,
+    is_main: bool,
+) -> Result<(String, usize, Vec<usize>), String> {
     // Discover reachable instructions from `entry` within this function (stopping at `ret` / `wfi`).
     let mut visited: BTreeMap<usize, Arm64LiftedInst> = BTreeMap::new();
     let mut worklist: Vec<usize> = vec![entry];
+    let mut callees: Vec<usize> = Vec::new();
     let mut used_regs: BTreeSet<usize> = BTreeSet::new();
+    if !is_main {
+        for r in 0..4 {
+            used_regs.insert(r);
+        }
+    }
     let mut uses_sp = false;
     let mut uses_stk = false;
     let mut uses_cmp = false;
@@ -311,6 +371,16 @@ fn lift_arm64_code(arch: BinaryArch, text: &[u8], entry: usize) -> Result<Lifted
             lines.push("return x0".to_string());
             next_off = None;
             is_ret = true;
+        } else if (w & 0xFC00_0000) == 0x9400_0000 {
+            // BL imm26 (direct function call)
+            let delta = sext(w & 0x03FF_FFFF, 26) * 4;
+            let target = (off as i64 + delta) as usize;
+            asm = format!("bl 0x{target:04x}");
+            callees.push(target);
+            for r in 0..4 {
+                used_regs.insert(r);
+            }
+            lines.push(format!("x0 = sub_0x{target:04x}(x0, x1, x2, x3)"));
         } else if (w & 0xFC00_0000) == 0x1400_0000 {
             // B imm26
             let delta = sext(w & 0x03FF_FFFF, 26) * 4;
@@ -647,13 +717,19 @@ fn lift_arm64_code(arch: BinaryArch, text: &[u8], entry: usize) -> Result<Lifted
 
     let inst_count = visited.len();
     let mut out = String::new();
-    out.push_str(&format!(
-        "// Lifted from {} binary by `apsis lift` ({inst_count} instruction(s))\n",
-        arch.label()
-    ));
-    out.push_str("fn main() -> i64 {\n");
+    if is_main {
+        out.push_str("fn main() -> i64 {\n");
+    } else {
+        out.push_str(&format!(
+            "fn {fn_name}(a0: i64, a1: i64, a2: i64, a3: i64) -> i64 {{\n"
+        ));
+    }
     for r in &used_regs {
-        out.push_str(&format!("    mut x{r}: i64 = 0\n"));
+        if !is_main && *r < 4 {
+            out.push_str(&format!("    mut x{r}: i64 = a{r}\n"));
+        } else {
+            out.push_str(&format!("    mut x{r}: i64 = 0\n"));
+        }
     }
     if uses_sp {
         out.push_str("    mut sp: i64 = 512\n");
@@ -708,13 +784,7 @@ fn lift_arm64_code(arch: BinaryArch, text: &[u8], entry: usize) -> Result<Lifted
     }
     out.push_str("}\n");
 
-    Ok(LiftedBinary {
-        arch,
-        fn_count: 1,
-        inst_count,
-        apsis_source: out,
-        arm64_text: Some((text.to_vec(), entry)),
-    })
+    Ok((out, inst_count, callees))
 }
 
 fn x64_reg_name(r: u8) -> &'static str {
@@ -738,23 +808,71 @@ fn x64_reg_name(r: u8) -> &'static str {
     }
 }
 
+fn x64_cc_expr(cc: u8) -> &'static str {
+    match cc & 0xF {
+        0x4 => "cmp_a == cmp_b", // E / Z
+        0x5 => "cmp_a != cmp_b", // NE / NZ
+        0xC => "cmp_a < cmp_b",  // L
+        0xD => "cmp_a >= cmp_b", // GE
+        0xE => "cmp_a <= cmp_b", // LE
+        0xF => "cmp_a > cmp_b",  // G
+        0x2 => "cmp_a < cmp_b",  // B
+        0x3 => "cmp_a >= cmp_b", // AE
+        0x6 => "cmp_a <= cmp_b", // BE
+        0x7 => "cmp_a > cmp_b",  // A
+        _ => "true",
+    }
+}
+
+fn x64_cc_name(cc: u8) -> &'static str {
+    match cc & 0xF {
+        0x4 => "e",
+        0x5 => "ne",
+        0xC => "l",
+        0xD => "ge",
+        0xE => "le",
+        0xF => "g",
+        0x2 => "b",
+        0x3 => "ae",
+        0x6 => "be",
+        0x7 => "a",
+        _ => "mp",
+    }
+}
+
+#[derive(Debug)]
+struct X64LiftedInst {
+    off: usize,
+    asm: String,
+    lines: Vec<String>,
+    next_off: Option<usize>,
+    branch_target: Option<usize>,
+    is_ret: bool,
+}
+
 fn lift_x86_64_code(code: &[u8]) -> Result<LiftedBinary, String> {
-    // Detect Apsis Linux x86_64 `_start` stub: `call rel32` (0xE8) followed by `mov rdi, rax; mov eax, 60; syscall`
-    let mut off = 0usize;
+    // Detect Apsis Linux x86_64 `_start` stub: `call rel32` (0xE8)
+    let mut entry = 0usize;
     if code.len() >= 5 && code[0] == 0xE8 {
         let rel = i32::from_le_bytes([code[1], code[2], code[3], code[4]]) as isize;
         let target = (5isize + rel) as usize;
         if target < code.len() {
-            off = target;
+            entry = target;
         }
     }
 
+    let mut visited: BTreeMap<usize, X64LiftedInst> = BTreeMap::new();
+    let mut worklist: Vec<usize> = vec![entry];
     let mut used_regs: BTreeSet<&'static str> = BTreeSet::new();
     let mut uses_stk = false;
-    let mut body: Vec<(usize, String, Vec<String>)> = Vec::new();
+    let mut uses_cmp = false;
+    let mut has_branches = false;
 
-    while off < code.len() {
-        let start = off;
+    while let Some(start) = worklist.pop() {
+        if visited.contains_key(&start) || start >= code.len() {
+            continue;
+        }
+        let mut off = start;
         let mut rex = 0u8;
         if (code[off] & 0xF0) == 0x40 {
             rex = code[off];
@@ -769,25 +887,36 @@ fn lift_x86_64_code(code: &[u8]) -> Result<LiftedBinary, String> {
         let op = code[off];
         off += 1;
 
+        let mut asm = format!("byte 0x{op:02x}");
+        let mut lines: Vec<String> = Vec::new();
+        let mut branch_target: Option<usize> = None;
+        let mut is_ret = false;
+        let mut fallthrough = true;
+
         match op {
             0x90 => {
-                body.push((start, "nop".to_string(), vec![]));
+                asm = "nop".to_string();
+            }
+            0x99 => {
+                asm = "cqo".to_string();
             }
             0xC9 => {
-                body.push((start, "leave".to_string(), vec![]));
+                asm = "leave".to_string();
             }
             0xC3 => {
                 used_regs.insert("rax");
-                body.push((start, "ret".to_string(), vec!["return rax".to_string()]));
-                break;
+                asm = "ret".to_string();
+                lines.push("return rax".to_string());
+                is_ret = true;
+                fallthrough = false;
             }
             0x50..=0x57 => {
                 let r = x64_reg_name((op - 0x50) | if rex_b { 8 } else { 0 });
-                body.push((start, format!("push {r}"), vec![]));
+                asm = format!("push {r}");
             }
             0x58..=0x5F => {
                 let r = x64_reg_name((op - 0x58) | if rex_b { 8 } else { 0 });
-                body.push((start, format!("pop {r}"), vec![]));
+                asm = format!("pop {r}");
             }
             0xB8..=0xBF => {
                 let r = x64_reg_name((op - 0xB8) | if rex_b { 8 } else { 0 });
@@ -795,18 +924,62 @@ fn lift_x86_64_code(code: &[u8]) -> Result<LiftedBinary, String> {
                 if rex_w {
                     let imm = read_u64_le(code, off)? as i64;
                     off += 8;
-                    body.push((
-                        start,
-                        format!("movabs {r}, {imm}"),
-                        vec![format!("{r} = {imm}")],
-                    ));
+                    asm = format!("movabs {r}, {imm}");
+                    lines.push(format!("{r} = {imm}"));
                 } else {
                     let imm = read_u32_le(code, off)? as i64;
                     off += 4;
-                    body.push((start, format!("mov {r}, {imm}"), vec![format!("{r} = {imm}")]));
+                    asm = format!("mov {r}, {imm}");
+                    lines.push(format!("{r} = {imm}"));
                 }
             }
-            0x89 | 0x8B | 0x01 | 0x29 | 0x21 | 0x09 | 0x31 => {
+            0xEB => {
+                let rel = *code.get(off).ok_or("truncated jmp rel8")? as i8 as isize;
+                off += 1;
+                let target = (off as isize + rel) as usize;
+                asm = format!("jmp 0x{target:04x}");
+                has_branches = true;
+                branch_target = Some(target);
+                fallthrough = false;
+                lines.push(format!("pc = {target}"));
+            }
+            0xE9 => {
+                let rel = read_u32_le(code, off)? as i32 as isize;
+                off += 4;
+                let target = (off as isize + rel) as usize;
+                asm = format!("jmp 0x{target:04x}");
+                has_branches = true;
+                branch_target = Some(target);
+                fallthrough = false;
+                lines.push(format!("pc = {target}"));
+            }
+            0x70..=0x7F => {
+                let cc = op - 0x70;
+                let rel = *code.get(off).ok_or("truncated jcc rel8")? as i8 as isize;
+                off += 1;
+                let target = (off as isize + rel) as usize;
+                uses_cmp = true;
+                has_branches = true;
+                branch_target = Some(target);
+                asm = format!("j{} 0x{target:04x}", x64_cc_name(cc));
+                lines.push(format!(
+                    "if {} {{ pc = {target} }} else {{ pc = {off} }}",
+                    x64_cc_expr(cc)
+                ));
+            }
+            0x85 => {
+                let modrm = *code.get(off).ok_or("truncated test ModRM")?;
+                off += 1;
+                let r1 = x64_reg_name((modrm & 7) | if rex_b { 8 } else { 0 });
+                let r2 = x64_reg_name(((modrm >> 3) & 7) | if rex_r { 8 } else { 0 });
+                used_regs.insert(r1);
+                used_regs.insert(r2);
+                uses_cmp = true;
+                asm = format!("test {r1}, {r2}");
+                lines.push(format!("cmp_a = {r1} & {r2}"));
+                lines.push("cmp_b = 0".to_string());
+            }
+            0x39 | 0x3B | 0x89 | 0x8B | 0x01 | 0x29 | 0x21 | 0x09 | 0x31 => {
                 let modrm = *code.get(off).ok_or("truncated x86_64 ModRM")?;
                 off += 1;
                 let md = modrm >> 6;
@@ -815,19 +988,30 @@ fn lift_x86_64_code(code: &[u8]) -> Result<LiftedBinary, String> {
                 let reg_name = x64_reg_name(reg_idx);
                 if md == 3 {
                     let rm_name = x64_reg_name(rm_idx);
-                    if (op == 0x89 || op == 0x8B)
+                    if op == 0x39 {
+                        used_regs.insert(rm_name);
+                        used_regs.insert(reg_name);
+                        uses_cmp = true;
+                        asm = format!("cmp {rm_name}, {reg_name}");
+                        lines.push(format!("cmp_a = {rm_name}"));
+                        lines.push(format!("cmp_b = {reg_name}"));
+                    } else if op == 0x3B {
+                        used_regs.insert(rm_name);
+                        used_regs.insert(reg_name);
+                        uses_cmp = true;
+                        asm = format!("cmp {reg_name}, {rm_name}");
+                        lines.push(format!("cmp_a = {reg_name}"));
+                        lines.push(format!("cmp_b = {rm_name}"));
+                    } else if (op == 0x89 || op == 0x8B)
                         && ((rm_name == "rbp" && reg_name == "rsp")
                             || (rm_name == "rsp" && reg_name == "rbp"))
                     {
-                        body.push((start, format!("mov {rm_name}, {reg_name}"), vec![]));
+                        asm = format!("mov {rm_name}, {reg_name}");
                     } else if op == 0x8B {
                         used_regs.insert(reg_name);
                         used_regs.insert(rm_name);
-                        body.push((
-                            start,
-                            format!("mov {reg_name}, {rm_name}"),
-                            vec![format!("{reg_name} = {rm_name}")],
-                        ));
+                        asm = format!("mov {reg_name}, {rm_name}");
+                        lines.push(format!("{reg_name} = {rm_name}"));
                     } else {
                         used_regs.insert(rm_name);
                         used_regs.insert(reg_name);
@@ -839,10 +1023,10 @@ fn lift_x86_64_code(code: &[u8]) -> Result<LiftedBinary, String> {
                             0x09 => ("or", format!("{rm_name} = {rm_name} | {reg_name}")),
                             _ => ("xor", format!("{rm_name} = {rm_name} ^ {reg_name}")),
                         };
-                        body.push((start, format!("{mnem} {rm_name}, {reg_name}"), vec![line]));
+                        asm = format!("{mnem} {rm_name}, {reg_name}");
+                        lines.push(line);
                     }
                 } else if (md == 1 || md == 2) && (modrm & 7) == 5 && (op == 0x89 || op == 0x8B) {
-                    // `[rbp + disp8]` or `[rbp + disp32]` stack slot
                     let disp: i64 = if md == 1 {
                         let b = *code.get(off).ok_or("truncated x86_64 disp8")? as i8;
                         off += 1;
@@ -856,17 +1040,11 @@ fn lift_x86_64_code(code: &[u8]) -> Result<LiftedBinary, String> {
                     used_regs.insert(reg_name);
                     let slot_idx = ((512 + disp) >> 3) & 63;
                     if op == 0x89 {
-                        body.push((
-                            start,
-                            format!("mov [rbp + ({disp})], {reg_name}"),
-                            vec![format!("stk[{slot_idx}] = {reg_name}")],
-                        ));
+                        asm = format!("mov [rbp + ({disp})], {reg_name}");
+                        lines.push(format!("stk[{slot_idx}] = {reg_name}"));
                     } else {
-                        body.push((
-                            start,
-                            format!("mov {reg_name}, [rbp + ({disp})]"),
-                            vec![format!("{reg_name} = stk[{slot_idx}]")],
-                        ));
+                        asm = format!("mov {reg_name}, [rbp + ({disp})]");
+                        lines.push(format!("{reg_name} = stk[{slot_idx}]"));
                     }
                 } else {
                     return Err(format!(
@@ -889,11 +1067,13 @@ fn lift_x86_64_code(code: &[u8]) -> Result<LiftedBinary, String> {
                     i64::from(v)
                 };
                 if dst == "rsp" {
-                    body.push((
-                        start,
-                        format!("{} rsp, {imm}", if subop == 5 { "sub" } else { "add" }),
-                        vec![],
-                    ));
+                    asm = format!("{} rsp, {imm}", if subop == 5 { "sub" } else { "add" });
+                } else if subop == 7 {
+                    used_regs.insert(dst);
+                    uses_cmp = true;
+                    asm = format!("cmp {dst}, {imm}");
+                    lines.push(format!("cmp_a = {dst}"));
+                    lines.push(format!("cmp_b = {imm}"));
                 } else {
                     used_regs.insert(dst);
                     let (mnem, sym) = match subop {
@@ -904,30 +1084,119 @@ fn lift_x86_64_code(code: &[u8]) -> Result<LiftedBinary, String> {
                         6 => ("xor", "^"),
                         _ => return Err(format!("unsupported x86_64 group1 subop {subop}")),
                     };
-                    body.push((
-                        start,
-                        format!("{mnem} {dst}, {imm}"),
-                        vec![format!("{dst} = {dst} {sym} {imm}")],
-                    ));
+                    asm = format!("{mnem} {dst}, {imm}");
+                    lines.push(format!("{dst} = {dst} {sym} {imm}"));
+                }
+            }
+            0xC1 => {
+                let modrm = *code.get(off).ok_or("truncated shift ModRM")?;
+                off += 1;
+                let subop = (modrm >> 3) & 7;
+                let dst = x64_reg_name((modrm & 7) | if rex_b { 8 } else { 0 });
+                let imm = *code.get(off).ok_or("truncated shift imm8")? & 63;
+                off += 1;
+                used_regs.insert(dst);
+                let (mnem, sym) = match subop {
+                    4 => ("shl", "<<"),
+                    5 | 7 => ("shr", ">>"),
+                    _ => return Err(format!("unsupported x86_64 shift subop {subop}")),
+                };
+                asm = format!("{mnem} {dst}, {imm}");
+                lines.push(format!("{dst} = {dst} {sym} {imm}"));
+            }
+            0xF7 => {
+                let modrm = *code.get(off).ok_or("truncated F7 ModRM")?;
+                off += 1;
+                let subop = (modrm >> 3) & 7;
+                let rm = x64_reg_name((modrm & 7) | if rex_b { 8 } else { 0 });
+                used_regs.insert(rm);
+                match subop {
+                    2 => {
+                        asm = format!("not {rm}");
+                        lines.push(format!("{rm} = ~{rm}"));
+                    }
+                    3 => {
+                        asm = format!("neg {rm}");
+                        lines.push(format!("{rm} = -({rm})"));
+                    }
+                    7 => {
+                        used_regs.insert("rax");
+                        used_regs.insert("rdx");
+                        asm = format!("idiv {rm}");
+                        lines.push(format!("rdx = rax % {rm}"));
+                        lines.push(format!("rax = rax / {rm}"));
+                    }
+                    _ => return Err(format!("unsupported x86_64 F7 subop {subop}")),
                 }
             }
             0x0F => {
                 let op2 = *code.get(off).ok_or("truncated x86_64 0x0F op")?;
                 off += 1;
-                if op2 == 0xAF {
-                    let modrm = *code.get(off).ok_or("truncated imul ModRM")?;
-                    off += 1;
-                    let dst = x64_reg_name(((modrm >> 3) & 7) | if rex_r { 8 } else { 0 });
-                    let src = x64_reg_name((modrm & 7) | if rex_b { 8 } else { 0 });
-                    used_regs.insert(dst);
-                    used_regs.insert(src);
-                    body.push((
-                        start,
-                        format!("imul {dst}, {src}"),
-                        vec![format!("{dst} = {dst} * {src}")],
-                    ));
-                } else {
-                    return Err(format!("unsupported x86_64 0x0F 0x{op2:02x} at 0x{start:04x}"));
+                match op2 {
+                    0xAF => {
+                        let modrm = *code.get(off).ok_or("truncated imul ModRM")?;
+                        off += 1;
+                        let dst = x64_reg_name(((modrm >> 3) & 7) | if rex_r { 8 } else { 0 });
+                        let src = x64_reg_name((modrm & 7) | if rex_b { 8 } else { 0 });
+                        used_regs.insert(dst);
+                        used_regs.insert(src);
+                        asm = format!("imul {dst}, {src}");
+                        lines.push(format!("{dst} = {dst} * {src}"));
+                    }
+                    0x80..=0x8F => {
+                        let cc = op2 - 0x80;
+                        let rel = read_u32_le(code, off)? as i32 as isize;
+                        off += 4;
+                        let target = (off as isize + rel) as usize;
+                        uses_cmp = true;
+                        has_branches = true;
+                        branch_target = Some(target);
+                        asm = format!("j{} 0x{target:04x}", x64_cc_name(cc));
+                        lines.push(format!(
+                            "if {} {{ pc = {target} }} else {{ pc = {off} }}",
+                            x64_cc_expr(cc)
+                        ));
+                    }
+                    0x40..=0x4F => {
+                        let cc = op2 - 0x40;
+                        let modrm = *code.get(off).ok_or("truncated cmovcc ModRM")?;
+                        off += 1;
+                        let dst = x64_reg_name(((modrm >> 3) & 7) | if rex_r { 8 } else { 0 });
+                        let src = x64_reg_name((modrm & 7) | if rex_b { 8 } else { 0 });
+                        used_regs.insert(dst);
+                        used_regs.insert(src);
+                        uses_cmp = true;
+                        asm = format!("cmov{} {dst}, {src}", x64_cc_name(cc));
+                        lines.push(format!("if {} {{ {dst} = {src} }}", x64_cc_expr(cc)));
+                    }
+                    0x90..=0x9F => {
+                        let cc = op2 - 0x90;
+                        let modrm = *code.get(off).ok_or("truncated setcc ModRM")?;
+                        off += 1;
+                        let dst = x64_reg_name((modrm & 7) | if rex_b { 8 } else { 0 });
+                        used_regs.insert(dst);
+                        uses_cmp = true;
+                        asm = format!("set{} {dst}", x64_cc_name(cc));
+                        lines.push(format!(
+                            "if {} {{ {dst} = 1 }} else {{ {dst} = 0 }}",
+                            x64_cc_expr(cc)
+                        ));
+                    }
+                    0xB6 => {
+                        let modrm = *code.get(off).ok_or("truncated movzx ModRM")?;
+                        off += 1;
+                        let dst = x64_reg_name(((modrm >> 3) & 7) | if rex_r { 8 } else { 0 });
+                        let src = x64_reg_name((modrm & 7) | if rex_b { 8 } else { 0 });
+                        used_regs.insert(dst);
+                        used_regs.insert(src);
+                        asm = format!("movzx {dst}, {src}");
+                        lines.push(format!("{dst} = {src} & 255"));
+                    }
+                    _ => {
+                        return Err(format!(
+                            "unsupported x86_64 0x0F 0x{op2:02x} at 0x{start:04x}"
+                        ));
+                    }
                 }
             }
             other => {
@@ -936,9 +1205,28 @@ fn lift_x86_64_code(code: &[u8]) -> Result<LiftedBinary, String> {
                 ));
             }
         }
+
+        let next_off = if fallthrough { Some(off) } else { None };
+        if let Some(t) = branch_target {
+            worklist.push(t);
+        }
+        if let Some(n) = next_off {
+            worklist.push(n);
+        }
+        visited.insert(
+            start,
+            X64LiftedInst {
+                off: start,
+                asm,
+                lines,
+                next_off,
+                branch_target,
+                is_ret,
+            },
+        );
     }
 
-    let inst_count = body.len();
+    let inst_count = visited.len();
     let mut out = format!(
         "// Lifted from {} binary by `apsis lift` ({inst_count} instruction(s))\n",
         BinaryArch::Elf64X86_64.label()
@@ -947,15 +1235,52 @@ fn lift_x86_64_code(code: &[u8]) -> Result<LiftedBinary, String> {
     for r in &used_regs {
         out.push_str(&format!("    mut {r}: i64 = 0\n"));
     }
+    if uses_cmp {
+        out.push_str("    mut cmp_a: i64 = 0\n");
+        out.push_str("    mut cmp_b: i64 = 0\n");
+    }
     if uses_stk {
         let zeros = vec!["0"; 64].join(", ");
         out.push_str(&format!("    mut stk: Array[i64, 64] = [{zeros}]\n"));
     }
-    for (o, asm, lines) in &body {
-        out.push_str(&format!("    // 0x{o:04x}: {asm}\n"));
-        for l in lines {
-            out.push_str(&format!("    {l}\n"));
+
+    if !has_branches {
+        let mut cur = Some(entry);
+        let mut emitted = BTreeSet::new();
+        while let Some(o) = cur {
+            if !emitted.insert(o) {
+                break;
+            }
+            let Some(inst) = visited.get(&o) else { break };
+            out.push_str(&format!("    // 0x{:04x}: {}\n", inst.off, inst.asm));
+            for l in &inst.lines {
+                out.push_str(&format!("    {l}\n"));
+            }
+            cur = inst.next_off;
         }
+    } else {
+        out.push_str(&format!("    mut pc: i64 = {entry}\n"));
+        out.push_str("    while pc >= 0 {\n");
+        let mut first = true;
+        for inst in visited.values() {
+            let kw = if first { "if" } else { "} else if" };
+            first = false;
+            out.push_str(&format!("        {kw} pc == {} {{\n", inst.off));
+            out.push_str(&format!("            // 0x{:04x}: {}\n", inst.off, inst.asm));
+            for l in &inst.lines {
+                out.push_str(&format!("            {l}\n"));
+            }
+            if !inst.is_ret && inst.branch_target.is_none() {
+                if let Some(n) = inst.next_off {
+                    out.push_str(&format!("            pc = {n}\n"));
+                } else {
+                    out.push_str("            pc = -1\n");
+                }
+            }
+        }
+        out.push_str("        } else {\n            pc = -1\n        }\n");
+        out.push_str("    }\n");
+        out.push_str("    return rax\n");
     }
     out.push_str("}\n");
 

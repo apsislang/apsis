@@ -2417,4 +2417,50 @@ mod tests {
         "#;
         check_source(ok).expect("valid @perceive and with_ancilla must pass");
     }
+
+    #[test]
+    fn enforces_wcet_cycle_budget_and_exports_smtlib2_with_bv_nonlinear_proofs() {
+        // 1. Tight `@envelope(wcet: 1_us)` (1000 cycles @ 1 GHz) rejects a 5000-iter loop -> E0416
+        let too_slow = r#"
+            @envelope(wcet: 1_us, max_heap: 0_B)
+            fn heavy_loop() -> i64 {
+                mut acc := 0
+                for i in 0..5000 {
+                    acc += i * 3
+                }
+                return acc
+            }
+        "#;
+        let diags = check_source(too_slow).expect_err("WCET overflow must fail E0416");
+        assert!(diags.iter().any(|d| d.kind == "E0416"), "got {diags:?}");
+
+        // 2. Nonlinear square `x * x >= 0` + bitmask `arr[idx & 3]` prove statically with 0 errors
+        let nonlinear_bv = r#"
+            fn sq_pos(x: i64) -> i64
+                ensures |r| r >= 0
+            {
+                return x * x
+            }
+            fn safe_mask(idx: i64) -> i64 {
+                arr := [1, 2, 3, 4]
+                return arr[idx & 3]
+            }
+        "#;
+        let (ast, _) = check_source(nonlinear_bv).expect("nonlinear square & bitmask must verify");
+
+        // 3. SMT-LIB2 exporter emits valid QF_NRA query for `sq_pos`
+        let sq_fn = ast
+            .items
+            .iter()
+            .find_map(|it| match it {
+                ast::Item::FnDecl(f) if f.name == "sq_pos" => Some(f),
+                _ => None,
+            })
+            .expect("sq_pos fn");
+        let smt2 = smt::export_fn_contract_smtlib2(sq_fn);
+        assert!(smt2.contains("(set-logic QF_NRA)"), "got:\n{smt2}");
+        assert!(smt2.contains("(assert (= r (* x x)))"), "got:\n{smt2}");
+        assert!(smt2.contains("(assert (not (>= r 0.0)))"), "got:\n{smt2}");
+        assert!(smt2.contains("(check-sat)"), "got:\n{smt2}");
+    }
 }
