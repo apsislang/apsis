@@ -1967,7 +1967,17 @@ impl Parser {
                     }
                 }
                 self.expect(&TokenKind::Pipe, "`|` closing closure parameters")?;
-                let body = self.parse_expr()?;
+                let body = if matches!(self.peek().kind, TokenKind::LBrace) {
+                    let bstart = self.peek().span;
+                    let stmts = self.parse_block_stmts()?;
+                    let bend = self.tokens[self.pos.saturating_sub(1)].span;
+                    Expr::Block {
+                        stmts,
+                        span: Span::new(bstart.start, bend.end, bstart.line, bstart.col),
+                    }
+                } else {
+                    self.parse_expr()?
+                };
                 let end = body.span();
                 Ok(Expr::Closure {
                     params,
@@ -1977,7 +1987,17 @@ impl Parser {
             }
             TokenKind::PipePipe => {
                 let start = self.bump().span;
-                let body = self.parse_expr()?;
+                let body = if matches!(self.peek().kind, TokenKind::LBrace) {
+                    let bstart = self.peek().span;
+                    let stmts = self.parse_block_stmts()?;
+                    let bend = self.tokens[self.pos.saturating_sub(1)].span;
+                    Expr::Block {
+                        stmts,
+                        span: Span::new(bstart.start, bend.end, bstart.line, bstart.col),
+                    }
+                } else {
+                    self.parse_expr()?
+                };
                 let end = body.span();
                 Ok(Expr::Closure {
                     params: Vec::new(),

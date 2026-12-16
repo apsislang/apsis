@@ -48,11 +48,11 @@ fn print_usage() {
          \x20 apsis run <file.apsis> [--record <trace.apsislog>]        Compile to ApsisIR (with autodiff & @crystallize) and run `main`\n\
          \x20 apsis replay <trace.apsislog> <file.apsis>                Deterministically replay & verify hash-chained flight log\n\
          \x20 apsis replay --verify <trace.apsislog>                    Verify SHA-256 hash chain integrity of a flight log standalone\n\
-         \x20 apsis build <file.apsis> [-o <out>] [--target <target>] [--cert] [--emit-header] Emit Zero-LLVM binary (`macos-arm64`, `ios-arm64`, `android-arm64`, `linux-arm64`, `linux-x86_64`, `windows-x86_64`, `linux-riscv64`, `freestanding-arm64`, `freestanding-riscv64`, `wasm32`, `ptx`, `metal`, `spirv`, `wgsl`, `qasm3`, `r1cs`) + optional `.apsiscert` & C/Swift/JNI `.h`\n\
+         \x20 apsis build <file.apsis> [-o <out>] [--target <target>] [--cert] [--emit-header] Emit Zero-LLVM binary (`macos-arm64`, `ios-arm64`, `android-arm64`, `linux-arm64`, `linux-x86_64`, `windows-x86_64`, `linux-riscv64`, `freestanding-arm64`, `freestanding-riscv64`, `wasm32`, `ptx`, `metal`, `spirv`, `wgsl`, `qasm3`, `qir`, `r1cs`) + optional `.apsiscert` & C/Swift/JNI `.h`\n\
          \x20 apsis verify-cert <binary> <file.apsiscert>               Verify SHA3-256 Proof-Carrying Binary certificate offline\n\
          \x20 apsis audit [file | dir]... [--json]                      Run static security, constant-time, enclave & envelope audit\n\
          \x20 apsis bindgen <header.h> [-o <out.apsis>]                 Import C11 header declarations without Clang (`@import_c`)\n\
-         \x20 apsis lift <file.c> [-o <out.apsis>] [--verify]           Lift C11 functions to `.apsis` & prove equivalence against ApsisIR\n\
+         \x20 apsis lift <file.c | binary> [-o <out.apsis>] [--verify]  Lift C11 or Mach-O/ELF64 binary to `.apsis` & prove equivalence against ApsisIR\n\
          \x20 apsis repair <file.apsis> [--apply]                       Counterexample-guided contract repair & `@synthesize` (auditable diff)\n\
          \x20 apsis diff <old.apsis> <new.apsis>                        Semantic AST/contract/effect diff (ignores whitespace & comments)\n\
          \x20 apsis snap <file.apsis> [-o <out.apsissnap>]              Emit Merkle-tree semantic proof snapshot\n\
@@ -737,7 +737,7 @@ fn cmd_build(args: &[String]) -> ExitCode {
                 };
                 let Some(parsed) = Target::parse(tname) else {
                     eprintln!(
-                        "error: unknown target `{tname}` (supported: `macos-arm64`, `ios-arm64`, `android-arm64`, `linux-arm64`, `linux-x86_64`, `windows-x86_64`, `linux-riscv64`, `freestanding-arm64`, `freestanding-riscv64`, `wasm32`, `ptx`, `metal`, `spirv`, `wgsl`, `qasm3`, `r1cs`)"
+                        "error: unknown target `{tname}` (supported: `macos-arm64`, `ios-arm64`, `android-arm64`, `linux-arm64`, `linux-x86_64`, `windows-x86_64`, `linux-riscv64`, `freestanding-arm64`, `freestanding-riscv64`, `wasm32`, `ptx`, `metal`, `spirv`, `wgsl`, `qasm3`, `qir`, `r1cs`)"
                     );
                     return ExitCode::FAILURE;
                 };
@@ -1741,13 +1741,59 @@ fn cmd_lift(args: &[String]) -> ExitCode {
         i += 1;
     }
     let Some(path) = input else {
-        eprintln!("usage: apsis lift <file.c> [-o <out.apsis>] [--verify]");
+        eprintln!("usage: apsis lift <file.c | binary> [-o <out.apsis>] [--verify]");
         return ExitCode::FAILURE;
     };
-    let c_src = match fs::read_to_string(&path) {
-        Ok(s) => s,
+    let raw_bytes = match fs::read(&path) {
+        Ok(b) => b,
         Err(e) => {
             eprintln!("error: cannot read `{path}`: {e}");
+            return ExitCode::FAILURE;
+        }
+    };
+    if apsis_codegen::bin_lift::is_binary_executable(&raw_bytes) {
+        let lifted = match apsis_codegen::bin_lift::lift_binary_to_apsis(&raw_bytes) {
+            Ok(l) => l,
+            Err(e) => {
+                eprintln!("binary lift error: {e}");
+                return ExitCode::FAILURE;
+            }
+        };
+        if verify {
+            match apsis_codegen::bin_lift::verify_binary_lift_equivalence(&raw_bytes, &lifted) {
+                Ok(val) => {
+                    eprintln!(
+                        "VERIFIED EQUIVALENT: `{path}` ({}, {} insts) matched bit-for-bit (main() == {val})",
+                        lifted.arch.label(),
+                        lifted.inst_count
+                    );
+                }
+                Err(e) => {
+                    eprintln!("EQUIVALENCE FAILURE: {e}");
+                    return ExitCode::FAILURE;
+                }
+            }
+        }
+        if let Some(out_path) = output {
+            if let Err(e) = fs::write(&out_path, &lifted.apsis_source) {
+                eprintln!("error: cannot write `{out_path}`: {e}");
+                return ExitCode::FAILURE;
+            }
+            println!(
+                "lifted `{path}` ({}, {} fn(s), {} insts) -> `{out_path}`",
+                lifted.arch.label(),
+                lifted.fn_count,
+                lifted.inst_count
+            );
+        } else {
+            print!("{}", lifted.apsis_source);
+        }
+        return ExitCode::SUCCESS;
+    }
+    let c_src = match String::from_utf8(raw_bytes) {
+        Ok(s) => s,
+        Err(e) => {
+            eprintln!("error: `{path}` is neither a supported binary (Mach-O/ELF64) nor valid UTF-8 C source: {e}");
             return ExitCode::FAILURE;
         }
     };

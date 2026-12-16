@@ -1,10 +1,12 @@
 pub mod arm64;
 pub mod arm64_emu;
+pub mod bin_lift;
 pub mod concurrency;
 pub mod elf;
 pub mod gpu;
 pub mod macho;
 pub mod qasm;
+pub mod qir;
 pub mod r1cs;
 pub mod regalloc;
 pub mod riscv64;
@@ -33,6 +35,7 @@ pub enum Target {
     VulkanSpirv,
     WebGpuWgsl,
     OpenQasm3,
+    Qir,
     ZkR1cs,
 }
 
@@ -54,6 +57,7 @@ impl Target {
             "spirv" | "spv" | "vulkan-spirv" => Some(Self::VulkanSpirv),
             "wgsl" | "webgpu" | "webgpu-wgsl" => Some(Self::WebGpuWgsl),
             "qasm3" | "qasm" | "openqasm" => Some(Self::OpenQasm3),
+            "qir" | "qir1" | "qir-ll" => Some(Self::Qir),
             "r1cs" | "zk" | "zk-r1cs" => Some(Self::ZkR1cs),
             _ => None,
         }
@@ -87,6 +91,7 @@ impl Target {
             Self::VulkanSpirv => "spv",
             Self::WebGpuWgsl => "wgsl",
             Self::OpenQasm3 => "qasm",
+            Self::Qir => "ll",
             Self::ZkR1cs => "r1cs.json",
         }
     }
@@ -150,6 +155,7 @@ pub fn emit_target_binary(module: &IrModule, target: Target) -> Result<Vec<u8>, 
         Target::VulkanSpirv => gpu::emit_vulkan_spirv(module),
         Target::WebGpuWgsl => gpu::emit_webgpu_wgsl(module).map(String::into_bytes),
         Target::OpenQasm3 => Ok(qasm::emit_openqasm3(module).into_bytes()),
+        Target::Qir => Ok(qir::emit_qir(module).into_bytes()),
         Target::ZkR1cs => r1cs::emit_zk_r1cs(module).map(String::into_bytes),
     }
 }
@@ -346,16 +352,18 @@ mod tests {
         let _ = std::fs::remove_file(&air_path);
 
         if let Some(o) = metal_res {
-            assert!(
-                o.status.success(),
-                "Apple metal compiler rejected generated MSL:\n{}\n---\n{msl}",
-                String::from_utf8_lossy(&o.stderr)
-            );
-            return;
+            let stderr = String::from_utf8_lossy(&o.stderr);
+            if !stderr.contains("missing Metal Toolchain") {
+                assert!(
+                    o.status.success(),
+                    "Apple metal compiler rejected generated MSL:\n{stderr}\n---\n{msl}"
+                );
+                return;
+            }
         }
 
         // Fallback: clang++ syntax check with minimal Metal shim.
-        let shim = "#define kernel\n#define device\ntypedef unsigned int uint;\nnamespace metal {}\n";
+        let shim = "#define kernel\n#define device\ntypedef unsigned int uint;\ntypedef unsigned long ulong;\nnamespace metal {}\n";
         let body = msl.replace("#include <metal_stdlib>", "");
         let cpp_path = std::env::temp_dir().join(format!("apsis_{tag}_{}.cpp", std::process::id()));
         std::fs::write(&cpp_path, format!("{shim}{body}")).unwrap();
@@ -3498,5 +3506,127 @@ mod tests {
                 .expect("rv64 emu"),
             42
         );
+    }
+
+    #[test]
+    fn emits_qir_base_profile_with_subcircuits_and_adjoint() {
+        let src = r#"
+            @quantum
+            fn entangle(inout a: ~Qubit, inout b: ~Qubit, theta: f64) with !QPU {
+                h_gate(inout a)
+                ry_gate(theta, inout a)
+                cnot_gate(inout a, inout b)
+            }
+
+            @quantum
+            fn vqe_bell() -> f64 with !QPU {
+                mut q0: ~Qubit = alloc_zero_qubit()
+                mut q1: ~Qubit = alloc_zero_qubit()
+                entangle(inout q0, inout q1, 0.78539816)
+                e0 := measure_z_expectation(take q0)
+                e1 := measure_z_expectation(take q1)
+                return e0 + e1
+            }
+        "#;
+        let (ast, _) = apsis_core::check_source(src).expect("qir check ok");
+        let ir = apsis_ir::lower_module(&ast);
+        let qir_bytes = emit_target_binary(&ir, Target::Qir).expect("qir emit");
+        let qir_str = String::from_utf8(qir_bytes).expect("utf8 qir");
+        assert!(qir_str.contains("%Qubit = type opaque"), "missing %Qubit:\n{qir_str}");
+        assert!(qir_str.contains("define void @vqe_bell() #0"), "missing entry:\n{qir_str}");
+        assert!(qir_str.contains("@__quantum__qis__h__body(%Qubit* null)"), "missing H:\n{qir_str}");
+        assert!(qir_str.contains("@__quantum__qis__ry__body(double "), "missing RY:\n{qir_str}");
+        assert!(
+            qir_str.contains("@__quantum__qis__cnot__body(%Qubit* null, %Qubit* inttoptr (i64 1 to %Qubit*))"),
+            "missing CNOT:\n{qir_str}"
+        );
+        assert!(qir_str.contains("@__quantum__qis__mz__body("), "missing MZ:\n{qir_str}");
+        assert!(qir_str.contains("@__quantum__rt__result_record_output("), "missing record:\n{qir_str}");
+        assert!(qir_str.contains("\"qir_profiles\"=\"base_profile\""), "missing profile:\n{qir_str}");
+        assert!(qir_str.contains("\"required_num_qubits\"=\"2\""), "missing qubit count:\n{qir_str}");
+        assert!(qir_str.contains("\"required_num_results\"=\"2\""), "missing result count:\n{qir_str}");
+        assert!(qir_str.contains("!\"qir_major_version\", i32 1"), "missing flags:\n{qir_str}");
+    }
+
+    #[test]
+    fn lifts_macho_arm64_and_elf64_binaries_and_proves_equivalence() {
+        // 1. Straight-line arithmetic across Mach-O ARM64, ELF64 ARM64, and ELF64 x86_64
+        let straight_src = r#"
+            fn main() -> i64 {
+                a := 13
+                b := 29
+                return a + b
+            }
+        "#;
+        let (ast, _) = apsis_core::check_source(straight_src).expect("check ok");
+        let ir = apsis_ir::lower_module(&ast);
+
+        for target in [Target::MacosArm64, Target::LinuxArm64, Target::LinuxX86_64] {
+            let bin = emit_target_binary(&ir, target).expect("emit bin");
+            assert!(bin_lift::is_binary_executable(&bin));
+            let lifted = bin_lift::lift_binary_to_apsis(&bin)
+                .unwrap_or_else(|e| panic!("lift {target:?} failed: {e}"));
+            let verified = bin_lift::verify_binary_lift_equivalence(&bin, &lifted)
+                .unwrap_or_else(|e| panic!("verify {target:?} failed: {e}\n{}", lifted.apsis_source));
+            assert_eq!(verified, 42, "{target:?} lifted value mismatch");
+        }
+
+        // 2. Branching + loop control flow on Mach-O ARM64 and ELF64 ARM64
+        let loop_src = r#"
+            fn main() -> i64 {
+                mut acc := 0
+                mut i := 1
+                while i <= 10 {
+                    acc += i
+                    i += 1
+                }
+                return acc
+            }
+        "#;
+        let (ast_l, _) = apsis_core::check_source(loop_src).expect("loop check ok");
+        let ir_l = apsis_ir::lower_module(&ast_l);
+        for target in [Target::MacosArm64, Target::LinuxArm64] {
+            let bin = emit_target_binary(&ir_l, target).expect("emit loop bin");
+            let lifted = bin_lift::lift_binary_to_apsis(&bin)
+                .unwrap_or_else(|e| panic!("loop lift {target:?} failed: {e}"));
+            let verified = bin_lift::verify_binary_lift_equivalence(&bin, &lifted)
+                .unwrap_or_else(|e| panic!("loop verify {target:?} failed: {e}\n{}", lifted.apsis_source));
+            assert_eq!(verified, 55, "{target:?} loop lifted value mismatch");
+        }
+    }
+
+    #[test]
+    fn executes_with_ancilla_uncomputation_across_sim_qasm_and_qir() {
+        let src = r#"
+            @quantum
+            fn main() -> f64 with !QPU {
+                mut q: ~Qubit = alloc_zero_qubit()
+                h_gate(inout q)
+                with_ancilla(|inout anc| {
+                    cnot_gate(inout q, inout anc)
+                    rz_gate(0.5, inout anc)
+                })
+                return measure_z_expectation(take q)
+            }
+        "#;
+        let (ast, _) = apsis_core::check_source(src).expect("check ok");
+        let ir = apsis_ir::lower_module(&ast);
+
+        // 1. 2^n state-vector simulator verifies ancilla is disentangled back to |0>
+        let mut vm = apsis_ir::vm::Vm::new(&ir, apsis_ir::vm::Timeline::new_live());
+        let (val, _) = vm.call_fn("main", vec![]).expect("quantum vm ok");
+        assert!(val.as_f64().abs() < 1e-9, "expected <Z>=0.0, got {}", val.as_f64());
+
+        // 2. OpenQASM 3.0 contains both forward `rz(0.5...)` and adjoint `rz(-0.5...)`
+        let qasm = String::from_utf8(emit_target_binary(&ir, Target::OpenQasm3).unwrap()).unwrap();
+        assert!(qasm.contains("rz(0.50000000) q[1];"), "missing forward rz:\n{qasm}");
+        assert!(qasm.contains("rz(-0.50000000) q[1];"), "missing adjoint rz:\n{qasm}");
+        assert!(qasm.contains("verified disentangled back to |0>"), "missing uncompute:\n{qasm}");
+
+        // 3. QIR 1.0 Base Profile contains both forward and adjoint `rz` + 2 qubits
+        let qir = String::from_utf8(emit_target_binary(&ir, Target::Qir).unwrap()).unwrap();
+        assert!(qir.contains("5.00000000e-1"), "missing forward QIR rz:\n{qir}");
+        assert!(qir.contains("-5.00000000e-1"), "missing adjoint QIR rz:\n{qir}");
+        assert!(qir.contains("\"required_num_qubits\"=\"2\""), "missing 2 qubits:\n{qir}");
     }
 }

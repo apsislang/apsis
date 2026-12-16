@@ -431,6 +431,10 @@ pub enum Expr {
         path: String,
         span: Span,
     },
+    Block {
+        stmts: Vec<Stmt>,
+        span: Span,
+    },
 }
 
 impl Expr {
@@ -457,7 +461,8 @@ impl Expr {
             | Expr::MatchExpr { span, .. }
             | Expr::Handle { span, .. }
             | Expr::OrElse { span, .. }
-            | Expr::EmbedFile { span, .. } => *span,
+            | Expr::EmbedFile { span, .. }
+            | Expr::Block { span, .. } => *span,
         }
     }
 }

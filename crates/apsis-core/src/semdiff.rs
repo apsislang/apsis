@@ -634,6 +634,13 @@ fn fmt_expr(e: &Expr, out: &mut String) {
             out.push(')');
         }
         Expr::Path { segments, .. } => out.push_str(&segments.join(".")),
+        Expr::Block { stmts, .. } => {
+            out.push('{');
+            for s in stmts {
+                fmt_stmt(s, out);
+            }
+            out.push('}');
+        }
         Expr::StructInit { path, fields, .. } => {
             out.push_str(&path.join("."));
             out.push('{');

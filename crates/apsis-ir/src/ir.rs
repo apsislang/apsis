@@ -988,6 +988,13 @@ fn collect_free_vars(
         | Expr::StringLit { .. }
         | Expr::BoolLit { .. }
         | Expr::EmbedFile { .. } => {}
+        Expr::Block { stmts, .. } => {
+            for s in stmts {
+                if let Stmt::Expr { expr, .. } = s {
+                    rec(expr, out);
+                }
+            }
+        }
     }
 }
 
@@ -3764,6 +3771,55 @@ fn lower_expr(b: &mut FnBuilder<'_>, expr: &Expr) -> (ValueId, IrType) {
                 Expr::Path { segments, .. } => segments.join("."),
                 _ => String::new(),
             };
+
+            if callee_name == "with_ancilla" && args.len() == 1 {
+                if let Expr::Closure { params, body, .. } = &args[0].expr {
+                    if let Some(p) = params.first() {
+                        // 1. Allocate scratch ancilla qubit in |0>
+                        let alloc_idx = b.func.calls.len() as u32;
+                        b.func.calls.push(CallExtra {
+                            callee: "alloc_zero_qubit".to_string(),
+                            args: Vec::new(),
+                            inout_slots: Vec::new(),
+                        });
+                        let anc_val = b.emit(OpCode::EffectCall, IrType::I64, 0, alloc_idx, 0);
+                        let prev_binding = b.locals.get(p).copied();
+                        let anc_slot = b.alloc_slot(p, IrType::I64, anc_val);
+
+                        // 2. Forward pass: lower closure body
+                        match body.as_ref() {
+                            Expr::Block { stmts, .. } => {
+                                lower_stmts(b, stmts);
+                                // 3. Automatic reverse-order adjoint uncomputation
+                                let inv_stmts: Vec<Stmt> = stmts.iter().rev().map(invert_stmt).collect();
+                                lower_stmts(b, &inv_stmts);
+                            }
+                            other => {
+                                let _ = lower_expr(b, other);
+                                let inv = invert_expr(other);
+                                let _ = lower_expr(b, &inv);
+                            }
+                        }
+
+                        // 4. Verify & release disentangled ancilla qubit back to |0>
+                        let anc_cur = b.emit(OpCode::Move, IrType::I64, 1, anc_slot, 0);
+                        let free_idx = b.func.calls.len() as u32;
+                        b.func.calls.push(CallExtra {
+                            callee: "uncompute_zero_qubit".to_string(),
+                            args: vec![anc_cur],
+                            inout_slots: Vec::new(),
+                        });
+                        let _ = b.emit(OpCode::EffectCall, IrType::Void, 0, free_idx, 0);
+
+                        if let Some(prev) = prev_binding {
+                            b.locals.insert(p.clone(), prev);
+                        } else {
+                            b.locals.remove(p);
+                        }
+                        return (b.const_int(0), IrType::Void);
+                    }
+                }
+            }
 
             if matches!(callee_name.as_str(), "Ok" | "Some") && args.len() == 1 {
                 let (v, vty) = lower_expr(b, &args[0].expr);

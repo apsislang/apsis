@@ -2375,4 +2375,46 @@ mod tests {
         "#;
         check_source(ok_spec).expect("valid @isr, where clause, and value_and_grad_* must pass");
     }
+
+    #[test]
+    fn enforces_perceive_and_with_ancilla_spec_features() {
+        // 1. `@perceive` without `!Sensor` and without `Claim[...]` return -> E0428
+        let bad_perceive = r#"
+            @perceive(source: "cam0")
+            fn raw_frame(x: i64) -> i64 {
+                return x
+            }
+        "#;
+        let diags = check_source(bad_perceive).expect_err("@perceive without !Sensor/Claim must fail E0428");
+        assert!(diags.iter().filter(|d| d.kind == "E0428").count() >= 2, "got {diags:?}");
+
+        // 2. `with_ancilla` without `!QPU` -> E0401
+        let bad_anc = r#"
+            fn no_qpu() {
+                with_ancilla(|inout anc| {
+                    h_gate(inout anc)
+                })
+            }
+        "#;
+        let diags = check_source(bad_anc).expect_err("with_ancilla without !QPU must fail E0401");
+        assert!(diags.iter().any(|d| d.kind == "E0401"), "got {diags:?}");
+
+        // 3. Valid `@perceive` + `with_ancilla` pass cleanly
+        let ok = r#"
+            @perceive(source: "lidar0")
+            fn read_lidar(x: i64) -> Claim[i64] with !Sensor {
+                return claim_from_i64(x)
+            }
+
+            @quantum
+            fn anc_demo() -> f64 with !QPU {
+                mut q: ~Qubit = alloc_zero_qubit()
+                with_ancilla(|inout anc| {
+                    cnot_gate(inout q, inout anc)
+                })
+                return measure_z_expectation(take q)
+            }
+        "#;
+        check_source(ok).expect("valid @perceive and with_ancilla must pass");
+    }
 }

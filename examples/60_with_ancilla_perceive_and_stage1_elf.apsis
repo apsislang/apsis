@@ -1,0 +1,106 @@
+// Example 60: `with_ancilla` Automatic Quantum Uncomputation, `@perceive` Epistemic DMA Streams
+// & Stage-1 Self-Hosted ELF64 ARM64 Executable Emitter
+//
+// Demonstrates:
+// 1. `with_ancilla(|inout anc| { ... })` automatically synthesizing reverse-order `adjoint`
+//    uncomputation and verifying ancilla disentanglement back to |0> in the 2^n simulator,
+//    OpenQASM 3.0, and QIR 1.0.
+// 2. `@perceive` zero-copy sensor stream enforcing `!Sensor` + `Claim[...]` epistemic return.
+// 3. Self-hosted Apsis-in-Apsis ELF64 ARM64 executable emission (64-byte ELF64 header +
+//    56-byte PT_LOAD + `_start` + `main`) written to disk via `fs_write_arena_u32`.
+
+@quantum
+fn run_with_ancilla_circuit() -> f64 with !QPU {
+    mut q: ~Qubit = alloc_zero_qubit()
+    h_gate(inout q)
+    with_ancilla(|inout anc| {
+        cnot_gate(inout q, inout anc)
+        rz_gate(0.75, inout anc)
+    })
+    return measure_z_expectation(take q)
+}
+
+@perceive(source: "csi_cam0", dma: "unified")
+fn sample_lidar_range(raw_m: f64) -> Claim[f64] with !Sensor {
+    return sensor_read_f64(raw_m)
+}
+
+fn verified_range_m(raw_m: f64) -> f64 with !Sensor {
+    c := sample_lidar_range(raw_m)
+    return c.verify_or(|v| v >= 0.5 && v <= 50.0, 10.0)
+}
+
+// Self-hosted Stage-1 ELF64 ARM64 emitter: writes a complete 140-byte Linux ARM64 ELF64
+// executable (`_start: bl main; mov x8, #93; svc #0` + `main: movz x0, #42; ret`).
+fn emit_selfhosted_arm64_elf(path: Str) -> i64 with !FS {
+    mut w := arena_new(40)
+    defer arena_free(take w)
+
+    // ELF64 Header (64 bytes = 16 u32 words)
+    arena_push(inout w, 0x464C457F) // \x7FELF
+    arena_push(inout w, 0x00010102) // ELFCLASS64, LSB, EV_CURRENT, SYSV
+    arena_push(inout w, 0x00000000)
+    arena_push(inout w, 0x00000000)
+    arena_push(inout w, 0x00B70002) // ET_EXEC (2), EM_AARCH64 (183 = 0xB7)
+    arena_push(inout w, 0x00000001) // e_version = 1
+    arena_push(inout w, 0x00400078) // e_entry lo (0x400000 + 120)
+    arena_push(inout w, 0x00000000) // e_entry hi
+    arena_push(inout w, 0x00000040) // e_phoff lo = 64
+    arena_push(inout w, 0x00000000) // e_phoff hi
+    arena_push(inout w, 0x00000000) // e_shoff lo
+    arena_push(inout w, 0x00000000) // e_shoff hi
+    arena_push(inout w, 0x00000000) // e_flags
+    arena_push(inout w, 0x00380040) // e_ehsize=64, e_phentsize=56
+    arena_push(inout w, 0x00000001) // e_phnum=1, e_shentsize=0
+    arena_push(inout w, 0x00000000) // e_shnum=0, e_shstrndx=0
+
+    // Program Header PT_LOAD (56 bytes = 14 u32 words)
+    arena_push(inout w, 0x00000001) // p_type = PT_LOAD
+    arena_push(inout w, 0x00000005) // p_flags = PF_R | PF_X
+    arena_push(inout w, 0x00000000) // p_offset lo
+    arena_push(inout w, 0x00000000) // p_offset hi
+    arena_push(inout w, 0x00400000) // p_vaddr lo
+    arena_push(inout w, 0x00000000) // p_vaddr hi
+    arena_push(inout w, 0x00400000) // p_paddr lo
+    arena_push(inout w, 0x00000000) // p_paddr hi
+    arena_push(inout w, 0x0000008C) // p_filesz lo = 140 bytes
+    arena_push(inout w, 0x00000000) // p_filesz hi
+    arena_push(inout w, 0x0000008C) // p_memsz lo = 140 bytes
+    arena_push(inout w, 0x00000000) // p_memsz hi
+    arena_push(inout w, 0x00010000) // p_align lo = 64KB
+    arena_push(inout w, 0x00000000) // p_align hi
+
+    // `_start` (3 words) + `main` (2 words) = 20 bytes
+    arena_push(inout w, 0x94000003) // bl +12 (main)
+    arena_push(inout w, 0xD2800BA8) // movz x8, #93 (SYS_exit)
+    arena_push(inout w, 0xD4000001) // svc #0
+    arena_push(inout w, 0xD2800540) // movz x0, #42
+    arena_push(inout w, 0xD65F03C0) // ret
+
+    return fs_write_arena_u32(path, inout w)
+}
+
+@test
+fn test_with_ancilla_perceive_and_stage1_elf() -> i64 with !QPU, !Sensor, !FS {
+    // 1. Ancilla automatically uncomputed back to |0>; <Z> of H|0> == 0.0
+    ez := run_with_ancilla_circuit()
+    if ez < -0.01 || ez > 0.01 { return 1 }
+
+    // 2. `@perceive` sensor stream gated by `.verify_or`
+    r_ok := verified_range_m(12.5)
+    if r_ok < 12.4 || r_ok > 12.6 { return 2 }
+    r_fb := verified_range_m(0.05)
+    if r_fb < 9.9 || r_fb > 10.1 { return 3 }
+
+    // 3. Stage-1 self-hosted ELF64 ARM64 binary emission (140 bytes)
+    out_path := "/tmp/apsis_stage1_elf64.bin"
+    if emit_selfhosted_arm64_elf(out_path) != 140 { return 4 }
+    if fs_read_byte(out_path, 0) != 0x7F { return 5 }
+    if fs_read_byte(out_path, 1) != 0x45 { return 6 } // 'E'
+    if fs_read_byte(out_path, 18) != 0xB7 { return 7 } // EM_AARCH64
+    return 0
+}
+
+fn main() -> i64 with !Sensor {
+    return f64_to_i64(verified_range_m(42.0))
+}

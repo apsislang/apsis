@@ -277,7 +277,7 @@ Apsis is explicitly designed so that its entire compiler (`apsisc`), multi-level
 
 ## 13. Stage-0 Implementation Status & Extensions
 
-Most of this specification is implemented and tested in the pure-Rust Stage-0 toolchain (`apsis-core`, `apsis-ir`, `apsis-codegen`, `apsis-wasm`, `apsis-cli`) across **58 golden examples** and **128+ automated tests**:
+Most of this specification is implemented and tested in the pure-Rust Stage-0 toolchain (`apsis-core`, `apsis-ir`, `apsis-codegen`, `apsis-wasm`, `apsis-cli`) across **60 golden examples**, **17 codegen targets**, and **134+ automated tests**:
 
 | Spec Section | Status | Notes |
 | :--- | :---: | :--- |
@@ -286,9 +286,9 @@ Most of this specification is implemented and tested in the pure-Rust Stage-0 to
 | §4 Two-Tier Verification, Refinements, `distinct`, `ghost`, `trait`/`impl`/`where` | ✅ Implemented | In-tree difference-logic + interval SMT prover with SPARK AoRTE (`E0509`–`E0514`), `old(x)`, `decreases`, `invariant`, `@depends`, and `apsis repair`. |
 | §5 Effects (`with !Eff`), `handle ... with`, `Untrusted`/`Claim`/`Secret`, `@crystallize` | ✅ Implemented | Extended with Koka effect polymorphism (`with !E`), AURA `@authorize(Role)` + `~Grant` (`E0425`), and Austral `import ... allow !Pure` / `@no_ambient_effects` (`E0426`). |
 | §6 Tensors, Sub-Byte Quantization, `grad_*`/`grad2_*`/`value_and_grad_*`, `@shard` | ✅ Implemented | 1st/2nd-order autodiff and `(val, deriv)` tuples across CPU/Wasm/GPU; RDMA collective runtime remains roadmap. |
-| §7 `Pose[A -> B]`, `@shader` (PTX/Metal/SPIR-V/WGSL), `Timeline` replay | ✅ Implemented | Hardware MIPI/CSI `@perceive` camera DMA driver remains roadmap. |
-| §8 `~Qubit`, `adjoint_*`, OpenQASM 3.0 & $2^n$ state-vector simulator | ✅ Implemented | QIR emitter and GPU tensor-network backend remain roadmap. |
+| §7 `Pose[A -> B]`, `@shader` (PTX/Metal/SPIR-V/WGSL), `@perceive`, `Timeline` replay | ✅ Implemented | Static `@perceive` (`E0428`, `!Sensor` + `Claim[...]` + zero-heap) verified; hardware MIPI/CSI camera DMA driver remains roadmap. |
+| §8 `~Qubit`, `adjoint_*`, `with_ancilla`, OpenQASM 3.0, QIR 1.0 & $2^n$ state-vector simulator | ✅ Implemented | Automatic `with_ancilla(|inout anc| { ... })` adjoint uncomputation + direct `--target qasm3` and `--target qir` (QIR 1.0 Base Profile) emitters; GPU tensor-network backend remains roadmap. |
 | §9 `@literal` (10 domains), `@soa`, `@rewrite` | ✅ Implemented | Compile-time `dna`/`rna`/`sql`/`ip`/`ipv6`/`hex`/`uuid`/`json`/`semver`/`regex`/`smiles`. |
-| §10 `@import_c`, `apsis lift`, `apsis repair` | ✅ Implemented | Zero-Clang C11 header import & pure-C lifting; binary ELF/Mach-O disassembler lifting remains roadmap. |
+| §10 `@import_c`, `apsis lift`, `apsis repair` | ✅ Implemented | Zero-Clang C11 header import, C11 lifting, and Mach-O ARM64 / ELF64 (ARM64 & `x86_64`) binary disassembler lifting with `--verify` equivalence proofs. |
 | §11 `std.*` Modular Standard Library | ✅ Implemented | 29 embedded `std.*` modules (`std.core`, `std.vec`, `std.simd`, `std.orbit`, `std.crypto`, `std.tx`, etc.) + native `!FS` syscalls on macOS ARM64 & Linux `x86_64`. |
 | §12 Self-Hosting (`apsisc` in Apsis) | 🟡 In Progress | Self-hosted Apsis-to-ARM64 compiler & file-to-binary examples (`47`, `53`, `55`) run natively; full Stage-1/2 fixed-point `apsisc` rewrite is the next major milestone. |

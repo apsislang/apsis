@@ -372,6 +372,8 @@ impl Checker {
         let is_enclave = f.attrs.iter().any(|a| a.name == "enclave");
         let isr_attr = f.attrs.iter().find(|a| a.name == "isr");
         let is_isr = isr_attr.is_some();
+        let perceive_attr = f.attrs.iter().find(|a| a.name == "perceive");
+        let is_perceive = perceive_attr.is_some();
         let is_freestanding = profiles.contains("freestanding");
         let safety_profile = [
             "do178c_a",      // Aerospace & Space (DO-178C DAL-A)
@@ -386,7 +388,7 @@ impl Checker {
         .find(|p| profiles.contains(*p))
         .map(str::to_string);
 
-        if is_freestanding || safety_profile.is_some() || is_enclave || is_isr {
+        if is_freestanding || safety_profile.is_some() || is_enclave || is_isr || is_perceive {
             envelope.has_zero_heap = true;
         }
         if safety_profile.is_some() || is_isr {
@@ -423,6 +425,34 @@ impl Checker {
                         f.span,
                     ));
                 }
+            }
+        }
+
+        if let Some(perc) = perceive_attr {
+            let has_sensor_eff = f
+                .effects
+                .iter()
+                .any(|e| matches!(e.as_str(), "Sensor" | "MMIO" | "DMA"));
+            if !has_sensor_eff {
+                self.diagnostics.push(Diagnostic::error(
+                    "E0428",
+                    format!(
+                        "`@perceive` sensor stream `{}` must declare `with !Sensor` (or `!MMIO`/`!DMA`)",
+                        f.name
+                    ),
+                    perc.span,
+                ));
+            }
+            let returns_claim = f.ret_ty.as_ref().is_some_and(|rt| rt.name == "Claim");
+            if !returns_claim {
+                self.diagnostics.push(Diagnostic::error(
+                    "E0428",
+                    format!(
+                        "`@perceive` sensor stream `{}` must return `Claim[...]` so raw sensor frames cannot bypass `.verify(...)` epistemic gates",
+                        f.name
+                    ),
+                    perc.span,
+                ));
             }
         }
 
@@ -2268,6 +2298,11 @@ impl Checker {
                 }
                 res
             }
+            Expr::Block { stmts, .. } => {
+                let mut inner = scope.clone();
+                self.check_stmts(stmts, &mut inner, ctx);
+                Ty::UnitVoid
+            }
             Expr::Closure { body, .. } => {
                 let mut child_scope = scope.clone();
                 for v in child_scope.values_mut() {
@@ -2447,6 +2482,45 @@ impl Checker {
                     gctx.in_ghost = true;
                     for a in args {
                         let _ = self.check_call_arg(a, scope, &gctx);
+                    }
+                    return Ty::UnitVoid;
+                }
+
+                if callee_name == "with_ancilla" {
+                    if !ctx.caller_effects.contains("QPU") {
+                        self.diagnostics.push(Diagnostic::error(
+                            "E0401",
+                            format!(
+                                "function `{}` invokes `with_ancilla` requiring `!QPU` without declaring it in `with !...`",
+                                ctx.fn_name
+                            ),
+                            *span,
+                        ));
+                    }
+                    if args.len() == 1 {
+                        if let Expr::Closure { params, body, .. } = &args[0].expr {
+                            let mut inner_scope = scope.clone();
+                            for p in params {
+                                inner_scope.insert(
+                                    p.clone(),
+                                    VarBinding {
+                                        ty: Ty::Linear {
+                                            name: "Qubit".to_string(),
+                                        },
+                                        is_mutable: true,
+                                        is_ghost: false,
+                                        owned_linear: false,
+                                        consumed_at: None,
+                                        decl_span: *span,
+                                    },
+                                );
+                            }
+                            let _ = self.check_expr(body, &mut inner_scope, ctx);
+                            return Ty::UnitVoid;
+                        }
+                    }
+                    for a in args {
+                        let _ = self.check_call_arg(a, scope, ctx);
                     }
                     return Ty::UnitVoid;
                 }

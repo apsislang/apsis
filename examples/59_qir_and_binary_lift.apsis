@@ -1,0 +1,45 @@
+// Example 59: QIR 1.0 Base Profile Quantum Target (`--target qir`) & Binary-Liftable Kernel
+//
+// Demonstrates:
+// 1. `@quantum` parameterized Bell-pair circuit lowered to both OpenQASM 3.0 (`--target qasm3`)
+//    and QIR 1.0 Base Profile LLVM IR (`--target qir`) with zero external LLVM dependency.
+// 2. Pure deterministic integer kernel compilable to Mach-O ARM64 / ELF64 ARM64 / ELF64 x86_64
+//    and round-trip lifted back to verified `.apsis` via `apsis lift <binary> --verify`.
+
+@quantum
+fn bell_ansatz(inout a: ~Qubit, inout b: ~Qubit, theta: f64) with !QPU {
+    h_gate(inout a)
+    ry_gate(theta, inout a)
+    cnot_gate(inout a, inout b)
+}
+
+@quantum
+fn run_qir_bell() -> f64 with !QPU {
+    mut q0: ~Qubit = alloc_zero_qubit()
+    mut q1: ~Qubit = alloc_zero_qubit()
+    bell_ansatz(inout q0, inout q1, 0.5)
+    e0 := measure_z_expectation(take q0)
+    e1 := measure_z_expectation(take q1)
+    return e0 + e1
+}
+
+fn sum_range(limit: i64) -> i64 {
+    mut acc := 0
+    mut i := 1
+    while i <= limit {
+        acc += i
+        i += 1
+    }
+    return acc
+}
+
+@test
+fn test_sum_range_binary_lift_seed() -> i64 {
+    if sum_range(10) != 55 { return 1 }
+    if sum_range(5) != 15 { return 2 }
+    return 0
+}
+
+fn main() -> i64 {
+    return sum_range(10)
+}
