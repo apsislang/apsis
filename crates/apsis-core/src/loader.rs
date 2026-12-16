@@ -70,18 +70,23 @@ pub fn builtin_std_module(path: &[String]) -> Option<&'static str> {
             const G_EARTH: f64 = 9.80665
             const KELVIN_OFFSET: f64 = 273.15
 
+            /// Converts milliseconds to seconds (`ms_val * 0.001`).
             fn ms_to_s(ms_val: f64) -> f64 {
                 return ms_val * 0.001
             }
+            /// Converts microseconds to seconds (`us_val * 1e-6`).
             fn us_to_s(us_val: f64) -> f64 {
                 return us_val * 0.000001
             }
+            /// Converts kilometers to meters (`km_val * 1000.0`).
             fn km_to_m(km_val: f64) -> f64 {
                 return km_val * 1000.0
             }
+            /// Converts temperature from degrees Celsius to Kelvin (`c + 273.15`).
             fn celsius_to_kelvin(c: f64) -> f64 {
                 return c + KELVIN_OFFSET
             }
+            /// Converts temperature from Kelvin to degrees Celsius (`k - 273.15`).
             fn kelvin_to_celsius(k: f64) -> f64 {
                 return k - KELVIN_OFFSET
             }
@@ -90,15 +95,18 @@ pub fn builtin_std_module(path: &[String]) -> Option<&'static str> {
         "std.tx" => Some(
             r#"
             // JADE-inspired deterministic transactional primitives (paired with linear `~Tx` handles)
+            /// Increments a transaction version counter by 1 on commit.
             fn tx_version_bump(ver: i64) -> i64 {
                 return ver + 1
             }
+            /// Returns 1 if the snapshot `read_ver` still matches `current_ver` (no write conflict), else 0.
             fn tx_isolation_ok(read_ver: i64, current_ver: i64) -> i64 {
                 if read_ver == current_ver {
                     return 1
                 }
                 return 0
             }
+            /// Applies `delta` to `base` when `ok` is non-zero; otherwise returns `base` unchanged (rollback).
             fn tx_stage_delta(base: i64, delta: i64, ok: i64) -> i64 {
                 if ok != 0 {
                     return base + delta
@@ -111,15 +119,19 @@ pub fn builtin_std_module(path: &[String]) -> Option<&'static str> {
             r#"
             type Vec4 = { x: f64, y: f64, z: f64, w: f64 }
 
+            /// Constructs a 4-lane `Vec4` from `(x, y, z, w)` components.
             fn vec4(x: f64, y: f64, z: f64, w: f64) -> Vec4 {
                 return Vec4 { x: x, y: y, z: z, w: w }
             }
+            /// Broadcasts a single scalar `s` across all four lanes of a `Vec4`.
             fn vec4_splat(s: f64) -> Vec4 {
                 return Vec4 { x: s, y: s, z: s, w: s }
             }
+            /// Multiplies every lane of `a` by scalar `s`.
             fn vec4_scale(a: Vec4, s: f64) -> Vec4 {
                 return Vec4 { x: a.x * s, y: a.y * s, z: a.z * s, w: a.w * s }
             }
+            /// Computes fused multiply-add `a * s + bias` across all four lanes.
             fn vec4_fma_scalar(a: Vec4, s: f64, bias: f64) -> Vec4 {
                 return Vec4 {
                     x: a.x * s + bias,
@@ -128,9 +140,11 @@ pub fn builtin_std_module(path: &[String]) -> Option<&'static str> {
                     w: a.w * s + bias,
                 }
             }
+            /// Returns the horizontal sum `a.x + a.y + a.z + a.w` of all four lanes.
             fn vec4_sum(a: Vec4) -> f64 {
                 return a.x + a.y + a.z + a.w
             }
+            /// Returns the squared Euclidean norm `x^2 + y^2 + z^2 + w^2` of `a`.
             fn vec4_norm_sq(a: Vec4) -> f64 {
                 return a.x * a.x + a.y * a.y + a.z * a.z + a.w * a.w
             }
@@ -144,27 +158,35 @@ pub fn builtin_std_module(path: &[String]) -> Option<&'static str> {
             space Lidar
             space Imu
 
+            /// Computes the 3D dot product `ax*bx + ay*by + az*bz`.
             fn dot3(ax: f64, ay: f64, az: f64, bx: f64, by: f64, bz: f64) -> f64 {
                 return ax * bx + ay * by + az * bz
             }
+            /// Returns the squared Euclidean length `x^2 + y^2 + z^2` of a 3D vector.
             fn norm_sq3(x: f64, y: f64, z: f64) -> f64 {
                 return x * x + y * y + z * z
             }
+            /// Returns the X component of the 3D cross product `a × b` (`ay*bz - az*by`).
             fn cross_x(ay: f64, az: f64, by: f64, bz: f64) -> f64 {
                 return ay * bz - az * by
             }
+            /// Returns the Y component of the 3D cross product `a × b` (`az*bx - ax*bz`).
             fn cross_y(ax: f64, az: f64, bx: f64, bz: f64) -> f64 {
                 return az * bx - ax * bz
             }
+            /// Returns the Z component of the 3D cross product `a × b` (`ax*by - ay*bx`).
             fn cross_z(ax: f64, ay: f64, bx: f64, by: f64) -> f64 {
                 return ax * by - ay * bx
             }
+            /// Converts an angle from degrees to radians (`deg * pi / 180`).
             fn deg_to_rad(deg: f64) -> f64 {
                 return deg * 0.017453292519943295
             }
+            /// Converts an angle from radians to degrees (`rad * 180 / pi`).
             fn rad_to_deg(rad: f64) -> f64 {
                 return rad * 57.29577951308232
             }
+            /// Linearly interpolates between `a` and `b` by factor `t` (`a + (b - a) * t`).
             fn lerp_f64(a: f64, b: f64, t: f64) -> f64 {
                 return a + (b - a) * t
             }
@@ -174,17 +196,21 @@ pub fn builtin_std_module(path: &[String]) -> Option<&'static str> {
             r#"
             unit rad
 
+            /// Computes Born measurement probability `|re + i*im|^2 = re^2 + im^2` from a complex amplitude.
             fn born_prob(re: f64, im: f64) -> f64 {
                 return re * re + im * im
             }
+            /// Computes the Pauli-Z expectation value `⟨Z⟩ = p0 - p1` from |0⟩ and |1⟩ probabilities.
             fn pauli_z_expect(p0: f64, p1: f64) -> f64 {
                 return p0 - p1
             }
+            /// Computes single-qubit state fidelity `|⟨a|b⟩|^2` from two complex amplitudes.
             fn fidelity_1q(a_re: f64, a_im: f64, b_re: f64, b_im: f64) -> f64 {
                 ov_re := a_re * b_re + a_im * b_im
                 ov_im := a_re * b_im - a_im * b_re
                 return ov_re * ov_re + ov_im * ov_im
             }
+            /// Returns the Quantum Fourier Transform controlled-phase rotation angle `2*pi / 2^k`.
             fn qft_phase_angle(k: i64) -> f64 {
                 mut denom: f64 = 1.0
                 mut i: i64 = 0
@@ -198,6 +224,7 @@ pub fn builtin_std_module(path: &[String]) -> Option<&'static str> {
         ),
         "std.nn" => Some(
             r#"
+            /// Applies Rectified Linear Unit activation: returns `x` if `x > 0.0`, else `0.0`.
             fn relu_f64(x: f64) -> f64 {
                 if x > 0.0 {
                     return x
@@ -205,6 +232,7 @@ pub fn builtin_std_module(path: &[String]) -> Option<&'static str> {
                     return 0.0
                 }
             }
+            /// Applies Leaky ReLU activation: returns `x` if `x > 0.0`, else `alpha * x`.
             fn leaky_relu_f64(x: f64, alpha: f64) -> f64 {
                 if x > 0.0 {
                     return x
@@ -212,10 +240,12 @@ pub fn builtin_std_module(path: &[String]) -> Option<&'static str> {
                     return alpha * x
                 }
             }
+            /// Computes scalar squared error `(pred - target)^2`.
             fn mse_scalar_f64(pred: f64, target: f64) -> f64 {
                 d := pred - target
                 return d * d
             }
+            /// Computes smooth Huber loss: quadratic `0.5 * d^2` for `|d| <= delta` and linear beyond.
             fn huber_loss_f64(pred: f64, target: f64, delta: f64) -> f64 {
                 mut d := pred - target
                 if d < 0.0 { d = 0.0 - d }
@@ -225,14 +255,17 @@ pub fn builtin_std_module(path: &[String]) -> Option<&'static str> {
                     return delta * (d - 0.5 * delta)
                 }
             }
+            /// Computes a fast branchless rational sigmoid approximation `0.5 * (x / (1 + |x|) + 1)` in `(0, 1)`.
             fn fast_sigmoid_f64(x: f64) -> f64 {
                 mut ax := x
                 if ax < 0.0 { ax = 0.0 - ax }
                 return 0.5 * (x / (1.0 + ax) + 1.0)
             }
+            /// Packs two 4-bit signed quantized weights (`lo`, `hi`) into a single 8-bit byte.
             fn quant_i4_pack2(lo: i64, hi: i64) -> i64 {
                 return (lo & 15) | ((hi & 15) << 4)
             }
+            /// Unpacks and sign-extends the low 4-bit signed weight (`-8..=7`) from a packed byte.
             fn quant_i4_unpack_lo(byte: i64) -> i64 {
                 raw := byte & 15
                 if raw >= 8 {
@@ -240,6 +273,7 @@ pub fn builtin_std_module(path: &[String]) -> Option<&'static str> {
                 }
                 return raw
             }
+            /// Unpacks and sign-extends the high 4-bit signed weight (`-8..=7`) from a packed byte.
             fn quant_i4_unpack_hi(byte: i64) -> i64 {
                 raw := (byte >> 4) & 15
                 if raw >= 8 {
@@ -247,9 +281,11 @@ pub fn builtin_std_module(path: &[String]) -> Option<&'static str> {
                 }
                 return raw
             }
+            /// Packs four 2-bit quantized weights (`a`, `b`, `c`, `d`) into a single 8-bit byte.
             fn quant_i2_pack4(a: i64, b: i64, c: i64, d: i64) -> i64 {
                 return (a & 3) | ((b & 3) << 2) | ((c & 3) << 4) | ((d & 3) << 6)
             }
+            /// Unpacks and sign-extends the 2-bit signed weight (`-2..=1`) at lane `0..=3`.
             fn quant_i2_unpack(byte: i64, lane: i64) -> i64 {
                 raw := (byte >> ((lane & 3) * 2)) & 3
                 if raw >= 2 {
@@ -257,6 +293,7 @@ pub fn builtin_std_module(path: &[String]) -> Option<&'static str> {
                 }
                 return raw
             }
+            /// Dequantizes an integer weight `q` back to `f64` via `(q - zero_point) * scale`.
             fn dequant_affine_f64(q: i64, scale: f64, zero_point: i64) -> f64 {
                 return i64_to_f64(q - zero_point) * scale
             }
@@ -264,37 +301,47 @@ pub fn builtin_std_module(path: &[String]) -> Option<&'static str> {
         ),
         "std.math" => Some(
             r#"
+            /// Returns the absolute value `|x|` of a 64-bit floating-point number.
             fn abs_f64(x: f64) -> f64 {
                 if x < 0.0 { return 0.0 - x } else { return x }
             }
+            /// Returns the absolute value `|x|` of a signed 64-bit integer.
             fn abs_i64(x: i64) -> i64 {
                 if x < 0 { return 0 - x } else { return x }
             }
+            /// Returns the smaller of two `f64` values.
             fn min_f64(a: f64, b: f64) -> f64 {
                 if a < b { return a } else { return b }
             }
+            /// Returns the larger of two `f64` values.
             fn max_f64(a: f64, b: f64) -> f64 {
                 if a > b { return a } else { return b }
             }
+            /// Returns the smaller of two `i64` values.
             fn min_i64(a: i64, b: i64) -> i64 {
                 if a < b { return a } else { return b }
             }
+            /// Returns the larger of two `i64` values.
             fn max_i64(a: i64, b: i64) -> i64 {
                 if a > b { return a } else { return b }
             }
+            /// Restricts `x` to the inclusive range `[lo, hi]`.
             fn clamp_f64(x: f64, lo: f64, hi: f64) -> f64 {
                 if x < lo { return lo }
                 if x > hi { return hi }
                 return x
             }
+            /// Restricts integer `x` to the inclusive range `[lo, hi]`.
             fn clamp_i64(x: i64, lo: i64, hi: i64) -> i64 {
                 if x < lo { return lo }
                 if x > hi { return hi }
                 return x
             }
+            /// Linearly interpolates between `a` and `b` by factor `t` (`a + (b - a) * t`).
             fn lerp_f64(a: f64, b: f64, t: f64) -> f64 {
                 return a + (b - a) * t
             }
+            /// Computes the square root of `x` using 12 Newton-Raphson iterations (returns `0.0` for `x <= 0.0`).
             fn sqrt_f64(x: f64) -> f64 {
                 if x <= 0.0 { return 0.0 }
                 mut g := x
@@ -305,6 +352,7 @@ pub fn builtin_std_module(path: &[String]) -> Option<&'static str> {
                 }
                 return g
             }
+            /// Computes integer exponentiation `base^exp` via binary exponentiation (for `exp >= 0`).
             fn pow_i64(base: i64, exp: i64) -> i64 {
                 mut acc := 1
                 mut b := base
@@ -318,6 +366,7 @@ pub fn builtin_std_module(path: &[String]) -> Option<&'static str> {
                 }
                 return acc
             }
+            /// Computes the greatest common divisor of `|a|` and `|b|` via Euclid's algorithm.
             fn gcd_i64(a: i64, b: i64) -> i64 {
                 mut x := abs_i64(a)
                 mut y := abs_i64(b)
@@ -332,24 +381,31 @@ pub fn builtin_std_module(path: &[String]) -> Option<&'static str> {
         ),
         "std.bits" => Some(
             r#"
+            /// Returns `true` if `n` is divisible by 2 (`(n & 1) == 0`).
             fn is_even(n: i64) -> bool {
                 return (n & 1) == 0
             }
+            /// Returns `true` if `n` is odd (`(n & 1) != 0`).
             fn is_odd(n: i64) -> bool {
                 return (n & 1) != 0
             }
+            /// Extracts bit `bit` (`0` or `1`) from integer `x`.
             fn get_bit(x: i64, bit: i64) -> i64 {
                 return (x >> bit) & 1
             }
+            /// Returns `x` with bit `bit` set to `1`.
             fn set_bit(x: i64, bit: i64) -> i64 {
                 return x | (1 << bit)
             }
+            /// Returns `x` with bit `bit` cleared to `0`.
             fn clear_bit(x: i64, bit: i64) -> i64 {
                 return x & (x ^ (1 << bit))
             }
+            /// Returns `x` with bit `bit` flipped (`0 <-> 1`).
             fn toggle_bit(x: i64, bit: i64) -> i64 {
                 return x ^ (1 << bit)
             }
+            /// Counts the number of set (`1`) bits (Hamming weight) in `x`.
             fn popcount_u64(x: i64) -> i64 {
                 mut v := x
                 mut count := 0
@@ -359,6 +415,7 @@ pub fn builtin_std_module(path: &[String]) -> Option<&'static str> {
                 }
                 return count
             }
+            /// Rounds `n` up to the next multiple of `align`.
             fn align_up(n: i64, align: i64) -> i64 {
                 rem := n % align
                 if rem == 0 {
@@ -371,41 +428,50 @@ pub fn builtin_std_module(path: &[String]) -> Option<&'static str> {
         ),
         "std.crypto" => Some(
             r#"
+            /// Constant-time branchless select: returns `a` when `mask == -1`, or `b` when `mask == 0`.
             fn ct_select_i64(mask: i64, a: i64, b: i64) -> i64 {
                 return b ^ ((a ^ b) & mask)
             }
+            /// Constant-time zero test: returns `-1` (all ones) if `x == 0`, else `0`.
             fn ct_is_zero_mask(x: i64) -> i64 {
                 nz := (x | (0 - x)) >> 63
                 return 0 - (1 - nz)
             }
+            /// Constant-time equality mask: returns `-1` if `a == b`, else `0`.
             fn ct_eq_mask_i64(a: i64, b: i64) -> i64 {
                 return ct_is_zero_mask(a ^ b)
             }
+            /// Constant-time inequality mask: returns `-1` if `a != b`, else `0`.
             fn ct_ne_mask_i64(a: i64, b: i64) -> i64 {
                 return ct_eq_mask_i64(a, b) ^ (0 - 1)
             }
+            /// Rotates 64-bit integer `x` left by `r` bits.
             fn rotl64(x: i64, r: i64) -> i64 {
                 return (x << r) | (x >> (64 - r))
             }
+            /// Rotates 64-bit integer `x` right by `r` bits.
             fn rotr64(x: i64, r: i64) -> i64 {
                 return (x >> r) | (x << (64 - r))
             }
+            /// Constant-time branchless select on `Secret[i64]` values without leaking timing side channels.
             fn ct_select_secret(mask: Secret[i64], a: Secret[i64], b: Secret[i64]) -> Secret[i64] {
                 return b ^ ((a ^ b) & mask)
             }
+            /// Constant-time equality test on `Secret[i64]` values: returns `Secret(-1)` if equal, else `Secret(0)`.
             fn ct_eq_mask_secret(a: Secret[i64], b: Secret[i64]) -> Secret[i64] {
                 diff := a ^ b
                 nz := (diff | (0 - diff)) >> 63
                 return 0 - (1 - nz)
             }
+            /// Rotates a `Secret[i64]` value left by `r` bits in constant time.
             fn rotl64_secret(x: Secret[i64], r: i64) -> Secret[i64] {
                 return (x << r) | (x >> (64 - r))
             }
+            /// Rotates a `Secret[i64]` value right by `r` bits in constant time.
             fn rotr64_secret(x: Secret[i64], r: i64) -> Secret[i64] {
                 return (x >> r) | (x << (64 - r))
             }
-            // NIST FIPS 203 (ML-KEM) constant-time modular arithmetic over q = 3329
-            // Zero branches, zero `/` or `%`, verified by Apsis `Secret[T]` isolation.
+            /// Constant-time Barrett reduction modulo `q = 3329` (NIST FIPS 203 ML-KEM) with zero branches or divisions.
             fn mlkem_barrett_reduce(a: Secret[i64]) -> Secret[i64] {
                 t := (a * secret(20158)) >> 26
                 r := a - t * secret(3329)
@@ -413,22 +479,27 @@ pub fn builtin_std_module(path: &[String]) -> Option<&'static str> {
                 sel := secret(0) - (d >> 63)
                 return ct_select_secret(sel, r, d)
             }
+            /// Constant-time modular addition `(a + b) mod 3329` for ML-KEM polynomial coefficients.
             fn mlkem_add_q(a: Secret[i64], b: Secret[i64]) -> Secret[i64] {
                 s := a + b
                 d := s - secret(3329)
                 sel := secret(0) - (d >> 63)
                 return ct_select_secret(sel, s, d)
             }
+            /// Constant-time modular subtraction `(a - b) mod 3329` for ML-KEM polynomial coefficients.
             fn mlkem_sub_q(a: Secret[i64], b: Secret[i64]) -> Secret[i64] {
                 return mlkem_add_q(a + secret(3329) - b, secret(0))
             }
+            /// Constant-time modular multiplication `(a * b) mod 3329` via Barrett reduction.
             fn mlkem_mul_q(a: Secret[i64], b: Secret[i64]) -> Secret[i64] {
                 return mlkem_barrett_reduce(a * b)
             }
+            /// Computes the lower branch `(a + b * zeta) mod 3329` of a Cooley-Tukey ML-KEM NTT butterfly.
             fn mlkem_ntt_butterfly_lo(a: Secret[i64], b: Secret[i64], zeta: i64) -> Secret[i64] {
                 t := mlkem_mul_q(b, secret(zeta))
                 return mlkem_add_q(a, t)
             }
+            /// Computes the upper branch `(a - b * zeta) mod 3329` of a Cooley-Tukey ML-KEM NTT butterfly.
             fn mlkem_ntt_butterfly_hi(a: Secret[i64], b: Secret[i64], zeta: i64) -> Secret[i64] {
                 t := mlkem_mul_q(b, secret(zeta))
                 return mlkem_sub_q(a, t)
@@ -439,12 +510,15 @@ pub fn builtin_std_module(path: &[String]) -> Option<&'static str> {
             r#"
             const BPS_SCALE: i64 = 10000
             const CENTS_PER_UNIT: i64 = 100
+            /// Computes `amount * bps / 10000` (basis-point scaling in fixed-point integer units).
             fn apply_bps(amount: i64, bps: i64) -> i64 {
                 return (amount * bps) / BPS_SCALE
             }
+            /// Deducts a basis-point fee from `gross` (`gross - apply_bps(gross, fee_bps)`).
             fn net_after_fee_bps(gross: i64, fee_bps: i64) -> i64 {
                 return gross - apply_bps(gross, fee_bps)
             }
+            /// Compounds `principal` at `rate_bps` basis points per period for `periods` steps.
             fn compound_bps(principal: i64, rate_bps: i64, periods: i64) -> i64 {
                 mut acc: i64 = principal
                 mut i: i64 = 0
@@ -454,6 +528,7 @@ pub fn builtin_std_module(path: &[String]) -> Option<&'static str> {
                 }
                 return acc
             }
+            /// Computes European call option intrinsic payoff `max(spot - strike, 0.0)`.
             fn call_payoff_f64(spot: f64, strike: f64) -> f64 {
                 diff := spot - strike
                 if diff > 0.0 {
@@ -461,6 +536,7 @@ pub fn builtin_std_module(path: &[String]) -> Option<&'static str> {
                 }
                 return 0.0
             }
+            /// Computes European put option intrinsic payoff `max(strike - spot, 0.0)`.
             fn put_payoff_f64(spot: f64, strike: f64) -> f64 {
                 diff := strike - spot
                 if diff > 0.0 {
@@ -468,6 +544,7 @@ pub fn builtin_std_module(path: &[String]) -> Option<&'static str> {
                 }
                 return 0.0
             }
+            /// Computes simple percentage return `(end_val - start_val) / start_val`.
             fn simple_yield_f64(start_val: f64, end_val: f64) -> f64 {
                 return (end_val - start_val) / start_val
             }
@@ -479,9 +556,11 @@ pub fn builtin_std_module(path: &[String]) -> Option<&'static str> {
             const DNA_C: i64 = 1
             const DNA_G: i64 = 2
             const DNA_T: i64 = 3
+            /// Returns the Watson-Crick complement of a 2-bit DNA base (`A<->T`, `C<->G`).
             fn dna_complement_base(b: i64) -> i64 {
                 return (b & 3) ^ 3
             }
+            /// Computes the reverse complement of a 2-bit packed DNA k-mer of length `len`.
             fn dna_reverse_complement_kmer(packed: i64, len: i64) -> i64 {
                 mut src: i64 = packed
                 mut out: i64 = 0
@@ -495,6 +574,7 @@ pub fn builtin_std_module(path: &[String]) -> Option<&'static str> {
                 }
                 return out
             }
+            /// Counts the number of Guanine (`G`) and Cytosine (`C`) bases in a 2-bit packed DNA k-mer.
             fn dna_gc_count_kmer(packed: i64, len: i64) -> i64 {
                 mut src: i64 = packed
                 mut gc: i64 = 0
@@ -509,6 +589,7 @@ pub fn builtin_std_module(path: &[String]) -> Option<&'static str> {
                 }
                 return gc
             }
+            /// Computes the base-wise Hamming distance between two 2-bit packed DNA k-mers of length `len`.
             fn dna_hamming_kmer(a: i64, b: i64, len: i64) -> i64 {
                 mut x: i64 = a ^ b
                 mut dist: i64 = 0
@@ -531,30 +612,37 @@ pub fn builtin_std_module(path: &[String]) -> Option<&'static str> {
             const EARTH_RADIUS_KM: f64 = 6378.137
             const CCSDS_TYPE_TM: i64 = 0
             const CCSDS_TYPE_TC: i64 = 1
+            /// Computes the semi-major axis `(r_periapsis + r_apoapsis) / 2` of a Hohmann transfer ellipse.
             fn hohmann_semi_major(r_periapsis: f64, r_apoapsis: f64) -> f64 {
                 return (r_periapsis + r_apoapsis) * 0.5
             }
+            /// Computes orbital eccentricity `(r_apoapsis - r_periapsis) / (r_apoapsis + r_periapsis)`.
             fn orbit_eccentricity(r_periapsis: f64, r_apoapsis: f64) -> f64 {
                 return (r_apoapsis - r_periapsis) / (r_apoapsis + r_periapsis)
             }
+            /// Computes squared orbital velocity `v^2 = mu * (2/r - 1/a)` via the vis-viva equation.
             fn vis_viva_speed_sq(mu: f64, r: f64, a: f64) -> f64 {
                 return mu * ((2.0 / r) - (1.0 / a))
             }
+            /// Computes squared Keplerian orbital period `T^2 = 4*pi^2 * a^3 / mu`.
             fn orbital_period_sq(a: f64, mu: f64) -> f64 {
                 // 4 * pi^2 = 39.47841760435743
                 return (39.47841760435743 * a * a * a) / mu
             }
+            /// Computes magnetorquer B-dot detumbling dipole command `m = -k_gain * (b_now - b_prev) / dt`.
             fn detumble_bdot_torque(b_prev: f64, b_now: f64, dt: f64, k_gain: f64) -> f64 {
                 // Standard B-dot magnetic detumbling law: m = -k * (dB/dt)
                 b_dot := (b_now - b_prev) / dt
                 return (0.0 - k_gain) * b_dot
             }
+            /// Returns `true` if solar generation covers `load_mw` or battery reserve meets `min_batt_pct`.
             fn solar_power_budget_ok(gen_mw: i64, load_mw: i64, batt_pct: i64, min_batt_pct: i64) -> bool {
                 if gen_mw >= load_mw {
                     return true
                 }
                 return batt_pct >= min_batt_pct
             }
+            /// Updates a CCSDS CRC-16-CCITT FALSE checksum (`poly 0x1021`) with one input byte.
             fn crc16_ccitt_step(crc: i64, byte_val: i64) -> i64 {
                 // CCSDS Space Packet CRC-16-CCITT FALSE (poly 0x1021 = 4129, init 0xFFFF = 65535)
                 mut c: i64 = (crc ^ ((byte_val & 255) << 8)) & 65535
@@ -567,10 +655,12 @@ pub fn builtin_std_module(path: &[String]) -> Option<&'static str> {
                 }
                 return c
             }
+            /// Packs a 16-bit CCSDS 133.0-B-2 Packet Identification word (`type`, secondary header flag, 11-bit APID).
             fn ccsds_pack_id_word(pkt_type: i64, sec_hdr: i64, apid: i64) -> i64 {
                 // CCSDS 133.0-B-2 Packet ID (16 bits): [ver:3=0 | type:1 | shf:1 | apid:11]
                 return ((pkt_type & 1) << 12) | ((sec_hdr & 1) << 11) | (apid & 2047)
             }
+            /// Packs a 16-bit CCSDS 133.0-B-2 Sequence Control word (2-bit sequence flags and 14-bit counter).
             fn ccsds_pack_seq_word(seq_flags: i64, seq_count: i64) -> i64 {
                 // CCSDS 133.0-B-2 Sequence Control (16 bits): [flags:2 | count:14]
                 return ((seq_flags & 3) << 14) | (seq_count & 16383)
@@ -581,17 +671,21 @@ pub fn builtin_std_module(path: &[String]) -> Option<&'static str> {
             r#"
             // Space / Avionics / Medical / Rail / Industrial Fault-Tolerance Primitives
             const TMR_FAULT: i64 = -1
+            /// Bitwise Triple Modular Redundancy (TMR) majority vote `(a & b) | (b & c) | (a & c)` masking any single-bit SEU flip.
             fn tmr_vote_i64(a: i64, b: i64, c: i64) -> i64 {
                 // Bitwise Triple Modular Redundancy (TMR) majority voter:
                 // tolerates any single-event upset (SEU) bit flip in space/avionics!
                 return (a & b) | (b & c) | (a & c)
             }
+            /// Returns a bitmask of positions where TMR replicas `a`, `b`, and `c` disagree (`0` means unanimous).
             fn tmr_disagreement_mask(a: i64, b: i64, c: i64) -> i64 {
                 return (a ^ b) | (b ^ c)
             }
+            /// Returns `true` if elapsed time since `last_kick_ms` is within `timeout_ms`.
             fn watchdog_ok(now_ms: i64, last_kick_ms: i64, timeout_ms: i64) -> bool {
                 return (now_ms - last_kick_ms) <= timeout_ms
             }
+            /// Updates a Modbus RTU CRC-16 checksum (reflected poly `0xA001`) with one input byte.
             fn crc16_modbus_step(crc: i64, byte_val: i64) -> i64 {
                 mut c: i64 = (crc ^ (byte_val & 255)) & 65535
                 for _i in 0..8 {
@@ -603,6 +697,7 @@ pub fn builtin_std_module(path: &[String]) -> Option<&'static str> {
                 }
                 return c
             }
+            /// Encodes a 4-bit payload into a 7-bit Hamming(7,4) single-error-correcting codeword.
             fn ecc_hamming74_encode(d4: i64) -> i64 {
                 // Hamming(7,4) single-bit error-correcting codeword for 4-bit payload
                 d0 := d4 & 1
@@ -614,6 +709,7 @@ pub fn builtin_std_module(path: &[String]) -> Option<&'static str> {
                 p4 := d1 ^ d2 ^ d3
                 return p1 | (p2 << 1) | (d0 << 2) | (p4 << 3) | (d1 << 4) | (d2 << 5) | (d3 << 6)
             }
+            /// Decodes a 7-bit Hamming(7,4) codeword, correcting any single-bit flip and returning the 4-bit payload.
             fn ecc_hamming74_decode(code: i64) -> i64 {
                 // Corrects any single-bit radiation/bus flip and extracts 4-bit payload
                 b1 := code & 1
@@ -642,6 +738,7 @@ pub fn builtin_std_module(path: &[String]) -> Option<&'static str> {
         "std.control" => Some(
             r#"
             // Deterministic Real-Time Control (Cars, Robots, Factories, Trains, Space)
+            /// Computes one discrete PID controller output `kp*err + ki*integral + kd*(err - prev_err)/dt`.
             fn pid_step_f64(
                 err: f64,
                 prev_err: f64,
@@ -654,6 +751,7 @@ pub fn builtin_std_module(path: &[String]) -> Option<&'static str> {
                 deriv := (err - prev_err) / dt
                 return kp * err + ki * integral + kd * deriv
             }
+            /// Slew-rate limits `target` so it changes by at most `±max_step` from `prev`.
             fn rate_limit_i64(prev: i64, target: i64, max_step: i64) -> i64 {
                 delta := target - prev
                 if delta > max_step {
@@ -664,12 +762,14 @@ pub fn builtin_std_module(path: &[String]) -> Option<&'static str> {
                 }
                 return target
             }
+            /// Zeros out small inputs within `(-threshold, +threshold)` to suppress sensor noise.
             fn deadband_i64(val: i64, threshold: i64) -> i64 {
                 if val > (0 - threshold) && val < threshold {
                     return 0
                 }
                 return val
             }
+            /// Schmitt-trigger hysteresis comparator: turns on at `>= high` and stays on while `>= low`.
             fn hysteresis_bool(val: i64, low: i64, high: i64, prev_on: bool) -> bool {
                 if prev_on {
                     return val >= low
@@ -681,25 +781,35 @@ pub fn builtin_std_module(path: &[String]) -> Option<&'static str> {
         "std.ui" => Some(
             r#"
             // Zero-GC Native OS & Spatial GUI Primitives (Desktop, Mobile, Embedded, GPU Shaders)
+            /// Returns `true` if point `(px, py)` lies inside rectangle `(rx, ry, rw, rh)`.
             fn ui_hit_rect(px: i64, py: i64, rx: i64, ry: i64, rw: i64, rh: i64) -> bool {
                 return px >= rx && px < (rx + rw) && py >= ry && py < (ry + rh)
             }
+            /// Computes the X coordinate of item `idx` in a horizontal stack layout (`origin_x + idx * (item_w + gap)`).
             fn ui_hstack_x(origin_x: i64, idx: i64, item_w: i64, gap: i64) -> i64 {
                 return origin_x + idx * (item_w + gap)
             }
+            /// Computes the Y coordinate of item `idx` in a vertical stack layout (`origin_y + idx * (item_h + gap)`).
             fn ui_vstack_y(origin_y: i64, idx: i64, item_h: i64, gap: i64) -> i64 {
                 return origin_y + idx * (item_h + gap)
             }
+            /// Packs 8-bit `(r, g, b, a)` channels into a 32-bit `0xRRGGBBAA` color word.
             fn rgba_pack(r: i64, g: i64, b: i64, a: i64) -> i64 {
                 return ((r & 255) << 24) | ((g & 255) << 16) | ((b & 255) << 8) | (a & 255)
             }
+            /// Extracts the 8-bit red channel (`0..=255`) from a packed `0xRRGGBBAA` color.
             fn rgba_r(c: i64) -> i64 { return (c >> 24) & 255 }
+            /// Extracts the 8-bit green channel (`0..=255`) from a packed `0xRRGGBBAA` color.
             fn rgba_g(c: i64) -> i64 { return (c >> 16) & 255 }
+            /// Extracts the 8-bit blue channel (`0..=255`) from a packed `0xRRGGBBAA` color.
             fn rgba_b(c: i64) -> i64 { return (c >> 8) & 255 }
+            /// Extracts the 8-bit alpha channel (`0..=255`) from a packed `0xRRGGBBAA` color.
             fn rgba_a(c: i64) -> i64 { return c & 255 }
+            /// Alpha-blends a single 8-bit foreground channel over background (`(fg*alpha + bg*(255 - alpha)) / 255`).
             fn rgba_blend_channel(fg: i64, bg: i64, alpha: i64) -> i64 {
                 return ((fg * alpha) + (bg * (255 - alpha))) / 255
             }
+            /// Evaluates the squared signed distance `(dx^2 + dy^2) - r^2` from `(px, py)` to circle `(cx, cy, r)` (negative inside).
             fn sdf_circle_sq_f64(px: f64, py: f64, cx: f64, cy: f64, r: f64) -> f64 {
                 dx := px - cx
                 dy := py - cy
@@ -712,27 +822,33 @@ pub fn builtin_std_module(path: &[String]) -> Option<&'static str> {
             const RAFT_FOLLOWER: i64 = 0
             const RAFT_CANDIDATE: i64 = 1
             const RAFT_LEADER: i64 = 2
+            /// Returns the strict majority quorum size `(cluster_size / 2) + 1` for a Raft cluster.
             fn raft_quorum(cluster_size: i64) -> i64 {
                 return (cluster_size / 2) + 1
             }
+            /// Returns `true` if `votes` reaches a Raft majority quorum for `cluster_size`.
             fn raft_has_quorum(votes: i64, cluster_size: i64) -> bool {
                 return votes >= raft_quorum(cluster_size)
             }
+            /// Returns `true` if a candidate's `(cand_term, cand_idx)` log is at least as up-to-date as `(my_term, my_idx)`.
             fn raft_log_up_to_date(cand_term: i64, cand_idx: i64, my_term: i64, my_idx: i64) -> bool {
                 if cand_term != my_term {
                     return cand_term > my_term
                 }
                 return cand_idx >= my_idx
             }
+            /// Merges two grow-only CRDT G-Counter replica counts via `max(a, b)`.
             fn crdt_gcounter_merge(a: i64, b: i64) -> i64 {
                 if a >= b {
                     return a
                 }
                 return b
             }
+            /// Computes the net value `pos - neg` of a Positive-Negative CRDT PN-Counter.
             fn crdt_pncounter_value(pos: i64, neg: i64) -> i64 {
                 return pos - neg
             }
+            /// Merges two Last-Write-Wins (LWW) CRDT registers, picking the higher timestamp (breaking ties by larger value).
             fn crdt_lww_merge_val(ts_a: i64, val_a: i64, ts_b: i64, val_b: i64) -> i64 {
                 if ts_b > ts_a {
                     return val_b
@@ -750,6 +866,7 @@ pub fn builtin_std_module(path: &[String]) -> Option<&'static str> {
         "std.os" => Some(
             r#"
             const PAGE_SIZE_4K: i64 = 4096
+            /// Rounds address `addr` up to the next multiple of `align` (returns `addr` if `align <= 1`).
             fn align_up(addr: i64, align: i64) -> i64 {
                 if align <= 1 {
                     return addr
@@ -760,12 +877,14 @@ pub fn builtin_std_module(path: &[String]) -> Option<&'static str> {
                 }
                 return addr + (align - rem)
             }
+            /// Rounds address `addr` down to the nearest multiple of `align` (returns `addr` if `align <= 1`).
             fn align_down(addr: i64, align: i64) -> i64 {
                 if align <= 1 {
                     return addr
                 }
                 return addr - (addr % align)
             }
+            /// Advances a ring-buffer index by 1 with wrap-around at `cap`.
             fn ring_next(idx: i64, cap: i64) -> i64 {
                 if cap <= 0 {
                     return 0
@@ -776,6 +895,7 @@ pub fn builtin_std_module(path: &[String]) -> Option<&'static str> {
                 }
                 return n
             }
+            /// Returns the number of occupied slots in a circular ring buffer given `head`, `tail`, and `cap`.
             fn ring_len(head: i64, tail: i64, cap: i64) -> i64 {
                 if cap <= 0 {
                     return 0
@@ -785,24 +905,28 @@ pub fn builtin_std_module(path: &[String]) -> Option<&'static str> {
                 }
                 return cap - tail + head
             }
+            /// Returns `1` if the ring buffer is empty (`head == tail`), else `0`.
             fn ring_is_empty(head: i64, tail: i64) -> i64 {
                 if head == tail {
                     return 1
                 }
                 return 0
             }
+            /// Returns `1` if advancing `head` would collide with `tail` (ring buffer full), else `0`.
             fn ring_is_full(head: i64, tail: i64, cap: i64) -> i64 {
                 if ring_next(head, cap) == tail {
                     return 1
                 }
                 return 0
             }
+            /// Earliest-Deadline-First (EDF) RTOS comparator: returns `0` if `deadline_a <= deadline_b`, else `1`.
             fn edf_earlier(deadline_a: i64, deadline_b: i64) -> i64 {
                 if deadline_a <= deadline_b {
                     return 0
                 }
                 return 1
             }
+            /// Computes effective priority under the Priority Ceiling Protocol (`max(task_prio, ceil_prio)`).
             fn priority_ceiling(task_prio: i64, ceil_prio: i64) -> i64 {
                 if ceil_prio > task_prio {
                     return ceil_prio
@@ -813,6 +937,7 @@ pub fn builtin_std_module(path: &[String]) -> Option<&'static str> {
         ),
         "std.optim" => Some(
             r#"
+            /// Clips gradient `g` symmetrically to `[-max_norm, +max_norm]`.
             fn clip_grad(g: f64, max_norm: f64) -> f64 {
                 if g > max_norm {
                     return max_norm
@@ -822,18 +947,23 @@ pub fn builtin_std_module(path: &[String]) -> Option<&'static str> {
                 }
                 return g
             }
+            /// Performs one stateless Stochastic Gradient Descent weight update `w - lr * g`.
             fn sgd_step(w: f64, g: f64, lr: f64) -> f64 {
                 return w - lr * g
             }
+            /// Updates heavy-ball momentum velocity `beta * v + g`.
             fn momentum_v(v: f64, g: f64, beta: f64) -> f64 {
                 return beta * v + g
             }
+            /// Updates AdamW first-moment exponential moving average `beta1 * m + (1 - beta1) * g`.
             fn adamw_m(m: f64, g: f64, beta1: f64) -> f64 {
                 return beta1 * m + (1.0 - beta1) * g
             }
+            /// Updates AdamW second-moment exponential moving average `beta2 * v + (1 - beta2) * g^2`.
             fn adamw_v(v: f64, g: f64, beta2: f64) -> f64 {
                 return beta2 * v + (1.0 - beta2) * g * g
             }
+            /// Performs one stateless AdamW decoupled weight-decay step `w*(1 - lr*wd) - lr * m / (sqrt(v) + eps)`.
             fn adamw_step(w: f64, m: f64, v: f64, lr: f64, wd: f64, eps: f64) -> f64 {
                 // Newton-Raphson sqrt(v) for zero-libm freestanding compatibility
                 mut s := v
@@ -852,6 +982,7 @@ pub fn builtin_std_module(path: &[String]) -> Option<&'static str> {
                 decayed := w * (1.0 - lr * wd)
                 return decayed - lr * (m / (s + eps))
             }
+            /// Linearly ramps learning rate from `0.0` to `base_lr` over `warmup_steps`.
             fn warmup_lr(step: f64, warmup_steps: f64, base_lr: f64) -> f64 {
                 if warmup_steps <= 0.0 {
                     return base_lr
@@ -868,9 +999,11 @@ pub fn builtin_std_module(path: &[String]) -> Option<&'static str> {
         ),
         "std.world" => Some(
             r#"
+            /// Computes Hookean spring-damper force `kp * (target - pos) - kd * vel`.
             fn spring_damper(pos: f64, vel: f64, target: f64, kp: f64, kd: f64) -> f64 {
                 return kp * (target - pos) - kd * vel
             }
+            /// Computes unilateral penalty contact force `max(stiffness * penetration - damping * rel_vel, 0.0)` when penetrating.
             fn contact_impulse(penetration: f64, rel_vel: f64, stiffness: f64, damping: f64) -> f64 {
                 if penetration <= 0.0 {
                     return 0.0
@@ -881,6 +1014,7 @@ pub fn builtin_std_module(path: &[String]) -> Option<&'static str> {
                 }
                 return f
             }
+            /// Computes kinetic Coulomb friction force `±mu * normal_force` opposing sliding velocity `vel`.
             fn coulomb_friction(vel: f64, normal_force: f64, mu: f64) -> f64 {
                 if normal_force <= 0.0 {
                     return 0.0
@@ -894,12 +1028,15 @@ pub fn builtin_std_module(path: &[String]) -> Option<&'static str> {
                 }
                 return 0.0
             }
+            /// Advances position via Velocity-Verlet integration `pos + vel*dt + 0.5*acc*dt^2`.
             fn verlet_pos(pos: f64, vel: f64, acc: f64, dt: f64) -> f64 {
                 return pos + vel * dt + 0.5 * acc * dt * dt
             }
+            /// Advances velocity via Velocity-Verlet trapezoidal rule `vel + 0.5*(acc_old + acc_new)*dt`.
             fn verlet_vel(vel: f64, acc_old: f64, acc_new: f64, dt: f64) -> f64 {
                 return vel + 0.5 * (acc_old + acc_new) * dt
             }
+            /// Returns `1` if 1D intervals `[min_a, max_a]` and `[min_b, max_b]` overlap, else `0`.
             fn aabb_overlap_1d(min_a: f64, max_a: f64, min_b: f64, max_b: f64) -> i64 {
                 if max_a >= min_b && max_b >= min_a {
                     return 1
@@ -911,6 +1048,7 @@ pub fn builtin_std_module(path: &[String]) -> Option<&'static str> {
         "std.db" => Some(
             r#"
             const DB_PAGE_BYTES: i64 = 8192
+            /// Computes a non-negative 63-bit integer hash using a SplitMix-inspired avalanche mixer.
             fn db_hash_i64(key: i64) -> i64 {
                 // SplitMix64-inspired zero-heap 64-bit integer mixer for hash tables & indexes
                 mut x := key ^ 2166136261
@@ -918,15 +1056,18 @@ pub fn builtin_std_module(path: &[String]) -> Option<&'static str> {
                 x = (x ^ (x >> 16)) * 73244475
                 return (x ^ (x >> 16)) & 9223372036854775807
             }
+            /// Combines two hash values into a single non-negative composite hash `(h1 * 31 + h2)`.
             fn db_hash_combine(h1: i64, h2: i64) -> i64 {
                 return (h1 * 31 + h2) & 9223372036854775807
             }
+            /// Computes maximum B-tree keys per page `(page_bytes - header_bytes) / entry_bytes`.
             fn btree_max_keys(page_bytes: i64, header_bytes: i64, entry_bytes: i64) -> i64 {
                 if entry_bytes <= 0 || page_bytes <= header_bytes {
                     return 0
                 }
                 return (page_bytes - header_bytes) / entry_bytes
             }
+            /// MVCC snapshot visibility check: returns `1` if a tuple created at `xmin` and deleted at `xmax` is visible to `tx_id`.
             fn mvcc_is_visible(tx_id: i64, xmin: i64, xmax: i64) -> i64 {
                 if xmin > tx_id {
                     return 0
@@ -936,15 +1077,19 @@ pub fn builtin_std_module(path: &[String]) -> Option<&'static str> {
                 }
                 return 1
             }
+            /// Packs a 56-bit Write-Ahead Log record header: `[lsn:32 | payload_len:16 | kind:8]`.
             fn wal_header_pack(lsn: i64, payload_len: i64, kind: i64) -> i64 {
                 return ((lsn & 4294967295) << 24) | ((payload_len & 65535) << 8) | (kind & 255)
             }
+            /// Extracts the 32-bit Log Sequence Number (`lsn`) from a packed WAL header.
             fn wal_header_lsn(hdr: i64) -> i64 {
                 return (hdr >> 24) & 4294967295
             }
+            /// Extracts the 16-bit payload byte length from a packed WAL header.
             fn wal_header_len(hdr: i64) -> i64 {
                 return (hdr >> 8) & 65535
             }
+            /// Maps `(key, seed)` to a bit index in `[0, num_bits)` for a Bloom filter probe.
             fn bloom_bit_index(key: i64, seed: i64, num_bits: i64) -> i64 {
                 if num_bits <= 0 {
                     return 0
@@ -957,6 +1102,7 @@ pub fn builtin_std_module(path: &[String]) -> Option<&'static str> {
         "std.arrow" => Some(
             r#"
             const ARROW_ALIGNMENT: i64 = 64
+            /// Rounds a buffer byte length up to a 64-byte Apache Arrow SIMD alignment boundary.
             fn arrow_padded_len_64(bytes: i64) -> i64 {
                 if bytes <= 0 {
                     return 0
@@ -967,20 +1113,24 @@ pub fn builtin_std_module(path: &[String]) -> Option<&'static str> {
                 }
                 return bytes + (64 - rem)
             }
+            /// Returns the minimum byte count `ceil(num_rows / 8)` required for an Arrow validity bitmap.
             fn arrow_bitmap_bytes(num_rows: i64) -> i64 {
                 if num_rows <= 0 {
                     return 0
                 }
                 return (num_rows + 7) / 8
             }
+            /// Returns `1` if row `idx` is marked non-null in a 64-bit Arrow validity bitmap word, else `0`.
             fn arrow_is_valid(bitmap_word: i64, idx: i64) -> i64 {
                 bit := idx & 63
                 return (bitmap_word >> bit) & 1
             }
+            /// Sets the validity bit for row `idx` in a 64-bit Arrow validity bitmap word.
             fn arrow_set_valid(bitmap_word: i64, idx: i64) -> i64 {
                 bit := idx & 63
                 return bitmap_word | (1 << bit)
             }
+            /// Computes the element count `max(offset_end - offset_start, 0)` of a variable-length Arrow slice.
             fn arrow_slice_len(offset_start: i64, offset_end: i64) -> i64 {
                 if offset_end <= offset_start {
                     return 0
@@ -991,24 +1141,28 @@ pub fn builtin_std_module(path: &[String]) -> Option<&'static str> {
         ),
         "std.core" => Some(
             r#"
+            /// Returns the smaller of two 64-bit signed integers.
             fn min_i64(a: i64, b: i64) -> i64 {
                 if a <= b {
                     return a
                 }
                 return b
             }
+            /// Returns the larger of two 64-bit signed integers.
             fn max_i64(a: i64, b: i64) -> i64 {
                 if a >= b {
                     return a
                 }
                 return b
             }
+            /// Returns the absolute value `|x|` of a 64-bit signed integer.
             fn abs_i64(x: i64) -> i64 {
                 if x < 0 {
                     return 0 - x
                 }
                 return x
             }
+            /// Returns the signum of `x`: `1` if positive, `-1` if negative, or `0` if zero.
             fn sign_i64(x: i64) -> i64 {
                 if x > 0 {
                     return 1
@@ -1018,18 +1172,21 @@ pub fn builtin_std_module(path: &[String]) -> Option<&'static str> {
                 }
                 return 0
             }
+            /// Computes ceiling integer division `ceil(a / b)` for `b > 0` (returns `0` if `b <= 0`).
             fn div_ceil_i64(a: i64, b: i64) -> i64 {
                 if b <= 0 {
                     return 0
                 }
                 return (a + b - 1) / b
             }
+            /// Returns `1` if `x` is a positive power of two (`x > 0 && (x & (x - 1)) == 0`), else `0`.
             fn is_pow2_i64(x: i64) -> i64 {
                 if x > 0 && (x & (x - 1)) == 0 {
                     return 1
                 }
                 return 0
             }
+            /// Returns the smallest power of two greater than or equal to `x` (returns `1` for `x <= 1`).
             fn next_pow2_i64(x: i64) -> i64 {
                 if x <= 1 {
                     return 1
@@ -1048,24 +1205,28 @@ pub fn builtin_std_module(path: &[String]) -> Option<&'static str> {
         "std.chem" => Some(
             r#"
             const GAS_CONST_R: f64 = 8.314462618
+            /// Computes standard molecular weight (g/mol) from Carbon, Hydrogen, Nitrogen, and Oxygen atom counts.
             fn mol_weight_chno(c: i64, h: i64, n: i64, o: i64) -> f64 {
                 return i64_to_f64(c) * 12.011
                     + i64_to_f64(h) * 1.008
                     + i64_to_f64(n) * 14.007
                     + i64_to_f64(o) * 15.999
             }
+            /// Evaluates Lipinski's Rule of Five drug-likeness (`MW <= 500`, `LogP <= 5`, `HBD <= 5`, `HBA <= 10`): returns `1` if passing, else `0`.
             fn lipinski_ro5_pass(mw: f64, logp: f64, hbd: i64, hba: i64) -> i64 {
                 if mw <= 500.0 && logp <= 5.0 && hbd <= 5 && hba <= 10 {
                     return 1
                 }
                 return 0
             }
+            /// Computes ideal gas pressure `P = (n * R * T) / V` in Pascals (returns `0.0` if `vol_m3 <= 0`).
             fn ideal_gas_pressure(moles: f64, temp_k: f64, vol_m3: f64) -> f64 {
                 if vol_m3 <= 0.0 {
                     return 0.0
                 }
                 return (moles * GAS_CONST_R * temp_k) / vol_m3
             }
+            /// Converts pOH to pH at 25 °C (`14.0 - poh`).
             fn ph_from_poh(poh: f64) -> f64 {
                 return 14.0 - poh
             }
@@ -1073,15 +1234,18 @@ pub fn builtin_std_module(path: &[String]) -> Option<&'static str> {
         ),
         "std.sync" => Some(
             r#"
+            /// Returns `1` if a seqlock sequence counter is odd (writer active), else `0`.
             fn seq_lock_is_writing(seq: i64) -> i64 {
                 return seq & 1
             }
+            /// Returns `1` if a seqlock read succeeded without concurrent modification (`seq_start` even and equal to `seq_end`).
             fn seq_lock_consistent(seq_start: i64, seq_end: i64) -> i64 {
                 if (seq_start & 1) == 0 && seq_start == seq_end {
                     return 1
                 }
                 return 0
             }
+            /// Computes capped exponential spin-backoff iterations `min(2^attempt, max_steps)`.
             fn backoff_steps(attempt: i64, max_steps: i64) -> i64 {
                 if attempt <= 0 {
                     return 1
@@ -1092,6 +1256,7 @@ pub fn builtin_std_module(path: &[String]) -> Option<&'static str> {
                 }
                 return s
             }
+            /// Returns `1` if all `parties` threads have arrived at a synchronization barrier, else `0`.
             fn barrier_ready(arrived: i64, parties: i64) -> i64 {
                 if parties > 0 && arrived >= parties {
                     return 1
@@ -1102,9 +1267,11 @@ pub fn builtin_std_module(path: &[String]) -> Option<&'static str> {
         ),
         "std.arena" => Some(
             r#"
+            /// Rounds byte count `n` up to the next 8-byte alignment boundary.
             fn arena_align8(n: i64) -> i64 {
                 return (n + 7) & (-8)
             }
+            /// Returns `1` if an 8-byte-aligned allocation of `req` bytes fits within arena capacity `cap`, else `0`.
             fn arena_can_fit(used: i64, req: i64, cap: i64) -> i64 {
                 if req < 0 {
                     return 0
@@ -1114,6 +1281,7 @@ pub fn builtin_std_module(path: &[String]) -> Option<&'static str> {
                 }
                 return 0
             }
+            /// Returns remaining free bytes `max(cap - used, 0)` in an arena.
             fn arena_remaining_bytes(used: i64, cap: i64) -> i64 {
                 rem := cap - used
                 if rem < 0 {
@@ -1121,6 +1289,7 @@ pub fn builtin_std_module(path: &[String]) -> Option<&'static str> {
                 }
                 return rem
             }
+            /// Returns integer arena utilization percentage `(used * 100) / cap` (or `0` if `cap <= 0`).
             fn arena_utilization_pct(used: i64, cap: i64) -> i64 {
                 if cap <= 0 {
                     return 0
@@ -1131,12 +1300,14 @@ pub fn builtin_std_module(path: &[String]) -> Option<&'static str> {
         ),
         "std.io" => Some(
             r#"
+            /// ZigZag-encodes a signed integer into a non-negative integer (`0->0, -1->1, 1->2, -2->3, ...`) for compact varint framing.
             fn zigzag_encode(n: i64) -> i64 {
                 if n >= 0 {
                     return n << 1
                 }
                 return ((0 - n) << 1) - 1
             }
+            /// Decodes a ZigZag-encoded unsigned integer back to its original signed `i64` value.
             fn zigzag_decode(u: i64) -> i64 {
                 half := u >> 1
                 if (u & 1) == 0 {
@@ -1144,6 +1315,7 @@ pub fn builtin_std_module(path: &[String]) -> Option<&'static str> {
                 }
                 return 0 - (half + 1)
             }
+            /// Returns the number of bytes (`1..=10`) required to encode `u` as a 7-bit LEB128/Protobuf varint.
             fn varint_encoded_len(u: i64) -> i64 {
                 mut v := u
                 mut bytes := 1
@@ -1156,6 +1328,7 @@ pub fn builtin_std_module(path: &[String]) -> Option<&'static str> {
                 }
                 return bytes
             }
+            /// Folds a 32-bit accumulated ones'-complement sum into a 16-bit RFC 1071 Internet checksum.
             fn net_checksum_fold16(sum: i64) -> i64 {
                 mut s := sum
                 for _ in 0..4 {
@@ -1167,12 +1340,15 @@ pub fn builtin_std_module(path: &[String]) -> Option<&'static str> {
         ),
         "std.dsp" => Some(
             r#"
+            /// Computes one exponential moving average low-pass filter step `alpha * sample + (1 - alpha) * prev`.
             fn ema_filter(prev: f64, sample: f64, alpha: f64) -> f64 {
                 return alpha * sample + (1.0 - alpha) * prev
             }
+            /// Computes a 3-tap Finite Impulse Response (FIR) filter output `x0*c0 + x1*c1 + x2*c2`.
             fn fir3_step(x0: f64, x1: f64, x2: f64, c0: f64, c1: f64, c2: f64) -> f64 {
                 return x0 * c0 + x1 * c1 + x2 * c2
             }
+            /// Computes one Direct Form I second-order biquad IIR filter step `b0*x0 + b1*x1 + b2*x2 - a1*y1 - a2*y2`.
             fn biquad_step(
                 x0: f64, x1: f64, x2: f64,
                 y1: f64, y2: f64,
@@ -1181,12 +1357,14 @@ pub fn builtin_std_module(path: &[String]) -> Option<&'static str> {
             ) -> f64 {
                 return b0 * x0 + b1 * x1 + b2 * x2 - a1 * y1 - a2 * y2
             }
+            /// Returns `1` if the signal crossed zero between `prev` and `curr`, else `0`.
             fn zero_crossing(prev: f64, curr: f64) -> i64 {
                 if (prev < 0.0 && curr >= 0.0) || (prev >= 0.0 && curr < 0.0) {
                     return 1
                 }
                 return 0
             }
+            /// Computes the mean-square power `0.5 * (a^2 + b^2)` of a two-sample window.
             fn rms2_sq(a: f64, b: f64) -> f64 {
                 return 0.5 * (a * a + b * b)
             }
@@ -1199,13 +1377,16 @@ pub fn builtin_std_module(path: &[String]) -> Option<&'static str> {
             const TCP_RST: i64 = 4
             const TCP_PSH: i64 = 8
             const TCP_ACK: i64 = 16
+            /// Packs four IPv4 octets `a.b.c.d` into a 32-bit big-endian integer.
             fn ipv4_pack(a: i64, b: i64, c: i64, d: i64) -> i64 {
                 return ((a & 255) << 24) | ((b & 255) << 16) | ((c & 255) << 8) | (d & 255)
             }
+            /// Extracts octet `idx` (`0..=3`, MSB first) from a packed 32-bit IPv4 address.
             fn ipv4_octet(ip: i64, idx: i64) -> i64 {
                 shift := (3 - (idx & 3)) * 8
                 return (ip >> shift) & 255
             }
+            /// Returns `1` if `ip` belongs to CIDR subnet `net/prefix_len`, else `0`.
             fn ipv4_in_subnet(ip: i64, net: i64, prefix_len: i64) -> i64 {
                 if prefix_len <= 0 {
                     return 1
@@ -1220,15 +1401,18 @@ pub fn builtin_std_module(path: &[String]) -> Option<&'static str> {
                 }
                 return 0
             }
+            /// Returns `1` if all TCP flag bits in `mask` are set in `flags`, else `0`.
             fn tcp_flags_has(flags: i64, mask: i64) -> i64 {
                 if (flags & mask) == mask {
                     return 1
                 }
                 return 0
             }
+            /// Swaps the two bytes of a 16-bit integer between host and network byte order.
             fn hton16(v: i64) -> i64 {
                 return ((v & 255) << 8) | ((v >> 8) & 255)
             }
+            /// Reverses the four bytes of a 32-bit integer between host and network byte order.
             fn hton32(v: i64) -> i64 {
                 b0 := (v & 255) << 24
                 b1 := ((v >> 8) & 255) << 16
@@ -1236,6 +1420,7 @@ pub fn builtin_std_module(path: &[String]) -> Option<&'static str> {
                 b3 := (v >> 24) & 255
                 return b0 | b1 | b2 | b3
             }
+            /// Returns `1` if `port` lies in the IANA ephemeral/dynamic range `49152..=65535`, else `0`.
             fn port_is_ephemeral(port: i64) -> i64 {
                 if port >= 49152 && port <= 65535 {
                     return 1
@@ -1247,11 +1432,13 @@ pub fn builtin_std_module(path: &[String]) -> Option<&'static str> {
         "std.vec" => Some(
             r#"
             // Zero-GC growable linear `~Arena` buffer operations
+            /// Appends `count` copies of `val` into linear buffer `buf`.
             fn vec_fill(inout buf: ~Arena, count: i64, val: i64) {
                 for _i in 0..count {
                     arena_push(inout buf, val)
                 }
             }
+            /// Returns the sum of all elements currently stored in `buf`.
             fn vec_sum(inout buf: ~Arena) -> i64 {
                 n := arena_len(buf)
                 mut acc := 0
@@ -1260,6 +1447,7 @@ pub fn builtin_std_module(path: &[String]) -> Option<&'static str> {
                 }
                 return acc
             }
+            /// Returns the maximum element in `buf` (or `0` if empty).
             fn vec_max(inout buf: ~Arena) -> i64 {
                 n := arena_len(buf)
                 if n <= 0 { return 0 }
@@ -1272,6 +1460,7 @@ pub fn builtin_std_module(path: &[String]) -> Option<&'static str> {
                 }
                 return best
             }
+            /// Returns the minimum element in `buf` (or `0` if empty).
             fn vec_min(inout buf: ~Arena) -> i64 {
                 n := arena_len(buf)
                 if n <= 0 { return 0 }
@@ -1284,6 +1473,7 @@ pub fn builtin_std_module(path: &[String]) -> Option<&'static str> {
                 }
                 return best
             }
+            /// Returns the first index of `target` in `buf`, or `-1` if not found.
             fn vec_find(inout buf: ~Arena, target: i64) -> i64 {
                 n := arena_len(buf)
                 for i in 0..n {
@@ -1293,6 +1483,7 @@ pub fn builtin_std_module(path: &[String]) -> Option<&'static str> {
                 }
                 return -1
             }
+            /// Reverses the elements of `buf` in place.
             fn vec_reverse(inout buf: ~Arena) {
                 n := arena_len(buf)
                 mut lo := 0
@@ -1306,6 +1497,7 @@ pub fn builtin_std_module(path: &[String]) -> Option<&'static str> {
                     hi -= 1
                 }
             }
+            /// Computes the integer dot product `sum(a[i] * b[i])` over `min(len(a), len(b))` elements.
             fn vec_dot(inout a: ~Arena, inout b: ~Arena) -> i64 {
                 na := arena_len(a)
                 nb := arena_len(b)

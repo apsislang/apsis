@@ -379,7 +379,42 @@ fn fmt_fn_sig(f: &FnDecl) -> String {
     s
 }
 
-/// Generates a complete, machine-readable JSON reference index for all 28 embedded `std.*`
+fn extract_doc_comment(src: &str, line_1based: usize) -> String {
+    let lines: Vec<&str> = src.lines().collect();
+    if line_1based <= 1 || lines.is_empty() {
+        return String::new();
+    }
+    let mut idx = (line_1based - 2).min(lines.len() - 1);
+    // Skip attribute lines (`@...`) immediately above the `fn` declaration.
+    loop {
+        let trimmed = lines[idx].trim();
+        if trimmed.starts_with('@') {
+            if idx == 0 {
+                return String::new();
+            }
+            idx -= 1;
+        } else {
+            break;
+        }
+    }
+    let mut doc_lines = Vec::new();
+    loop {
+        let trimmed = lines[idx].trim();
+        if let Some(rest) = trimmed.strip_prefix("///") {
+            doc_lines.push(rest.trim());
+            if idx == 0 {
+                break;
+            }
+            idx -= 1;
+        } else {
+            break;
+        }
+    }
+    doc_lines.reverse();
+    doc_lines.join(" ")
+}
+
+/// Generates a complete, machine-readable JSON reference index for all embedded `std.*`
 /// modules (parsed live from `apsis-core`), plus built-in types, error codes, CLI, targets,
 /// and compiler crates. Powers the searchable `/docs/` developer reference on `apsislang.org`.
 pub fn render_std_reference_json() -> String {
@@ -460,13 +495,15 @@ pub fn render_std_reference_json() -> String {
                 Item::FnDecl(f) => {
                     total_fns += 1;
                     let sig = fmt_fn_sig(f);
+                    let doc = extract_doc_comment(src, f.span.line);
                     let reqs: Vec<String> = f.requires.iter().map(fmt_expr_brief).collect();
                     let enss: Vec<String> = f.ensures.iter().map(fmt_expr_brief).collect();
                     let attrs: Vec<String> = f.attrs.iter().map(|a| format!("@{}", a.name)).collect();
                     fns.push(format!(
-                        "{{\"name\":\"{}\",\"sig\":\"{}\",\"effects\":{},\"requires\":{},\"ensures\":{},\"attrs\":{}}}",
+                        "{{\"name\":\"{}\",\"sig\":\"{}\",\"doc\":\"{}\",\"effects\":{},\"requires\":{},\"ensures\":{},\"attrs\":{}}}",
                         json_esc(&f.name),
                         json_esc(&sig),
+                        json_esc(&doc),
                         json_str_arr(&f.effects),
                         json_str_arr(&reqs),
                         json_str_arr(&enss),
