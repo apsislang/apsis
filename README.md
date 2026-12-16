@@ -38,7 +38,13 @@ Apsis binds both extremes under one conserved mathematical type system—and com
 
 ## Quickstart (`apsis` Zero-Dependency Sovereign Toolchain)
 
-Built in 100% pure Rust (`std` only—**zero external crates, zero LLVM, zero `ld`, zero `clang`, zero `nvcc`**):
+Install a prebuilt single binary (macOS ARM64, Linux `x86_64`, Linux `arm64`):
+
+```bash
+curl -fsSL https://apsislang.org/install.sh | sh
+```
+
+Or build from source in 100% pure Rust (`std` only—**zero external crates, zero LLVM, zero `ld`, zero `clang`, zero `nvcc`**):
 
 ```bash
 # 1. Verify all 61 golden .apsis examples + run `@test` suite (~44 ms)

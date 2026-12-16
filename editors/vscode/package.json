@@ -4,14 +4,22 @@
   "description": "Syntax highlighting, language configuration, and Language Server Protocol (LSP) support for the Apsis programming language.",
   "version": "0.1.0",
   "publisher": "apsislang",
-  "license": "MIT",
+  "license": "Apache-2.0",
+  "homepage": "https://apsislang.org",
   "repository": {
     "type": "git",
     "url": "https://github.com/apsislang/apsis"
   },
+  "bugs": {
+    "url": "https://github.com/apsislang/apsis/issues"
+  },
   "engines": {
     "vscode": "^1.85.0"
   },
+  "activationEvents": [
+    "onLanguage:apsis"
+  ],
+  "main": "./extension.js",
   "categories": [
     "Programming Languages"
   ],
