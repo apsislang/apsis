@@ -2876,6 +2876,7 @@ mod tests {
 
     #[test]
     fn executes_safety_medical_rail_space_and_mobile_gui_targets() {
+        #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
         use std::os::unix::fs::PermissionsExt;
 
         // 1. Example 31 (Medical IEC 62304, Rail EN 50128, Industrial IEC 61508, Space TMR+ECC)
