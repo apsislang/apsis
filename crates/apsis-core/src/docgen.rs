@@ -537,3 +537,25 @@ pub fn render_std_reference_json() -> String {
         mod_entries.join(",")
     )
 }
+
+/// Looks up a standard library function by name across all embedded `std.*` modules,
+/// returning `(module_path, formatted_signature, doc_comment)` for IDE hover/docs.
+pub fn lookup_std_fn_doc(fn_name: &str) -> Option<(String, String, String)> {
+    for &(mod_path, _, _) in crate::loader::STD_MODULES {
+        let segs: Vec<String> = mod_path.split('.').map(str::to_string).collect();
+        let src = crate::loader::builtin_std_module(&segs)?;
+        let Ok(module) = crate::parse_source(src) else {
+            continue;
+        };
+        for item in &module.items {
+            if let Item::FnDecl(f) = item {
+                if f.name == fn_name {
+                    let sig = fmt_fn_sig(f);
+                    let doc = extract_doc_comment(src, f.span.line);
+                    return Some((mod_path.to_string(), sig, doc));
+                }
+            }
+        }
+    }
+    None
+}

@@ -2463,4 +2463,39 @@ mod tests {
         assert!(smt2.contains("(assert (not (>= r 0.0)))"), "got:\n{smt2}");
         assert!(smt2.contains("(check-sat)"), "got:\n{smt2}");
     }
+
+    #[test]
+    fn resolves_apsis_toml_workspace_path_dependencies() {
+        let base = std::env::temp_dir().join(format!("apsis_ws_test_{}", std::process::id()));
+        let dep_src = base.join("mylib/src");
+        let app_src = base.join("myapp/src");
+        std::fs::create_dir_all(&dep_src).unwrap();
+        std::fs::create_dir_all(&app_src).unwrap();
+        std::fs::write(
+            dep_src.join("lib.apsis"),
+            "fn triple(x: i64) -> i64 { return x * 3 }\n",
+        )
+        .unwrap();
+        std::fs::write(
+            base.join("myapp/apsis.toml"),
+            "[package]\nname = \"myapp\"\nversion = \"0.1.0\"\nentry = \"src/main.apsis\"\n\n[dependencies]\nmylib = { path = \"../mylib\" }\n",
+        )
+        .unwrap();
+        let main_path = app_src.join("main.apsis");
+        std::fs::write(
+            &main_path,
+            "import mylib\nfn main() -> i64 { return triple(14) }\n",
+        )
+        .unwrap();
+
+        let (root, manifest) =
+            loader::find_workspace_manifest(&app_src).expect("find apsis.toml");
+        assert_eq!(manifest.name, "myapp");
+        assert_eq!(root, base.join("myapp"));
+        let (_, ast) = loader::load_and_resolve_file(&main_path).expect("resolve dep import");
+        let mut checker = checker::Checker::new();
+        let _ = checker.check_module(&ast);
+        assert!(checker.diagnostics.is_empty(), "got: {:?}", checker.diagnostics);
+        let _ = std::fs::remove_dir_all(&base);
+    }
 }

@@ -1,0 +1,351 @@
+// Stage-1 Self-Hosted Apsis-to-ARM64 ELF64 Compiler (`selfhost/compiler.apsis`)
+//
+// Reads a `.apsis` source file from disk via `fs_read_arena_u8`, lexes it using
+// `selfhost/lexer.apsis`, parses `fn main() -> i64 { ... }` (local bindings,
+// arithmetic/bitwise expressions with full precedence & parentheses, and `return`),
+// emits ARMv8-A machine code into a linear `~Arena`, wraps it in a valid Linux
+// ARM64 ELF64 executable (`Ehdr + PT_LOAD + _start + main`), and writes it to disk.
+
+import lexer
+
+// --- ARMv8-A Machine Code Encoders ---
+const fn enc_movz(rd: i64, imm16: i64, hw: i64) -> i64 {
+    return 0xD2800000 | ((hw & 3) << 21) | ((imm16 & 0xFFFF) << 5) | (rd & 31)
+}
+
+const fn enc_movk(rd: i64, imm16: i64, hw: i64) -> i64 {
+    return 0xF2800000 | ((hw & 3) << 21) | ((imm16 & 0xFFFF) << 5) | (rd & 31)
+}
+
+const fn enc_add(rd: i64, rn: i64, rm: i64) -> i64 {
+    return 0x8B000000 | ((rm & 31) << 16) | ((rn & 31) << 5) | (rd & 31)
+}
+
+const fn enc_sub(rd: i64, rn: i64, rm: i64) -> i64 {
+    return 0xCB000000 | ((rm & 31) << 16) | ((rn & 31) << 5) | (rd & 31)
+}
+
+const fn enc_mul(rd: i64, rn: i64, rm: i64) -> i64 {
+    return 0x9B007C00 | ((rm & 31) << 16) | ((rn & 31) << 5) | (rd & 31)
+}
+
+const fn enc_sdiv(rd: i64, rn: i64, rm: i64) -> i64 {
+    return 0x9AC00C00 | ((rm & 31) << 16) | ((rn & 31) << 5) | (rd & 31)
+}
+
+const fn enc_and(rd: i64, rn: i64, rm: i64) -> i64 {
+    return 0x8A000000 | ((rm & 31) << 16) | ((rn & 31) << 5) | (rd & 31)
+}
+
+const fn enc_orr(rd: i64, rn: i64, rm: i64) -> i64 {
+    return 0xAA000000 | ((rm & 31) << 16) | ((rn & 31) << 5) | (rd & 31)
+}
+
+const fn enc_eor(rd: i64, rn: i64, rm: i64) -> i64 {
+    return 0xCA000000 | ((rm & 31) << 16) | ((rn & 31) << 5) | (rd & 31)
+}
+
+const fn enc_lslv(rd: i64, rn: i64, rm: i64) -> i64 {
+    return 0x9AC02000 | ((rm & 31) << 16) | ((rn & 31) << 5) | (rd & 31)
+}
+
+const fn enc_lsrv(rd: i64, rn: i64, rm: i64) -> i64 {
+    return 0x9AC02400 | ((rm & 31) << 16) | ((rn & 31) << 5) | (rd & 31)
+}
+
+const fn enc_mov_reg(rd: i64, rm: i64) -> i64 {
+    return enc_orr(rd, 31, rm)
+}
+
+const fn enc_ret() -> i64 {
+    return 0xD65F03C0
+}
+
+fn emit_imm64(inout code: ~Arena, rd: i64, val: i64) {
+    lo0 := val & 0xFFFF
+    lo1 := (val >> 16) & 0xFFFF
+    lo2 := (val >> 32) & 0xFFFF
+    lo3 := (val >> 48) & 0xFFFF
+    arena_push(inout code, enc_movz(rd, lo0, 0))
+    if lo1 != 0 { arena_push(inout code, enc_movk(rd, lo1, 1)) }
+    if lo2 != 0 { arena_push(inout code, enc_movk(rd, lo2, 2)) }
+    if lo3 != 0 { arena_push(inout code, enc_movk(rd, lo3, 3)) }
+}
+
+// Lookup symbol hash in `sym_hashes` arena; returns ARM64 register `x19..x26` or `-1`.
+fn find_var_reg(inout sym_hashes: ~Arena, hash: i64) -> i64 {
+    n := arena_len(sym_hashes)
+    mut i: i64 = 0
+    while i < n {
+        if arena_get(sym_hashes, i) == hash {
+            return 19 + i
+        }
+        i += 1
+    }
+    return -1
+}
+
+// Recursive-descent expression compiler emitting result into register `dst` (using `dst+1` as scratch).
+// State `st[0]` = token cursor.
+fn compile_primary(
+    inout kinds: ~Arena,
+    inout vals: ~Arena,
+    inout sym_hashes: ~Arena,
+    inout code: ~Arena,
+    inout st: ~Arena,
+    dst: i64,
+) {
+    pos := arena_get(st, 0)
+    tk := arena_get(kinds, pos)
+    if tk == TOK_INT {
+        v := arena_get(vals, pos)
+        arena_set(inout st, 0, pos + 1)
+        emit_imm64(inout code, dst, v)
+    } else if tk == TOK_IDENT {
+        h := arena_get(vals, pos)
+        arena_set(inout st, 0, pos + 1)
+        reg := find_var_reg(inout sym_hashes, h)
+        if reg >= 0 {
+            arena_push(inout code, enc_mov_reg(dst, reg))
+        } else {
+            emit_imm64(inout code, dst, 0)
+        }
+    } else if tk == TOK_MINUS {
+        arena_set(inout st, 0, pos + 1)
+        compile_primary(inout kinds, inout vals, inout sym_hashes, inout code, inout st, dst)
+        arena_push(inout code, enc_sub(dst, 31, dst))
+    } else if tk == TOK_LPAREN {
+        arena_set(inout st, 0, pos + 1)
+        compile_bit(inout kinds, inout vals, inout sym_hashes, inout code, inout st, dst)
+        p2 := arena_get(st, 0)
+        if arena_get(kinds, p2) == TOK_RPAREN {
+            arena_set(inout st, 0, p2 + 1)
+        }
+    }
+}
+
+fn compile_mul(
+    inout kinds: ~Arena,
+    inout vals: ~Arena,
+    inout sym_hashes: ~Arena,
+    inout code: ~Arena,
+    inout st: ~Arena,
+    dst: i64,
+) {
+    compile_primary(inout kinds, inout vals, inout sym_hashes, inout code, inout st, dst)
+    while true {
+        pos := arena_get(st, 0)
+        tk := arena_get(kinds, pos)
+        if tk == TOK_STAR || tk == TOK_SLASH {
+            arena_set(inout st, 0, pos + 1)
+            rhs_reg := dst + 1
+            compile_primary(inout kinds, inout vals, inout sym_hashes, inout code, inout st, rhs_reg)
+            if tk == TOK_STAR {
+                arena_push(inout code, enc_mul(dst, dst, rhs_reg))
+            } else {
+                arena_push(inout code, enc_sdiv(dst, dst, rhs_reg))
+            }
+        } else {
+            break
+        }
+    }
+}
+
+fn compile_add(
+    inout kinds: ~Arena,
+    inout vals: ~Arena,
+    inout sym_hashes: ~Arena,
+    inout code: ~Arena,
+    inout st: ~Arena,
+    dst: i64,
+) {
+    compile_mul(inout kinds, inout vals, inout sym_hashes, inout code, inout st, dst)
+    while true {
+        pos := arena_get(st, 0)
+        tk := arena_get(kinds, pos)
+        if tk == TOK_PLUS || tk == TOK_MINUS {
+            arena_set(inout st, 0, pos + 1)
+            rhs_reg := dst + 1
+            compile_mul(inout kinds, inout vals, inout sym_hashes, inout code, inout st, rhs_reg)
+            if tk == TOK_PLUS {
+                arena_push(inout code, enc_add(dst, dst, rhs_reg))
+            } else {
+                arena_push(inout code, enc_sub(dst, dst, rhs_reg))
+            }
+        } else {
+            break
+        }
+    }
+}
+
+fn compile_bit(
+    inout kinds: ~Arena,
+    inout vals: ~Arena,
+    inout sym_hashes: ~Arena,
+    inout code: ~Arena,
+    inout st: ~Arena,
+    dst: i64,
+) {
+    compile_add(inout kinds, inout vals, inout sym_hashes, inout code, inout st, dst)
+    while true {
+        pos := arena_get(st, 0)
+        tk := arena_get(kinds, pos)
+        if tk == TOK_AMP || tk == TOK_PIPE || tk == TOK_CARET || tk == TOK_SHL || tk == TOK_SHR {
+            arena_set(inout st, 0, pos + 1)
+            rhs_reg := dst + 1
+            compile_add(inout kinds, inout vals, inout sym_hashes, inout code, inout st, rhs_reg)
+            if tk == TOK_AMP {
+                arena_push(inout code, enc_and(dst, dst, rhs_reg))
+            } else if tk == TOK_PIPE {
+                arena_push(inout code, enc_orr(dst, dst, rhs_reg))
+            } else if tk == TOK_CARET {
+                arena_push(inout code, enc_eor(dst, dst, rhs_reg))
+            } else if tk == TOK_SHL {
+                arena_push(inout code, enc_lslv(dst, dst, rhs_reg))
+            } else {
+                arena_push(inout code, enc_lsrv(dst, dst, rhs_reg))
+            }
+        } else {
+            break
+        }
+    }
+}
+
+// Compiles a `.apsis` source file at `in_path` to a standalone Linux ARM64 ELF64 binary at `out_path`.
+// Returns total ELF64 byte size written, or `< 0` on error.
+fn compile_apsis_file_to_elf64(in_path: Str, out_path: Str) -> i64 with !FS {
+    mut src := arena_new(4096)
+    defer arena_free(take src)
+    n_bytes := fs_read_arena_u8(in_path, inout src)
+    if n_bytes <= 0 { return -1 }
+
+    mut kinds := arena_new(1024)
+    defer arena_free(take kinds)
+    mut vals := arena_new(1024)
+    defer arena_free(take vals)
+    _ := lex_bytes(inout src, inout kinds, inout vals)
+
+    mut sym_hashes := arena_new(16)
+    defer arena_free(take sym_hashes)
+    mut body_code := arena_new(256)
+    defer arena_free(take body_code)
+    mut st := arena_new(4)
+    defer arena_free(take st)
+    arena_push(inout st, 0)
+
+    // Advance to first `{` opening `fn main() -> i64 { ... }`
+    while arena_get(kinds, arena_get(st, 0)) != TOK_LBRACE
+        && arena_get(kinds, arena_get(st, 0)) != TOK_EOF
+    {
+        arena_set(inout st, 0, arena_get(st, 0) + 1)
+    }
+    if arena_get(kinds, arena_get(st, 0)) == TOK_LBRACE {
+        arena_set(inout st, 0, arena_get(st, 0) + 1)
+    }
+
+    // Parse & compile statements inside `main`
+    while true {
+        pos := arena_get(st, 0)
+        tk := arena_get(kinds, pos)
+        if tk == TOK_RBRACE || tk == TOK_EOF {
+            break
+        }
+        if tk == TOK_MUT {
+            arena_set(inout st, 0, pos + 1)
+        } else if tk == TOK_RETURN {
+            arena_set(inout st, 0, pos + 1)
+            compile_bit(inout kinds, inout vals, inout sym_hashes, inout body_code, inout st, 0)
+            arena_push(inout body_code, enc_ret())
+        } else if tk == TOK_IDENT {
+            sym_h := arena_get(vals, pos)
+            next_tk := arena_get(kinds, pos + 1)
+            if next_tk == TOK_COLONEQ || next_tk == TOK_EQ {
+                arena_set(inout st, 0, pos + 2)
+                mut reg := find_var_reg(inout sym_hashes, sym_h)
+                if reg < 0 {
+                    reg = 19 + arena_len(sym_hashes)
+                    arena_push(inout sym_hashes, sym_h)
+                }
+                compile_bit(inout kinds, inout vals, inout sym_hashes, inout body_code, inout st, 9)
+                arena_push(inout body_code, enc_mov_reg(reg, 9))
+            } else {
+                arena_set(inout st, 0, pos + 1)
+            }
+        } else {
+            arena_set(inout st, 0, pos + 1)
+        }
+    }
+
+    // Emit complete Linux ARM64 ELF64 executable (64B Ehdr + 56B PT_LOAD + 12B _start + main)
+    code_words := arena_len(body_code)
+    total_bytes := 120 + 12 + code_words * 4
+
+    mut elf := arena_new(64 + code_words)
+    defer arena_free(take elf)
+
+    // ELF64 Header (16 u32 words = 64 bytes)
+    arena_push(inout elf, 0x464C457F) // \x7FELF
+    arena_push(inout elf, 0x00010102) // ELFCLASS64, LSB, EV_CURRENT, SYSV
+    arena_push(inout elf, 0x00000000)
+    arena_push(inout elf, 0x00000000)
+    arena_push(inout elf, 0x00B70002) // ET_EXEC, EM_AARCH64 (183)
+    arena_push(inout elf, 0x00000001) // e_version = 1
+    arena_push(inout elf, 0x00400078) // e_entry lo (0x400000 + 120)
+    arena_push(inout elf, 0x00000000)
+    arena_push(inout elf, 0x00000040) // e_phoff = 64
+    arena_push(inout elf, 0x00000000)
+    arena_push(inout elf, 0x00000000)
+    arena_push(inout elf, 0x00000000)
+    arena_push(inout elf, 0x00000000)
+    arena_push(inout elf, 0x00380040) // e_ehsize=64, e_phentsize=56
+    arena_push(inout elf, 0x00000001) // e_phnum=1
+    arena_push(inout elf, 0x00000000)
+
+    // PT_LOAD Program Header (14 u32 words = 56 bytes)
+    arena_push(inout elf, 0x00000001) // PT_LOAD
+    arena_push(inout elf, 0x00000005) // PF_R | PF_X
+    arena_push(inout elf, 0x00000000)
+    arena_push(inout elf, 0x00000000)
+    arena_push(inout elf, 0x00400000) // p_vaddr
+    arena_push(inout elf, 0x00000000)
+    arena_push(inout elf, 0x00400000) // p_paddr
+    arena_push(inout elf, 0x00000000)
+    arena_push(inout elf, total_bytes) // p_filesz
+    arena_push(inout elf, 0x00000000)
+    arena_push(inout elf, total_bytes) // p_memsz
+    arena_push(inout elf, 0x00000000)
+    arena_push(inout elf, 0x00010000) // p_align = 64KB
+    arena_push(inout elf, 0x00000000)
+
+    // `_start` stub: bl main (+12 bytes = +3 words); movz x8, #93; svc #0
+    arena_push(inout elf, 0x94000003)
+    arena_push(inout elf, 0xD2800BA8)
+    arena_push(inout elf, 0xD4000001)
+
+    // Append compiled `main` ARM64 machine-code words
+    mut wi: i64 = 0
+    while wi < code_words {
+        arena_push(inout elf, arena_get(body_code, wi))
+        wi += 1
+    }
+
+    return fs_write_arena_u32(out_path, inout elf)
+}
+
+@test
+fn test_stage1_selfhost_compiler_end_to_end() -> i64 with !FS {
+    in_p := "/tmp/apsis_stage1_input.apsis"
+    out_p := "/tmp/apsis_stage1_output.elf"
+    prog := "fn main() -> i64 {\n    a := 10\n    b := (a + 4) * 3\n    return b | 0x0\n}\n"
+    if fs_write_str(in_p, prog) <= 0 { return 1 }
+    sz := compile_apsis_file_to_elf64(in_p, out_p)
+    if sz <= 132 { return 2 }
+    if fs_read_byte(out_p, 0) != 0x7F { return 3 }
+    if fs_read_byte(out_p, 1) != 0x45 { return 4 } // 'E'
+    if fs_read_byte(out_p, 18) != 0xB7 { return 5 } // EM_AARCH64
+    return 0
+}
+
+fn main() -> i64 with !FS {
+    return test_stage1_selfhost_compiler_end_to_end()
+}

@@ -422,21 +422,21 @@ impl<'a> Vm<'a> {
                     OpCode::Neg => match &regs[op.a as usize] {
                         Val::Float(v) => Val::Float(-v),
                         _ if op.ty == IrType::F64 => Val::Float(-regs[op.a as usize].as_f64()),
-                        _ => Val::Int(-regs[op.a as usize].as_i64()),
+                        _ => Val::Int(regs[op.a as usize].as_i64().wrapping_neg()),
                     },
                     OpCode::Not => Val::Bool(!regs[op.a as usize].as_bool()),
                     OpCode::Add => eval_num_bin(
                         op.ty,
                         &regs[op.a as usize],
                         &regs[op.b as usize],
-                        |a, b| a + b,
+                        i64::wrapping_add,
                         |a, b| a + b,
                     ),
                     OpCode::Sub => eval_num_bin(
                         op.ty,
                         &regs[op.a as usize],
                         &regs[op.b as usize],
-                        |a, b| a - b,
+                        i64::wrapping_sub,
                         |a, b| a - b,
                     ),
                     OpCode::Mul => match (&regs[op.a as usize], &regs[op.b as usize]) {
@@ -445,7 +445,7 @@ impl<'a> Vm<'a> {
                             Val::Pose { rot: r2, trans: t2 },
                         ) => compose_se3(r1, t1, r2, t2),
                         (Val::Pose { rot, trans }, Val::Vec3(p)) => transform_se3(rot, trans, p),
-                        (lhs, rhs) => eval_num_bin(op.ty, lhs, rhs, |a, b| a * b, |a, b| a * b),
+                        (lhs, rhs) => eval_num_bin(op.ty, lhs, rhs, i64::wrapping_mul, |a, b| a * b),
                     },
                     OpCode::Div => eval_num_bin(
                         op.ty,

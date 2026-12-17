@@ -4,7 +4,7 @@
 //! `import std.nn.{...}`, `import std.bio.{...}`, and relative workspace `.apsis` modules
 //! with deterministic cycle detection and zero external package-registry dependencies.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -1514,6 +1514,138 @@ pub fn builtin_std_module(path: &[String]) -> Option<&'static str> {
     }
 }
 
+/// Parsed `apsis.toml` workspace manifest supporting `[package]` and local `[dependencies]`.
+#[derive(Debug, Clone)]
+pub struct WorkspaceManifest {
+    pub name: String,
+    pub version: String,
+    pub entry: PathBuf,
+    pub deps: BTreeMap<String, PathBuf>,
+}
+
+/// Searches `start_dir` and its ancestors for an `apsis.toml` manifest.
+pub fn find_workspace_manifest(start_dir: &Path) -> Option<(PathBuf, WorkspaceManifest)> {
+    let mut cur = start_dir.to_path_buf();
+    loop {
+        let candidate = cur.join("apsis.toml");
+        if candidate.is_file() {
+            if let Ok(text) = fs::read_to_string(&candidate) {
+                let manifest = parse_workspace_manifest(&text, &cur);
+                return Some((cur, manifest));
+            }
+        }
+        if !cur.pop() {
+            return None;
+        }
+    }
+}
+
+fn strip_toml_quotes(s: &str) -> String {
+    let t = s.trim();
+    if t.len() >= 2 && ((t.starts_with('"') && t.ends_with('"')) || (t.starts_with('\'') && t.ends_with('\''))) {
+        t[1..t.len() - 1].to_string()
+    } else {
+        t.to_string()
+    }
+}
+
+fn parse_workspace_manifest(text: &str, root: &Path) -> WorkspaceManifest {
+    let mut name = "apsis-app".to_string();
+    let mut version = "0.1.0".to_string();
+    let mut entry = root.join("src/main.apsis");
+    let mut deps = BTreeMap::new();
+    let mut section = String::new();
+
+    for raw_line in text.lines() {
+        let line = raw_line.split('#').next().unwrap_or("").trim();
+        if line.is_empty() {
+            continue;
+        }
+        if line.starts_with('[') && line.ends_with(']') {
+            section = line[1..line.len() - 1].trim().to_string();
+            continue;
+        }
+        let Some((k, v)) = line.split_once('=') else {
+            continue;
+        };
+        let key = k.trim();
+        let val = v.trim();
+        match section.as_str() {
+            "package" => match key {
+                "name" => name = strip_toml_quotes(val),
+                "version" => version = strip_toml_quotes(val),
+                "entry" => entry = root.join(strip_toml_quotes(val)),
+                _ => {}
+            },
+            "dependencies" => {
+                // Supports `foo = { path = "../foo" }` or `foo = "../foo"`
+                let rel_path = if val.starts_with('{') && val.ends_with('}') {
+                    val[1..val.len() - 1]
+                        .split(',')
+                        .find_map(|kv| {
+                            let (dk, dv) = kv.split_once('=')?;
+                            if dk.trim() == "path" {
+                                Some(strip_toml_quotes(dv))
+                            } else {
+                                None
+                            }
+                        })
+                } else {
+                    Some(strip_toml_quotes(val))
+                };
+                if let Some(p) = rel_path {
+                    deps.insert(key.to_string(), root.join(p));
+                }
+            }
+            _ => {}
+        }
+    }
+
+    WorkspaceManifest {
+        name,
+        version,
+        entry,
+        deps,
+    }
+}
+
+fn resolve_dep_module_file(dir: &Path, path: &[String]) -> Option<PathBuf> {
+    let (_, manifest) = find_workspace_manifest(dir)?;
+    let dep_root = manifest.deps.get(path.first()?)?;
+    if path.len() == 1 {
+        let lib = dep_root.join("src/lib.apsis");
+        if lib.is_file() {
+            return Some(lib);
+        }
+        let main = dep_root.join("src/main.apsis");
+        if main.is_file() {
+            return Some(main);
+        }
+        let direct = dep_root.join(format!("{}.apsis", path[0]));
+        if direct.is_file() {
+            return Some(direct);
+        }
+    } else {
+        let mut in_src = dep_root.join("src");
+        for seg in &path[1..] {
+            in_src.push(seg);
+        }
+        in_src.set_extension("apsis");
+        if in_src.is_file() {
+            return Some(in_src);
+        }
+        let mut flat = dep_root.to_path_buf();
+        for seg in &path[1..] {
+            flat.push(seg);
+        }
+        flat.set_extension("apsis");
+        if flat.is_file() {
+            return Some(flat);
+        }
+    }
+    None
+}
+
 /// Parses `entry_file` and recursively splices imported `std.*` and sibling `.apsis` declarations.
 pub fn load_and_resolve_file(entry_file: &Path) -> Result<(String, Module), Vec<Diagnostic>> {
     let root_src = fs::read_to_string(entry_file).map_err(|e| {
@@ -1578,6 +1710,12 @@ pub fn resolve_source_with_imports(
                     rel.push(seg);
                 }
                 rel.set_extension("apsis");
+
+                if !rel.exists() {
+                    if let Some(dep_file) = resolve_dep_module_file(dir, path) {
+                        rel = dep_file;
+                    }
+                }
 
                 if !rel.exists() {
                     return Err(vec![Diagnostic::error(

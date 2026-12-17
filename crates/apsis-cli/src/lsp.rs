@@ -36,7 +36,7 @@ pub fn handle_lsp_message(
         "initialize" => {
             let id = req_id.unwrap_or_else(|| "1".to_string());
             let body = format!(
-                "{{\"jsonrpc\":\"2.0\",\"id\":{id},\"result\":{{\"capabilities\":{{\"textDocumentSync\":1,\"hoverProvider\":true,\"definitionProvider\":true,\"documentSymbolProvider\":true,\"documentFormattingProvider\":true,\"completionProvider\":{{\"triggerCharacters\":[\".\",\"!\",\"@\"]}}}},\"serverInfo\":{{\"name\":\"apsis-lsp\",\"version\":\"0.1.0\"}}}}}}"
+                "{{\"jsonrpc\":\"2.0\",\"id\":{id},\"result\":{{\"capabilities\":{{\"textDocumentSync\":1,\"hoverProvider\":true,\"definitionProvider\":true,\"documentSymbolProvider\":true,\"documentFormattingProvider\":true,\"inlayHintProvider\":true,\"completionProvider\":{{\"triggerCharacters\":[\".\",\"!\",\"@\"]}}}},\"serverInfo\":{{\"name\":\"apsis-lsp\",\"version\":\"0.1.0\"}}}}}}"
             );
             write_lsp_frame(out, &body)?;
         }
@@ -61,8 +61,17 @@ pub fn handle_lsp_message(
             let ch = extract_json_usize(msg, "character");
             let md = if let Some(src) = docs.get(&uri) {
                 let sym_hover = match (line, ch) {
-                    (Some(l), Some(c)) => word_at_position(src, l, c)
-                        .and_then(|w| describe_symbol_in_source(src, &w)),
+                    (Some(l), Some(c)) => word_at_position(src, l, c).and_then(|w| {
+                        describe_symbol_in_source(src, &w).or_else(|| {
+                            apsis_core::docgen::lookup_std_fn_doc(&w).map(|(m, sig, doc)| {
+                                if doc.is_empty() {
+                                    format!("```apsis\n{sig}\n```\n*(`{m}`)*")
+                                } else {
+                                    format!("```apsis\n{sig}\n```\n*(`{m}`)* — {doc}")
+                                }
+                            })
+                        })
+                    }),
                     _ => None,
                 };
                 if let Some(detail) = sym_hover {
@@ -83,6 +92,16 @@ pub fn handle_lsp_message(
                 "{{\"jsonrpc\":\"2.0\",\"id\":{id},\"result\":{{\"contents\":{{\"kind\":\"markdown\",\"value\":\"{}\"}}}}}}",
                 escape_json(&md)
             );
+            write_lsp_frame(out, &body)?;
+        }
+        "textDocument/inlayHint" => {
+            let id = req_id.unwrap_or_else(|| "null".to_string());
+            let uri = extract_json_str(msg, "uri").unwrap_or_default();
+            let hints = docs
+                .get(&uri)
+                .map(|src| collect_inlay_hints(src))
+                .unwrap_or_default();
+            let body = format!("{{\"jsonrpc\":\"2.0\",\"id\":{id},\"result\":[{}]}}", hints.join(","));
             write_lsp_frame(out, &body)?;
         }
         "textDocument/documentSymbol" => {
@@ -379,6 +398,51 @@ fn word_at_position(src: &str, line: usize, character: usize) -> Option<String> 
     Some(ln[start..end].to_string())
 }
 
+fn collect_inlay_hints(src: &str) -> Vec<String> {
+    let mut hints = Vec::new();
+    for (line_idx, line) in src.lines().enumerate() {
+        let trimmed = line.trim_start();
+        if trimmed.starts_with("//") {
+            continue;
+        }
+        let Some(col_eq) = line.find(":=") else {
+            continue;
+        };
+        let lhs = line[..col_eq].trim();
+        let rhs = line[col_eq + 2..].trim();
+        let var_name = lhs.strip_prefix("mut ").unwrap_or(lhs).trim();
+        if var_name.is_empty()
+            || !var_name
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'_')
+        {
+            continue;
+        }
+        let ty = if rhs.starts_with('"') {
+            "Str"
+        } else if rhs == "true" || rhs == "false" {
+            "bool"
+        } else if rhs.starts_with("arena_new(") {
+            "~Arena"
+        } else if rhs.starts_with("alloc_zero_qubit(") {
+            "~Qubit"
+        } else if rhs.starts_with("tensor_2d(") || rhs.starts_with("flash_attention(") {
+            "Tensor"
+        } else if rhs.contains('.') && rhs.chars().next().is_some_and(|c| c.is_ascii_digit() || c == '-') {
+            "f64"
+        } else if rhs.chars().next().is_some_and(|c| c.is_ascii_digit() || c == '-') {
+            "i64"
+        } else {
+            continue;
+        };
+        let end_char = line[..col_eq].trim_end().len();
+        hints.push(format!(
+            "{{\"position\":{{\"line\":{line_idx},\"character\":{end_char}}},\"label\":\": {ty}\",\"kind\":1}}"
+        ));
+    }
+    hints
+}
+
 struct LspSymbol {
     name: String,
     kind: u8,
@@ -590,5 +654,37 @@ mod tests {
         .unwrap();
         let fmt_resp = String::from_utf8(out).unwrap();
         assert!(fmt_resp.contains("    return x * 2"), "expected indented formatting, got: {fmt_resp}");
+    }
+
+    #[test]
+    fn lsp_supports_std_doc_hover_and_inlay_hints() {
+        let mut docs = BTreeMap::new();
+        let src = "import std.math\nfn main() -> i64 {\n    x := 42\n    y := clamp_f64(3.5, 0.0, 2.0)\n    return x\n}\n";
+        docs.insert("file:///std_test.apsis".to_string(), src.to_string());
+
+        // 1. Hover on `clamp_f64` returns `std.math` signature + /// doc comment
+        let mut out = Vec::new();
+        handle_lsp_message(
+            r#"{"jsonrpc":"2.0","id":10,"method":"textDocument/hover","params":{"textDocument":{"uri":"file:///std_test.apsis"},"position":{"line":3,"character":12}}}"#,
+            &mut docs,
+            &mut out,
+        )
+        .unwrap();
+        let hover = String::from_utf8(out.clone()).unwrap();
+        assert!(
+            hover.contains("clamp_f64") && hover.contains("std.math") && hover.contains("inclusive range"),
+            "expected std.math doc hover, got: {hover}"
+        );
+
+        // 2. Inlay hints infer `: i64` on `x := 42`
+        out.clear();
+        handle_lsp_message(
+            r#"{"jsonrpc":"2.0","id":11,"method":"textDocument/inlayHint","params":{"textDocument":{"uri":"file:///std_test.apsis"}}}"#,
+            &mut docs,
+            &mut out,
+        )
+        .unwrap();
+        let hints = String::from_utf8(out).unwrap();
+        assert!(hints.contains("\": i64\""), "expected : i64 inlay hint, got: {hints}");
     }
 }

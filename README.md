@@ -165,6 +165,7 @@ Apsis **Stage-0 (pure-Rust seed compiler)** is **feature-complete** across 61 go
 - **[docs/GRAMMAR.ebnf](docs/GRAMMAR.ebnf)** — Formal LL(k) Surface Grammar
 - **[docs/PITCH.md](docs/PITCH.md)** — Overview & Launch Narrative
 - **[editors/vscode/](editors/vscode/)** — VS Code Extension (TextMate grammar + LSP configuration)
+- **[selfhost/](selfhost/)** — Stage-1 self-hosted Apsis lexer & ARM64 ELF64 compiler written in pure `.apsis` (`lexer.apsis` + `compiler.apsis`)
 - **[examples/](examples/)** — Canonical & runnable `.apsis` programs (`01` through `61`)
 - **[crates/apsis-core/](crates/apsis-core/)** — Lexer, parser, formatter, `@literal`, C11 `bindgen`, `apsis.lock`, Tier-1 & `apsis-smt`
 - **[crates/apsis-ir/](crates/apsis-ir/)** — 16-byte SoA `ApsisIR`, optimizer (CTFE, LICM, strength reduction, CSE, DSE), autodiff, `@crystallize`, quantum sim & replay VM

@@ -3652,4 +3652,42 @@ mod tests {
         assert!(qir.contains("-5.00000000e-1"), "missing adjoint QIR rz:\n{qir}");
         assert!(qir.contains("\"required_num_qubits\"=\"2\""), "missing 2 qubits:\n{qir}");
     }
+
+    #[test]
+    fn executes_stage1_selfhost_compiler_and_runs_emitted_arm64_elf() {
+        let compiler_path = workspace_root().join("selfhost/compiler.apsis");
+        let (_, ast) = apsis_core::loader::load_and_resolve_file(&compiler_path)
+            .expect("load selfhost/compiler.apsis");
+        let mut checker = apsis_core::checker::Checker::new();
+        let _ = checker.check_module(&ast);
+        assert!(
+            checker.diagnostics.is_empty(),
+            "selfhost compiler diagnostics: {:?}",
+            checker.diagnostics
+        );
+        let ir = lower_module(&ast);
+
+        // Execute Stage-1 compiler in VM to compile a real `.apsis` program into an ELF64 ARM64 binary.
+        let mut vm = apsis_ir::vm::Vm::new(&ir, apsis_ir::vm::Timeline::new_live());
+        let (ret, _) = vm
+            .call_fn("test_stage1_selfhost_compiler_end_to_end", vec![])
+            .expect("stage1 compiler run");
+        assert_eq!(ret.as_i64(), 0, "stage1 self-test must return 0");
+
+        // Retrieve the ELF64 binary emitted by Stage-1 from disk or virtual FS and execute its
+        // ARM64 machine code directly in `arm64_emu`, proving `(10 + 4) * 3 | 0x0 == 42`!
+        let elf_bytes = std::fs::read("/tmp/apsis_stage1_output.elf").expect("read stage1 elf");
+        let _ = std::fs::remove_file("/tmp/apsis_stage1_input.apsis");
+        let _ = std::fs::remove_file("/tmp/apsis_stage1_output.elf");
+        assert!(bin_lift::is_binary_executable(&elf_bytes));
+        assert_eq!(&elf_bytes[0..4], b"\x7FELF");
+        // Verify via Stage-0's binary lifter + ARM64 emulator: lifted & emulated `main() == 42`!
+        let lifted = bin_lift::lift_binary_to_apsis(&elf_bytes).expect("lift stage1 elf");
+        let verified =
+            bin_lift::verify_binary_lift_equivalence(&elf_bytes, &lifted).expect("verify stage1 elf");
+        assert_eq!(
+            verified, 42,
+            "Stage-1 self-hosted compiler emitted ARM64 ELF64 must evaluate to 42!"
+        );
+    }
 }

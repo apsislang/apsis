@@ -43,7 +43,7 @@ fn print_usage() {
          \x20 apsis check [file | dir]... [--lock]                      Verify MVS, linearity, SI units, Pose frames, WCET & contracts\n\
          \x20 apsis test [file | dir]...                                Execute `@test` functions across .apsis modules\n\
          \x20 apsis watch [file | dir]... [--test] [--once]             Watch .apsis files and re-verify (or re-test) on save\n\
-         \x20 apsis init <project_dir>                                  Scaffold a new Apsis workspace (`apsis.toml` + `src/`)\n\
+         \x20 apsis init | new <project_dir>                            Scaffold a new Apsis workspace (`apsis.toml` + `src/`)\n\
          \x20 apsis fmt [file | dir]... [--check]                       Format .apsis source files deterministically\n\
          \x20 apsis run <file.apsis> [--record <trace.apsislog>]        Compile to ApsisIR (with autodiff & @crystallize) and run `main`\n\
          \x20 apsis replay <trace.apsislog> <file.apsis>                Deterministically replay & verify hash-chained flight log\n\
@@ -79,7 +79,7 @@ fn main() -> ExitCode {
         "check" => cmd_check(&args[1..]),
         "test" => cmd_test(&args[1..]),
         "watch" => cmd_watch(&args[1..]),
-        "init" => cmd_init(&args[1..]),
+        "init" | "new" => cmd_init(&args[1..]),
         "fmt" => cmd_fmt(&args[1..]),
         "run" => cmd_run(&args[1..]),
         "replay" => cmd_replay(&args[1..]),
@@ -190,7 +190,20 @@ fn cmd_check(args: &[String]) -> ExitCode {
         }
     }
     if paths.is_empty() {
-        paths.push(PathBuf::from("examples"));
+        if let Ok(cwd) = env::current_dir() {
+            if let Some((root, manifest)) = apsis_core::loader::find_workspace_manifest(&cwd) {
+                let src_dir = root.join("src");
+                if src_dir.is_dir() {
+                    paths.push(src_dir);
+                } else {
+                    paths.push(manifest.entry);
+                }
+            } else {
+                paths.push(PathBuf::from("examples"));
+            }
+        } else {
+            paths.push(PathBuf::from("examples"));
+        }
     }
 
     let mut files = Vec::new();
@@ -318,7 +331,20 @@ fn cmd_fmt(args: &[String]) -> ExitCode {
         }
     }
     if paths.is_empty() {
-        paths.push(PathBuf::from("examples"));
+        if let Ok(cwd) = env::current_dir() {
+            if let Some((root, manifest)) = apsis_core::loader::find_workspace_manifest(&cwd) {
+                let src_dir = root.join("src");
+                if src_dir.is_dir() {
+                    paths.push(src_dir);
+                } else {
+                    paths.push(manifest.entry);
+                }
+            } else {
+                paths.push(PathBuf::from("examples"));
+            }
+        } else {
+            paths.push(PathBuf::from("examples"));
+        }
     }
 
     let mut files = Vec::new();
@@ -352,15 +378,28 @@ fn cmd_fmt(args: &[String]) -> ExitCode {
     }
 }
 
+fn resolve_manifest_entry_path() -> Option<String> {
+    let cwd = env::current_dir().ok()?;
+    let (_, manifest) = apsis_core::loader::find_workspace_manifest(&cwd)?;
+    Some(manifest.entry.to_string_lossy().into_owned())
+}
+
 fn cmd_run(args: &[String]) -> ExitCode {
-    let Some(path) = args.first() else {
-        print_usage();
-        return ExitCode::FAILURE;
+    let (path_owned, start_idx) = match args.first() {
+        Some(first) if !first.starts_with('-') => (first.clone(), 1usize),
+        _ => match resolve_manifest_entry_path() {
+            Some(entry) => (entry, 0usize),
+            None => {
+                print_usage();
+                return ExitCode::FAILURE;
+            }
+        },
     };
+    let path = &path_owned;
     let mut record_path: Option<String> = None;
     let mut target_name: Option<String> = None;
     let mut run_native = false;
-    let mut i = 1;
+    let mut i = start_idx;
     while i < args.len() {
         if args[i] == "--record" {
             record_path = args.get(i + 1).cloned();
@@ -706,16 +745,23 @@ fn cmd_replay(args: &[String]) -> ExitCode {
 }
 
 fn cmd_build(args: &[String]) -> ExitCode {
-    let Some(path) = args.first() else {
-        print_usage();
-        return ExitCode::FAILURE;
+    let (path_owned, start_idx) = match args.first() {
+        Some(first) if !first.starts_with('-') => (first.clone(), 1usize),
+        _ => match resolve_manifest_entry_path() {
+            Some(entry) => (entry, 0usize),
+            None => {
+                print_usage();
+                return ExitCode::FAILURE;
+            }
+        },
     };
+    let path = &path_owned;
 
     let mut target = Target::host_default();
     let mut out_path: Option<PathBuf> = None;
     let mut emit_cert = false;
     let mut emit_header = false;
-    let mut i = 1;
+    let mut i = start_idx;
     while i < args.len() {
         match args[i].as_str() {
             "-o" => {
@@ -1154,6 +1200,15 @@ fn cmd_audit(args: &[String]) -> ExitCode {
 fn cmd_test(args: &[String]) -> ExitCode {
     let targets = if !args.is_empty() {
         args.iter().map(PathBuf::from).collect::<Vec<_>>()
+    } else if let Some((root, manifest)) =
+        env::current_dir().ok().and_then(|d| apsis_core::loader::find_workspace_manifest(&d))
+    {
+        let src_dir = root.join("src");
+        if src_dir.is_dir() {
+            vec![src_dir]
+        } else {
+            vec![manifest.entry]
+        }
     } else {
         vec![PathBuf::from("examples")]
     };
@@ -1237,7 +1292,7 @@ fn cmd_init(args: &[String]) -> ExitCode {
     }
 
     let toml = format!(
-        "[package]\nname = \"{name}\"\nversion = \"0.1.0\"\nedition = \"2026\"\nprofile = \"default\"\n"
+        "[package]\nname = \"{name}\"\nversion = \"0.1.0\"\nedition = \"2026\"\nentry = \"src/main.apsis\"\nprofile = \"default\"\n\n[dependencies]\n# my_lib = {{ path = \"../my_lib\" }}\n"
     );
     let main_src = "import std.units.{m, s}\n\nfn velocity(d: f32[m], t: f32[s]) -> f32[m / s] {\n    return d / t\n}\n\n@test\nfn test_velocity() -> bool {\n    v := velocity(100.0_m, 4.0_s)\n    return v == 25.0_m / 1.0_s\n}\n\nfn main() -> i64 with !IO {\n    print_str(\"Hello from Apsis!\")\n    return 0\n}\n";
 

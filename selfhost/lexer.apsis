@@ -1,0 +1,229 @@
+// Stage-1 Self-Hosted Apsis Lexer (`selfhost/lexer.apsis`)
+// Tokenizes raw UTF-8 source bytes from a linear `~Arena` into parallel SoA token arenas
+// (`kinds` + `vals`, where identifiers carry their 63-bit FNV-1a symbol hash).
+
+const TOK_EOF: i64 = 0
+const TOK_INT: i64 = 1
+const TOK_IDENT: i64 = 2
+const TOK_FN: i64 = 3
+const TOK_RETURN: i64 = 4
+const TOK_MUT: i64 = 5
+const TOK_IF: i64 = 6
+const TOK_ELSE: i64 = 7
+const TOK_WHILE: i64 = 8
+const TOK_LPAREN: i64 = 10
+const TOK_RPAREN: i64 = 11
+const TOK_LBRACE: i64 = 12
+const TOK_RBRACE: i64 = 13
+const TOK_COLON: i64 = 14
+const TOK_COLONEQ: i64 = 15
+const TOK_ARROW: i64 = 16
+const TOK_PLUS: i64 = 17
+const TOK_MINUS: i64 = 18
+const TOK_STAR: i64 = 19
+const TOK_SLASH: i64 = 20
+const TOK_EQ: i64 = 21
+const TOK_EQEQ: i64 = 22
+const TOK_NEQ: i64 = 23
+const TOK_LT: i64 = 24
+const TOK_LE: i64 = 25
+const TOK_GT: i64 = 26
+const TOK_GE: i64 = 27
+const TOK_AMP: i64 = 28
+const TOK_PIPE: i64 = 29
+const TOK_CARET: i64 = 30
+const TOK_SHL: i64 = 31
+const TOK_SHR: i64 = 32
+const TOK_COMMA: i64 = 33
+const TOK_SEMI: i64 = 34
+
+fn is_space(ch: i64) -> bool {
+    return ch == 32 || ch == 9 || ch == 10 || ch == 13
+}
+
+fn is_digit(ch: i64) -> bool {
+    return ch >= 48 && ch <= 57
+}
+
+fn is_hex_digit(ch: i64) -> bool {
+    return (ch >= 48 && ch <= 57) || (ch >= 65 && ch <= 70) || (ch >= 97 && ch <= 102)
+}
+
+fn hex_val(ch: i64) -> i64 {
+    if ch >= 48 && ch <= 57 { return ch - 48 }
+    if ch >= 65 && ch <= 70 { return ch - 55 }
+    return ch - 87
+}
+
+fn is_ident_start(ch: i64) -> bool {
+    return (ch >= 65 && ch <= 90) || (ch >= 97 && ch <= 122) || ch == 95
+}
+
+fn is_ident_cont(ch: i64) -> bool {
+    return is_ident_start(ch) || is_digit(ch)
+}
+
+fn hash_bytes(inout src: ~Arena, start: i64, end: i64) -> i64 {
+    mut h: i64 = 2166136261
+    mut i: i64 = start
+    while i < end {
+        h = ((h ^ arena_get(src, i)) * 16777619) & 9223372036854775807
+        i += 1
+    }
+    return h
+}
+
+fn match_kw2(inout src: ~Arena, start: i64, c0: i64, c1: i64) -> bool {
+    return arena_get(src, start) == c0 && arena_get(src, start + 1) == c1
+}
+
+fn match_kw3(inout src: ~Arena, start: i64, c0: i64, c1: i64, c2: i64) -> bool {
+    return arena_get(src, start) == c0
+        && arena_get(src, start + 1) == c1
+        && arena_get(src, start + 2) == c2
+}
+
+fn match_kw4(inout src: ~Arena, start: i64, c0: i64, c1: i64, c2: i64, c3: i64) -> bool {
+    return arena_get(src, start) == c0
+        && arena_get(src, start + 1) == c1
+        && arena_get(src, start + 2) == c2
+        && arena_get(src, start + 3) == c3
+}
+
+fn match_kw5(inout src: ~Arena, start: i64, c0: i64, c1: i64, c2: i64, c3: i64, c4: i64) -> bool {
+    return arena_get(src, start) == c0
+        && arena_get(src, start + 1) == c1
+        && arena_get(src, start + 2) == c2
+        && arena_get(src, start + 3) == c3
+        && arena_get(src, start + 4) == c4
+}
+
+fn match_kw6(inout src: ~Arena, start: i64, c0: i64, c1: i64, c2: i64, c3: i64, c4: i64, c5: i64) -> bool {
+    return arena_get(src, start) == c0
+        && arena_get(src, start + 1) == c1
+        && arena_get(src, start + 2) == c2
+        && arena_get(src, start + 3) == c3
+        && arena_get(src, start + 4) == c4
+        && arena_get(src, start + 5) == c5
+}
+
+fn classify_ident(inout src: ~Arena, start: i64, end: i64) -> i64 {
+    len := end - start
+    // "fn" = 102, 110
+    if len == 2 && match_kw2(inout src, start, 102, 110) { return TOK_FN }
+    // "if" = 105, 102
+    if len == 2 && match_kw2(inout src, start, 105, 102) { return TOK_IF }
+    // "mut" = 109, 117, 116
+    if len == 3 && match_kw3(inout src, start, 109, 117, 116) { return TOK_MUT }
+    // "else" = 101, 108, 115, 101
+    if len == 4 && match_kw4(inout src, start, 101, 108, 115, 101) { return TOK_ELSE }
+    // "while" = 119, 104, 105, 108, 101
+    if len == 5 && match_kw5(inout src, start, 119, 104, 105, 108, 101) { return TOK_WHILE }
+    // "return" = 114, 101, 116, 117, 114, 110
+    if len == 6 && match_kw6(inout src, start, 114, 101, 116, 117, 114, 110) { return TOK_RETURN }
+    return TOK_IDENT
+}
+
+fn lex_bytes(inout src: ~Arena, inout kinds: ~Arena, inout vals: ~Arena) -> i64 {
+    n := arena_len(src)
+    mut i: i64 = 0
+    while i < n {
+        ch := arena_get(src, i)
+        if is_space(ch) {
+            i += 1
+        } else if ch == 47 && (i + 1) < n && arena_get(src, i + 1) == 47 {
+            // Line comment `// ...`
+            i += 2
+            while i < n && arena_get(src, i) != 10 {
+                i += 1
+            }
+        } else if is_digit(ch) {
+            mut v: i64 = 0
+            if ch == 48 && (i + 1) < n && (arena_get(src, i + 1) == 120 || arena_get(src, i + 1) == 88) {
+                i += 2
+                while i < n && is_hex_digit(arena_get(src, i)) {
+                    v = (v << 4) | hex_val(arena_get(src, i))
+                    i += 1
+                }
+            } else {
+                while i < n && is_digit(arena_get(src, i)) {
+                    v = v * 10 + (arena_get(src, i) - 48)
+                    i += 1
+                }
+            }
+            arena_push(inout kinds, TOK_INT)
+            arena_push(inout vals, v)
+        } else if is_ident_start(ch) {
+            start := i
+            while i < n && is_ident_cont(arena_get(src, i)) {
+                i += 1
+            }
+            kw := classify_ident(inout src, start, i)
+            arena_push(inout kinds, kw)
+            if kw == TOK_IDENT {
+                arena_push(inout vals, hash_bytes(inout src, start, i))
+            } else {
+                arena_push(inout vals, 0)
+            }
+        } else if ch == 58 && (i + 1) < n && arena_get(src, i + 1) == 61 {
+            arena_push(inout kinds, TOK_COLONEQ)
+            arena_push(inout vals, 0)
+            i += 2
+        } else if ch == 45 && (i + 1) < n && arena_get(src, i + 1) == 62 {
+            arena_push(inout kinds, TOK_ARROW)
+            arena_push(inout vals, 0)
+            i += 2
+        } else if ch == 61 && (i + 1) < n && arena_get(src, i + 1) == 61 {
+            arena_push(inout kinds, TOK_EQEQ)
+            arena_push(inout vals, 0)
+            i += 2
+        } else if ch == 33 && (i + 1) < n && arena_get(src, i + 1) == 61 {
+            arena_push(inout kinds, TOK_NEQ)
+            arena_push(inout vals, 0)
+            i += 2
+        } else if ch == 60 && (i + 1) < n && arena_get(src, i + 1) == 61 {
+            arena_push(inout kinds, TOK_LE)
+            arena_push(inout vals, 0)
+            i += 2
+        } else if ch == 60 && (i + 1) < n && arena_get(src, i + 1) == 60 {
+            arena_push(inout kinds, TOK_SHL)
+            arena_push(inout vals, 0)
+            i += 2
+        } else if ch == 62 && (i + 1) < n && arena_get(src, i + 1) == 61 {
+            arena_push(inout kinds, TOK_GE)
+            arena_push(inout vals, 0)
+            i += 2
+        } else if ch == 62 && (i + 1) < n && arena_get(src, i + 1) == 62 {
+            arena_push(inout kinds, TOK_SHR)
+            arena_push(inout vals, 0)
+            i += 2
+        } else {
+            mut tk: i64 = TOK_EOF
+            if ch == 40 { tk = TOK_LPAREN }
+            else if ch == 41 { tk = TOK_RPAREN }
+            else if ch == 123 { tk = TOK_LBRACE }
+            else if ch == 125 { tk = TOK_RBRACE }
+            else if ch == 58 { tk = TOK_COLON }
+            else if ch == 43 { tk = TOK_PLUS }
+            else if ch == 45 { tk = TOK_MINUS }
+            else if ch == 42 { tk = TOK_STAR }
+            else if ch == 47 { tk = TOK_SLASH }
+            else if ch == 61 { tk = TOK_EQ }
+            else if ch == 60 { tk = TOK_LT }
+            else if ch == 62 { tk = TOK_GT }
+            else if ch == 38 { tk = TOK_AMP }
+            else if ch == 124 { tk = TOK_PIPE }
+            else if ch == 94 { tk = TOK_CARET }
+            else if ch == 44 { tk = TOK_COMMA }
+            else if ch == 59 { tk = TOK_SEMI }
+            if tk != TOK_EOF {
+                arena_push(inout kinds, tk)
+                arena_push(inout vals, 0)
+            }
+            i += 1
+        }
+    }
+    arena_push(inout kinds, TOK_EOF)
+    arena_push(inout vals, 0)
+    return arena_len(kinds)
+}
