@@ -33,7 +33,8 @@ pub fn parse_source(source: &str) -> Result<Module, Diagnostic> {
 pub fn check_source(source: &str) -> Result<(Module, CheckSummary), Vec<Diagnostic>> {
     let mut visited = BTreeSet::new();
     let raw_module = loader::resolve_source_with_imports(source, None, &mut visited)?;
-    let module = mono::monomorphize_module(&raw_module);
+    let mut module = mono::monomorphize_module(&raw_module);
+    checker::resolve_inferred_struct_inits(&mut module);
     let mut checker = Checker::new();
     let summary = checker.check_module(&module)?;
     Ok((module, summary))
@@ -41,7 +42,8 @@ pub fn check_source(source: &str) -> Result<(Module, CheckSummary), Vec<Diagnost
 
 pub fn check_file(path: &Path) -> Result<(String, Module, CheckSummary), Vec<Diagnostic>> {
     let (raw_src, raw_module) = loader::load_and_resolve_file(path)?;
-    let module = mono::monomorphize_module(&raw_module);
+    let mut module = mono::monomorphize_module(&raw_module);
+    checker::resolve_inferred_struct_inits(&mut module);
     let mut checker = Checker::new();
     let summary = checker.check_module(&module)?;
     Ok((raw_src, module, summary))
@@ -2497,5 +2499,76 @@ mod tests {
         let _ = checker.check_module(&ast);
         assert!(checker.diagnostics.is_empty(), "got: {:?}", checker.diagnostics);
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn infers_composite_struct_literals_and_rejects_uninferable() {
+        let ok_src = r#"
+            type Vec2 = { x: i64, y: i64 }
+            type Rect = { origin: Vec2, size: Vec2 }
+
+            fn make_vec(a: i64, b: i64) -> Vec2 {
+                return .{ x: a, y: b }
+            }
+
+            fn dot(a: Vec2, b: Vec2) -> i64 {
+                return a.x * b.x + a.y * b.y
+            }
+
+            fn main() -> i64 {
+                mut p: Vec2 = .{ x: 1, y: 2 }
+                p = .{ x: 3, y: 4 }
+                r: Rect = .{ origin: .{ x: 0, y: 0 }, size: .{ x: 10, y: 20 } }
+                d := dot(.{ x: 2, y: 5 }, make_vec(3, 4))
+                return p.x + r.size.y + d
+            }
+        "#;
+        let (ast, summary) = check_source(ok_src).expect("inferred struct literals ok");
+        assert_eq!(summary.types, 2);
+        assert_eq!(summary.functions, 3);
+        // Ensure no unresolved empty-path StructInit nodes remain after resolution.
+        fn has_empty_struct_init(e: &ast::Expr) -> bool {
+            match e {
+                ast::Expr::StructInit { path, fields, .. } => {
+                    path.is_empty() || fields.iter().any(|(_, v)| has_empty_struct_init(v))
+                }
+                ast::Expr::Call { callee, args, .. } => {
+                    has_empty_struct_init(callee)
+                        || args.iter().any(|a| has_empty_struct_init(&a.expr))
+                }
+                ast::Expr::Binary { lhs, rhs, .. } => {
+                    has_empty_struct_init(lhs) || has_empty_struct_init(rhs)
+                }
+                _ => false,
+            }
+        }
+        for item in &ast.items {
+            if let ast::Item::FnDecl(f) = item {
+                for s in &f.body {
+                    match s {
+                        ast::Stmt::Let { init, .. } => {
+                            assert!(!has_empty_struct_init(init));
+                        }
+                        ast::Stmt::Assign { value, .. } => {
+                            assert!(!has_empty_struct_init(value));
+                        }
+                        ast::Stmt::Return { expr: Some(e), .. } => {
+                            assert!(!has_empty_struct_init(e));
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
+
+        let bad_src = r#"
+            type Vec2 = { x: i64, y: i64 }
+            fn broken() -> i64 {
+                p := .{ x: 1, y: 2 }
+                return 0
+            }
+        "#;
+        let errs = check_source(bad_src).unwrap_err();
+        assert!(errs.iter().any(|e| e.kind == "E0209"), "got: {errs:?}");
     }
 }

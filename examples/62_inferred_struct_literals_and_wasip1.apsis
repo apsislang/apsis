@@ -1,0 +1,39 @@
+// Example 62: Inferred Composite Struct Literals (`.{ ... }`) & WASI Preview 1 (`--target wasip1`)
+//
+// Demonstrates Go-1.28-style type-inferred composite struct literals across `let` bindings,
+// return statements, call arguments, and `if/else` expressions, plus standalone
+// `--target wasip1` (`wasm32-wasip1`) stdout execution via `wasi_snapshot_preview1::fd_write`.
+
+type Vec2 = {
+    x: i64,
+    y: i64,
+}
+
+type Rect = {
+    w: i64,
+    h: i64,
+}
+
+fn translate(v: Vec2, delta: Vec2) -> Vec2 {
+    return .{ x: v.x + delta.x, y: v.y + delta.y }
+}
+
+fn area(r: Rect) -> i64 {
+    return r.w * r.h
+}
+
+@test
+fn test_inferred_struct_literals() -> bool {
+    origin: Vec2 = .{ x: 2, y: 3 }
+    moved := translate(origin, .{ x: 8, y: 7 })
+    box_rect: Rect = .{ w: moved.x, h: moved.y }
+    return moved.x == 10 && moved.y == 10 && area(box_rect) == 100
+}
+
+fn main() -> i64 with !IO {
+    p: Vec2 = .{ x: 12, y: 30 }
+    q := translate(p, .{ x: 0, y: 0 })
+    print_str("apsis wasip1 + inferred struct literals")
+    print_i64(q.x + q.y)
+    return 0
+}

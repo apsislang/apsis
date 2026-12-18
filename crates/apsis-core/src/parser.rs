@@ -2057,6 +2057,10 @@ impl Parser {
                     })
                 }
             }
+            TokenKind::Dot if matches!(self.peek_n(1).kind, TokenKind::LBrace) => {
+                let dot_tok = self.bump();
+                self.parse_struct_init(Vec::new(), dot_tok.span)
+            }
             other => Err(Diagnostic::error(
                 "E0017",
                 format!("expected expression, found `{other:?}`"),

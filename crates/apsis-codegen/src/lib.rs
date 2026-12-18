@@ -30,6 +30,7 @@ pub enum Target {
     FreestandingArm64,
     FreestandingRiscv64,
     Wasm32,
+    WasiP1,
     NvidiaPtx,
     AppleMetal,
     VulkanSpirv,
@@ -52,6 +53,7 @@ impl Target {
             "freestanding-arm64" | "aarch64-none" => Some(Self::FreestandingArm64),
             "freestanding-riscv64" | "riscv64-none" => Some(Self::FreestandingRiscv64),
             "wasm32" | "wasm" => Some(Self::Wasm32),
+            "wasip1" | "wasm32-wasip1" | "wasi" => Some(Self::WasiP1),
             "ptx" | "cuda" | "nvidia-ptx" => Some(Self::NvidiaPtx),
             "metal" | "msl" | "apple-metal" => Some(Self::AppleMetal),
             "spirv" | "spv" | "vulkan-spirv" => Some(Self::VulkanSpirv),
@@ -85,7 +87,7 @@ impl Target {
             | Self::LinuxRiscv64 => "",
             Self::WindowsX86_64 => "exe",
             Self::FreestandingArm64 | Self::FreestandingRiscv64 => "bin",
-            Self::Wasm32 => "wasm",
+            Self::Wasm32 | Self::WasiP1 => "wasm",
             Self::NvidiaPtx => "ptx",
             Self::AppleMetal => "metal",
             Self::VulkanSpirv => "spv",
@@ -149,6 +151,10 @@ pub fn emit_target_binary(module: &IrModule, target: Target) -> Result<Vec<u8>, 
         Target::Wasm32 => {
             let m = concurrency::lower_structured_concurrency(module)?;
             wasm::emit_wasm_module(&m)
+        }
+        Target::WasiP1 => {
+            let m = concurrency::lower_structured_concurrency(module)?;
+            wasm::emit_wasip1_module(&m)
         }
         Target::NvidiaPtx => gpu::emit_nvidia_ptx(module).map(String::into_bytes),
         Target::AppleMetal => gpu::emit_apple_metal(module).map(String::into_bytes),
@@ -285,6 +291,84 @@ mod tests {
                 assert_eq!(out, "4,16,165,6765,150,7,16", "V8 execution mismatch");
             }
         }
+    }
+
+    #[test]
+    fn emits_and_executes_wasip1_module_in_v8_with_stdout() {
+        let src = r#"
+            type Point = { x: i64, y: i64 }
+
+            fn add_pts(a: Point, b: Point) -> Point {
+                return .{ x: a.x + b.x, y: a.y + b.y }
+            }
+
+            fn main() -> i64 with !IO {
+                p: Point = .{ x: 10, y: 32 }
+                q := add_pts(p, .{ x: -10, y: 0 })
+                print_str("apsis-wasip1-ok")
+                print_i64(q.x + q.y)
+                print_i64(-12345)
+                return 0
+            }
+        "#;
+        let (ast, _) = check_source(src).expect("check ok");
+        let ir = lower_module(&ast);
+        let wasm = emit_target_binary(&ir, Target::WasiP1).expect("wasip1 emit");
+        assert_eq!(&wasm[..8], b"\0asm\x01\0\0\0");
+        assert_eq!(Target::parse("wasip1"), Some(Target::WasiP1));
+        assert_eq!(Target::parse("wasm32-wasip1"), Some(Target::WasiP1));
+
+        let Some(node) = find_node() else {
+            eprintln!("skipping WASI execution test: `node` not available");
+            return;
+        };
+        let path = std::env::temp_dir().join(format!(
+            "apsis_wasip1_test_{}.wasm",
+            std::process::id()
+        ));
+        std::fs::write(&path, &wasm).expect("write wasip1");
+        let script = format!(
+            concat!(
+                "const fs=require('fs');",
+                "let out='', exitCode=-1, mem=null;",
+                "const imports={{wasi_snapshot_preview1:{{",
+                "fd_write(fd,iovs,iovsLen,nwritten){{",
+                "  const dv=new DataView(mem.buffer), u8=new Uint8Array(mem.buffer);",
+                "  let total=0;",
+                "  for(let i=0;i<iovsLen;i++){{",
+                "    const ptr=dv.getUint32(iovs+i*8,true), len=dv.getUint32(iovs+i*8+4,true);",
+                "    out+=Buffer.from(u8.subarray(ptr,ptr+len)).toString('utf8');",
+                "    total+=len;",
+                "  }}",
+                "  dv.setUint32(nwritten,total,true); return 0;",
+                "}},",
+                "proc_exit(code){{ exitCode=code; throw new Error('WASI_EXIT'); }}",
+                "}}}};",
+                "WebAssembly.instantiate(fs.readFileSync({:?}),imports).then(({{instance}})=>{{",
+                "  mem=instance.exports.memory;",
+                "  try{{ instance.exports._start(); }}catch(e){{ if(e.message!=='WASI_EXIT') throw e; }}",
+                "  console.log(JSON.stringify({{out,exitCode}}));",
+                "}}).catch(e=>{{ console.error(e); process.exit(1); }});"
+            ),
+            path.to_string_lossy()
+        );
+        let out = std::process::Command::new(node)
+            .arg("-e")
+            .arg(script)
+            .output()
+            .expect("run node");
+        let _ = std::fs::remove_file(&path);
+        assert!(
+            out.status.success(),
+            "node stderr: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let stdout = String::from_utf8_lossy(&out.stdout).trim().to_string();
+        assert_eq!(
+            stdout,
+            r#"{"out":"apsis-wasip1-ok\n32\n-12345\n","exitCode":0}"#,
+            "WASI Preview 1 output mismatch"
+        );
     }
 
     #[test]

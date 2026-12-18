@@ -1902,7 +1902,20 @@ impl Checker {
                 }
                 Ty::Unknown
             }
-            Expr::StructInit { path, fields, .. } => {
+            Expr::StructInit {
+                path, fields, span, ..
+            } => {
+                if path.is_empty() {
+                    self.diagnostics.push(Diagnostic::error(
+                        "E0209",
+                        "cannot infer struct type for `.{ ... }` literal; add an explicit type annotation or struct name",
+                        *span,
+                    ));
+                    for (_, fe) in fields {
+                        let _ = self.check_expr(fe, scope, ctx);
+                    }
+                    return Ty::Unknown;
+                }
                 let sname = path.first().cloned().unwrap_or_default();
                 let expected_fields = if path.len() == 1 {
                     self.struct_fields.get(&sname).cloned()
@@ -4316,5 +4329,256 @@ fn estimate_expr_cycles(expr: &Expr) -> u64 {
         Expr::OrElse { expr, fallback, .. } => {
             2 + estimate_expr_cycles(expr) + estimate_stmts_wcet_cycles(fallback)
         }
+    }
+}
+
+/// Resolves inferred composite struct literals (`.{ field: val, ... }`, parsed with empty `path`)
+/// using contextual expected struct types from `let` annotations, function return types, call
+/// parameter types, assignments, and nested struct field definitions.
+pub fn resolve_inferred_struct_inits(module: &mut Module) {
+    let mut struct_fields: BTreeMap<String, BTreeMap<String, String>> = BTreeMap::new();
+    let mut fn_params: BTreeMap<String, Vec<String>> = BTreeMap::new();
+
+    for item in &module.items {
+        match item {
+            Item::TypeDecl {
+                name,
+                body: TypeDefBody::Struct(fields),
+                ..
+            } => {
+                let mut fmp = BTreeMap::new();
+                for f in fields {
+                    fmp.insert(f.name.clone(), f.ty.name.clone());
+                }
+                struct_fields.insert(name.clone(), fmp);
+            }
+            Item::FnDecl(f) => {
+                fn_params.insert(
+                    f.name.clone(),
+                    f.params.iter().map(|p| p.ty.name.clone()).collect(),
+                );
+            }
+            Item::ImplDecl { methods, .. } => {
+                for m in methods {
+                    fn_params.insert(
+                        m.name.clone(),
+                        m.params.iter().map(|p| p.ty.name.clone()).collect(),
+                    );
+                }
+            }
+            _ => {}
+        }
+    }
+
+    for item in &mut module.items {
+        match item {
+            Item::FnDecl(f) => resolve_fn_struct_inits(f, &struct_fields, &fn_params),
+            Item::ImplDecl { methods, .. } => {
+                for m in methods {
+                    resolve_fn_struct_inits(m, &struct_fields, &fn_params);
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+fn resolve_fn_struct_inits(
+    f: &mut FnDecl,
+    struct_fields: &BTreeMap<String, BTreeMap<String, String>>,
+    fn_params: &BTreeMap<String, Vec<String>>,
+) {
+    let ret_ty = f
+        .ret_ty
+        .as_ref()
+        .map(|t| t.name.as_str())
+        .filter(|n| struct_fields.contains_key(*n));
+    let mut locals: BTreeMap<String, String> = BTreeMap::new();
+    for p in &f.params {
+        if struct_fields.contains_key(&p.ty.name) {
+            locals.insert(p.name.clone(), p.ty.name.clone());
+        }
+    }
+    resolve_stmts_struct_inits(&mut f.body, ret_ty, &mut locals, struct_fields, fn_params);
+}
+
+fn resolve_stmts_struct_inits(
+    stmts: &mut [Stmt],
+    ret_ty: Option<&str>,
+    locals: &mut BTreeMap<String, String>,
+    struct_fields: &BTreeMap<String, BTreeMap<String, String>>,
+    fn_params: &BTreeMap<String, Vec<String>>,
+) {
+    for st in stmts {
+        match st {
+            Stmt::Let { name, ty, init, .. } => {
+                let expected = ty
+                    .as_ref()
+                    .map(|t| t.name.as_str())
+                    .filter(|n| struct_fields.contains_key(*n));
+                resolve_expr_struct_inits(init, expected, struct_fields, fn_params);
+                if let Some(sn) = expected {
+                    locals.insert(name.clone(), sn.to_string());
+                } else if let Expr::StructInit { path, .. } = init.as_ref() {
+                    if let Some(first) = path.first() {
+                        if struct_fields.contains_key(first) {
+                            locals.insert(name.clone(), first.clone());
+                        }
+                    }
+                }
+            }
+            Stmt::TupleLet { init, .. } => {
+                resolve_expr_struct_inits(init, None, struct_fields, fn_params);
+            }
+            Stmt::Assign { target, value, .. } => {
+                let expected = locals.get(target).map(String::as_str);
+                resolve_expr_struct_inits(value, expected, struct_fields, fn_params);
+            }
+            Stmt::IndexAssign { index, value, .. } => {
+                resolve_expr_struct_inits(index, None, struct_fields, fn_params);
+                resolve_expr_struct_inits(value, None, struct_fields, fn_params);
+            }
+            Stmt::Return { expr: Some(e), .. } => {
+                resolve_expr_struct_inits(e, ret_ty, struct_fields, fn_params);
+            }
+            Stmt::Expr { expr, .. } | Stmt::Defer { expr, .. } => {
+                resolve_expr_struct_inits(expr, None, struct_fields, fn_params);
+            }
+            Stmt::If {
+                cond,
+                then_body,
+                else_body,
+                ..
+            } => {
+                resolve_expr_struct_inits(cond, None, struct_fields, fn_params);
+                resolve_stmts_struct_inits(then_body, ret_ty, locals, struct_fields, fn_params);
+                resolve_stmts_struct_inits(else_body, ret_ty, locals, struct_fields, fn_params);
+            }
+            Stmt::While { cond, body, .. } => {
+                resolve_expr_struct_inits(cond, None, struct_fields, fn_params);
+                resolve_stmts_struct_inits(body, ret_ty, locals, struct_fields, fn_params);
+            }
+            Stmt::ForRange {
+                start, end, body, ..
+            } => {
+                resolve_expr_struct_inits(start, None, struct_fields, fn_params);
+                resolve_expr_struct_inits(end, None, struct_fields, fn_params);
+                resolve_stmts_struct_inits(body, ret_ty, locals, struct_fields, fn_params);
+            }
+            Stmt::ForIn { iter, body, .. } => {
+                resolve_expr_struct_inits(iter, None, struct_fields, fn_params);
+                resolve_stmts_struct_inits(body, ret_ty, locals, struct_fields, fn_params);
+            }
+            Stmt::Match {
+                scrutinee, arms, ..
+            } => {
+                resolve_expr_struct_inits(scrutinee, None, struct_fields, fn_params);
+                for arm in arms {
+                    resolve_stmts_struct_inits(&mut arm.body, ret_ty, locals, struct_fields, fn_params);
+                }
+            }
+            Stmt::GhostBlock { body, .. } => {
+                resolve_stmts_struct_inits(body, ret_ty, locals, struct_fields, fn_params);
+            }
+            _ => {}
+        }
+    }
+}
+
+fn resolve_expr_struct_inits(
+    expr: &mut Expr,
+    expected: Option<&str>,
+    struct_fields: &BTreeMap<String, BTreeMap<String, String>>,
+    fn_params: &BTreeMap<String, Vec<String>>,
+) {
+    match expr {
+        Expr::StructInit { path, fields, .. } => {
+            if path.is_empty() {
+                if let Some(sname) = expected {
+                    path.push(sname.to_string());
+                }
+            }
+            let cur_struct = path.first().map(String::as_str);
+            for (fname, fexpr) in fields {
+                let f_expected = cur_struct
+                    .and_then(|sn| struct_fields.get(sn))
+                    .and_then(|fm| fm.get(fname))
+                    .map(String::as_str)
+                    .filter(|n| struct_fields.contains_key(*n));
+                resolve_expr_struct_inits(fexpr, f_expected, struct_fields, fn_params);
+            }
+        }
+        Expr::Call { callee, args, .. } => {
+            resolve_expr_struct_inits(callee, None, struct_fields, fn_params);
+            let cname = match callee.as_ref() {
+                Expr::Path { segments, .. } if segments.len() == 1 => Some(segments[0].as_str()),
+                _ => None,
+            };
+            let param_tys = cname.and_then(|n| fn_params.get(n));
+            for (idx, a) in args.iter_mut().enumerate() {
+                let p_expected = param_tys
+                    .and_then(|ps| ps.get(idx))
+                    .map(String::as_str)
+                    .filter(|n| struct_fields.contains_key(*n));
+                resolve_expr_struct_inits(&mut a.expr, p_expected, struct_fields, fn_params);
+            }
+        }
+        Expr::MethodCall {
+            receiver,
+            method,
+            args,
+            ..
+        } => {
+            resolve_expr_struct_inits(receiver, None, struct_fields, fn_params);
+            let param_tys = fn_params.get(method);
+            for (idx, a) in args.iter_mut().enumerate() {
+                let p_expected = param_tys
+                    .and_then(|ps| ps.get(idx + 1))
+                    .map(String::as_str)
+                    .filter(|n| struct_fields.contains_key(*n));
+                resolve_expr_struct_inits(&mut a.expr, p_expected, struct_fields, fn_params);
+            }
+        }
+        Expr::IfExpr {
+            cond,
+            then_expr,
+            else_expr,
+            ..
+        } => {
+            resolve_expr_struct_inits(cond, None, struct_fields, fn_params);
+            resolve_expr_struct_inits(then_expr, expected, struct_fields, fn_params);
+            resolve_expr_struct_inits(else_expr, expected, struct_fields, fn_params);
+        }
+        Expr::Binary { lhs, rhs, .. } => {
+            resolve_expr_struct_inits(lhs, None, struct_fields, fn_params);
+            resolve_expr_struct_inits(rhs, None, struct_fields, fn_params);
+        }
+        Expr::UnaryNeg { inner, .. }
+        | Expr::UnaryNot { inner, .. }
+        | Expr::Try { inner, .. } => {
+            resolve_expr_struct_inits(inner, None, struct_fields, fn_params);
+        }
+        Expr::FieldAccess { receiver, .. } => {
+            resolve_expr_struct_inits(receiver, None, struct_fields, fn_params);
+        }
+        Expr::Index {
+            receiver, index, ..
+        } => {
+            resolve_expr_struct_inits(receiver, None, struct_fields, fn_params);
+            resolve_expr_struct_inits(index, None, struct_fields, fn_params);
+        }
+        Expr::ArrayLit { elements, .. } | Expr::Tuple { elements, .. } => {
+            for e in elements {
+                resolve_expr_struct_inits(e, None, struct_fields, fn_params);
+            }
+        }
+        Expr::Closure { body, .. } => {
+            resolve_expr_struct_inits(body, None, struct_fields, fn_params);
+        }
+        Expr::Block { stmts, .. } => {
+            let mut sub_locals = BTreeMap::new();
+            resolve_stmts_struct_inits(stmts, expected, &mut sub_locals, struct_fields, fn_params);
+        }
+        _ => {}
     }
 }

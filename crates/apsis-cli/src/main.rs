@@ -6,6 +6,8 @@ use std::env;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::thread;
 use std::time::Instant;
 
 use apsis_codegen::{emit_target_binary, Target};
@@ -35,6 +37,52 @@ fn collect_apsis_files(path: &Path, out: &mut Vec<PathBuf>) -> std::io::Result<(
     Ok(())
 }
 
+/// Evaluate `f` across `items` using a zero-dependency `std::thread::scope` work-stealing pool
+/// sized to `std::thread::available_parallelism()`, returning results in exact input order.
+fn parallel_map<T: Sync, R: Send>(items: &[T], f: impl Fn(&T) -> R + Sync) -> Vec<R> {
+    let n = items.len();
+    if n <= 1 {
+        return items.iter().map(f).collect();
+    }
+    let workers = thread::available_parallelism()
+        .map(|p| p.get())
+        .unwrap_or(1)
+        .min(n);
+    if workers <= 1 {
+        return items.iter().map(f).collect();
+    }
+
+    let next = AtomicUsize::new(0);
+    let f_ref = &f;
+    let next_ref = &next;
+    let mut indexed: Vec<(usize, R)> = Vec::with_capacity(n);
+
+    thread::scope(|s| {
+        let mut handles = Vec::with_capacity(workers);
+        for _ in 0..workers {
+            handles.push(s.spawn(move || {
+                let mut local = Vec::new();
+                loop {
+                    let idx = next_ref.fetch_add(1, Ordering::Relaxed);
+                    if idx >= n {
+                        break;
+                    }
+                    local.push((idx, f_ref(&items[idx])));
+                }
+                local
+            }));
+        }
+        for h in handles {
+            if let Ok(part) = h.join() {
+                indexed.extend(part);
+            }
+        }
+    });
+
+    indexed.sort_by_key(|(i, _)| *i);
+    indexed.into_iter().map(|(_, r)| r).collect()
+}
+
 fn print_usage() {
     eprintln!(
         "apsis 0.1.0 — Zero-LLVM Sovereign Compiler, LSP & Verifier (https://apsislang.org)\n\
@@ -48,7 +96,7 @@ fn print_usage() {
          \x20 apsis run <file.apsis> [--record <trace.apsislog>]        Compile to ApsisIR (with autodiff & @crystallize) and run `main`\n\
          \x20 apsis replay <trace.apsislog> <file.apsis>                Deterministically replay & verify hash-chained flight log\n\
          \x20 apsis replay --verify <trace.apsislog>                    Verify SHA-256 hash chain integrity of a flight log standalone\n\
-         \x20 apsis build <file.apsis> [-o <out>] [--target <target>] [--cert] [--emit-header] Emit Zero-LLVM binary (`macos-arm64`, `ios-arm64`, `android-arm64`, `linux-arm64`, `linux-x86_64`, `windows-x86_64`, `linux-riscv64`, `freestanding-arm64`, `freestanding-riscv64`, `wasm32`, `ptx`, `metal`, `spirv`, `wgsl`, `qasm3`, `qir`, `r1cs`) + optional `.apsiscert` & C/Swift/JNI `.h`\n\
+         \x20 apsis build <file.apsis> [-o <out>] [--target <target>] [--cert] [--emit-header] Emit Zero-LLVM binary (`macos-arm64`, `ios-arm64`, `android-arm64`, `linux-arm64`, `linux-x86_64`, `windows-x86_64`, `linux-riscv64`, `freestanding-arm64`, `freestanding-riscv64`, `wasm32`, `wasip1`, `ptx`, `metal`, `spirv`, `wgsl`, `qasm3`, `qir`, `r1cs`) + optional `.apsiscert` & C/Swift/JNI `.h`\n\
          \x20 apsis verify-cert <binary> <file.apsiscert>               Verify SHA3-256 Proof-Carrying Binary certificate offline\n\
          \x20 apsis audit [file | dir]... [--json]                      Run static security, constant-time, enclave & envelope audit\n\
          \x20 apsis bindgen <header.h> [-o <out.apsis>]                 Import C11 header declarations without Clang (`@import_c`)\n\
@@ -230,62 +278,120 @@ fn cmd_check(args: &[String]) -> ExitCode {
     };
 
     let t0 = Instant::now();
+
+    enum CheckFileOutcome {
+        ReadErr {
+            disp: String,
+            err: String,
+        },
+        Cached {
+            disp: String,
+            types: usize,
+            functions: usize,
+            contracts: usize,
+        },
+        Checked {
+            disp: String,
+            src: String,
+            types: usize,
+            functions: usize,
+            units: usize,
+            spaces: usize,
+            contracts: usize,
+        },
+        CheckErr {
+            disp: String,
+            src: String,
+            diags: Vec<apsis_core::diag::Diagnostic>,
+        },
+    }
+
+    let lock_ref = &lock;
+    let outcomes = parallel_map(&files, |file| {
+        let disp = file.display().to_string();
+        let src = match fs::read_to_string(file) {
+            Ok(s) => s,
+            Err(e) => {
+                return CheckFileOutcome::ReadErr {
+                    disp,
+                    err: e.to_string(),
+                };
+            }
+        };
+
+        if use_lock {
+            if let Some(hit) = lock_ref.check_hit(&disp, &src) {
+                return CheckFileOutcome::Cached {
+                    disp,
+                    types: hit.types,
+                    functions: hit.functions,
+                    contracts: hit.contracts,
+                };
+            }
+        }
+
+        match check_file(file) {
+            Ok((_, _, summary)) => CheckFileOutcome::Checked {
+                disp,
+                src,
+                types: summary.types,
+                functions: summary.functions,
+                units: summary.units,
+                spaces: summary.spaces,
+                contracts: summary.contracts_verified,
+            },
+            Err(diags) => CheckFileOutcome::CheckErr { disp, src, diags },
+        }
+    });
+
     let mut failed = 0usize;
     let mut total_fns = 0usize;
     let mut total_types = 0usize;
     let mut total_contracts = 0usize;
     let mut cache_hits = 0usize;
 
-    for file in &files {
-        let disp = file.display().to_string();
-        let src = match fs::read_to_string(file) {
-            Ok(s) => s,
-            Err(e) => {
-                eprintln!("error: failed to read `{disp}`: {e}");
+    for outcome in outcomes {
+        match outcome {
+            CheckFileOutcome::ReadErr { disp, err } => {
+                eprintln!("error: failed to read `{disp}`: {err}");
                 failed += 1;
-                continue;
             }
-        };
-
-        if use_lock {
-            if let Some(hit) = lock.check_hit(&disp, &src) {
+            CheckFileOutcome::Cached {
+                disp,
+                types,
+                functions,
+                contracts,
+            } => {
                 cache_hits += 1;
-                total_fns += hit.functions;
-                total_types += hit.types;
-                total_contracts += hit.contracts;
+                total_fns += functions;
+                total_types += types;
+                total_contracts += contracts;
                 println!(
                     "  \x1b[36m⚡\x1b[0m {} (cached in apsis.lock: {} types, {} fns, {} contracts)",
-                    disp, hit.types, hit.functions, hit.contracts
+                    disp, types, functions, contracts
                 );
-                continue;
             }
-        }
-
-        match check_file(file) {
-            Ok((_, _, summary)) => {
-                total_fns += summary.functions;
-                total_types += summary.types;
-                total_contracts += summary.contracts_verified;
+            CheckFileOutcome::Checked {
+                disp,
+                src,
+                types,
+                functions,
+                units,
+                spaces,
+                contracts,
+            } => {
+                total_fns += functions;
+                total_types += types;
+                total_contracts += contracts;
                 if use_lock {
-                    lock.record(
-                        &disp,
-                        &src,
-                        summary.types,
-                        summary.functions,
-                        summary.contracts_verified,
-                    );
+                    lock.record(&disp, &src, types, functions, contracts);
                 }
                 println!(
                     "  \x1b[32m✓\x1b[0m {} ({} types, {} fns, {} units, {} spaces, {} contracts)",
-                    disp,
-                    summary.types,
-                    summary.functions,
-                    summary.units,
-                    summary.spaces,
-                    summary.contracts_verified
+                    disp, types, functions, units, spaces, contracts
                 );
             }
-            Err(diags) => {
+            CheckFileOutcome::CheckErr { disp, src, diags } => {
                 failed += 1;
                 for d in diags {
                     eprint!("{}", d.render(&disp, &src));
@@ -785,7 +891,7 @@ fn cmd_build(args: &[String]) -> ExitCode {
                 };
                 let Some(parsed) = Target::parse(tname) else {
                     eprintln!(
-                        "error: unknown target `{tname}` (supported: `macos-arm64`, `ios-arm64`, `android-arm64`, `linux-arm64`, `linux-x86_64`, `windows-x86_64`, `linux-riscv64`, `freestanding-arm64`, `freestanding-riscv64`, `wasm32`, `ptx`, `metal`, `spirv`, `wgsl`, `qasm3`, `qir`, `r1cs`)"
+                        "error: unknown target `{tname}` (supported: `macos-arm64`, `ios-arm64`, `android-arm64`, `linux-arm64`, `linux-x86_64`, `windows-x86_64`, `linux-riscv64`, `freestanding-arm64`, `freestanding-riscv64`, `wasm32`, `wasip1`, `ptx`, `metal`, `spirv`, `wgsl`, `qasm3`, `qir`, `r1cs`)"
                     );
                     return ExitCode::FAILURE;
                 };
@@ -1223,20 +1329,26 @@ fn cmd_test(args: &[String]) -> ExitCode {
     }
 
     let t0 = Instant::now();
-    let mut passed = 0usize;
-    let mut failed = 0usize;
 
-    for file in &files {
+    enum TestFileOutcome {
+        CheckErr {
+            disp: String,
+            src: String,
+            diags: Vec<apsis_core::diag::Diagnostic>,
+        },
+        Ran {
+            disp: String,
+            results: Vec<(String, Result<(), String>)>,
+        },
+    }
+
+    let outcomes = parallel_map(&files, |file| {
         let disp = file.display().to_string();
         let (_, ast, _) = match check_file(file) {
             Ok(v) => v,
             Err(diags) => {
-                let s = fs::read_to_string(file).unwrap_or_default();
-                for d in diags {
-                    eprint!("{}", d.render(&disp, &s));
-                }
-                failed += 1;
-                continue;
+                let src = fs::read_to_string(file).unwrap_or_default();
+                return TestFileOutcome::CheckErr { disp, src, diags };
             }
         };
         let ir = lower_module(&ast);
@@ -1247,20 +1359,47 @@ fn cmd_test(args: &[String]) -> ExitCode {
             .map(|f| f.name.clone())
             .collect();
 
+        let mut results = Vec::with_capacity(test_names.len());
         for tname in test_names {
             let mut vm = Vm::new(&ir, Timeline::new_live());
             match vm.call_fn(&tname, Vec::new()) {
                 Ok((Val::Bool(false), _)) => {
-                    eprintln!("  \x1b[31m✗\x1b[0m {disp}::{tname} (returned false)");
-                    failed += 1;
+                    results.push((tname, Err("returned false".to_string())));
                 }
                 Ok(_) => {
-                    println!("  \x1b[32m✓\x1b[0m {disp}::{tname}");
-                    passed += 1;
+                    results.push((tname, Ok(())));
                 }
                 Err(e) => {
-                    eprintln!("  \x1b[31m✗\x1b[0m {disp}::{tname} ({e})");
-                    failed += 1;
+                    results.push((tname, Err(e.to_string())));
+                }
+            }
+        }
+        TestFileOutcome::Ran { disp, results }
+    });
+
+    let mut passed = 0usize;
+    let mut failed = 0usize;
+
+    for outcome in outcomes {
+        match outcome {
+            TestFileOutcome::CheckErr { disp, src, diags } => {
+                for d in diags {
+                    eprint!("{}", d.render(&disp, &src));
+                }
+                failed += 1;
+            }
+            TestFileOutcome::Ran { disp, results } => {
+                for (tname, res) in results {
+                    match res {
+                        Ok(()) => {
+                            println!("  \x1b[32m✓\x1b[0m {disp}::{tname}");
+                            passed += 1;
+                        }
+                        Err(msg) => {
+                            eprintln!("  \x1b[31m✗\x1b[0m {disp}::{tname} ({msg})");
+                            failed += 1;
+                        }
+                    }
                 }
             }
         }

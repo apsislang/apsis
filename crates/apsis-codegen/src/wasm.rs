@@ -5,21 +5,85 @@ use std::collections::BTreeMap;
 use apsis_ir::{IrFunction, IrModule, IrType, OpCode, ValueId};
 
 pub fn emit_wasm_module(module: &IrModule) -> Result<Vec<u8>, String> {
+    emit_wasm_inner(module, false)
+}
+
+/// Emits a standalone WASI Preview 1 (`wasm32-wasip1`) executable module with
+/// `wasi_snapshot_preview1::{fd_write, proc_exit}` imports, active `.rodata` string data
+/// section, real `print_str` / `print_i64` stdout, and exported `memory` + `_start`.
+pub fn emit_wasip1_module(module: &IrModule) -> Result<Vec<u8>, String> {
+    emit_wasm_inner(module, true)
+}
+
+struct WasiRodata {
+    /// Maps `(fn_name, str_pool_idx)` -> `(mem_offset, byte_len)` for `print_str` (with `\n`).
+    str_slices: BTreeMap<(String, u32), (u32, u32)>,
+    bytes: Vec<u8>,
+    fd_write_idx: u32,
+    print_i64_idx: u32,
+}
+
+fn emit_wasm_inner(module: &IrModule, is_wasi: bool) -> Result<Vec<u8>, String> {
     let mut fn_indices = BTreeMap::new();
     let ret_types: BTreeMap<String, IrType> =
         module.functions.iter().map(|f| (f.name.clone(), f.ret_ty)).collect();
     if let Some(e) = module.lowering_errors.first() {
         return Err(e.clone());
     }
+
+    // In WASI mode: func 0 = fd_write, func 1 = proc_exit, func 2 = __wasi_print_i64,
+    // funcs 3..3+N = user functions, func 3+N = _start.
+    let user_fn_base: u32 = if is_wasi { 3 } else { 0 };
     for (idx, f) in module.functions.iter().enumerate() {
-        fn_indices.insert(f.name.clone(), idx as u32);
+        fn_indices.insert(f.name.clone(), user_fn_base + (idx as u32));
     }
+
+    // Collect `.rodata` string slices starting at linear memory offset 64 in WASI mode.
+    let mut wasi_rodata = if is_wasi {
+        let mut bytes = Vec::new();
+        let mut str_slices = BTreeMap::new();
+        let mut cur_off = 64u32;
+        for f in &module.functions {
+            for (si, s) in f.str_pool.iter().enumerate() {
+                let mut line = s.as_bytes().to_vec();
+                line.push(b'\n');
+                let len = line.len() as u32;
+                str_slices.insert((f.name.clone(), si as u32), (cur_off, len));
+                bytes.extend_from_slice(&line);
+                cur_off += len;
+            }
+        }
+        Some(WasiRodata {
+            str_slices,
+            bytes,
+            fd_write_idx: 0,
+            print_i64_idx: 2,
+        })
+    } else {
+        None
+    };
+
+    let arena_init_sp: i32 = match &wasi_rodata {
+        Some(rd) => (((64 + rd.bytes.len()) + 15) & !15) as i32,
+        None => 16,
+    };
 
     let mut wasm = Vec::from(&b"\0asm\x01\x00\x00\x00"[..]);
 
     // Section 1: Type section
     let mut type_sec = Vec::new();
-    push_leb_u32(&mut type_sec, module.functions.len() as u32);
+    let extra_types: u32 = if is_wasi { 4 } else { 0 }; // fd_write, proc_exit, __wasi_print_i64, _start
+    push_leb_u32(&mut type_sec, extra_types + (module.functions.len() as u32));
+    if is_wasi {
+        // type 0: fd_write(i32, i32, i32, i32) -> i32
+        type_sec.extend_from_slice(&[0x60, 4, 0x7F, 0x7F, 0x7F, 0x7F, 1, 0x7F]);
+        // type 1: proc_exit(i32) -> ()
+        type_sec.extend_from_slice(&[0x60, 1, 0x7F, 0]);
+        // type 2: __wasi_print_i64(i64) -> ()
+        type_sec.extend_from_slice(&[0x60, 1, 0x7E, 0]);
+        // type 3: _start() -> ()
+        type_sec.extend_from_slice(&[0x60, 0, 0]);
+    }
     for f in &module.functions {
         type_sec.push(0x60); // func
         push_leb_u32(&mut type_sec, f.params.len() as u32);
@@ -35,44 +99,201 @@ pub fn emit_wasm_module(module: &IrModule) -> Result<Vec<u8>, String> {
     }
     push_section(&mut wasm, 1, &type_sec);
 
-    // Section 3: Function section
+    // Section 2: Import section (WASI Preview 1 only)
+    if is_wasi {
+        let mut imp_sec = Vec::new();
+        push_leb_u32(&mut imp_sec, 2);
+        // import "wasi_snapshot_preview1" "fd_write" (func (type 0))
+        push_wasm_str(&mut imp_sec, "wasi_snapshot_preview1");
+        push_wasm_str(&mut imp_sec, "fd_write");
+        imp_sec.push(0x00);
+        push_leb_u32(&mut imp_sec, 0);
+        // import "wasi_snapshot_preview1" "proc_exit" (func (type 1))
+        push_wasm_str(&mut imp_sec, "wasi_snapshot_preview1");
+        push_wasm_str(&mut imp_sec, "proc_exit");
+        imp_sec.push(0x00);
+        push_leb_u32(&mut imp_sec, 1);
+        push_section(&mut wasm, 2, &imp_sec);
+    }
+
+    // Section 3: Function section (defined functions only)
     let mut func_sec = Vec::new();
-    push_leb_u32(&mut func_sec, module.functions.len() as u32);
+    let defined_count = if is_wasi {
+        module.functions.len() + 2 // __wasi_print_i64 + user fns + _start
+    } else {
+        module.functions.len()
+    };
+    push_leb_u32(&mut func_sec, defined_count as u32);
+    if is_wasi {
+        push_leb_u32(&mut func_sec, 2); // __wasi_print_i64 (type 2)
+    }
     for i in 0..module.functions.len() {
-        push_leb_u32(&mut func_sec, i as u32);
+        push_leb_u32(&mut func_sec, extra_types + (i as u32));
+    }
+    if is_wasi {
+        push_leb_u32(&mut func_sec, 3); // _start (type 3)
     }
     push_section(&mut wasm, 3, &func_sec);
 
-    // Section 5: Memory section (16 pages = 1 MiB linear memory for deterministic Arenas)
+    // Section 5: Memory section (16 pages = 1 MiB linear memory for deterministic Arenas & WASI I/O)
     let mem_sec = vec![1, 0x00, 16];
     push_section(&mut wasm, 5, &mem_sec);
 
-    // Section 6: Global section (global 0: mutable i32 `__arena_sp` initialized to 16)
-    let glob_sec = vec![1, 0x7F, 0x01, 0x41, 16, 0x0B];
+    // Section 6: Global section (global 0: mutable i32 `__arena_sp`)
+    let mut glob_sec = vec![1, 0x7F, 0x01, 0x41];
+    push_leb_i32(&mut glob_sec, arena_init_sp);
+    glob_sec.push(0x0B);
     push_section(&mut wasm, 6, &glob_sec);
 
-    // Section 7: Export section (export every Apsis function for Wasm playground inspection)
+    // Section 7: Export section
     let mut exp_sec = Vec::new();
-    push_leb_u32(&mut exp_sec, module.functions.len() as u32);
-    for (idx, f) in module.functions.iter().enumerate() {
-        push_leb_u32(&mut exp_sec, f.name.len() as u32);
-        exp_sec.extend_from_slice(f.name.as_bytes());
+    let exp_count = if is_wasi {
+        module.functions.len() + 2 // "memory" + "_start" + user functions
+    } else {
+        module.functions.len()
+    };
+    push_leb_u32(&mut exp_sec, exp_count as u32);
+    if is_wasi {
+        push_wasm_str(&mut exp_sec, "memory");
+        exp_sec.push(0x02); // memory export
+        push_leb_u32(&mut exp_sec, 0);
+
+        let start_fn_idx = user_fn_base + (module.functions.len() as u32);
+        push_wasm_str(&mut exp_sec, "_start");
         exp_sec.push(0x00); // func export
-        push_leb_u32(&mut exp_sec, idx as u32);
+        push_leb_u32(&mut exp_sec, start_fn_idx);
+    }
+    for (idx, f) in module.functions.iter().enumerate() {
+        push_wasm_str(&mut exp_sec, &f.name);
+        exp_sec.push(0x00); // func export
+        push_leb_u32(&mut exp_sec, user_fn_base + (idx as u32));
     }
     push_section(&mut wasm, 7, &exp_sec);
 
     // Section 10: Code section
     let mut code_sec = Vec::new();
-    push_leb_u32(&mut code_sec, module.functions.len() as u32);
+    push_leb_u32(&mut code_sec, defined_count as u32);
+    if is_wasi {
+        let helper_body = emit_wasi_print_i64_helper();
+        push_leb_u32(&mut code_sec, helper_body.len() as u32);
+        code_sec.extend_from_slice(&helper_body);
+    }
     for f in &module.functions {
-        let body = emit_wasm_fn_body(f, &fn_indices, &ret_types)?;
+        let body = emit_wasm_fn_body(f, &fn_indices, &ret_types, wasi_rodata.as_ref())?;
         push_leb_u32(&mut code_sec, body.len() as u32);
         code_sec.extend_from_slice(&body);
     }
+    if is_wasi {
+        let start_body = emit_wasi_start_body(module, &fn_indices);
+        push_leb_u32(&mut code_sec, start_body.len() as u32);
+        code_sec.extend_from_slice(&start_body);
+    }
     push_section(&mut wasm, 10, &code_sec);
 
+    // Section 11: Active Data section for WASI `.rodata` strings at offset 64
+    if let Some(rd) = wasi_rodata.take() {
+        if !rd.bytes.is_empty() {
+            let mut data_sec = Vec::new();
+            push_leb_u32(&mut data_sec, 1); // 1 active segment
+            data_sec.push(0x00); // memory 0, active
+            data_sec.push(0x41); // i32.const 64
+            push_leb_i32(&mut data_sec, 64);
+            data_sec.push(0x0B); // end expr
+            push_leb_u32(&mut data_sec, rd.bytes.len() as u32);
+            data_sec.extend_from_slice(&rd.bytes);
+            push_section(&mut wasm, 11, &data_sec);
+        }
+    }
+
     Ok(wasm)
+}
+
+fn push_wasm_str(out: &mut Vec<u8>, s: &str) {
+    push_leb_u32(out, s.len() as u32);
+    out.extend_from_slice(s.as_bytes());
+}
+
+fn emit_wasi_start_body(module: &IrModule, fn_indices: &BTreeMap<String, u32>) -> Vec<u8> {
+    let mut b = vec![0]; // 0 locals
+    if let Some(&main_idx) = fn_indices.get("main") {
+        let main_ret = module
+            .functions
+            .iter()
+            .find(|f| f.name == "main")
+            .map(|f| f.ret_ty)
+            .unwrap_or(IrType::Void);
+        b.push(0x10); // call main
+        push_leb_u32(&mut b, main_idx);
+        match main_ret {
+            IrType::Void => {
+                b.push(0x41); // i32.const 0
+                push_leb_i32(&mut b, 0);
+            }
+            IrType::F64 => {
+                b.push(0xA8); // i32.trunc_f64_s
+            }
+            _ => {
+                b.push(0xA7); // i32.wrap_i64
+            }
+        }
+    } else {
+        b.push(0x41); // i32.const 0
+        push_leb_i32(&mut b, 0);
+    }
+    b.push(0x10); // call proc_exit (func 1)
+    push_leb_u32(&mut b, 1);
+    b.push(0x0B); // end
+    b
+}
+
+/// Emits `__wasi_print_i64(param 0: i64)` which formats signed `i64` + `\n` into
+/// linear memory `16..64` and invokes `wasi_snapshot_preview1::fd_write(1, 0, 1, 8)`.
+fn emit_wasi_print_i64_helper() -> Vec<u8> {
+    // locals: 1: i32 pos (starts at 63), 2: i64 v, 3: i32 is_neg
+    let mut b = Vec::new();
+    push_leb_u32(&mut b, 3);
+    b.extend_from_slice(&[1, 0x7F, 1, 0x7E, 1, 0x7F]);
+
+    // mem[63] = '\n' (10); pos = 63
+    b.extend_from_slice(&[0x41, 63, 0x41, 10, 0x3A, 0x00, 0x00]); // i32.store8
+    b.extend_from_slice(&[0x41, 63, 0x21, 1]); // local.set 1 (pos)
+
+    // v = param 0; is_neg = 0
+    b.extend_from_slice(&[0x20, 0, 0x21, 2]);
+    b.extend_from_slice(&[0x41, 0, 0x21, 3]);
+
+    // if v < 0 { is_neg = 1; v = 0 - v }
+    b.extend_from_slice(&[0x20, 2, 0x42, 0, 0x53]); // i64.lt_s
+    b.extend_from_slice(&[0x04, 0x40]);
+    b.extend_from_slice(&[0x41, 1, 0x21, 3]);
+    b.extend_from_slice(&[0x42, 0, 0x20, 2, 0x7D, 0x21, 2]); // v = 0 - v
+    b.push(0x0B);
+
+    // do-while loop: write digits backwards from pos-1
+    b.extend_from_slice(&[0x03, 0x40]); // loop
+    b.extend_from_slice(&[0x20, 1, 0x41, 1, 0x6B, 0x22, 1]); // pos = pos - 1 (tee)
+    // digit = 48 + i32.wrap_i64(v % 10)
+    b.extend_from_slice(&[0x20, 2, 0x42, 10, 0x82, 0xA7, 0x41, 48, 0x6A]); // i64.rem_u -> i32 + '0'
+    b.extend_from_slice(&[0x3A, 0x00, 0x00]); // mem[pos] = digit
+    b.extend_from_slice(&[0x20, 2, 0x42, 10, 0x80, 0x22, 2]); // v = v / 10 (i64.div_u)
+    b.extend_from_slice(&[0x42, 0, 0x52, 0x0D, 0]); // if v != 0 br 0 (continue loop)
+    b.push(0x0B); // end loop
+
+    // if is_neg != 0 { pos -= 1; mem[pos] = '-' (45) }
+    b.extend_from_slice(&[0x20, 3, 0x04, 0x40]);
+    b.extend_from_slice(&[0x20, 1, 0x41, 1, 0x6B, 0x22, 1]);
+    b.extend_from_slice(&[0x41, 45, 0x3A, 0x00, 0x00]);
+    b.push(0x0B);
+
+    // iovec at 0..8: [0] = pos, [4] = 64 - pos
+    b.extend_from_slice(&[0x41, 0, 0x20, 1, 0x36, 0x02, 0x00]);
+    b.extend_from_slice(&[0x41, 4, 0x41]);
+    push_leb_i32(&mut b, 64);
+    b.extend_from_slice(&[0x20, 1, 0x6B, 0x36, 0x02, 0x00]);
+    // fd_write(1, 0, 1, 8); drop
+    b.extend_from_slice(&[0x41, 1, 0x41, 0, 0x41, 1, 0x41, 8, 0x10, 0, 0x1A]);
+    b.push(0x0B);
+    b
 }
 
 fn wasm_valtype(ty: IrType) -> u8 {
@@ -86,6 +307,7 @@ fn emit_wasm_fn_body(
     f: &IrFunction,
     fn_indices: &BTreeMap<String, u32>,
     ret_types: &BTreeMap<String, IrType>,
+    wasi_rodata: Option<&WasiRodata>,
 ) -> Result<Vec<u8>, String> {
     let callee_returns_value = |name: &str| ret_types.get(name).is_some_and(|t| *t != IrType::Void);
     // Map each SSA `ValueId` and mutable `slot` to a Wasm local index after parameters
@@ -519,6 +741,42 @@ fn emit_wasm_fn_body(
                             continue;
                         }
                         "budget_close" if c.args.len() == 1 => {
+                            continue;
+                        }
+                        "print_str" if c.args.len() == 1 => {
+                            if let Some(rd) = wasi_rodata {
+                                let arg_op = f.ops[c.args[0] as usize];
+                                if arg_op.opcode == OpCode::ConstStr {
+                                    if let Some(&(ptr, len)) =
+                                        rd.str_slices.get(&(f.name.clone(), arg_op.a))
+                                    {
+                                        // iovec[0] = ptr, iovec[4] = len; fd_write(1, 0, 1, 8)
+                                        body.push(0x41);
+                                        push_leb_i32(&mut body, 0);
+                                        body.push(0x41);
+                                        push_leb_i32(&mut body, ptr as i32);
+                                        body.extend_from_slice(&[0x36, 0x02, 0x00]);
+                                        body.push(0x41);
+                                        push_leb_i32(&mut body, 4);
+                                        body.push(0x41);
+                                        push_leb_i32(&mut body, len as i32);
+                                        body.extend_from_slice(&[0x36, 0x02, 0x00]);
+                                        body.extend_from_slice(&[0x41, 1, 0x41, 0, 0x41, 1, 0x41, 8]);
+                                        body.push(0x10);
+                                        push_leb_u32(&mut body, rd.fd_write_idx);
+                                        body.push(0x1A); // drop
+                                    }
+                                }
+                            }
+                            continue;
+                        }
+                        "print_i64" if c.args.len() == 1 => {
+                            if let Some(rd) = wasi_rodata {
+                                body.push(0x20);
+                                push_leb_u32(&mut body, reg_local(c.args[0]));
+                                body.push(0x10);
+                                push_leb_u32(&mut body, rd.print_i64_idx);
+                            }
                             continue;
                         }
                         "i64_to_f64" if c.args.len() == 1 => {
