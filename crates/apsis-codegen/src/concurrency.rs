@@ -318,6 +318,8 @@ fn empty_fn(name: String, params: Vec<(String, IrType, bool)>, num_locals: u32) 
         name,
         is_shader: false,
         is_test: false,
+        is_bench: false,
+        is_fuzz: false,
         is_const: false,
         crystallize_min_traces: None,
         params,

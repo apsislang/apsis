@@ -315,6 +315,17 @@ impl Monomorphizer {
                     self.rewrite_stmt(s);
                 }
             }
+            Stmt::Guard {
+                cond, else_body, ..
+            } => {
+                self.rewrite_expr(cond);
+                for s in else_body {
+                    self.rewrite_stmt(s);
+                }
+            }
+            Stmt::ErrDefer { expr, .. } => {
+                self.rewrite_expr(expr);
+            }
             Stmt::While {
                 cond,
                 invariant,
@@ -547,6 +558,15 @@ fn subst_stmt(stmt: &mut Stmt, subst: &BTreeMap<String, TypeExpr>) {
                 subst_stmt(s, subst);
             }
         }
+        Stmt::Guard {
+            cond, else_body, ..
+        } => {
+            subst_expr(cond, subst);
+            for s in else_body {
+                subst_stmt(s, subst);
+            }
+        }
+        Stmt::ErrDefer { expr, .. } => subst_expr(expr, subst),
         Stmt::While {
             cond,
             invariant,

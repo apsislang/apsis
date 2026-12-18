@@ -277,11 +277,11 @@ Apsis is explicitly designed so that its entire compiler (`apsisc`), multi-level
 
 ## 13. Stage-0 Implementation Status & Extensions
 
-Stage-0 of this specification is **feature-complete** in the pure-Rust seed toolchain (`apsis-core`, `apsis-ir`, `apsis-codegen`, `apsis-wasm`, `apsis-cli`) across **62 golden examples**, **18 codegen targets**, and **140 automated tests**:
+Stage-0 of this specification is **feature-complete** in the pure-Rust seed toolchain (`apsis-core`, `apsis-ir`, `apsis-codegen`, `apsis-wasm`, `apsis-cli`) across **63 golden examples**, **18 codegen targets**, and **141 automated tests**:
 
 | Spec Section | Status | Notes |
 | :--- | :---: | :--- |
-| §2 Syntax, ADTs, `match`, `?`, `\|>`, `or { ... }`, `.{ ... }`, `@embed_file`, `@static_assert` | ✅ Implemented | Includes Go-1.28-style inferred composite struct literals `.{ field: val }` (`E0209`), V-inspired `or { ... }` blocks, compile-time `@embed_file` (`E0023`), `@strict_unused` (`E0515`), and module-level `@static_assert` (`E0516`). |
+| §2 Syntax, ADTs, `match`, `?`, `\|>`, `or { ... }`, `.{ ... }`, `.Variant`, `guard`, `errdefer` | ✅ Implemented | Includes inferred `.{ field: val }` (`E0209`), `.Variant` enum shorthand (`E0210`), struct destructuring `{ x, y } := pt`, `guard ... else` (`E0315`), `errdefer` (`E0316`), labeled loops (`E0317`), wrapping/saturating ops (`+%`/`+\|`), `@endian(big)` (`E0429`) + `bswap*`, proven `unreachable()` (`E0517`), `@bench`/`@fuzz`, `@embed_file` (`E0023`), `@strict_unused` (`E0515`), and `@static_assert` (`E0516`). |
 | §3 MVS (`let`/`inout`/`take`), `~Arena`, `@layout`, `@envelope`, `@enclave`, `@isr`, Profiles | ✅ Implemented | Includes Hylo `inout s.field`/`inout arr[i]` projections (`E0304`), cycle-accurate `@envelope(wcet)` estimator (`E0416`), `@isr(irq: N)` (`E0427`), and 8 certification profiles (`E0420`–`E0422`). |
 | §4 Two-Tier Verification, Refinements, `distinct`, `ghost`, `trait`/`impl`/`where` | ✅ Implemented | In-tree difference-logic + nonlinear/BV interval SMT prover + SMT-LIB2 / optional Z3 bridge with SPARK AoRTE (`E0509`–`E0514`), `old(x)`, `decreases`, `invariant`, `@depends`, and `apsis repair`. |
 | §5 Effects (`with !Eff`), `handle ... with`, `Untrusted`/`Claim`/`Secret`, `@crystallize` | ✅ Implemented | Extended with Koka effect polymorphism (`with !E`), AURA `@authorize(Role)` + `~Grant` (`E0425`), and Austral `import ... allow !Pure` / `@no_ambient_effects` (`E0426`). |

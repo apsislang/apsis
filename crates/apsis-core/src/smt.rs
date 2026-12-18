@@ -367,6 +367,16 @@ fn eval_stmts(stmts: &[Stmt], env: &mut BTreeMap<String, f64>) -> Option<f64> {
                     return Some(ret);
                 }
             }
+            Stmt::Guard {
+                cond, else_body, ..
+            } => {
+                let c = eval_expr(cond, env)?;
+                if c <= 0.5 {
+                    if let Some(ret) = eval_stmts(else_body, env) {
+                        return Some(ret);
+                    }
+                }
+            }
             Stmt::Return { expr, .. } => {
                 return match expr {
                     Some(e) => eval_expr(e, env),
@@ -377,6 +387,7 @@ fn eval_stmts(stmts: &[Stmt], env: &mut BTreeMap<String, f64>) -> Option<f64> {
                 let _ = eval_expr(expr, env)?;
             }
             Stmt::Defer { .. }
+            | Stmt::ErrDefer { .. }
             | Stmt::Break { .. }
             | Stmt::Continue { .. }
             | Stmt::GhostBlock { .. } => {}
@@ -506,6 +517,12 @@ fn eval_expr(expr: &Expr, env: &BTreeMap<String, f64>) -> Option<f64> {
                 BinOp::Add => l + r,
                 BinOp::Sub => l - r,
                 BinOp::Mul => l * r,
+                BinOp::WrapAdd => (l as i64).wrapping_add(r as i64) as f64,
+                BinOp::WrapSub => (l as i64).wrapping_sub(r as i64) as f64,
+                BinOp::WrapMul => (l as i64).wrapping_mul(r as i64) as f64,
+                BinOp::SatAdd => (l as i64).saturating_add(r as i64) as f64,
+                BinOp::SatSub => (l as i64).saturating_sub(r as i64) as f64,
+                BinOp::SatMul => (l as i64).saturating_mul(r as i64) as f64,
                 BinOp::Div => {
                     if r.abs() < 1e-15 {
                         return None;
@@ -995,6 +1012,20 @@ fn eval_stmts_interval(
                     (None, None) => {}
                 }
             }
+            Stmt::Guard {
+                cond, else_body, ..
+            } => {
+                let mut else_env = env.clone();
+                refine_interval_env(cond, false, &mut else_env);
+                if let Some(a) = eval_stmts_interval(else_body, &mut else_env, ctx) {
+                    joined_ret = Some(match joined_ret {
+                        Some(prev) => prev.join(a),
+                        None => a,
+                    });
+                }
+                refine_interval_env(cond, true, env);
+            }
+            Stmt::ErrDefer { .. } => {}
             Stmt::Return { expr, .. } => {
                 let r = match expr {
                     Some(e) => eval_expr_interval_inner(e, env, ctx)?,
@@ -1487,6 +1518,26 @@ fn verify_refinement_stmts(
                     env.insert(name.clone(), iv);
                 }
             }
+            Stmt::Guard {
+                cond, else_body, ..
+            } => {
+                check_expr_call_refinements(cond, env, ctx, diagnostics);
+                let mut else_env = env.clone();
+                refine_interval_env(cond, false, &mut else_env);
+                verify_refinement_stmts(
+                    else_body,
+                    &mut else_env,
+                    local_ranges,
+                    ret_range,
+                    ctx,
+                    fn_name,
+                    diagnostics,
+                );
+                refine_interval_env(cond, true, env);
+            }
+            Stmt::ErrDefer { expr, .. } => {
+                check_expr_call_refinements(expr, env, ctx, diagnostics);
+            }
             Stmt::Assign {
                 target,
                 op,
@@ -1831,6 +1882,18 @@ fn check_stmts_loop_invariants(
                     return false;
                 }
             }
+            Stmt::Guard {
+                cond, else_body, ..
+            } => {
+                if let Some(cv) = eval_expr(cond, env) {
+                    if cv <= 0.5 && check_stmts_loop_invariants(fn_name, else_body, env, diagnostics) {
+                        return true;
+                    }
+                } else {
+                    return false;
+                }
+            }
+            Stmt::ErrDefer { .. } => {}
             Stmt::While {
                 cond,
                 invariant,
@@ -2384,11 +2447,25 @@ fn check_stmts_precond_bounds(
                             } else {
                                 refine_interval_env(&args[0].expr, true, env);
                             }
+                        } else if segments.len() == 1
+                            && segments[0] == "unreachable"
+                            && args.is_empty()
+                        {
+                            let proven_impossible = env.values().any(|iv| iv.lo > iv.hi);
+                            if !proven_impossible {
+                                diagnostics.push(Diagnostic::error(
+                                    "E0517",
+                                    "proven `unreachable()` failed: SMT prover could not prove this path impossible under current interval state",
+                                    *span,
+                                ));
+                            }
                         }
                     }
                 }
             }
-            Stmt::Return { expr: Some(v), .. } | Stmt::Defer { expr: v, .. } => {
+            Stmt::Return { expr: Some(v), .. }
+            | Stmt::Defer { expr: v, .. }
+            | Stmt::ErrDefer { expr: v, .. } => {
                 check_expr_precond_bounds(
                     v,
                     env,
@@ -2398,6 +2475,32 @@ fn check_stmts_precond_bounds(
                     ctx,
                     diagnostics,
                 );
+            }
+            Stmt::Guard {
+                cond, else_body, ..
+            } => {
+                check_expr_precond_bounds(
+                    cond,
+                    env,
+                    array_lens,
+                    float_vars,
+                    int_types,
+                    ctx,
+                    diagnostics,
+                );
+                let mut else_env = env.clone();
+                refine_interval_env(cond, false, &mut else_env);
+                check_stmts_precond_bounds(
+                    else_body,
+                    &mut else_env,
+                    array_lens,
+                    float_vars,
+                    int_types,
+                    strict_profile,
+                    ctx,
+                    diagnostics,
+                );
+                refine_interval_env(cond, true, env);
             }
             Stmt::If {
                 cond,
@@ -2415,8 +2518,9 @@ fn check_stmts_precond_bounds(
                     ctx,
                     diagnostics,
                 );
+                let cond_pred = check_interval_predicate(cond, env);
                 if strict_profile {
-                    match check_interval_predicate(cond, env) {
+                    match cond_pred {
                         Some(true) if !else_body.is_empty() => {
                             diagnostics.push(Diagnostic::error(
                                 "E0514",
@@ -2436,6 +2540,9 @@ fn check_stmts_precond_bounds(
                 }
                 let mut tenv = env.clone();
                 refine_interval_env(cond, true, &mut tenv);
+                if cond_pred == Some(false) {
+                    tenv.insert("__unreachable".to_string(), Interval { lo: 1.0, hi: 0.0 });
+                }
                 let mut tarr = array_lens.clone();
                 let mut tflt = float_vars.clone();
                 let mut tint = int_types.clone();
@@ -2452,6 +2559,9 @@ fn check_stmts_precond_bounds(
                 if !else_body.is_empty() {
                     let mut eenv = env.clone();
                     refine_interval_env(cond, false, &mut eenv);
+                    if cond_pred == Some(true) {
+                        eenv.insert("__unreachable".to_string(), Interval { lo: 1.0, hi: 0.0 });
+                    }
                     let mut earr = array_lens.clone();
                     let mut eflt = float_vars.clone();
                     let mut eint = int_types.clone();

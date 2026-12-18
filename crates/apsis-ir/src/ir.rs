@@ -134,6 +134,8 @@ pub struct IrFunction {
     pub name: String,
     pub is_shader: bool,
     pub is_test: bool,
+    pub is_bench: bool,
+    pub is_fuzz: bool,
     pub is_const: bool,
     pub crystallize_min_traces: Option<usize>,
     pub params: Vec<(String, IrType, bool)>,
@@ -291,6 +293,8 @@ struct LayoutField {
 #[derive(Debug, Clone)]
 struct LayoutInfo {
     fields: Vec<LayoutField>,
+    bits: u32,
+    is_big_endian: bool,
 }
 
 fn collect_layout_types(ast: &Module) -> BTreeMap<String, LayoutInfo> {
@@ -306,6 +310,31 @@ fn collect_layout_types(ast: &Module) -> BTreeMap<String, LayoutInfo> {
             let has_layout = attrs.iter().any(|a| a.name == "layout");
             if !has_layout {
                 continue;
+            }
+            let mut bits = 64u32;
+            let mut is_big_endian = false;
+            for a in attrs {
+                if a.name == "layout" {
+                    for (k, v) in &a.args {
+                        if k.as_deref() == Some("bits") {
+                            if let Expr::IntLit { value, .. } = v {
+                                bits = (*value).clamp(8, 64) as u32;
+                            }
+                        }
+                    }
+                } else if a.name == "endian" {
+                    if let Some((_, v)) = a.args.first() {
+                        match v {
+                            Expr::Path { segments, .. } if segments.len() == 1 && segments[0] == "big" => {
+                                is_big_endian = true;
+                            }
+                            Expr::StringLit { value, .. } if value == "big" => {
+                                is_big_endian = true;
+                            }
+                            _ => {}
+                        }
+                    }
+                }
             }
             let mut lfields = Vec::new();
             let mut cursor: u32 = 0;
@@ -342,7 +371,14 @@ fn collect_layout_types(ast: &Module) -> BTreeMap<String, LayoutInfo> {
                     default_val,
                 });
             }
-            out.insert(name.clone(), LayoutInfo { fields: lfields });
+            out.insert(
+                name.clone(),
+                LayoutInfo {
+                    fields: lfields,
+                    bits,
+                    is_big_endian,
+                },
+            );
         }
     }
     out
@@ -886,6 +922,8 @@ fn specialize_effect_handlers(module: &mut IrModule) {
                 || f.name == "main"
                 || f.is_shader
                 || f.is_test
+                || f.is_bench
+                || f.is_fuzz
                 || referenced.contains(&f.name)
         });
     }
@@ -915,6 +953,11 @@ fn collect_free_vars(
             rec(inner, out)
         }
         Expr::OrElse { expr, .. } => rec(expr, out),
+        Expr::InferredVariant { payload, .. } => {
+            if let Some(p) = payload {
+                rec(p, out);
+            }
+        }
         Expr::Call { callee, args, .. } => {
             if !matches!(callee.as_ref(), Expr::Path { segments, .. } if segments.len() == 1) {
                 rec(callee, out);
@@ -1249,7 +1292,8 @@ struct FnBuilder<'a> {
     errors: Vec<String>,
     lift_counter: &'a mut usize,
     defer_stack: Vec<Vec<Expr>>,
-    loop_stack: Vec<(BlockId, BlockId, usize)>,
+    errdefer_stack: Vec<Vec<Expr>>,
+    loop_stack: Vec<(Option<String>, BlockId, BlockId, usize)>,
     inline_ret: Option<(BlockId, Option<u32>, usize)>,
     inline_ret_struct: Option<InlineStructRet>,
     inline_depth: usize,
@@ -1334,9 +1378,11 @@ impl<'a> FnBuilder<'a> {
     }
 }
 
-fn parse_fn_ir_attrs(attrs: &[Attribute]) -> (bool, bool, Option<usize>) {
+fn parse_fn_ir_attrs(attrs: &[Attribute]) -> (bool, bool, bool, bool, Option<usize>) {
     let mut is_shader = false;
     let mut is_test = false;
+    let mut is_bench = false;
+    let mut is_fuzz = false;
     let mut crystallize = None;
     for a in attrs {
         if a.name == "shader" || a.name == "kernel" {
@@ -1344,6 +1390,12 @@ fn parse_fn_ir_attrs(attrs: &[Attribute]) -> (bool, bool, Option<usize>) {
         }
         if a.name == "test" {
             is_test = true;
+        }
+        if a.name == "bench" {
+            is_bench = true;
+        }
+        if a.name == "fuzz" {
+            is_fuzz = true;
         }
         if a.name == "crystallize" {
             let mut min_t = 8usize;
@@ -1357,7 +1409,7 @@ fn parse_fn_ir_attrs(attrs: &[Attribute]) -> (bool, bool, Option<usize>) {
             crystallize = Some(min_t);
         }
     }
-    (is_shader, is_test, crystallize)
+    (is_shader, is_test, is_bench, is_fuzz, crystallize)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1386,7 +1438,7 @@ fn lower_fn(
             lower_ast_type_with_ctx(t, layout_types, distinct_types, type_aliases, unit_enum_names)
         })
         .unwrap_or(IrType::Void);
-    let (is_shader, is_test, crystallize_min_traces) = parse_fn_ir_attrs(&f.attrs);
+    let (is_shader, is_test, is_bench, is_fuzz, crystallize_min_traces) = parse_fn_ir_attrs(&f.attrs);
 
     let is_const = f.attrs.iter().any(|a| a.name == "const");
 
@@ -1394,6 +1446,8 @@ fn lower_fn(
         name: f.name.clone(),
         is_shader,
         is_test,
+        is_bench,
+        is_fuzz,
         is_const,
         crystallize_min_traces,
         params: Vec::new(),
@@ -1448,6 +1502,7 @@ fn lower_fn(
         errors: Vec::new(),
         lift_counter,
         defer_stack: Vec::new(),
+        errdefer_stack: Vec::new(),
         loop_stack: Vec::new(),
         inline_ret: None,
         inline_ret_struct: None,
@@ -1505,6 +1560,7 @@ fn lower_fn(
 
 fn lower_stmts(b: &mut FnBuilder<'_>, stmts: &[Stmt]) {
     b.defer_stack.push(Vec::new());
+    b.errdefer_stack.push(Vec::new());
     for stmt in stmts {
         if b.is_terminated(b.cur_bb) {
             break;
@@ -1870,6 +1926,7 @@ fn lower_stmts(b: &mut FnBuilder<'_>, stmts: &[Stmt]) {
                 }
             }
             Stmt::ForRange {
+                label,
                 var,
                 start,
                 end,
@@ -1906,7 +1963,7 @@ fn lower_stmts(b: &mut FnBuilder<'_>, stmts: &[Stmt]) {
 
                 b.cur_bb = body_bb;
                 let loop_defer_base = b.defer_stack.len();
-                b.loop_stack.push((step_bb, exit_bb, loop_defer_base));
+                b.loop_stack.push((label.clone(), step_bb, exit_bb, loop_defer_base));
                 lower_stmts(b, body);
                 b.loop_stack.pop();
                 if !b.is_terminated(b.cur_bb) {
@@ -1934,7 +1991,11 @@ fn lower_stmts(b: &mut FnBuilder<'_>, stmts: &[Stmt]) {
                 reload_slots(b);
             }
             Stmt::ForIn {
-                var, iter, body, ..
+                label,
+                var,
+                iter,
+                body,
+                ..
             } => {
                 let (is_arena, arr_v, len_v, elem_ty) = if let Expr::Path { segments, .. } = iter.as_ref() {
                     if segments.len() == 1 && b.array_arenas.contains(&segments[0]) {
@@ -2028,7 +2089,7 @@ fn lower_stmts(b: &mut FnBuilder<'_>, stmts: &[Stmt]) {
                 }
 
                 let loop_defer_base = b.defer_stack.len();
-                b.loop_stack.push((step_bb, exit_bb, loop_defer_base));
+                b.loop_stack.push((label.clone(), step_bb, exit_bb, loop_defer_base));
                 lower_stmts(b, body);
                 b.loop_stack.pop();
                 if !b.is_terminated(b.cur_bb) {
@@ -2093,7 +2154,32 @@ fn lower_stmts(b: &mut FnBuilder<'_>, stmts: &[Stmt]) {
                 b.cur_bb = merge_bb;
                 reload_slots(b);
             }
-            Stmt::While { cond, body, .. } => {
+            Stmt::Guard {
+                cond, else_body, ..
+            } => {
+                let (cval, _) = lower_expr(b, cond);
+                let else_bb = b.new_block("guard_else");
+                let cont_bb = b.new_block("guard_cont");
+                let br_idx = b.func.branches.len() as u32;
+                b.func.branches.push(BranchExtra {
+                    cond: cval,
+                    then_bb: cont_bb,
+                    else_bb,
+                });
+                b.emit(OpCode::BranchIf, IrType::Void, 0, br_idx, 0);
+
+                b.cur_bb = else_bb;
+                lower_stmts(b, else_body);
+                if !b.is_terminated(b.cur_bb) {
+                    b.emit(OpCode::Jump, IrType::Void, 0, cont_bb, 0);
+                }
+
+                b.cur_bb = cont_bb;
+                reload_slots(b);
+            }
+            Stmt::While {
+                label, cond, body, ..
+            } => {
                 let header_bb = b.new_block("while_hdr");
                 let body_bb = b.new_block("while_body");
                 let exit_bb = b.new_block("while_exit");
@@ -2112,7 +2198,7 @@ fn lower_stmts(b: &mut FnBuilder<'_>, stmts: &[Stmt]) {
 
                 b.cur_bb = body_bb;
                 let loop_defer_base = b.defer_stack.len();
-                b.loop_stack.push((header_bb, exit_bb, loop_defer_base));
+                b.loop_stack.push((label.clone(), header_bb, exit_bb, loop_defer_base));
                 lower_stmts(b, body);
                 b.loop_stack.pop();
                 if !b.is_terminated(b.cur_bb) {
@@ -2227,6 +2313,33 @@ fn lower_stmts(b: &mut FnBuilder<'_>, stmts: &[Stmt]) {
                     // Evaluate return value first, then run active `defer`s in LIFO order!
                     let ret_val = expr.as_ref().map(|e| lower_expr(b, e));
                     if let Some((merge_bb, ret_slot, defer_base)) = b.inline_ret {
+                        let active_errdefers: Vec<Expr> = b.errdefer_stack[defer_base..]
+                            .iter()
+                            .rev()
+                            .flat_map(|scope| scope.iter().rev().cloned())
+                            .collect();
+                        if !active_errdefers.is_empty() {
+                            if let Some((v, IrType::I64)) = ret_val {
+                                let is_ok = tagged_is_ok(b, v);
+                                let err_bb = b.new_block("inl_ret_errdefer");
+                                let ok_bb = b.new_block("inl_ret_ok_exit");
+                                let br_idx = b.func.branches.len() as u32;
+                                b.func.branches.push(BranchExtra {
+                                    cond: is_ok,
+                                    then_bb: ok_bb,
+                                    else_bb: err_bb,
+                                });
+                                b.emit(OpCode::BranchIf, IrType::Void, 0, br_idx, 0);
+
+                                b.cur_bb = err_bb;
+                                for de in active_errdefers {
+                                    let _ = lower_expr(b, &de);
+                                }
+                                b.emit(OpCode::Jump, IrType::Void, 0, ok_bb, 0);
+
+                                b.cur_bb = ok_bb;
+                            }
+                        }
                         let active_defers: Vec<Expr> = b.defer_stack[defer_base..]
                             .iter()
                             .rev()
@@ -2240,6 +2353,26 @@ fn lower_stmts(b: &mut FnBuilder<'_>, stmts: &[Stmt]) {
                         }
                         b.emit(OpCode::Jump, IrType::Void, 0, merge_bb, 0);
                     } else {
+                        if let Some((v, IrType::I64)) = ret_val {
+                            if has_active_errdefers(b) {
+                                let is_ok = tagged_is_ok(b, v);
+                                let err_bb = b.new_block("ret_errdefer");
+                                let ok_bb = b.new_block("ret_ok_exit");
+                                let br_idx = b.func.branches.len() as u32;
+                                b.func.branches.push(BranchExtra {
+                                    cond: is_ok,
+                                    then_bb: ok_bb,
+                                    else_bb: err_bb,
+                                });
+                                b.emit(OpCode::BranchIf, IrType::Void, 0, br_idx, 0);
+
+                                b.cur_bb = err_bb;
+                                emit_active_errdefers(b);
+                                b.emit(OpCode::Jump, IrType::Void, 0, ok_bb, 0);
+
+                                b.cur_bb = ok_bb;
+                            }
+                        }
                         emit_active_defers(b);
                         if let Some((v, ty)) = ret_val {
                             b.emit(OpCode::Ret, ty, 0, v, 0);
@@ -2254,8 +2387,22 @@ fn lower_stmts(b: &mut FnBuilder<'_>, stmts: &[Stmt]) {
                     top.push((**expr).clone());
                 }
             }
-            Stmt::Break { .. } => {
-                if let Some(&(_, break_bb, defer_base)) = b.loop_stack.last() {
+            Stmt::ErrDefer { expr, .. } => {
+                if let Some(top) = b.errdefer_stack.last_mut() {
+                    top.push((**expr).clone());
+                }
+            }
+            Stmt::Break { label, .. } => {
+                let target = if let Some(lbl) = label {
+                    b.loop_stack
+                        .iter()
+                        .rev()
+                        .find(|(l, _, _, _)| l.as_deref() == Some(lbl.as_str()))
+                        .cloned()
+                } else {
+                    b.loop_stack.last().cloned()
+                };
+                if let Some((_, _, break_bb, defer_base)) = target {
                     let active_defers: Vec<Expr> = b.defer_stack[defer_base..]
                         .iter()
                         .rev()
@@ -2267,8 +2414,17 @@ fn lower_stmts(b: &mut FnBuilder<'_>, stmts: &[Stmt]) {
                     b.emit(OpCode::Jump, IrType::Void, 0, break_bb, 0);
                 }
             }
-            Stmt::Continue { .. } => {
-                if let Some(&(cont_bb, _, defer_base)) = b.loop_stack.last() {
+            Stmt::Continue { label, .. } => {
+                let target = if let Some(lbl) = label {
+                    b.loop_stack
+                        .iter()
+                        .rev()
+                        .find(|(l, _, _, _)| l.as_deref() == Some(lbl.as_str()))
+                        .cloned()
+                } else {
+                    b.loop_stack.last().cloned()
+                };
+                if let Some((_, cont_bb, _, defer_base)) = target {
                     let active_defers: Vec<Expr> = b.defer_stack[defer_base..]
                         .iter()
                         .rev()
@@ -2297,12 +2453,29 @@ fn lower_stmts(b: &mut FnBuilder<'_>, stmts: &[Stmt]) {
             }
         }
     }
+    let _ = b.errdefer_stack.pop();
     if let Some(scope_defers) = b.defer_stack.pop() {
         if !b.is_terminated(b.cur_bb) {
             for de in scope_defers.into_iter().rev() {
                 let _ = lower_expr(b, &de);
             }
         }
+    }
+}
+
+fn has_active_errdefers(b: &FnBuilder<'_>) -> bool {
+    b.errdefer_stack.iter().any(|s| !s.is_empty())
+}
+
+fn emit_active_errdefers(b: &mut FnBuilder<'_>) {
+    let active: Vec<Expr> = b
+        .errdefer_stack
+        .iter()
+        .rev()
+        .flat_map(|scope| scope.iter().rev().cloned())
+        .collect();
+    for de in active {
+        let _ = lower_expr(b, &de);
     }
 }
 
@@ -3006,14 +3179,213 @@ fn lower_layout_field_get(
     }
     let layout = b.layout_types.get(layout_name)?.clone();
     let lf = layout.fields.iter().find(|f| f.name == field)?;
-    let shifted = if lf.lo == 0 {
+    let word = if layout.is_big_endian && matches!(layout.bits, 16 | 32 | 64) {
+        emit_bswap(b, rv, layout.bits)
+    } else {
         rv
+    };
+    let shifted = if lf.lo == 0 {
+        word
     } else {
         let sh = b.const_int(i64::from(lf.lo));
-        b.emit(OpCode::Shr, IrType::I64, 0, rv, sh)
+        b.emit(OpCode::Shr, IrType::I64, 0, word, sh)
     };
     let mask_v = b.const_int(lf.mask as i64);
     Some(b.emit(OpCode::BitAnd, IrType::I64, 0, shifted, mask_v))
+}
+
+/// Emits portable byte-order swap (`bswap16`, `bswap32`, `bswap64`) using shifts and masks
+/// so `@endian(big)` and `bswap*` work identically across all 18 targets.
+fn emit_bswap(b: &mut FnBuilder<'_>, val: ValueId, bits: u32) -> ValueId {
+    let ff = b.const_int(0xFF);
+    let nbytes = (bits / 8).clamp(2, 8);
+    let mut acc: Option<ValueId> = None;
+    for i in 0..nbytes {
+        let src_shift = i64::from(i * 8);
+        let dst_shift = i64::from((nbytes - 1 - i) * 8);
+        let shifted = if src_shift == 0 {
+            val
+        } else {
+            let s = b.const_int(src_shift);
+            b.emit(OpCode::Shr, IrType::I64, 0, val, s)
+        };
+        let byte = b.emit(OpCode::BitAnd, IrType::I64, 0, shifted, ff);
+        let placed = if dst_shift == 0 {
+            byte
+        } else {
+            let s = b.const_int(dst_shift);
+            b.emit(OpCode::Shl, IrType::I64, 0, byte, s)
+        };
+        acc = Some(match acc {
+            None => placed,
+            Some(prev) => b.emit(OpCode::BitOr, IrType::I64, 0, prev, placed),
+        });
+    }
+    acc.unwrap_or(val)
+}
+
+/// Emits portable saturating 64-bit signed arithmetic (`+|`, `-|`, `*|`) using standard IR ops
+/// so VM, ARM64, x86_64, RV64, Wasm32, WASI, and GPU produce bit-identical clamped results.
+fn emit_sat_i64(b: &mut FnBuilder<'_>, op: BinOp, lv: ValueId, rv: ValueId) -> ValueId {
+    let res_slot = b.func.num_locals;
+    b.func.num_locals += 1;
+    let zero = b.const_int(0);
+    let min_v = b.const_int(i64::MIN);
+    let max_v = b.const_int(i64::MAX);
+
+    let ovf_bb = b.new_block("sat_ovf");
+    let ok_bb = b.new_block("sat_ok");
+    let done_bb = b.new_block("sat_done");
+
+    match op {
+        BinOp::SatAdd => {
+            let sum = b.emit(OpCode::Add, IrType::I64, 0, lv, rv);
+            let x1 = b.emit(OpCode::BitXor, IrType::I64, 0, lv, sum);
+            let x2 = b.emit(OpCode::BitXor, IrType::I64, 0, rv, sum);
+            let both = b.emit(OpCode::BitAnd, IrType::I64, 0, x1, x2);
+            let ovf = b.emit(OpCode::Lt, IrType::Bool, 0, both, zero);
+            let br_idx = b.func.branches.len() as u32;
+            b.func.branches.push(BranchExtra {
+                cond: ovf,
+                then_bb: ovf_bb,
+                else_bb: ok_bb,
+            });
+            b.emit(OpCode::BranchIf, IrType::Void, 0, br_idx, 0);
+
+            b.cur_bb = ovf_bb;
+            let is_neg = b.emit(OpCode::Lt, IrType::Bool, 0, lv, zero);
+            let neg_bb = b.new_block("sat_min");
+            let pos_bb = b.new_block("sat_max");
+            let br2 = b.func.branches.len() as u32;
+            b.func.branches.push(BranchExtra {
+                cond: is_neg,
+                then_bb: neg_bb,
+                else_bb: pos_bb,
+            });
+            b.emit(OpCode::BranchIf, IrType::Void, 0, br2, 0);
+
+            b.cur_bb = neg_bb;
+            b.emit(OpCode::Move, IrType::I64, 0, res_slot, min_v);
+            b.emit(OpCode::Jump, IrType::Void, 0, done_bb, 0);
+
+            b.cur_bb = pos_bb;
+            b.emit(OpCode::Move, IrType::I64, 0, res_slot, max_v);
+            b.emit(OpCode::Jump, IrType::Void, 0, done_bb, 0);
+
+            b.cur_bb = ok_bb;
+            b.emit(OpCode::Move, IrType::I64, 0, res_slot, sum);
+            b.emit(OpCode::Jump, IrType::Void, 0, done_bb, 0);
+        }
+        BinOp::SatSub => {
+            let diff = b.emit(OpCode::Sub, IrType::I64, 0, lv, rv);
+            let x1 = b.emit(OpCode::BitXor, IrType::I64, 0, lv, rv);
+            let x2 = b.emit(OpCode::BitXor, IrType::I64, 0, lv, diff);
+            let both = b.emit(OpCode::BitAnd, IrType::I64, 0, x1, x2);
+            let ovf = b.emit(OpCode::Lt, IrType::Bool, 0, both, zero);
+            let br_idx = b.func.branches.len() as u32;
+            b.func.branches.push(BranchExtra {
+                cond: ovf,
+                then_bb: ovf_bb,
+                else_bb: ok_bb,
+            });
+            b.emit(OpCode::BranchIf, IrType::Void, 0, br_idx, 0);
+
+            b.cur_bb = ovf_bb;
+            let is_neg = b.emit(OpCode::Lt, IrType::Bool, 0, lv, zero);
+            let neg_bb = b.new_block("sat_min");
+            let pos_bb = b.new_block("sat_max");
+            let br2 = b.func.branches.len() as u32;
+            b.func.branches.push(BranchExtra {
+                cond: is_neg,
+                then_bb: neg_bb,
+                else_bb: pos_bb,
+            });
+            b.emit(OpCode::BranchIf, IrType::Void, 0, br2, 0);
+
+            b.cur_bb = neg_bb;
+            b.emit(OpCode::Move, IrType::I64, 0, res_slot, min_v);
+            b.emit(OpCode::Jump, IrType::Void, 0, done_bb, 0);
+
+            b.cur_bb = pos_bb;
+            b.emit(OpCode::Move, IrType::I64, 0, res_slot, max_v);
+            b.emit(OpCode::Jump, IrType::Void, 0, done_bb, 0);
+
+            b.cur_bb = ok_bb;
+            b.emit(OpCode::Move, IrType::I64, 0, res_slot, diff);
+            b.emit(OpCode::Jump, IrType::Void, 0, done_bb, 0);
+        }
+        _ => {
+            // SatMul: guard rv == 0, then check (lv == MIN && rv == -1) || (prod / rv != lv)
+            let rz = b.emit(OpCode::Eq, IrType::Bool, 0, rv, zero);
+            let zero_bb = b.new_block("satm_zero");
+            let nz_bb = b.new_block("satm_nz");
+            let br0 = b.func.branches.len() as u32;
+            b.func.branches.push(BranchExtra {
+                cond: rz,
+                then_bb: zero_bb,
+                else_bb: nz_bb,
+            });
+            b.emit(OpCode::BranchIf, IrType::Void, 0, br0, 0);
+
+            b.cur_bb = zero_bb;
+            b.emit(OpCode::Move, IrType::I64, 0, res_slot, zero);
+            b.emit(OpCode::Jump, IrType::Void, 0, done_bb, 0);
+
+            b.cur_bb = nz_bb;
+            let neg1 = b.const_int(-1);
+            let l_is_min = b.emit(OpCode::Eq, IrType::Bool, 0, lv, min_v);
+            let r_is_m1 = b.emit(OpCode::Eq, IrType::Bool, 0, rv, neg1);
+            let special = b.emit(OpCode::And, IrType::Bool, 0, l_is_min, r_is_m1);
+            let chk_bb = b.new_block("satm_chk");
+            let br1 = b.func.branches.len() as u32;
+            b.func.branches.push(BranchExtra {
+                cond: special,
+                then_bb: ovf_bb,
+                else_bb: chk_bb,
+            });
+            b.emit(OpCode::BranchIf, IrType::Void, 0, br1, 0);
+
+            b.cur_bb = chk_bb;
+            let prod = b.emit(OpCode::Mul, IrType::I64, 0, lv, rv);
+            let back = b.emit(OpCode::Div, IrType::I64, 0, prod, rv);
+            let ovf = b.emit(OpCode::NotEq, IrType::Bool, 0, back, lv);
+            let br2 = b.func.branches.len() as u32;
+            b.func.branches.push(BranchExtra {
+                cond: ovf,
+                then_bb: ovf_bb,
+                else_bb: ok_bb,
+            });
+            b.emit(OpCode::BranchIf, IrType::Void, 0, br2, 0);
+
+            b.cur_bb = ovf_bb;
+            let sgn = b.emit(OpCode::BitXor, IrType::I64, 0, lv, rv);
+            let is_neg = b.emit(OpCode::Lt, IrType::Bool, 0, sgn, zero);
+            let neg_bb = b.new_block("sat_min");
+            let pos_bb = b.new_block("sat_max");
+            let br3 = b.func.branches.len() as u32;
+            b.func.branches.push(BranchExtra {
+                cond: is_neg,
+                then_bb: neg_bb,
+                else_bb: pos_bb,
+            });
+            b.emit(OpCode::BranchIf, IrType::Void, 0, br3, 0);
+
+            b.cur_bb = neg_bb;
+            b.emit(OpCode::Move, IrType::I64, 0, res_slot, min_v);
+            b.emit(OpCode::Jump, IrType::Void, 0, done_bb, 0);
+
+            b.cur_bb = pos_bb;
+            b.emit(OpCode::Move, IrType::I64, 0, res_slot, max_v);
+            b.emit(OpCode::Jump, IrType::Void, 0, done_bb, 0);
+
+            b.cur_bb = ok_bb;
+            b.emit(OpCode::Move, IrType::I64, 0, res_slot, prod);
+            b.emit(OpCode::Jump, IrType::Void, 0, done_bb, 0);
+        }
+    }
+
+    b.cur_bb = done_bb;
+    b.emit(OpCode::Move, IrType::I64, 1, res_slot, 0)
 }
 
 fn lower_expr(b: &mut FnBuilder<'_>, expr: &Expr) -> (ValueId, IrType) {
@@ -3143,6 +3515,9 @@ fn lower_expr(b: &mut FnBuilder<'_>, expr: &Expr) -> (ValueId, IrType) {
                         b.emit(OpCode::Shl, IrType::I64, 0, masked, sh)
                     };
                     acc = b.emit(OpCode::BitOr, IrType::I64, 0, acc, positioned);
+                }
+                if layout.is_big_endian && matches!(layout.bits, 16 | 32 | 64) {
+                    acc = emit_bswap(b, acc, layout.bits);
                 }
                 return (acc, IrType::I64);
             }
@@ -3352,6 +3727,7 @@ fn lower_expr(b: &mut FnBuilder<'_>, expr: &Expr) -> (ValueId, IrType) {
             b.emit(OpCode::BranchIf, IrType::Void, 0, br_idx, 0);
 
             b.cur_bb = err_bb;
+            emit_active_errdefers(b);
             emit_active_defers(b);
             b.emit(OpCode::Ret, IrType::I64, 0, packed, 0);
 
@@ -3771,6 +4147,20 @@ fn lower_expr(b: &mut FnBuilder<'_>, expr: &Expr) -> (ValueId, IrType) {
                 Expr::Path { segments, .. } => segments.join("."),
                 _ => String::new(),
             };
+
+            if callee_name == "unreachable" && args.is_empty() {
+                return (b.const_int(0), IrType::Void);
+            }
+
+            if matches!(callee_name.as_str(), "bswap16" | "bswap32" | "bswap64") && args.len() == 1 {
+                let (v, _) = lower_expr(b, &args[0].expr);
+                let bits = match callee_name.as_str() {
+                    "bswap16" => 16,
+                    "bswap32" => 32,
+                    _ => 64,
+                };
+                return (emit_bswap(b, v, bits), IrType::I64);
+            }
 
             if callee_name == "with_ancilla" && args.len() == 1 {
                 if let Expr::Closure { params, body, .. } = &args[0].expr {
@@ -4355,10 +4745,14 @@ fn lower_expr(b: &mut FnBuilder<'_>, expr: &Expr) -> (ValueId, IrType) {
             } else {
                 IrType::I64
             };
+            if matches!(op, BinOp::SatAdd | BinOp::SatSub | BinOp::SatMul) {
+                return (emit_sat_i64(b, *op, lv, rv), IrType::I64);
+            }
             let (ir_op, out_ty) = match op {
-                BinOp::Add => (OpCode::Add, num_ty),
-                BinOp::Sub => (OpCode::Sub, num_ty),
-                BinOp::Mul => (OpCode::Mul, num_ty),
+                BinOp::Add | BinOp::WrapAdd => (OpCode::Add, num_ty),
+                BinOp::Sub | BinOp::WrapSub => (OpCode::Sub, num_ty),
+                BinOp::Mul | BinOp::WrapMul => (OpCode::Mul, num_ty),
+                BinOp::SatAdd | BinOp::SatSub | BinOp::SatMul => (OpCode::Add, IrType::I64),
                 BinOp::Div => (OpCode::Div, num_ty),
                 BinOp::Rem => (OpCode::Rem, num_ty),
                 BinOp::Eq => (OpCode::Eq, IrType::Bool),
@@ -4497,6 +4891,10 @@ fn lower_expr(b: &mut FnBuilder<'_>, expr: &Expr) -> (ValueId, IrType) {
             let res = lower_expr(b, expr);
             b.emit(OpCode::PopHandler, IrType::Void, 0, 0, 0);
             res
+        }
+        Expr::Block { stmts, .. } => {
+            lower_stmts(b, stmts);
+            (b.const_int(0), IrType::Void)
         }
         _ => (b.const_int(0), IrType::I64),
     }
@@ -4661,6 +5059,12 @@ fn collect_str_indexed_vars(stmts: &[Stmt], out: &mut BTreeSet<String>) {
             } => {
                 visit_expr(cond, out);
                 collect_str_indexed_vars(then_body, out);
+                collect_str_indexed_vars(else_body, out);
+            }
+            Stmt::Guard {
+                cond, else_body, ..
+            } => {
+                visit_expr(cond, out);
                 collect_str_indexed_vars(else_body, out);
             }
             Stmt::While { cond, body, .. } => {

@@ -1,0 +1,161 @@
+// Example 63: 10 Polyglot Systems Ergonomics
+//
+// Exercises:
+//  1. Enum shorthand (`.Variant` in let, return, call, ==, and match)
+//  2. Struct destructuring (`{ x, y } := pt` and `{ x: a, y: b } := pt`)
+//  3. Swift-style `guard cond else { return ... }` with SMT refinement
+//  4. Zig-style `errdefer` (runs only on `Err`/`?`, skipped on `Ok`)
+//  5. Wrapping (`+%`, `-%`, `*%`) & saturating (`+|`, `-|`, `*|`) arithmetic
+//  6. Labeled loops (`'outer: for ... { break 'outer }` & `continue 'outer`)
+//  7. `@endian(big)` on `@layout(bits: 32)` wire structs + `bswap16`/`bswap32`/`bswap64`
+//  8. SMT-proven `unreachable()` (`E0517` if path is not provably impossible)
+//  9. First-class `@bench` (`apsis bench`)
+// 10. First-class `@fuzz` (`apsis fuzz`)
+
+enum Mode {
+    Idle,
+    Active,
+    Fault,
+}
+
+type Vec2 = {
+    x: i64,
+    y: i64,
+}
+
+@layout(bits: 32)
+@endian(big)
+type NetHeader = {
+    version: u8 @0..8,
+    flags: u8 @8..16,
+    port: u16 @16..32,
+}
+
+fn next_mode(m: Mode) -> Mode {
+    return match m {
+        .Idle => .Active,
+        .Active => .Fault,
+        .Fault => .Idle,
+    }
+}
+
+fn safe_div_guard(num: i64, denom: i64) -> Result[i64, i64] {
+    guard denom != 0 else {
+        return Err(-1)
+    }
+    return Ok(num / denom)
+}
+
+fn nonneg_proven_unreachable(x: i64) -> i64
+    requires x >= 0
+{
+    if x < 0 {
+        unreachable()
+    }
+    return x * 2
+}
+
+fn errdefer_probe(fail: bool, inout rollbacks: i64) -> Result[i64, i64] {
+    errdefer {
+        rollbacks += 1
+    }
+    if fail {
+        return Err(99)
+    }
+    return Ok(7)
+}
+
+fn labeled_matrix_search(target: i64) -> i64 {
+    mut found := -1
+    'outer: for r in 0..5 {
+        for c in 0..5 {
+            if r == 2 && c == 1 {
+                continue 'outer
+            }
+            if r * 10 + c == target {
+                found = r * 10 + c
+                break 'outer
+            }
+        }
+    }
+    return found
+}
+
+@test
+fn test_enum_shorthand() -> bool {
+    m: Mode = .Idle
+    m2 := next_mode(m)
+    return m2 == .Active && next_mode(.Fault) == .Idle
+}
+
+@test
+fn test_struct_destructuring() -> bool {
+    pt: Vec2 = .{ x: 11, y: 31 }
+    { x, y } := pt
+    { x: px, y: py } := pt
+    return (x + y == 42) && (px == 11) && (py == 31)
+}
+
+@test
+fn test_guard_and_proven_unreachable() -> bool {
+    g1 := safe_div_guard(84, 2) or { -99 }
+    g2 := safe_div_guard(84, 0) or { -99 }
+    return g1 == 42 && g2 == -99 && nonneg_proven_unreachable(21) == 42
+}
+
+@test
+fn test_errdefer_cleanup() -> bool {
+    mut rb := 0
+    _ok := errdefer_probe(false, inout rb) or { 0 }
+    rb_after_ok := rb
+    _er := errdefer_probe(true, inout rb) or { 0 }
+    return rb_after_ok == 0 && rb == 1
+}
+
+@test
+fn test_wrapping_and_saturating_ops() -> bool {
+    max_i64 := 9223372036854775807
+    sat_add := max_i64 +| 100
+    sat_mul := max_i64 *| 2
+    wrap_add := max_i64 +% 1
+    return sat_add == max_i64 && sat_mul == max_i64 && wrap_add < 0
+}
+
+@test
+fn test_labeled_loops() -> bool {
+    return labeled_matrix_search(34) == 34 && labeled_matrix_search(23) == -1
+}
+
+@test
+fn test_endian_layout_and_bswap() -> bool {
+    hdr := NetHeader { version: 4, flags: 1, port: 8080 }
+    return hdr.version == 4 && hdr.flags == 1 && hdr.port == 8080 && bswap16(0x1234) == 0x3412
+}
+
+@bench
+fn bench_labeled_search() -> i64 {
+    return labeled_matrix_search(44)
+}
+
+@fuzz
+fn fuzz_saturating_and_bswap(a: i64, b: i64) -> bool {
+    _s1 := a +| b
+    _s2 := a -| b
+    _s3 := a *| b
+    _w := a +% b
+    return bswap16(bswap16(a & 0xFFFF)) == (a & 0xFFFF)
+}
+
+fn main() -> i64 {
+    if test_enum_shorthand()
+        && test_struct_destructuring()
+        && test_guard_and_proven_unreachable()
+        && test_errdefer_cleanup()
+        && test_wrapping_and_saturating_ops()
+        && test_labeled_loops()
+        && test_endian_layout_and_bswap()
+    {
+        return 0
+    }
+    return 1
+}

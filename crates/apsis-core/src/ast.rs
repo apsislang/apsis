@@ -224,7 +224,13 @@ pub enum Stmt {
         else_body: Vec<Stmt>,
         span: Span,
     },
+    Guard {
+        cond: Box<Expr>,
+        else_body: Vec<Stmt>,
+        span: Span,
+    },
     While {
+        label: Option<String>,
         cond: Box<Expr>,
         invariant: Option<Box<Expr>>,
         decreases: Option<Box<Expr>>,
@@ -232,6 +238,7 @@ pub enum Stmt {
         span: Span,
     },
     ForRange {
+        label: Option<String>,
         var: String,
         start: Box<Expr>,
         end: Box<Expr>,
@@ -240,6 +247,7 @@ pub enum Stmt {
         span: Span,
     },
     ForIn {
+        label: Option<String>,
         var: String,
         iter: Box<Expr>,
         body: Vec<Stmt>,
@@ -258,10 +266,16 @@ pub enum Stmt {
         expr: Box<Expr>,
         span: Span,
     },
+    ErrDefer {
+        expr: Box<Expr>,
+        span: Span,
+    },
     Break {
+        label: Option<String>,
         span: Span,
     },
     Continue {
+        label: Option<String>,
         span: Span,
     },
     GhostBlock {
@@ -294,6 +308,12 @@ pub enum BinOp {
     Add,
     Sub,
     Mul,
+    WrapAdd,
+    WrapSub,
+    WrapMul,
+    SatAdd,
+    SatSub,
+    SatMul,
     Div,
     Rem,
     Eq,
@@ -358,6 +378,11 @@ pub enum Expr {
         path: Vec<String>,
         type_args: Vec<TypeArg>,
         fields: Vec<(String, Expr)>,
+        span: Span,
+    },
+    InferredVariant {
+        variant: String,
+        payload: Option<Box<Expr>>,
         span: Span,
     },
     Call {
@@ -448,6 +473,7 @@ impl Expr {
             | Expr::Tuple { span, .. }
             | Expr::Path { span, .. }
             | Expr::StructInit { span, .. }
+            | Expr::InferredVariant { span, .. }
             | Expr::Call { span, .. }
             | Expr::MethodCall { span, .. }
             | Expr::FieldAccess { span, .. }

@@ -2571,4 +2571,37 @@ mod tests {
         let errs = check_source(bad_src).unwrap_err();
         assert!(errs.iter().any(|e| e.kind == "E0209"), "got: {errs:?}");
     }
+
+    #[test]
+    fn enforces_new_polyglot_diagnostics_e0210_e0315_e0316_e0317_e0429_e0517() {
+        // E0210: uninferable `.Variant`
+        let bad_variant = "enum Color { Red, Blue }\nfn f() { _c := .Red }\n";
+        let e1 = check_source(bad_variant).unwrap_err();
+        assert!(e1.iter().any(|e| e.kind == "E0210"), "got: {e1:?}");
+
+        // E0315: non-diverging `guard ... else`
+        let bad_guard = "fn f(x: i64) -> i64 { guard x > 0 else { _a := 1 }; return x }\n";
+        let e2 = check_source(bad_guard).unwrap_err();
+        assert!(e2.iter().any(|e| e.kind == "E0315"), "got: {e2:?}");
+
+        // E0316: `errdefer` in non-Result/Option function
+        let bad_errdefer = "fn f() -> i64 { mut x := 0; errdefer { x += 1 }; return x }\n";
+        let e3 = check_source(bad_errdefer).unwrap_err();
+        assert!(e3.iter().any(|e| e.kind == "E0316"), "got: {e3:?}");
+
+        // E0317: unknown loop label in `break 'missing`
+        let bad_label = "fn f() { 'outer: for i in 0..3 { break 'missing } }\n";
+        let e4 = check_source(bad_label).unwrap_err();
+        assert!(e4.iter().any(|e| e.kind == "E0317"), "got: {e4:?}");
+
+        // E0429: invalid `@endian(...)`
+        let bad_endian = "@layout(bits: 16)\n@endian(middle)\ntype Pkt = { a: u16 @0..16 }\n";
+        let e5 = check_source(bad_endian).unwrap_err();
+        assert!(e5.iter().any(|e| e.kind == "E0429"), "got: {e5:?}");
+
+        // E0517: reachable `unreachable()`
+        let bad_unr = "fn f(x: i64) -> i64 { if x < 0 { unreachable() }; return x }\n";
+        let e6 = check_source(bad_unr).unwrap_err();
+        assert!(e6.iter().any(|e| e.kind == "E0517"), "got: {e6:?}");
+    }
 }

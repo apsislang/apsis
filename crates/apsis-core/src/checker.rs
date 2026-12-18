@@ -225,6 +225,7 @@ impl Checker {
                     has_wcet: false,
                     has_zero_heap: true,
                     in_loop: false,
+            loop_labels: Vec::new(),
                     in_ghost: false,
                     is_enclave: false,
                     authorize_role: None,
@@ -774,6 +775,21 @@ impl Checker {
                         }
                     }
                 }
+            } else if attr.name == "endian" {
+                let valid = attr.args.first().is_some_and(|(_, v)| match v {
+                    Expr::Path { segments, .. } if segments.len() == 1 => {
+                        matches!(segments[0].as_str(), "big" | "little")
+                    }
+                    Expr::StringLit { value, .. } => matches!(value.as_str(), "big" | "little"),
+                    _ => false,
+                });
+                if !valid {
+                    self.diagnostics.push(Diagnostic::error(
+                        "E0429",
+                        "`@endian(...)` requires `big` or `little`",
+                        attr.span,
+                    ));
+                }
             }
         }
         let Some(limit) = total_bits else {
@@ -1028,6 +1044,7 @@ impl Checker {
             has_wcet: envelope.has_wcet,
             has_zero_heap: envelope.has_zero_heap,
             in_loop: false,
+            loop_labels: Vec::new(),
             in_ghost: f.is_ghost,
             is_enclave,
             authorize_role,
@@ -1288,6 +1305,7 @@ impl Checker {
                     }
                 }
                 Stmt::ForRange {
+                    label,
                     var,
                     start,
                     end,
@@ -1321,9 +1339,11 @@ impl Checker {
                     );
                     let mut loop_ctx = ctx.clone();
                     loop_ctx.in_loop = true;
+                    loop_ctx.loop_labels.push(label.clone());
                     self.check_stmts(body, &mut loop_scope, &loop_ctx);
                 }
                 Stmt::ForIn {
+                    label,
                     var,
                     iter,
                     body,
@@ -1358,6 +1378,7 @@ impl Checker {
                     );
                     let mut loop_ctx = ctx.clone();
                     loop_ctx.in_loop = true;
+                    loop_ctx.loop_labels.push(label.clone());
                     self.check_stmts(body, &mut loop_scope, &loop_ctx);
                 }
                 Stmt::If {
@@ -1401,7 +1422,40 @@ impl Checker {
                         }
                     }
                 }
+                Stmt::Guard {
+                    cond,
+                    else_body,
+                    span,
+                } => {
+                    let cond_ty = self.check_expr(cond, scope, ctx);
+                    if cond_ty.is_secret() {
+                        self.diagnostics.push(Diagnostic::error(
+                            "E0406",
+                            "Constant-Time violation: cannot branch on `Secret` condition in `guard`",
+                            *span,
+                        ));
+                    }
+                    let diverges = else_body.last().is_some_and(|last| match last {
+                        Stmt::Return { .. } | Stmt::Break { .. } | Stmt::Continue { .. } => true,
+                        Stmt::Expr { expr, .. } => matches!(
+                            expr.as_ref(),
+                            Expr::Call { callee, .. }
+                                if matches!(callee.as_ref(), Expr::Path { segments, .. } if segments.len() == 1 && segments[0] == "unreachable")
+                        ),
+                        _ => false,
+                    });
+                    if !diverges {
+                        self.diagnostics.push(Diagnostic::error(
+                            "E0315",
+                            "`guard ... else { ... }` body must diverge (`return`, `break`, `continue`, or `unreachable()`)",
+                            *span,
+                        ));
+                    }
+                    let mut else_scope = scope.clone();
+                    self.check_stmts(else_body, &mut else_scope, ctx);
+                }
                 Stmt::While {
+                    label,
                     cond,
                     invariant,
                     decreases,
@@ -1436,6 +1490,7 @@ impl Checker {
                     let mut loop_scope = scope.clone();
                     let mut loop_ctx = ctx.clone();
                     loop_ctx.in_loop = true;
+                    loop_ctx.loop_labels.push(label.clone());
                     self.check_stmts(body, &mut loop_scope, &loop_ctx);
                 }
                 Stmt::Match {
@@ -1618,22 +1673,49 @@ impl Checker {
                 Stmt::Defer { expr, .. } => {
                     deferred.push(expr.as_ref());
                 }
-                Stmt::Break { span } => {
+                Stmt::ErrDefer { expr, span } => {
+                    if !matches!(ctx.expected_ret, Ty::Result { .. } | Ty::Option(_)) {
+                        self.diagnostics.push(Diagnostic::error(
+                            "E0316",
+                            "`errdefer` is only allowed in functions returning `Result[T, E]` or `Option[T]`",
+                            *span,
+                        ));
+                    }
+                    let mut ed_scope = scope.clone();
+                    self.check_expr(expr, &mut ed_scope, ctx);
+                }
+                Stmt::Break { label, span } => {
                     if !ctx.in_loop {
                         self.diagnostics.push(Diagnostic::error(
                             "E0311",
                             "`break` statement is only allowed inside a `while` or `for` loop",
                             *span,
                         ));
+                    } else if let Some(lbl) = label {
+                        if !ctx.loop_labels.iter().any(|l| l.as_deref() == Some(lbl.as_str())) {
+                            self.diagnostics.push(Diagnostic::error(
+                                "E0317",
+                                format!("unknown loop label `'{lbl}` in `break`"),
+                                *span,
+                            ));
+                        }
                     }
                 }
-                Stmt::Continue { span } => {
+                Stmt::Continue { label, span } => {
                     if !ctx.in_loop {
                         self.diagnostics.push(Diagnostic::error(
                             "E0311",
                             "`continue` statement is only allowed inside a `while` or `for` loop",
                             *span,
                         ));
+                    } else if let Some(lbl) = label {
+                        if !ctx.loop_labels.iter().any(|l| l.as_deref() == Some(lbl.as_str())) {
+                            self.diagnostics.push(Diagnostic::error(
+                                "E0317",
+                                format!("unknown loop label `'{lbl}` in `continue`"),
+                                *span,
+                            ));
+                        }
                     }
                 }
                 Stmt::GhostBlock { body, .. } => {
@@ -1853,6 +1935,16 @@ impl Checker {
                     .map(|el| self.check_expr(el, scope, ctx))
                     .collect();
                 Ty::Tuple(elem_tys)
+            }
+            Expr::InferredVariant { variant, span, .. } => {
+                self.diagnostics.push(Diagnostic::error(
+                    "E0210",
+                    format!(
+                        "cannot infer enum type for shorthand `.{variant}`; add an explicit type annotation or qualify `EnumName.{variant}`"
+                    ),
+                    *span,
+                ));
+                Ty::Unknown
             }
             Expr::Path { segments, span } => {
                 if segments.len() == 1 {
@@ -2512,6 +2604,18 @@ impl Checker {
                         let _ = self.check_call_arg(a, scope, &gctx);
                     }
                     return Ty::UnitVoid;
+                }
+
+                if callee_name == "unreachable" && args.is_empty() {
+                    return Ty::UnitVoid;
+                }
+
+                if matches!(callee_name.as_str(), "bswap16" | "bswap32" | "bswap64") && args.len() == 1 {
+                    let _ = self.check_call_arg(&args[0], scope, ctx);
+                    return Ty::Scalar {
+                        base: "i64".to_string(),
+                        unit: UnitMap::new(),
+                    };
                 }
 
                 if callee_name == "with_ancilla" {
@@ -3445,7 +3549,7 @@ impl Checker {
 
     fn check_binary_inner(&mut self, op: BinOp, lt: Ty, rt: Ty, span: Span) -> Ty {
         match op {
-            BinOp::Add | BinOp::Sub => {
+            BinOp::Add | BinOp::Sub | BinOp::WrapAdd | BinOp::WrapSub | BinOp::SatAdd | BinOp::SatSub => {
                 if let (
                     Ty::Scalar { base, unit: u1 },
                     Ty::Scalar { unit: u2, .. },
@@ -3494,7 +3598,7 @@ impl Checker {
                 }
                 lt
             }
-            BinOp::Mul => match (&lt, &rt) {
+            BinOp::Mul | BinOp::WrapMul | BinOp::SatMul => match (&lt, &rt) {
                 (
                     Ty::Scalar { base, unit: u1 },
                     Ty::Scalar { unit: u2, .. },
@@ -3741,6 +3845,7 @@ struct FnCheckCtx {
     has_wcet: bool,
     has_zero_heap: bool,
     in_loop: bool,
+    loop_labels: Vec<Option<String>>,
     in_ghost: bool,
     is_enclave: bool,
     authorize_role: Option<String>,
@@ -4201,7 +4306,12 @@ fn estimate_stmt_cycles(st: &Stmt) -> u64 {
             2 + estimate_expr_cycles(index) + estimate_expr_cycles(value)
         }
         Stmt::Return { expr, .. } => 2 + expr.as_ref().map_or(0, |e| estimate_expr_cycles(e)),
-        Stmt::Defer { expr, .. } | Stmt::Expr { expr, .. } => estimate_expr_cycles(expr),
+        Stmt::Defer { expr, .. } | Stmt::ErrDefer { expr, .. } | Stmt::Expr { expr, .. } => {
+            estimate_expr_cycles(expr)
+        }
+        Stmt::Guard {
+            cond, else_body, ..
+        } => 2 + estimate_expr_cycles(cond) + estimate_stmts_wcet_cycles(else_body),
         Stmt::Break { .. } | Stmt::Continue { .. } => 1,
         Stmt::If {
             cond,
@@ -4323,6 +4433,9 @@ fn estimate_expr_cycles(expr: &Expr) -> u64 {
         Expr::StructInit { fields, .. } => {
             fields.iter().map(|(_, e)| estimate_expr_cycles(e)).sum()
         }
+        Expr::InferredVariant { payload, .. } => {
+            1 + payload.as_ref().map_or(0, |p| estimate_expr_cycles(p))
+        }
         Expr::Block { stmts, .. } => estimate_stmts_wcet_cycles(stmts),
         Expr::Closure { body, .. } => estimate_expr_cycles(body),
         Expr::Handle { expr, .. } => 4 + estimate_expr_cycles(expr),
@@ -4332,12 +4445,17 @@ fn estimate_expr_cycles(expr: &Expr) -> u64 {
     }
 }
 
-/// Resolves inferred composite struct literals (`.{ field: val, ... }`, parsed with empty `path`)
-/// using contextual expected struct types from `let` annotations, function return types, call
-/// parameter types, assignments, and nested struct field definitions.
+/// Resolves inferred composite struct literals (`.{ field: val, ... }`) and enum variant
+/// shorthands (`.Variant` / `.Variant(arg)`) using contextual expected types from `let`
+/// annotations, function return types, call parameter types, assignments, `match` scrutinees,
+/// `==`/`!=` comparisons, and nested struct fields.
 pub fn resolve_inferred_struct_inits(module: &mut Module) {
     let mut struct_fields: BTreeMap<String, BTreeMap<String, String>> = BTreeMap::new();
+    let mut enum_names: BTreeSet<String> = BTreeSet::new();
+    enum_names.insert("Result".to_string());
+    enum_names.insert("Option".to_string());
     let mut fn_params: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    let mut fn_rets: BTreeMap<String, String> = BTreeMap::new();
 
     for item in &module.items {
         match item {
@@ -4352,11 +4470,17 @@ pub fn resolve_inferred_struct_inits(module: &mut Module) {
                 }
                 struct_fields.insert(name.clone(), fmp);
             }
+            Item::EnumDecl { name, .. } => {
+                enum_names.insert(name.clone());
+            }
             Item::FnDecl(f) => {
                 fn_params.insert(
                     f.name.clone(),
                     f.params.iter().map(|p| p.ty.name.clone()).collect(),
                 );
+                if let Some(rt) = &f.ret_ty {
+                    fn_rets.insert(f.name.clone(), rt.name.clone());
+                }
             }
             Item::ImplDecl { methods, .. } => {
                 for m in methods {
@@ -4364,18 +4488,28 @@ pub fn resolve_inferred_struct_inits(module: &mut Module) {
                         m.name.clone(),
                         m.params.iter().map(|p| p.ty.name.clone()).collect(),
                     );
+                    if let Some(rt) = &m.ret_ty {
+                        fn_rets.insert(m.name.clone(), rt.name.clone());
+                    }
                 }
             }
             _ => {}
         }
     }
 
+    let ctx = InferCtx {
+        struct_fields,
+        enum_names,
+        fn_params,
+        fn_rets,
+    };
+
     for item in &mut module.items {
         match item {
-            Item::FnDecl(f) => resolve_fn_struct_inits(f, &struct_fields, &fn_params),
+            Item::FnDecl(f) => resolve_fn_inferred(f, &ctx),
             Item::ImplDecl { methods, .. } => {
                 for m in methods {
-                    resolve_fn_struct_inits(m, &struct_fields, &fn_params);
+                    resolve_fn_inferred(m, &ctx);
                 }
             }
             _ => {}
@@ -4383,31 +4517,79 @@ pub fn resolve_inferred_struct_inits(module: &mut Module) {
     }
 }
 
-fn resolve_fn_struct_inits(
-    f: &mut FnDecl,
-    struct_fields: &BTreeMap<String, BTreeMap<String, String>>,
-    fn_params: &BTreeMap<String, Vec<String>>,
-) {
+struct InferCtx {
+    struct_fields: BTreeMap<String, BTreeMap<String, String>>,
+    enum_names: BTreeSet<String>,
+    fn_params: BTreeMap<String, Vec<String>>,
+    fn_rets: BTreeMap<String, String>,
+}
+
+impl InferCtx {
+    fn is_composite(&self, name: &str) -> bool {
+        self.struct_fields.contains_key(name) || self.enum_names.contains(name)
+    }
+
+    fn infer_expr_type<'a>(&'a self, e: &'a Expr, locals: &'a BTreeMap<String, String>) -> Option<&'a str> {
+        match e {
+            Expr::Path { segments, .. } if segments.len() == 1 => {
+                locals.get(&segments[0]).map(String::as_str)
+            }
+            Expr::Path { segments, .. } if segments.len() == 2 && self.enum_names.contains(&segments[0]) => {
+                Some(segments[0].as_str())
+            }
+            Expr::StructInit { path, .. } => path.first().map(String::as_str),
+            Expr::Call { callee, .. } => match callee.as_ref() {
+                Expr::Path { segments, .. } if segments.len() == 1 => {
+                    self.fn_rets.get(&segments[0]).map(String::as_str)
+                }
+                Expr::Path { segments, .. } if segments.len() == 2 && self.enum_names.contains(&segments[0]) => {
+                    Some(segments[0].as_str())
+                }
+                _ => None,
+            },
+            _ => None,
+        }
+    }
+}
+
+fn resolve_fn_inferred(f: &mut FnDecl, ctx: &InferCtx) {
     let ret_ty = f
         .ret_ty
         .as_ref()
         .map(|t| t.name.as_str())
-        .filter(|n| struct_fields.contains_key(*n));
+        .filter(|n| ctx.is_composite(n));
     let mut locals: BTreeMap<String, String> = BTreeMap::new();
     for p in &f.params {
-        if struct_fields.contains_key(&p.ty.name) {
+        if ctx.is_composite(&p.ty.name) {
             locals.insert(p.name.clone(), p.ty.name.clone());
         }
     }
-    resolve_stmts_struct_inits(&mut f.body, ret_ty, &mut locals, struct_fields, fn_params);
+    resolve_stmts_inferred(&mut f.body, ret_ty, &mut locals, ctx);
 }
 
-fn resolve_stmts_struct_inits(
+fn resolve_pattern_enum(pat: &mut Pattern, enum_name: &str) {
+    match pat {
+        Pattern::Variant { path, .. } if path.len() == 2 && path[0].is_empty() => {
+            if matches!(enum_name, "Result" | "Option") {
+                path.remove(0);
+            } else {
+                path[0] = enum_name.to_string();
+            }
+        }
+        Pattern::Or(alts, _) => {
+            for a in alts {
+                resolve_pattern_enum(a, enum_name);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn resolve_stmts_inferred(
     stmts: &mut [Stmt],
     ret_ty: Option<&str>,
     locals: &mut BTreeMap<String, String>,
-    struct_fields: &BTreeMap<String, BTreeMap<String, String>>,
-    fn_params: &BTreeMap<String, Vec<String>>,
+    ctx: &InferCtx,
 ) {
     for st in stmts {
         match st {
@@ -4415,34 +4597,34 @@ fn resolve_stmts_struct_inits(
                 let expected = ty
                     .as_ref()
                     .map(|t| t.name.as_str())
-                    .filter(|n| struct_fields.contains_key(*n));
-                resolve_expr_struct_inits(init, expected, struct_fields, fn_params);
+                    .filter(|n| ctx.is_composite(n));
+                resolve_expr_inferred(init, expected, locals, ctx);
                 if let Some(sn) = expected {
                     locals.insert(name.clone(), sn.to_string());
-                } else if let Expr::StructInit { path, .. } = init.as_ref() {
-                    if let Some(first) = path.first() {
-                        if struct_fields.contains_key(first) {
-                            locals.insert(name.clone(), first.clone());
-                        }
+                } else if let Some(inferred) = ctx.infer_expr_type(init, locals) {
+                    if ctx.is_composite(inferred) {
+                        locals.insert(name.clone(), inferred.to_string());
                     }
                 }
             }
             Stmt::TupleLet { init, .. } => {
-                resolve_expr_struct_inits(init, None, struct_fields, fn_params);
+                resolve_expr_inferred(init, None, locals, ctx);
             }
             Stmt::Assign { target, value, .. } => {
-                let expected = locals.get(target).map(String::as_str);
-                resolve_expr_struct_inits(value, expected, struct_fields, fn_params);
+                let expected = locals.get(target).cloned();
+                resolve_expr_inferred(value, expected.as_deref(), locals, ctx);
             }
             Stmt::IndexAssign { index, value, .. } => {
-                resolve_expr_struct_inits(index, None, struct_fields, fn_params);
-                resolve_expr_struct_inits(value, None, struct_fields, fn_params);
+                resolve_expr_inferred(index, None, locals, ctx);
+                resolve_expr_inferred(value, None, locals, ctx);
             }
             Stmt::Return { expr: Some(e), .. } => {
-                resolve_expr_struct_inits(e, ret_ty, struct_fields, fn_params);
+                resolve_expr_inferred(e, ret_ty, locals, ctx);
             }
-            Stmt::Expr { expr, .. } | Stmt::Defer { expr, .. } => {
-                resolve_expr_struct_inits(expr, None, struct_fields, fn_params);
+            Stmt::Expr { expr, .. }
+            | Stmt::Defer { expr, .. }
+            | Stmt::ErrDefer { expr, .. } => {
+                resolve_expr_inferred(expr, None, locals, ctx);
             }
             Stmt::If {
                 cond,
@@ -4450,77 +4632,129 @@ fn resolve_stmts_struct_inits(
                 else_body,
                 ..
             } => {
-                resolve_expr_struct_inits(cond, None, struct_fields, fn_params);
-                resolve_stmts_struct_inits(then_body, ret_ty, locals, struct_fields, fn_params);
-                resolve_stmts_struct_inits(else_body, ret_ty, locals, struct_fields, fn_params);
+                resolve_expr_inferred(cond, None, locals, ctx);
+                resolve_stmts_inferred(then_body, ret_ty, locals, ctx);
+                resolve_stmts_inferred(else_body, ret_ty, locals, ctx);
+            }
+            Stmt::Guard {
+                cond, else_body, ..
+            } => {
+                resolve_expr_inferred(cond, None, locals, ctx);
+                resolve_stmts_inferred(else_body, ret_ty, locals, ctx);
             }
             Stmt::While { cond, body, .. } => {
-                resolve_expr_struct_inits(cond, None, struct_fields, fn_params);
-                resolve_stmts_struct_inits(body, ret_ty, locals, struct_fields, fn_params);
+                resolve_expr_inferred(cond, None, locals, ctx);
+                resolve_stmts_inferred(body, ret_ty, locals, ctx);
             }
             Stmt::ForRange {
                 start, end, body, ..
             } => {
-                resolve_expr_struct_inits(start, None, struct_fields, fn_params);
-                resolve_expr_struct_inits(end, None, struct_fields, fn_params);
-                resolve_stmts_struct_inits(body, ret_ty, locals, struct_fields, fn_params);
+                resolve_expr_inferred(start, None, locals, ctx);
+                resolve_expr_inferred(end, None, locals, ctx);
+                resolve_stmts_inferred(body, ret_ty, locals, ctx);
             }
             Stmt::ForIn { iter, body, .. } => {
-                resolve_expr_struct_inits(iter, None, struct_fields, fn_params);
-                resolve_stmts_struct_inits(body, ret_ty, locals, struct_fields, fn_params);
+                resolve_expr_inferred(iter, None, locals, ctx);
+                resolve_stmts_inferred(body, ret_ty, locals, ctx);
             }
             Stmt::Match {
                 scrutinee, arms, ..
             } => {
-                resolve_expr_struct_inits(scrutinee, None, struct_fields, fn_params);
+                resolve_expr_inferred(scrutinee, None, locals, ctx);
+                let scrut_enum = ctx
+                    .infer_expr_type(scrutinee, locals)
+                    .filter(|n| ctx.enum_names.contains(*n))
+                    .map(str::to_string);
                 for arm in arms {
-                    resolve_stmts_struct_inits(&mut arm.body, ret_ty, locals, struct_fields, fn_params);
+                    if let Some(en) = &scrut_enum {
+                        resolve_pattern_enum(&mut arm.pattern, en);
+                    }
+                    if let Some(g) = &mut arm.guard {
+                        resolve_expr_inferred(g, None, locals, ctx);
+                    }
+                    resolve_stmts_inferred(&mut arm.body, ret_ty, locals, ctx);
                 }
             }
             Stmt::GhostBlock { body, .. } => {
-                resolve_stmts_struct_inits(body, ret_ty, locals, struct_fields, fn_params);
+                resolve_stmts_inferred(body, ret_ty, locals, ctx);
             }
             _ => {}
         }
     }
 }
 
-fn resolve_expr_struct_inits(
+fn resolve_expr_inferred(
     expr: &mut Expr,
     expected: Option<&str>,
-    struct_fields: &BTreeMap<String, BTreeMap<String, String>>,
-    fn_params: &BTreeMap<String, Vec<String>>,
+    locals: &BTreeMap<String, String>,
+    ctx: &InferCtx,
 ) {
+    // Rewrite `.Variant` / `.Variant(payload)` when an expected enum type is known
+    if let Expr::InferredVariant {
+        variant,
+        payload,
+        span,
+    } = expr
+    {
+        if let Some(ename) = expected.filter(|n| ctx.enum_names.contains(*n)) {
+            let vname = variant.clone();
+            let sp = *span;
+            let segments = if matches!(ename, "Result" | "Option") {
+                vec![vname]
+            } else {
+                vec![ename.to_string(), vname]
+            };
+            if let Some(p) = payload.take() {
+                let mut arg_expr = *p;
+                resolve_expr_inferred(&mut arg_expr, None, locals, ctx);
+                *expr = Expr::Call {
+                    callee: Box::new(Expr::Path { segments, span: sp }),
+                    type_args: Vec::new(),
+                    args: vec![CallArg {
+                        label: None,
+                        mode: ArgMode::Let,
+                        expr: arg_expr,
+                        span: sp,
+                    }],
+                    span: sp,
+                };
+            } else {
+                *expr = Expr::Path { segments, span: sp };
+            }
+            return;
+        }
+    }
+
     match expr {
         Expr::StructInit { path, fields, .. } => {
             if path.is_empty() {
-                if let Some(sname) = expected {
+                if let Some(sname) = expected.filter(|n| ctx.struct_fields.contains_key(*n)) {
                     path.push(sname.to_string());
                 }
             }
             let cur_struct = path.first().map(String::as_str);
             for (fname, fexpr) in fields {
                 let f_expected = cur_struct
-                    .and_then(|sn| struct_fields.get(sn))
+                    .and_then(|sn| ctx.struct_fields.get(sn))
                     .and_then(|fm| fm.get(fname))
                     .map(String::as_str)
-                    .filter(|n| struct_fields.contains_key(*n));
-                resolve_expr_struct_inits(fexpr, f_expected, struct_fields, fn_params);
+                    .filter(|n| ctx.is_composite(n));
+                resolve_expr_inferred(fexpr, f_expected, locals, ctx);
             }
         }
         Expr::Call { callee, args, .. } => {
-            resolve_expr_struct_inits(callee, None, struct_fields, fn_params);
+            resolve_expr_inferred(callee, None, locals, ctx);
             let cname = match callee.as_ref() {
                 Expr::Path { segments, .. } if segments.len() == 1 => Some(segments[0].as_str()),
                 _ => None,
             };
-            let param_tys = cname.and_then(|n| fn_params.get(n));
+            let param_tys = cname.and_then(|n| ctx.fn_params.get(n));
             for (idx, a) in args.iter_mut().enumerate() {
                 let p_expected = param_tys
                     .and_then(|ps| ps.get(idx))
                     .map(String::as_str)
-                    .filter(|n| struct_fields.contains_key(*n));
-                resolve_expr_struct_inits(&mut a.expr, p_expected, struct_fields, fn_params);
+                    .filter(|n| ctx.is_composite(n));
+                resolve_expr_inferred(&mut a.expr, p_expected, locals, ctx);
             }
         }
         Expr::MethodCall {
@@ -4529,14 +4763,14 @@ fn resolve_expr_struct_inits(
             args,
             ..
         } => {
-            resolve_expr_struct_inits(receiver, None, struct_fields, fn_params);
-            let param_tys = fn_params.get(method);
+            resolve_expr_inferred(receiver, None, locals, ctx);
+            let param_tys = ctx.fn_params.get(method);
             for (idx, a) in args.iter_mut().enumerate() {
                 let p_expected = param_tys
                     .and_then(|ps| ps.get(idx + 1))
                     .map(String::as_str)
-                    .filter(|n| struct_fields.contains_key(*n));
-                resolve_expr_struct_inits(&mut a.expr, p_expected, struct_fields, fn_params);
+                    .filter(|n| ctx.is_composite(n));
+                resolve_expr_inferred(&mut a.expr, p_expected, locals, ctx);
             }
         }
         Expr::IfExpr {
@@ -4545,39 +4779,72 @@ fn resolve_expr_struct_inits(
             else_expr,
             ..
         } => {
-            resolve_expr_struct_inits(cond, None, struct_fields, fn_params);
-            resolve_expr_struct_inits(then_expr, expected, struct_fields, fn_params);
-            resolve_expr_struct_inits(else_expr, expected, struct_fields, fn_params);
+            resolve_expr_inferred(cond, None, locals, ctx);
+            resolve_expr_inferred(then_expr, expected, locals, ctx);
+            resolve_expr_inferred(else_expr, expected, locals, ctx);
         }
-        Expr::Binary { lhs, rhs, .. } => {
-            resolve_expr_struct_inits(lhs, None, struct_fields, fn_params);
-            resolve_expr_struct_inits(rhs, None, struct_fields, fn_params);
+        Expr::MatchExpr {
+            scrutinee, arms, ..
+        } => {
+            resolve_expr_inferred(scrutinee, None, locals, ctx);
+            let scrut_enum = ctx
+                .infer_expr_type(scrutinee, locals)
+                .filter(|n| ctx.enum_names.contains(*n))
+                .map(str::to_string);
+            for arm in arms {
+                if let Some(en) = &scrut_enum {
+                    resolve_pattern_enum(&mut arm.pattern, en);
+                }
+                if let Some(g) = &mut arm.guard {
+                    resolve_expr_inferred(g, None, locals, ctx);
+                }
+                let mut sub = locals.clone();
+                // For expression-arms (single Stmt::Expr), propagate expected type!
+                if arm.body.len() == 1 {
+                    if let Stmt::Expr { expr: arm_e, .. } = &mut arm.body[0] {
+                        resolve_expr_inferred(arm_e, expected, &sub, ctx);
+                        continue;
+                    }
+                }
+                resolve_stmts_inferred(&mut arm.body, expected, &mut sub, ctx);
+            }
+        }
+        Expr::Binary { op, lhs, rhs, .. } => {
+            let lhs_ty = ctx.infer_expr_type(lhs, locals).map(str::to_string);
+            let rhs_ty = ctx.infer_expr_type(rhs, locals).map(str::to_string);
+            if matches!(op, BinOp::Eq | BinOp::NotEq) {
+                resolve_expr_inferred(lhs, rhs_ty.as_deref(), locals, ctx);
+                resolve_expr_inferred(rhs, lhs_ty.as_deref(), locals, ctx);
+            } else {
+                resolve_expr_inferred(lhs, None, locals, ctx);
+                resolve_expr_inferred(rhs, None, locals, ctx);
+            }
         }
         Expr::UnaryNeg { inner, .. }
         | Expr::UnaryNot { inner, .. }
         | Expr::Try { inner, .. } => {
-            resolve_expr_struct_inits(inner, None, struct_fields, fn_params);
+            resolve_expr_inferred(inner, None, locals, ctx);
         }
         Expr::FieldAccess { receiver, .. } => {
-            resolve_expr_struct_inits(receiver, None, struct_fields, fn_params);
+            resolve_expr_inferred(receiver, None, locals, ctx);
         }
         Expr::Index {
             receiver, index, ..
         } => {
-            resolve_expr_struct_inits(receiver, None, struct_fields, fn_params);
-            resolve_expr_struct_inits(index, None, struct_fields, fn_params);
+            resolve_expr_inferred(receiver, None, locals, ctx);
+            resolve_expr_inferred(index, None, locals, ctx);
         }
         Expr::ArrayLit { elements, .. } | Expr::Tuple { elements, .. } => {
             for e in elements {
-                resolve_expr_struct_inits(e, None, struct_fields, fn_params);
+                resolve_expr_inferred(e, None, locals, ctx);
             }
         }
         Expr::Closure { body, .. } => {
-            resolve_expr_struct_inits(body, None, struct_fields, fn_params);
+            resolve_expr_inferred(body, None, locals, ctx);
         }
         Expr::Block { stmts, .. } => {
-            let mut sub_locals = BTreeMap::new();
-            resolve_stmts_struct_inits(stmts, expected, &mut sub_locals, struct_fields, fn_params);
+            let mut sub_locals = locals.clone();
+            resolve_stmts_inferred(stmts, expected, &mut sub_locals, ctx);
         }
         _ => {}
     }

@@ -2796,6 +2796,12 @@ pub fn optimize_fn(f: &mut IrFunction) -> OptStats {
     // Any local slot never loaded by a reachable un-forwarded `Move(flags=1)` and never mutated
     // via `inout_slots` does not need its `Move(flags=0)` stores seeded as DCE roots.
     let mut used_slots: BTreeSet<u32> = BTreeSet::new();
+    // Writes to `inout` parameters are observable by the caller on function return.
+    for (pi, (_, _, is_inout)) in f.params.iter().enumerate() {
+        if *is_inout {
+            used_slots.insert(pi as u32);
+        }
+    }
     for (bi, bb) in f.blocks.iter().enumerate() {
         if !reachable_bbs.contains(&bi) {
             continue;

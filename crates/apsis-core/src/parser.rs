@@ -666,11 +666,100 @@ impl Parser {
             if matches!(self.peek().kind, TokenKind::RBrace) {
                 break;
             }
-            stmts.push(self.parse_stmt()?);
+            // Struct destructuring: `{ x, y } := expr` or `mut { x, y } := expr`
+            if let Some(mut desugared) = self.try_parse_struct_destructure()? {
+                stmts.append(&mut desugared);
+            } else {
+                stmts.push(self.parse_stmt()?);
+            }
             self.eat_semi();
         }
         self.expect(&TokenKind::RBrace, "`}` closing block")?;
         Ok(stmts)
+    }
+
+    /// Parses struct destructuring (`{ x, y } := expr` or `mut { x, y } := expr`)
+    /// and desugars it into a temporary binding plus field extractions so MVS, SMT,
+    /// SROA, IR, and all 18 codegen backends support it uniformly.
+    fn try_parse_struct_destructure(&mut self) -> Result<Option<Vec<Stmt>>, Diagnostic> {
+        let start = self.peek().span;
+        let mut look = 0usize;
+        if matches!(self.peek_n(look).kind, TokenKind::Mut) {
+            look += 1;
+        }
+        if !matches!(self.peek_n(look).kind, TokenKind::LBrace) {
+            return Ok(None);
+        }
+        look += 1;
+        let mut field_count = 0usize;
+        while matches!(self.peek_n(look).kind, TokenKind::Ident(_)) {
+            look += 1;
+            field_count += 1;
+            if matches!(self.peek_n(look).kind, TokenKind::Colon)
+                && matches!(self.peek_n(look + 1).kind, TokenKind::Ident(_))
+            {
+                look += 2;
+            }
+            if matches!(self.peek_n(look).kind, TokenKind::Comma) {
+                look += 1;
+            } else {
+                break;
+            }
+        }
+        if field_count == 0
+            || !matches!(self.peek_n(look).kind, TokenKind::RBrace)
+            || !matches!(self.peek_n(look + 1).kind, TokenKind::ColonEq)
+        {
+            return Ok(None);
+        }
+
+        let is_mut = self.eat(&TokenKind::Mut);
+        self.expect(&TokenKind::LBrace, "`{` in struct destructuring")?;
+        let mut bindings: Vec<(String, String)> = Vec::new();
+        while !matches!(self.peek().kind, TokenKind::RBrace | TokenKind::Eof) {
+            let (field, _) = self.expect_ident("struct field in destructuring")?;
+            let local_name = if self.eat(&TokenKind::Colon) {
+                self.expect_ident("local binding name")?.0
+            } else {
+                field.clone()
+            };
+            bindings.push((field, local_name));
+            if !self.eat(&TokenKind::Comma) {
+                break;
+            }
+        }
+        self.expect(&TokenKind::RBrace, "`}` closing struct destructuring")?;
+        self.expect(&TokenKind::ColonEq, "`:=` in struct destructuring")?;
+        let init = self.parse_expr()?;
+
+        let tmp = format!("__sdestr_{}", start.start);
+        let mut out = Vec::with_capacity(bindings.len() + 1);
+        out.push(Stmt::Let {
+            is_mut: false,
+            is_ghost: false,
+            name: tmp.clone(),
+            ty: None,
+            init: Box::new(init),
+            span: start,
+        });
+        for (field, local_name) in bindings {
+            out.push(Stmt::Let {
+                is_mut,
+                is_ghost: false,
+                name: local_name,
+                ty: None,
+                init: Box::new(Expr::FieldAccess {
+                    receiver: Box::new(Expr::Path {
+                        segments: vec![tmp.clone()],
+                        span: start,
+                    }),
+                    field,
+                    span: start,
+                }),
+                span: start,
+            });
+        }
+        Ok(Some(out))
     }
 
     pub fn parse_type_expr(&mut self) -> Result<TypeExpr, Diagnostic> {
@@ -850,19 +939,88 @@ impl Parser {
         let start = self.peek().span;
 
         if self.eat(&TokenKind::Defer) {
-            let expr = self.parse_expr()?;
+            let expr = if matches!(self.peek().kind, TokenKind::LBrace) {
+                let b = self.parse_block_stmts()?;
+                Expr::Block {
+                    stmts: b,
+                    span: start,
+                }
+            } else {
+                self.parse_expr()?
+            };
             return Ok(Stmt::Defer {
                 expr: Box::new(expr),
                 span: start,
             });
         }
 
+        if self.eat(&TokenKind::ErrDefer) {
+            let expr = if matches!(self.peek().kind, TokenKind::LBrace) {
+                let b = self.parse_block_stmts()?;
+                Expr::Block {
+                    stmts: b,
+                    span: start,
+                }
+            } else {
+                self.parse_expr()?
+            };
+            return Ok(Stmt::ErrDefer {
+                expr: Box::new(expr),
+                span: start,
+            });
+        }
+
+        if self.eat(&TokenKind::Guard) {
+            let cond = Box::new(self.parse_expr_no_struct()?);
+            self.expect(&TokenKind::Else, "`else` after `guard` condition")?;
+            let else_body = self.parse_block_stmts()?;
+            return Ok(Stmt::Guard {
+                cond,
+                else_body,
+                span: start,
+            });
+        }
+
         if self.eat(&TokenKind::Break) {
-            return Ok(Stmt::Break { span: start });
+            let label = if let TokenKind::Label(lbl) = self.peek().kind.clone() {
+                self.bump();
+                Some(lbl)
+            } else {
+                None
+            };
+            return Ok(Stmt::Break { label, span: start });
         }
 
         if self.eat(&TokenKind::Continue) {
-            return Ok(Stmt::Continue { span: start });
+            let label = if let TokenKind::Label(lbl) = self.peek().kind.clone() {
+                self.bump();
+                Some(lbl)
+            } else {
+                None
+            };
+            return Ok(Stmt::Continue { label, span: start });
+        }
+
+        // Labeled loop: `'outer: while ...` or `'outer: for ...`
+        let loop_label = if let TokenKind::Label(lbl) = self.peek().kind.clone() {
+            if matches!(self.peek_n(1).kind, TokenKind::Colon) {
+                self.bump();
+                self.bump();
+                Some(lbl)
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        if loop_label.is_some()
+            && !matches!(self.peek().kind, TokenKind::While | TokenKind::For)
+        {
+            return Err(Diagnostic::error(
+                "E0002",
+                "loop label must precede `while` or `for`",
+                start,
+            ));
         }
         if self.eat(&TokenKind::Return) {
             let expr = if !matches!(self.peek().kind, TokenKind::Semi | TokenKind::RBrace) {
@@ -892,6 +1050,7 @@ impl Parser {
             }
             let body = self.parse_block_stmts()?;
             return Ok(Stmt::While {
+                label: loop_label,
                 cond,
                 invariant,
                 decreases,
@@ -908,6 +1067,7 @@ impl Parser {
                 let range_end = Box::new(self.parse_expr_no_struct()?);
                 let body = self.parse_block_stmts()?;
                 return Ok(Stmt::ForRange {
+                    label: loop_label,
                     var,
                     start: first,
                     end: range_end,
@@ -919,6 +1079,7 @@ impl Parser {
                 let range_end = Box::new(self.parse_expr_no_struct()?);
                 let body = self.parse_block_stmts()?;
                 return Ok(Stmt::ForRange {
+                    label: loop_label,
                     var,
                     start: first,
                     end: range_end,
@@ -929,6 +1090,7 @@ impl Parser {
             } else {
                 let body = self.parse_block_stmts()?;
                 return Ok(Stmt::ForIn {
+                    label: loop_label,
                     var,
                     iter: first,
                     body,
@@ -1235,6 +1397,40 @@ impl Parser {
             return Ok(Pattern::IntLit(start_val, span));
         }
         match tok.kind {
+            TokenKind::Dot => {
+                self.bump();
+                let (variant, _) = self.expect_ident("enum variant name after `.`")?;
+                let path = vec![String::new(), variant];
+                if self.eat(&TokenKind::LParen) {
+                    let mut bindings = Vec::new();
+                    let mut has_rest = false;
+                    while !matches!(self.peek().kind, TokenKind::RParen | TokenKind::Eof) {
+                        if self.eat(&TokenKind::DotDot) {
+                            has_rest = true;
+                        } else {
+                            let (b, _) = self.expect_ident("pattern binding")?;
+                            bindings.push(b);
+                        }
+                        if !self.eat(&TokenKind::Comma) {
+                            break;
+                        }
+                    }
+                    self.expect(&TokenKind::RParen, "`)` closing variant pattern")?;
+                    Ok(Pattern::Variant {
+                        path,
+                        bindings,
+                        has_rest,
+                        span: tok.span,
+                    })
+                } else {
+                    Ok(Pattern::Variant {
+                        path,
+                        bindings: Vec::new(),
+                        has_rest: false,
+                        span: tok.span,
+                    })
+                }
+            }
             TokenKind::Ident(s) if s == "_" => {
                 self.bump();
                 Ok(Pattern::Wildcard(tok.span))
@@ -1474,6 +1670,10 @@ impl Parser {
             let op = match self.peek().kind {
                 TokenKind::Plus => BinOp::Add,
                 TokenKind::Minus => BinOp::Sub,
+                TokenKind::PlusPercent => BinOp::WrapAdd,
+                TokenKind::MinusPercent => BinOp::WrapSub,
+                TokenKind::PlusPipe => BinOp::SatAdd,
+                TokenKind::MinusPipe => BinOp::SatSub,
                 _ => break,
             };
             self.bump();
@@ -1499,6 +1699,8 @@ impl Parser {
         loop {
             let op = match self.peek().kind {
                 TokenKind::Star => BinOp::Mul,
+                TokenKind::StarPercent => BinOp::WrapMul,
+                TokenKind::StarPipe => BinOp::SatMul,
                 TokenKind::Slash => BinOp::Div,
                 TokenKind::Percent => BinOp::Rem,
                 _ => break,
@@ -2060,6 +2262,26 @@ impl Parser {
             TokenKind::Dot if matches!(self.peek_n(1).kind, TokenKind::LBrace) => {
                 let dot_tok = self.bump();
                 self.parse_struct_init(Vec::new(), dot_tok.span)
+            }
+            TokenKind::Dot if matches!(self.peek_n(1).kind, TokenKind::Ident(_)) => {
+                let dot_tok = self.bump();
+                let (variant, vspan) = self.expect_ident("enum variant after `.`")?;
+                let payload = if self.eat(&TokenKind::LParen) {
+                    let arg = self.parse_expr()?;
+                    let end = self.expect(&TokenKind::RParen, "`)` closing `.Variant(...)`")?;
+                    return Ok(Expr::InferredVariant {
+                        variant,
+                        payload: Some(Box::new(arg)),
+                        span: Span::new(dot_tok.span.start, end.end, dot_tok.span.line, dot_tok.span.col),
+                    });
+                } else {
+                    None
+                };
+                Ok(Expr::InferredVariant {
+                    variant,
+                    payload,
+                    span: Span::new(dot_tok.span.start, vspan.end, dot_tok.span.line, dot_tok.span.col),
+                })
             }
             other => Err(Diagnostic::error(
                 "E0017",

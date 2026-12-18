@@ -458,8 +458,36 @@ fn fmt_stmt(st: &Stmt, out: &mut String) {
             fmt_expr(expr, out);
             out.push(';');
         }
-        Stmt::Break { .. } => out.push_str("break;"),
-        Stmt::Continue { .. } => out.push_str("continue;"),
+        Stmt::ErrDefer { expr, .. } => {
+            out.push_str("errdefer ");
+            fmt_expr(expr, out);
+            out.push(';');
+        }
+        Stmt::Guard {
+            cond, else_body, ..
+        } => {
+            out.push_str("guard ");
+            fmt_expr(cond, out);
+            out.push_str(" else {");
+            for s in else_body {
+                fmt_stmt(s, out);
+            }
+            out.push('}');
+        }
+        Stmt::Break { label, .. } => {
+            out.push_str("break");
+            if let Some(l) = label {
+                out.push_str(&format!(" '{l}"));
+            }
+            out.push(';');
+        }
+        Stmt::Continue { label, .. } => {
+            out.push_str("continue");
+            if let Some(l) = label {
+                out.push_str(&format!(" '{l}"));
+            }
+            out.push(';');
+        }
         Stmt::Return { expr, .. } => {
             out.push_str("ret ");
             if let Some(e) = expr {
@@ -632,6 +660,17 @@ fn fmt_expr(e: &Expr, out: &mut String) {
                 out.push(',');
             }
             out.push(')');
+        }
+        Expr::InferredVariant {
+            variant, payload, ..
+        } => {
+            out.push('.');
+            out.push_str(variant);
+            if let Some(p) = payload {
+                out.push('(');
+                fmt_expr(p, out);
+                out.push(')');
+            }
         }
         Expr::Path { segments, .. } => out.push_str(&segments.join(".")),
         Expr::Block { stmts, .. } => {

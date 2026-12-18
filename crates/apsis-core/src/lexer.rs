@@ -22,6 +22,8 @@ pub enum TokenKind {
     Take,
     Return,
     Defer,
+    ErrDefer,
+    Guard,
     With,
     Where,
     Requires,
@@ -44,6 +46,7 @@ pub enum TokenKind {
     IntLit { value: i64, unit: Option<String> },
     FloatLit { value: f64, unit: Option<String> },
     StringLit { prefix: Option<String>, value: String },
+    Label(String),
 
     // Punctuation & Operators
     At,        // @
@@ -82,10 +85,16 @@ pub enum TokenKind {
     LtEq,      // <=
     Gt,        // >
     GtEq,      // >=
-    Plus,      // +
-    Minus,     // -
-    Star,      // *
-    Slash,     // /
+    Plus,        // +
+    Minus,       // -
+    Star,        // *
+    PlusPercent, // +%
+    MinusPercent,// -%
+    StarPercent, // *%
+    PlusPipe,    // +|
+    MinusPipe,   // -|
+    StarPipe,    // *|
+    Slash,       // /
     Percent,   // %
     Caret,     // ^
 
@@ -215,6 +224,8 @@ pub fn tokenize(src: &str) -> Result<Vec<Token>, Diagnostic> {
                 "take" => TokenKind::Take,
                 "return" => TokenKind::Return,
                 "defer" => TokenKind::Defer,
+                "errdefer" => TokenKind::ErrDefer,
+                "guard" => TokenKind::Guard,
                 "with" => TokenKind::With,
                 "where" => TokenKind::Where,
                 "requires" => TokenKind::Requires,
@@ -241,6 +252,26 @@ pub fn tokenize(src: &str) -> Result<Vec<Token>, Diagnostic> {
         }
 
         if ch == '\'' {
+            // Loop label (`'outer`, `'row`) vs character literal (`'A'`, `'\n'`, `'\0'`)
+            if i + 1 < bytes.len()
+                && ((bytes[i + 1] as char).is_ascii_alphabetic() || bytes[i + 1] == b'_')
+                && (i + 2 >= bytes.len() || bytes[i + 2] != b'\'')
+            {
+                i += 1;
+                col += 1;
+                let lbl_start = i;
+                while i < bytes.len()
+                    && ((bytes[i] as char).is_ascii_alphanumeric() || bytes[i] == b'_')
+                {
+                    i += 1;
+                    col += 1;
+                }
+                tokens.push(Token {
+                    kind: TokenKind::Label(src[lbl_start..i].to_string()),
+                    span: Span::new(start, i, line, start_col),
+                });
+                continue;
+            }
             // Character literal (`'A'`, `'\n'`, `'\0'`, etc.) -> ASCII/Unicode scalar `i64`
             i += 1;
             col += 1;
@@ -489,6 +520,12 @@ pub fn tokenize(src: &str) -> Result<Vec<Token>, Diagnostic> {
             ('+', Some('='), _) => (TokenKind::PlusEq, 2),
             ('-', Some('='), _) => (TokenKind::MinusEq, 2),
             ('*', Some('='), _) => (TokenKind::StarEq, 2),
+            ('+', Some('%'), _) => (TokenKind::PlusPercent, 2),
+            ('-', Some('%'), _) => (TokenKind::MinusPercent, 2),
+            ('*', Some('%'), _) => (TokenKind::StarPercent, 2),
+            ('+', Some('|'), _) => (TokenKind::PlusPipe, 2),
+            ('-', Some('|'), _) => (TokenKind::MinusPipe, 2),
+            ('*', Some('|'), _) => (TokenKind::StarPipe, 2),
             ('/', Some('='), _) => (TokenKind::SlashEq, 2),
             ('&', Some('='), _) => (TokenKind::AmpEq, 2),
             ('|', Some('='), _) => (TokenKind::PipeEq, 2),

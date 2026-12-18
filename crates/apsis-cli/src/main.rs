@@ -90,6 +90,8 @@ fn print_usage() {
          USAGE:\n\
          \x20 apsis check [file | dir]... [--lock]                      Verify MVS, linearity, SI units, Pose frames, WCET & contracts\n\
          \x20 apsis test [file | dir]...                                Execute `@test` functions across .apsis modules\n\
+         \x20 apsis bench [file | dir]... [--iters N]                   Benchmark `@bench` functions (`ns/op` & throughput)\n\
+         \x20 apsis fuzz [file | dir]... [--iters N]                    Fuzz `@fuzz` functions with edge-case + mutated inputs\n\
          \x20 apsis watch [file | dir]... [--test] [--once]             Watch .apsis files and re-verify (or re-test) on save\n\
          \x20 apsis init | new <project_dir>                            Scaffold a new Apsis workspace (`apsis.toml` + `src/`)\n\
          \x20 apsis fmt [file | dir]... [--check]                       Format .apsis source files deterministically\n\
@@ -127,6 +129,8 @@ fn main() -> ExitCode {
     match args[0].as_str() {
         "check" => cmd_check(&args[1..]),
         "test" => cmd_test(&args[1..]),
+        "bench" => cmd_bench(&args[1..]),
+        "fuzz" => cmd_fuzz(&args[1..]),
         "watch" => cmd_watch(&args[1..]),
         "init" | "new" => cmd_init(&args[1..]),
         "fmt" => cmd_fmt(&args[1..]),
@@ -1413,6 +1417,251 @@ fn cmd_test(args: &[String]) -> ExitCode {
         ExitCode::SUCCESS
     } else {
         eprintln!("\n\x1b[1;31mTest suite failed:\x1b[0m {failed} failed, {passed} passed.");
+        ExitCode::FAILURE
+    }
+}
+
+fn collect_cli_targets(args: &[String]) -> (Vec<PathBuf>, usize) {
+    let mut targets = Vec::new();
+    let mut iters = 500usize;
+    let mut i = 0;
+    while i < args.len() {
+        if args[i] == "--iters" {
+            if let Some(n) = args.get(i + 1).and_then(|s| s.parse::<usize>().ok()) {
+                iters = n.max(1);
+            }
+            i += 2;
+        } else {
+            targets.push(PathBuf::from(&args[i]));
+            i += 1;
+        }
+    }
+    if targets.is_empty() {
+        if let Some((root, manifest)) =
+            env::current_dir().ok().and_then(|d| apsis_core::loader::find_workspace_manifest(&d))
+        {
+            let src_dir = root.join("src");
+            if src_dir.is_dir() {
+                targets.push(src_dir);
+            } else {
+                targets.push(manifest.entry);
+            }
+        } else {
+            targets.push(PathBuf::from("examples"));
+        }
+    }
+    (targets, iters)
+}
+
+fn cmd_bench(args: &[String]) -> ExitCode {
+    let (targets, iters) = collect_cli_targets(args);
+    let mut files = Vec::new();
+    for t in &targets {
+        if let Err(e) = collect_apsis_files(t, &mut files) {
+            eprintln!("error: cannot read `{}`: {e}", t.display());
+            return ExitCode::FAILURE;
+        }
+    }
+
+    let t0 = Instant::now();
+    let mut total_benches = 0usize;
+    let mut failed = 0usize;
+
+    for file in &files {
+        let disp = file.display().to_string();
+        let (_, ast, _) = match check_file(file) {
+            Ok(v) => v,
+            Err(diags) => {
+                let s = fs::read_to_string(file).unwrap_or_default();
+                for d in diags {
+                    eprint!("{}", d.render(&disp, &s));
+                }
+                failed += 1;
+                continue;
+            }
+        };
+        let ir = lower_module(&ast);
+        let bench_names: Vec<String> = ir
+            .functions
+            .iter()
+            .filter(|f| f.is_bench)
+            .map(|f| f.name.clone())
+            .collect();
+
+        for bname in bench_names {
+            total_benches += 1;
+            // Warm-up
+            for _ in 0..5 {
+                let mut vm = Vm::new(&ir, Timeline::new_live());
+                let _ = vm.call_fn(&bname, Vec::new());
+            }
+            let bt0 = Instant::now();
+            let mut err_msg = None;
+            for _ in 0..iters {
+                let mut vm = Vm::new(&ir, Timeline::new_live());
+                if let Err(e) = vm.call_fn(&bname, Vec::new()) {
+                    err_msg = Some(e);
+                    break;
+                }
+            }
+            let elapsed_ns = bt0.elapsed().as_nanos() as f64;
+            if let Some(e) = err_msg {
+                eprintln!("  \x1b[31m✗\x1b[0m {disp}::{bname} ({e})");
+                failed += 1;
+            } else {
+                let ns_per_op = elapsed_ns / (iters as f64);
+                let ops_per_sec = if ns_per_op > 0.0 {
+                    1_000_000_000.0 / ns_per_op
+                } else {
+                    0.0
+                };
+                println!(
+                    "  \x1b[36m⚡\x1b[0m {disp}::{bname:<36} {iters:>6} iters  {ns_per_op:>10.1} ns/op  {ops_per_sec:>10.0} ops/s"
+                );
+            }
+        }
+    }
+
+    let ms = t0.elapsed().as_secs_f64() * 1000.0;
+    if failed == 0 {
+        println!(
+            "\n\x1b[1;32mBenchmarks complete:\x1b[0m {total_benches} `@bench` function(s) measured in {ms:.2} ms."
+        );
+        ExitCode::SUCCESS
+    } else {
+        eprintln!("\n\x1b[1;31mBenchmarks failed:\x1b[0m {failed} error(s).");
+        ExitCode::FAILURE
+    }
+}
+
+fn cmd_fuzz(args: &[String]) -> ExitCode {
+    let (targets, iters) = collect_cli_targets(args);
+    let mut files = Vec::new();
+    for t in &targets {
+        if let Err(e) = collect_apsis_files(t, &mut files) {
+            eprintln!("error: cannot read `{}`: {e}", t.display());
+            return ExitCode::FAILURE;
+        }
+    }
+
+    const I64_EDGES: &[i64] = &[
+        0,
+        1,
+        -1,
+        2,
+        -2,
+        7,
+        42,
+        127,
+        -128,
+        32767,
+        -32768,
+        1_000_000,
+        -1_000_000,
+        i64::MAX,
+        i64::MIN,
+        i64::MAX - 1,
+        i64::MIN + 1,
+    ];
+    const F64_EDGES: &[f64] = &[0.0, -0.0, 1.0, -1.0, 0.5, -0.5, 1e6, -1e6, 1e-9, -1e-9];
+
+    let t0 = Instant::now();
+    let outcomes = parallel_map(&files, |file| {
+        let disp = file.display().to_string();
+        let (_, ast, _) = match check_file(file) {
+            Ok(v) => v,
+            Err(diags) => {
+                let s = fs::read_to_string(file).unwrap_or_default();
+                return (disp, Err((s, diags)));
+            }
+        };
+        let ir = lower_module(&ast);
+        let mut results: Vec<(String, usize, Option<String>)> = Vec::new();
+        for f in ir.functions.iter().filter(|f| f.is_fuzz) {
+            let mut rng: u64 = 0x9E37_79B9_7F4A_7C15 ^ (f.name.len() as u64);
+            let mut failure: Option<String> = None;
+            let mut ran = 0usize;
+            for case_idx in 0..iters {
+                let mut call_args = Vec::with_capacity(f.params.len());
+                for (pidx, (_, pty, _)) in f.params.iter().enumerate() {
+                    rng ^= rng << 13;
+                    rng ^= rng >> 7;
+                    rng ^= rng << 17;
+                    let val = match pty {
+                        apsis_ir::IrType::F64 => {
+                            if case_idx < F64_EDGES.len() {
+                                Val::Float(F64_EDGES[(case_idx + pidx) % F64_EDGES.len()])
+                            } else {
+                                Val::Float(((rng as i64) as f64) / 1e12)
+                            }
+                        }
+                        apsis_ir::IrType::Bool => Val::Bool((rng & 1) == 1),
+                        _ => {
+                            if case_idx < I64_EDGES.len() {
+                                Val::Int(I64_EDGES[(case_idx + pidx) % I64_EDGES.len()])
+                            } else {
+                                Val::Int(rng as i64)
+                            }
+                        }
+                    };
+                    call_args.push(val);
+                }
+                ran += 1;
+                let mut vm = Vm::new(&ir, Timeline::new_live());
+                match vm.call_fn(&f.name, call_args.clone()) {
+                    Ok((Val::Bool(false), _)) => {
+                        failure = Some(format!("returned false on input {call_args:?}"));
+                        break;
+                    }
+                    Ok(_) => {}
+                    Err(e) => {
+                        failure = Some(format!("trapped `{e}` on input {call_args:?}"));
+                        break;
+                    }
+                }
+            }
+            results.push((f.name.clone(), ran, failure));
+        }
+        (disp, Ok(results))
+    });
+
+    let mut passed = 0usize;
+    let mut failed = 0usize;
+    let mut total_cases = 0usize;
+    for (disp, res) in outcomes {
+        match res {
+            Err((src, diags)) => {
+                for d in diags {
+                    eprint!("{}", d.render(&disp, &src));
+                }
+                failed += 1;
+            }
+            Ok(list) => {
+                for (fname, ran, err) in list {
+                    total_cases += ran;
+                    match err {
+                        None => {
+                            println!("  \x1b[32m✓\x1b[0m {disp}::{fname} ({ran} fuzz cases, 0 failures)");
+                            passed += 1;
+                        }
+                        Some(msg) => {
+                            eprintln!("  \x1b[31m✗\x1b[0m {disp}::{fname} ({msg})");
+                            failed += 1;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    let ms = t0.elapsed().as_secs_f64() * 1000.0;
+    if failed == 0 {
+        println!(
+            "\n\x1b[1;32mFuzz suite passed:\x1b[0m {passed} `@fuzz` target(s), {total_cases} cases in {ms:.2} ms."
+        );
+        ExitCode::SUCCESS
+    } else {
+        eprintln!("\n\x1b[1;31mFuzz suite failed:\x1b[0m {failed} failed, {passed} passed.");
         ExitCode::FAILURE
     }
 }
