@@ -63,6 +63,7 @@ fn print_usage() {
          \x20 apsis doc <file.apsis> [-o <out.md>]                      Generate Markdown API & static proof documentation\n\
          \x20 apsis playground [-o <dir>]                               Generate self-contained Wasm playground (`index.html` + `apsis.wasm`)\n\
          \x20 apsis ir <file.apsis>                                     Dump 16-byte packed SoA ApsisIR SSA & synthesized `@grad_*`\n\
+         \x20 apsis smt <file.apsis>                                    Emit SMT-LIB2 (`QF_NRA`) contract proof obligations for Z3/CVC5\n\
          \x20 apsis ast <file.apsis>                                    Dump parsed AST\n\
          \x20 apsis tokens <file.apsis>                                 Dump lexical token stream"
     );
@@ -108,6 +109,7 @@ fn main() -> ExitCode {
         "doc" => cmd_doc(&args[1..]),
         "playground" => cmd_playground(&args[1..]),
         "ir" => cmd_ir(&args[1..]),
+        "smt" => cmd_smt(&args[1..]),
         "ast" => cmd_ast(&args[1..]),
         "tokens" => cmd_tokens(&args[1..]),
         other => {
@@ -1394,6 +1396,36 @@ fn cmd_playground(args: &[String]) -> ExitCode {
         wasm.len(),
         t0.elapsed().as_secs_f64() * 1000.0
     );
+    ExitCode::SUCCESS
+}
+
+fn cmd_smt(args: &[String]) -> ExitCode {
+    let Some(path) = args.first() else {
+        eprintln!("usage: apsis smt <file.apsis>");
+        return ExitCode::FAILURE;
+    };
+    let (_, ast) = match apsis_core::loader::load_and_resolve_file(Path::new(path)) {
+        Ok(r) => r,
+        Err(diags) => {
+            for d in diags {
+                eprintln!("error[{}] line {}: {}", d.kind, d.span.line, d.message);
+            }
+            return ExitCode::FAILURE;
+        }
+    };
+    let mut emitted = 0usize;
+    for item in &ast.items {
+        if let apsis_core::ast::Item::FnDecl(f) = item {
+            if !f.requires.is_empty() || !f.ensures.is_empty() {
+                println!("; --- Contract query for `{}` ---", f.name);
+                println!("{}", apsis_core::smt::export_fn_contract_smtlib2(f));
+                emitted += 1;
+            }
+        }
+    }
+    if emitted == 0 {
+        println!("; No `requires`/`ensures` contracts found in `{path}`.");
+    }
     ExitCode::SUCCESS
 }
 

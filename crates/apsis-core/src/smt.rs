@@ -179,7 +179,27 @@ pub fn verify_fn_contracts_with_ctx(
             diagnostics.push(Diagnostic::error("E0501", msg, span));
             return;
         }
-        IntervalVerdict::Unknown => {}
+        IntervalVerdict::Unknown => {
+            // Optional Tier-2 Z3 bridge (opt-in via `APSIS_Z3=1` for nonlinear SMT-LIB2 `QF_NRA` proofs)
+            if std::env::var_os("APSIS_Z3").is_some() {
+                let query = export_fn_contract_smtlib2(f);
+                match verify_smtlib2_with_z3(&query) {
+                    Some(true) => return,
+                    Some(false) => {
+                        diagnostics.push(Diagnostic::error(
+                            "E0501",
+                            format!(
+                                "SMT-LIB2/Z3 refuted postcondition `ensures` on `{}` (sat counterexample exists)",
+                                f.name
+                            ),
+                            f.span,
+                        ));
+                        return;
+                    }
+                    None => {}
+                }
+            }
+        }
     }
 
     if f.params.len() > 3 {
