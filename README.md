@@ -83,10 +83,10 @@ fn guide_lander(
 
 | Pillar | Static Mechanism | Failure Class Eliminated |
 | :--- | :--- | :--- |
-| **1. Value Exclusivity** | Mutable Value Semantics (`let`, `inout`, `take`), Hylo zero-copy projections, linear `~Arena` regions | GC pauses, data races, and viral `'a` / `Pin` / `Send` lifetime annotations |
-| **2. Physics & Geometry** | `< 1 ms` Tier-1 solver for SI `unit` exponents, `Pose[From -> To]` frames, `Tensor` shapes & `@layout` bits | Unit-conversion Mars-orbiter crashes, inverted 3D transforms & late training shape panics |
-| **3. Epistemic Provenance** | `Untrusted[T]` taint, `Claim[T] -> .verify_or(...)` gates, constant-time `Secret[T]`, algebraic `with !Effect` | Prompt injection, hallucinated `!Actuator`/`!DB` side effects, timing leaks & brittle mocks |
-| **4. Linear Conservation** | Substructural `~Budget[Tokens, Time]`, `~Qubit` No-Cloning, `@envelope(wcet, max_heap, watts)` | Runaway tail latency/token spend, thermal throttling & ancilla entanglement leaks |
+| **Value Exclusivity** | Mutable Value Semantics (`let`, `inout`, `take`), Hylo zero-copy projections, linear `~Arena` regions | GC pauses, data races, and viral `'a` / `Pin` / `Send` lifetime annotations |
+| **Physics & Geometry** | `< 1 ms` Tier-1 solver for SI `unit` exponents, `Pose[From -> To]` frames, `Tensor` shapes & `@layout` bits | Unit-conversion Mars-orbiter crashes, inverted 3D transforms & late training shape panics |
+| **Epistemic Provenance** | `Untrusted[T]` taint, `Claim[T] -> .verify_or(...)` gates, constant-time `Secret[T]`, algebraic `with !Effect` | Prompt injection, hallucinated `!Actuator`/`!DB` side effects, timing leaks & brittle mocks |
+| **Linear Conservation** | Substructural `~Budget[Tokens, Time]`, `~Qubit` No-Cloning, `@envelope(wcet, max_heap, watts)` | Runaway tail latency/token spend, thermal throttling & ancilla entanglement leaks |
 
 ---
 

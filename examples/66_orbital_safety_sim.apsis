@@ -1,19 +1,23 @@
-// Golden Example 66: Orbital Lander Epistemic Safety-Envelope Simulator (Wasm32 Live Demo)
+// Golden Example 66: 3D Exoplanet Orbital & Epistemic Spacecraft Flight Kernel (Wasm32 Live Demo)
 //
 // Compiles directly to `apsislang.org/assets/drone_sim.wasm` (`apsis build --target wasm32`)
-// to drive the live 60 FPS browser flight-envelope simulator:
-//  - `verified_pd_thrust`: zero-heap `@envelope(wcet: 10_us, max_heap: 0_B)` PD hover law
-//  - `gated_ai_thrust`: wraps an untrusted neural proposal in `Claim[f64]` and enforces
-//    `.verify_or(...)` against both actuator limits `[0.0, 22.0]` and nominal margin `+-4.5`
-//  - `step_vel` / `step_alt`: symplectic semi-implicit Euler dynamics under lunar/Earth gravity
+// to drive the 60 FPS WebGL2 3D Exoplanet & Prometheus-class Quad-Nacelle Exploratory Vessel:
+//  - True 2-body Keplerian polar/3D dynamics (`dv_r/dt = v_t^2/r - mu/r^2 + u_r`, `dv_t/dt = -v_r*v_t/r + u_t`)
+//  - `gated_orbital_radial` & `gated_orbital_prograde`: wrap alien/neural flight proposals in `Claim[f64]`
+//    and enforce `.verify_or(...)` before gimballing the 4 articulated ion-plasma nacelles.
+
+@envelope(wcet: 10_us, max_heap: 0_B)
+fn clamp_f64_range(x: f64, lo: f64, hi: f64) -> f64 {
+    return cond {
+        x < lo => lo,
+        x > hi => hi,
+        _ => x,
+    }
+}
 
 @envelope(wcet: 10_us, max_heap: 0_B)
 fn clamp_thrust(u: f64) -> f64 {
-    return cond {
-        u < 0.0 => 0.0,
-        u > 22.0 => 22.0,
-        _ => u,
-    }
+    return clamp_f64_range(u, 0.0, 22.0)
 }
 
 @envelope(wcet: 15_us, max_heap: 0_B)
@@ -41,17 +45,68 @@ fn step_vel(vel_mps: f64, thrust_mps2: f64, disturbance_mps2: f64, dt_s: f64) ->
 @envelope(wcet: 10_us, max_heap: 0_B)
 fn step_alt(alt_m: f64, next_vel_mps: f64, dt_s: f64) -> f64 {
     next_alt := alt_m + next_vel_mps * dt_s
-    return cond {
-        next_alt < 0.0 => 0.0,
-        next_alt > 220.0 => 220.0,
-        _ => next_alt,
-    }
+    return clamp_f64_range(next_alt, 0.0, 220.0)
 }
 
 fn is_within_corridor(alt_m: f64) -> i64
     ensures |r| r >= 0 && r <= 1
 {
     if alt_m >= 20.0 && alt_m <= 180.0 {
+        return 1
+    } else {
+        return 0
+    }
+}
+
+// --- 3D Keplerian Orbital & Quad-Nacelle Epistemic Flight Computer (mu = 1.0, R_planet = 1.0) ---
+
+@envelope(wcet: 15_us, max_heap: 0_B)
+fn orbital_pd_radial(r: f64, target_r: f64, vr: f64, _vt: f64) -> f64 {
+    err := target_r - r
+    raw := 0.62 * err - 1.45 * vr
+    return clamp_f64_range(raw, -0.45, 0.45)
+}
+
+fn gated_orbital_radial(r: f64, target_r: f64, vr: f64, vt: f64, ai_ur: f64) -> f64 {
+    fb := orbital_pd_radial(r, target_r, vr, vt)
+    proposal: Claim[f64] = claim(ai_ur)
+    return proposal.verify_or(
+        |u| u >= -0.45 && u <= 0.45 && (u - fb) >= -0.22 && (u - fb) <= 0.22 && (r + vr * 0.35 + u * 0.12) >= 1.20,
+        fb,
+    )
+}
+
+fn gated_orbital_prograde(_r: f64, vt: f64, ai_ut: f64) -> f64 {
+    proposal: Claim[f64] = claim(ai_ut)
+    return proposal.verify_or(
+        |u| u >= -0.35 && u <= 0.35 && (vt + u * 0.25) >= 0.56 && (vt + u * 0.25) <= 1.08,
+        0.0,
+    )
+}
+
+@envelope(wcet: 12_us, max_heap: 0_B)
+fn step_orb_vr(r: f64, vr: f64, vt: f64, ur: f64, dist_r: f64, dt: f64) -> f64 {
+    safe_r := clamp_f64_range(r, 1.05, 4.0)
+    accel_r := (vt * vt) / safe_r - 1.0 / (safe_r * safe_r) + ur + dist_r
+    return clamp_f64_range(vr + accel_r * dt, -1.35, 1.35)
+}
+
+@envelope(wcet: 12_us, max_heap: 0_B)
+fn step_orb_vt(r: f64, vr: f64, vt: f64, ut: f64, dt: f64) -> f64 {
+    safe_r := clamp_f64_range(r, 1.05, 4.0)
+    accel_t := -(vr * vt) / safe_r + ut
+    return clamp_f64_range(vt + accel_t * dt, 0.22, 1.55)
+}
+
+@envelope(wcet: 10_us, max_heap: 0_B)
+fn step_orb_r(r: f64, next_vr: f64, dt: f64) -> f64 {
+    return clamp_f64_range(r + next_vr * dt, 1.06, 3.45)
+}
+
+fn is_orbit_safe(r: f64, peri_r: f64, apo_r: f64) -> i64
+    ensures |ok| ok >= 0 && ok <= 1
+{
+    if r >= 1.18 && r <= 2.55 && peri_r >= 1.16 && apo_r <= 2.85 {
         return 1
     } else {
         return 0
@@ -70,13 +125,21 @@ fn test_epistemic_lander_gate_intercepts_adversarial_spikes() {
     v1 := step_vel(0.0, intercepted, 0.0, 0.05)
     a1 := step_alt(100.0, v1, 0.05)
     assert(is_within_corridor(a1) == 1)
+
+    // Rogue -2.8 radial de-orbit dive on 3D spacecraft is intercepted by Claim[f64].verify_or(...)
+    safe_ur := gated_orbital_radial(1.55, 1.55, 0.0, 0.803, -2.8)
+    assert(safe_ur > -0.01 && safe_ur < 0.01)
+    safe_ut := gated_orbital_prograde(1.55, 0.803, 1.9)
+    assert(safe_ut > -0.01 && safe_ut < 0.01)
+    assert(is_orbit_safe(1.55, 1.42, 1.72) == 1)
 }
 
 fn main() -> i64 {
     hover := gated_ai_thrust(100.0, 100.0, 0.0, 48.0)
+    ur := gated_orbital_radial(1.55, 1.55, 0.0, 0.803, -2.8)
     v := step_vel(0.0, hover, 0.0, 0.05)
     a := step_alt(100.0, v, 0.05)
-    if is_within_corridor(a) == 1 && hover > 9.80 && hover < 9.82 {
+    if is_within_corridor(a) == 1 && hover > 9.80 && hover < 9.82 && ur > -0.01 && ur < 0.01 {
         return 42
     }
     return 0
