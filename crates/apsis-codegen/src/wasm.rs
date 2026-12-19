@@ -1,8 +1,8 @@
 //! Direct WebAssembly (`wasm32`) binary module emitter from `ApsisIR`.
 //! Zero LLVM, zero `wasm-ld` — emits valid `.wasm` bytecode directly for browser & edge execution.
 
-use std::collections::BTreeMap;
 use apsis_ir::{IrFunction, IrModule, IrType, OpCode, ValueId};
+use std::collections::BTreeMap;
 
 pub fn emit_wasm_module(module: &IrModule) -> Result<Vec<u8>, String> {
     emit_wasm_inner(module, false)
@@ -25,8 +25,11 @@ struct WasiRodata {
 
 fn emit_wasm_inner(module: &IrModule, is_wasi: bool) -> Result<Vec<u8>, String> {
     let mut fn_indices = BTreeMap::new();
-    let ret_types: BTreeMap<String, IrType> =
-        module.functions.iter().map(|f| (f.name.clone(), f.ret_ty)).collect();
+    let ret_types: BTreeMap<String, IrType> = module
+        .functions
+        .iter()
+        .map(|f| (f.name.clone(), f.ret_ty))
+        .collect();
     if let Some(e) = module.lowering_errors.first() {
         return Err(e.clone());
     }
@@ -272,7 +275,7 @@ fn emit_wasi_print_i64_helper() -> Vec<u8> {
     // do-while loop: write digits backwards from pos-1
     b.extend_from_slice(&[0x03, 0x40]); // loop
     b.extend_from_slice(&[0x20, 1, 0x41, 1, 0x6B, 0x22, 1]); // pos = pos - 1 (tee)
-    // digit = 48 + i32.wrap_i64(v % 10)
+                                                             // digit = 48 + i32.wrap_i64(v % 10)
     b.extend_from_slice(&[0x20, 2, 0x42, 10, 0x82, 0xA7, 0x41, 48, 0x6A]); // i64.rem_u -> i32 + '0'
     b.extend_from_slice(&[0x3A, 0x00, 0x00]); // mem[pos] = digit
     b.extend_from_slice(&[0x20, 2, 0x42, 10, 0x80, 0x22, 2]); // v = v / 10 (i64.div_u)
@@ -457,7 +460,12 @@ fn emit_wasm_fn_body(
                     body.push(0x21);
                     push_leb_u32(&mut body, dst);
                 }
-                OpCode::Eq | OpCode::NotEq | OpCode::Lt | OpCode::LtEq | OpCode::Gt | OpCode::GtEq => {
+                OpCode::Eq
+                | OpCode::NotEq
+                | OpCode::Lt
+                | OpCode::LtEq
+                | OpCode::Gt
+                | OpCode::GtEq => {
                     let is_f64 = f.ops[op.a as usize].ty == IrType::F64;
                     body.push(0x20);
                     push_leb_u32(&mut body, reg_local(op.a));
@@ -761,7 +769,9 @@ fn emit_wasm_fn_body(
                                         body.push(0x41);
                                         push_leb_i32(&mut body, len as i32);
                                         body.extend_from_slice(&[0x36, 0x02, 0x00]);
-                                        body.extend_from_slice(&[0x41, 1, 0x41, 0, 0x41, 1, 0x41, 8]);
+                                        body.extend_from_slice(&[
+                                            0x41, 1, 0x41, 0, 0x41, 1, 0x41, 8,
+                                        ]);
                                         body.push(0x10);
                                         push_leb_u32(&mut body, rd.fd_write_idx);
                                         body.push(0x1A); // drop

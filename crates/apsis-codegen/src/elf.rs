@@ -1,8 +1,8 @@
 //! Self-contained static `ELF64` (`linux-aarch64`) executable linker.
 //! Zero `ld` / `lld` dependency — directly emits a runnable static Linux ARM64 binary.
 
-use apsis_ir::IrModule;
 use crate::arm64::{compile_module_arm64, Arm64Abi};
+use apsis_ir::IrModule;
 
 pub fn emit_linux_arm64_elf(module: &IrModule) -> Result<Vec<u8>, String> {
     let compiled = compile_module_arm64(module, Arm64Abi::Linux)?;

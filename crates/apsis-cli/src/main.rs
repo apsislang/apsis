@@ -14,8 +14,13 @@ use apsis_codegen::{emit_target_binary, Target};
 use apsis_core::{
     c_import::import_c_header,
     c_lift::{eval_c_fn, lift_c_to_apsis, CProgram, CTy, CVal},
-    check_file, docgen, fmt::format_source, lexer, lockfile::Lockfile, parse_source,
-    repair::repair_source, semdiff, sha256,
+    check_file, docgen,
+    fmt::format_source,
+    lexer,
+    lockfile::Lockfile,
+    parse_source,
+    repair::repair_source,
+    semdiff, sha256,
 };
 use apsis_ir::{lower_module, Timeline, Val, Vm};
 
@@ -85,7 +90,7 @@ fn parallel_map<T: Sync, R: Send>(items: &[T], f: impl Fn(&T) -> R + Sync) -> Ve
 
 fn print_usage() {
     eprintln!(
-        "apsis 0.1.0 — Zero-LLVM Sovereign Compiler, LSP & Verifier (https://apsislang.org)\n\
+        "apsis 0.2.0 — Zero-LLVM Sovereign Compiler, LSP & Verifier (https://apsislang.org)\n\
          \n\
          USAGE:\n\
          \x20 apsis check [file | dir]... [--lock]                      Verify MVS, linearity, SI units, Pose frames, WCET & contracts\n\
@@ -93,7 +98,7 @@ fn print_usage() {
          \x20 apsis bench [file | dir]... [--iters N]                   Benchmark `@bench` functions (`ns/op` & throughput)\n\
          \x20 apsis fuzz [file | dir]... [--iters N]                    Fuzz `@fuzz` functions with edge-case + mutated inputs\n\
          \x20 apsis watch [file | dir]... [--test] [--once]             Watch .apsis files and re-verify (or re-test) on save\n\
-         \x20 apsis init | new <project_dir>                            Scaffold a new Apsis workspace (`apsis.toml` + `src/`)\n\
+         \x20 apsis init | new <project_dir> [--template <kind>]        Scaffold a new Apsis workspace (`default`, `baremetal`, `robotics`, `ai`, `quantum`)\n\
          \x20 apsis fmt [file | dir]... [--check]                       Format .apsis source files deterministically\n\
          \x20 apsis run <file.apsis> [--record <trace.apsislog>]        Compile to ApsisIR (with autodiff & @crystallize) and run `main`\n\
          \x20 apsis replay <trace.apsislog> <file.apsis>                Deterministically replay & verify hash-chained flight log\n\
@@ -573,7 +578,10 @@ fn cmd_run(args: &[String]) -> ExitCode {
             t0.elapsed().as_nanos()
         ));
         if let Err(e) = fs::write(&tmp_path, &bin) {
-            eprintln!("error: cannot write native binary `{}`: {e}", tmp_path.display());
+            eprintln!(
+                "error: cannot write native binary `{}`: {e}",
+                tmp_path.display()
+            );
             return ExitCode::FAILURE;
         }
         #[cfg(unix)]
@@ -672,7 +680,11 @@ fn cmd_run(args: &[String]) -> ExitCode {
                 }
             }
             for (label, code, dt) in &results {
-                let mark = if *code == vm_code { "\x1b[1;32m✓\x1b[0m" } else { "\x1b[1;31m✗\x1b[0m" };
+                let mark = if *code == vm_code {
+                    "\x1b[1;32m✓\x1b[0m"
+                } else {
+                    "\x1b[1;31m✗\x1b[0m"
+                };
                 println!("  {mark} {label:<22} -> {code} ({dt:.2} ms)");
             }
             if mismatch {
@@ -1056,7 +1068,8 @@ fn run_translation_validation(
         if x64_elf != emit_target_binary(ir, Target::LinuxX86_64)? {
             return Err("non-deterministic x86_64 ELF64 emission".to_string());
         }
-        let x64_ret = apsis_codegen::x86_64_emu::run_linux_x86_64_elf(&x64_elf, 5_000_000)?.exit_code;
+        let x64_ret =
+            apsis_codegen::x86_64_emu::run_linux_x86_64_elf(&x64_elf, 5_000_000)?.exit_code;
 
         let arm_bin = emit_target_binary(ir, Target::FreestandingArm64)?;
         if arm_bin != emit_target_binary(ir, Target::FreestandingArm64)? {
@@ -1257,7 +1270,9 @@ fn verify_proof_certificate(binary_bytes: &[u8], cert_text: &str) -> Result<Stri
     let profiles = *kv.get("profiles").ok_or("missing profiles")?;
     let enclaves = *kv.get("enclaves").ok_or("missing enclaves")?;
     let functions = *kv.get("functions").ok_or("missing functions")?;
-    let contracts = *kv.get("contracts_verified").ok_or("missing contracts_verified")?;
+    let contracts = *kv
+        .get("contracts_verified")
+        .ok_or("missing contracts_verified")?;
     let expected_seal = *kv
         .get("certificate_seal_sha3_256")
         .ok_or("missing certificate_seal_sha3_256")?;
@@ -1428,17 +1443,30 @@ fn cmd_audit(args: &[String]) -> ExitCode {
                         diags.len()
                     ));
                 } else {
-                    println!("  \x1b[1;31mFAIL\x1b[0m {:<40} ({} diagnostic(s))", display, diags.len());
+                    println!(
+                        "  \x1b[1;31mFAIL\x1b[0m {:<40} ({} diagnostic(s))",
+                        display,
+                        diags.len()
+                    );
                 }
             }
         }
     }
 
     if json_mode {
-        println!("{{\n  \"files\": {},\n  \"failed\": {failed},\n  \"results\": [\n{}\n  ]\n}}", files.len(), json_entries.join(",\n"));
+        println!(
+            "{{\n  \"files\": {},\n  \"failed\": {failed},\n  \"results\": [\n{}\n  ]\n}}",
+            files.len(),
+            json_entries.join(",\n")
+        );
     } else {
         println!("{:-<92}", "");
-        println!("Audited {} file(s): {} passed, {} failed.", files.len(), files.len() - failed, failed);
+        println!(
+            "Audited {} file(s): {} passed, {} failed.",
+            files.len(),
+            files.len() - failed,
+            failed
+        );
     }
 
     if failed == 0 {
@@ -1451,8 +1479,9 @@ fn cmd_audit(args: &[String]) -> ExitCode {
 fn cmd_test(args: &[String]) -> ExitCode {
     let targets = if !args.is_empty() {
         args.iter().map(PathBuf::from).collect::<Vec<_>>()
-    } else if let Some((root, manifest)) =
-        env::current_dir().ok().and_then(|d| apsis_core::loader::find_workspace_manifest(&d))
+    } else if let Some((root, manifest)) = env::current_dir()
+        .ok()
+        .and_then(|d| apsis_core::loader::find_workspace_manifest(&d))
     {
         let src_dir = root.join("src");
         if src_dir.is_dir() {
@@ -1576,8 +1605,9 @@ fn collect_cli_targets(args: &[String]) -> (Vec<PathBuf>, usize) {
         }
     }
     if targets.is_empty() {
-        if let Some((root, manifest)) =
-            env::current_dir().ok().and_then(|d| apsis_core::loader::find_workspace_manifest(&d))
+        if let Some((root, manifest)) = env::current_dir()
+            .ok()
+            .and_then(|d| apsis_core::loader::find_workspace_manifest(&d))
         {
             let src_dir = root.join("src");
             if src_dir.is_dir() {
@@ -1780,7 +1810,9 @@ fn cmd_fuzz(args: &[String]) -> ExitCode {
                     total_cases += ran;
                     match err {
                         None => {
-                            println!("  \x1b[32m✓\x1b[0m {disp}::{fname} ({ran} fuzz cases, 0 failures)");
+                            println!(
+                                "  \x1b[32m✓\x1b[0m {disp}::{fname} ({ran} fuzz cases, 0 failures)"
+                            );
                             passed += 1;
                         }
                         Some(msg) => {
@@ -1806,10 +1838,60 @@ fn cmd_fuzz(args: &[String]) -> ExitCode {
 }
 
 fn cmd_init(args: &[String]) -> ExitCode {
-    let Some(dir_str) = args.first() else {
-        eprintln!("error: `apsis init <project_dir>` requires a target directory");
+    let mut dir_str: Option<&str> = None;
+    let mut template = "default";
+    let mut i = 0usize;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--template" | "-t" => {
+                if let Some(val) = args.get(i + 1) {
+                    template = val.as_str();
+                    i += 2;
+                    continue;
+                }
+            }
+            s if !s.starts_with('-') && dir_str.is_none() => {
+                dir_str = Some(s);
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    let Some(dir_str) = dir_str else {
+        eprintln!(
+            "error: `apsis new <project_dir> [--template default|baremetal|robotics|ai|quantum]` requires a target directory"
+        );
         return ExitCode::FAILURE;
     };
+    let (profile_name, main_src) = match template {
+        "baremetal" => (
+            "freestanding",
+            "@profile(freestanding)\n@layout(bits: 32, endian: Little, align: 4)\ntype UartCtrl = {\n    enable:   u1  @ 0..1,\n    baud_div: u16 @ 1..17,\n    parity:   u2  @ 17..19,\n    reserved: u13 @ 19..32 = 0,\n}\n\n@envelope(wcet: 15_us, max_heap: 0_B)\nfn pack_uart_default() -> i64 {\n    reg := UartCtrl { enable: 1, baud_div: 11520, parity: 2, reserved: 0 }\n    return reg.baud_div\n}\n\n@test\nfn test_uart_pack() {\n    assert(pack_uart_default() == 11520)\n}\n\n@envelope(wcet: 25_us, max_heap: 0_B)\nfn main() -> i64 {\n    return pack_uart_default()\n}\n",
+        ),
+        "robotics" => (
+            "default",
+            "import std.units\nimport std.space\n\nfn clamp_cmd(cmd: i64, hi: i64) -> i64\n    requires hi >= 0\n    ensures |r| r >= -hi && r <= hi\n{\n    return cond {\n        cmd < -hi => -hi,\n        cmd > hi => hi,\n        _ => cmd,\n    }\n}\n\n@test\nfn test_verified_attitude_cmd() {\n    proposal: Claim[i64] = claim(140)\n    safe := proposal.verify_or(|u| u >= -100 && u <= 100, 0)\n    assert(safe == 0 && clamp_cmd(42, 100) == 42)\n}\n\nfn main() -> i64 {\n    return clamp_cmd(42, 100)\n}\n",
+        ),
+        "ai" => (
+            "default",
+            "fn loss_quad(w: f64, x: f64, target: f64) -> f64 {\n    err := w * x - target\n    return err * err\n}\n\n@test\nfn test_autodiff_and_flash_attention() {\n    (val, dw) := value_and_grad_loss_quad(3.0, 2.0, 4.0)\n    assert(val > 3.9 && dw > 7.9)\n}\n\nfn main() -> i64 {\n    q := tensor_2d(2, 4, 0.5)\n    k := tensor_2d(2, 4, 0.25)\n    v := tensor_2d(2, 4, 1.0)\n    out := flash_attention(q, k, v)\n    return f64_to_i64(tensor_reduce_sum(out))\n}\n",
+        ),
+        "quantum" => (
+            "default",
+            "@quantum\nfn reversible_bell_check() -> f64 with !QPU {\n    mut q: ~Qubit = alloc_zero_qubit()\n    h_gate(inout q)\n    with_ancilla(|inout anc| {\n        cnot_gate(inout q, inout anc)\n        rz_gate(0.5, inout anc)\n    })\n    return measure_z_expectation(take q)\n}\n\nfn main() -> i64 with !QPU {\n    z := reversible_bell_check()\n    return f64_to_i64(z * 1000.0)\n}\n",
+        ),
+        "default" => (
+            "default",
+            "import std.units\n\nfn verified_span(hi: i64, mid: i64, lo: i64) -> i64\n    requires hi - mid >= 3\n    requires mid - lo >= 5\n    ensures |r| r >= 8\n{\n    ghost calc {\n        hi - lo\n        == (hi - mid) + (mid - lo);\n        >= 3 + 5;\n        == 8\n    }\n    return hi - lo\n}\n\n@test\nfn test_transducer_and_proof() {\n    s := (1..=6) |> filter(|x| x % 2 == 0) |> map(|x| x * 3) |> sum()\n    assert(s == 36 && verified_span(20, 14, 8) == 12)\n}\n\nfn main() -> i64 with !IO {\n    println(\"Hello from Apsis 0.2!\")\n    return verified_span(50, 25, 8)\n}\n",
+        ),
+        other => {
+            eprintln!(
+                "error: unknown template `{other}` (expected `default`, `baremetal`, `robotics`, `ai`, or `quantum`)"
+            );
+            return ExitCode::FAILURE;
+        }
+    };
+
     let root = PathBuf::from(dir_str);
     let name = root
         .file_name()
@@ -1821,14 +1903,14 @@ fn cmd_init(args: &[String]) -> ExitCode {
     }
 
     let toml = format!(
-        "[package]\nname = \"{name}\"\nversion = \"0.1.0\"\nedition = \"2026\"\nentry = \"src/main.apsis\"\nprofile = \"default\"\n\n[dependencies]\n# my_lib = {{ path = \"../my_lib\" }}\n"
+        "[package]\nname = \"{name}\"\nversion = \"0.1.0\"\nedition = \"2026\"\nentry = \"src/main.apsis\"\nprofile = \"{profile_name}\"\n\n[dependencies]\n# my_lib = {{ path = \"../my_lib\" }}\n"
     );
-    let main_src = "import std.units.{m, s}\n\nfn velocity(d: f32[m], t: f32[s]) -> f32[m / s] {\n    return d / t\n}\n\n@test\nfn test_velocity() -> bool {\n    v := velocity(100.0_m, 4.0_s)\n    return v == 25.0_m / 1.0_s\n}\n\nfn main() -> i64 with !IO {\n    print_str(\"Hello from Apsis!\")\n    return 0\n}\n";
 
     let _ = fs::write(root.join("apsis.toml"), toml);
+    let _ = fs::write(root.join(".gitignore"), "/target/\n*.apsislog\n");
     let _ = fs::write(root.join("src/main.apsis"), main_src);
     println!(
-        "\x1b[1;32m✓ Initialized Apsis project `{name}`\x1b[0m in `{}`",
+        "\x1b[1;32m✓ Initialized Apsis `{template}` project `{name}`\x1b[0m in `{}`",
         root.display()
     );
     ExitCode::SUCCESS
@@ -2025,7 +2107,9 @@ fn cmd_diff(args: &[String]) -> ExitCode {
     };
     let diffs = semdiff::diff_modules(&m1, &m2);
     if diffs.is_empty() {
-        println!("✓ No semantic changes between `{p1}` and `{p2}` (AST, effects & contracts identical).");
+        println!(
+            "✓ No semantic changes between `{p1}` and `{p2}` (AST, effects & contracts identical)."
+        );
         return ExitCode::SUCCESS;
     }
     for d in &diffs {
@@ -2096,7 +2180,10 @@ fn cmd_snap(args: &[String]) -> ExitCode {
         println!("  leaf = {}", sha256::hex_encode(&leaf));
         for (i, step) in proof.iter().enumerate() {
             let side = if step.sibling_is_right { "R" } else { "L" };
-            println!("  step[{i}] ({side}) = {}", sha256::hex_encode(&step.sibling));
+            println!(
+                "  step[{i}] ({side}) = {}",
+                sha256::hex_encode(&step.sibling)
+            );
         }
         return ExitCode::SUCCESS;
     }
@@ -2184,7 +2271,9 @@ fn cmd_snap(args: &[String]) -> ExitCode {
 
 fn cmd_doc(args: &[String]) -> ExitCode {
     let Some(path) = args.first() else {
-        eprintln!("usage: apsis doc <file.apsis> [-o <out.md>] | apsis doc --std-json [-o <out.json>]");
+        eprintln!(
+            "usage: apsis doc <file.apsis> [-o <out.md>] | apsis doc --std-json [-o <out.json>]"
+        );
         return ExitCode::FAILURE;
     };
     let mut out_path: Option<&str> = None;
@@ -2229,7 +2318,10 @@ fn cmd_doc(args: &[String]) -> ExitCode {
             eprintln!("error: cannot write `{op}`: {e}");
             return ExitCode::FAILURE;
         }
-        println!("✓ Wrote proof-aware API docs -> `{op}` ({} bytes)", md.len());
+        println!(
+            "✓ Wrote proof-aware API docs -> `{op}` ({} bytes)",
+            md.len()
+        );
     } else {
         print!("{md}");
     }
@@ -2321,7 +2413,9 @@ fn verify_c_lift_equivalence(prog: &CProgram, apsis_src: &str) -> Result<usize, 
                 (CVal::I64(c), &Val::Int(a)) => c == a,
                 (CVal::Bool(c), &Val::Bool(a)) => c == a,
                 (CVal::Bool(c), &Val::Int(a)) => (if c { 1 } else { 0 }) == a,
-                (CVal::F64(c), &Val::Float(a)) => (c - a).abs() < 1e-9 || (c.is_nan() && a.is_nan()),
+                (CVal::F64(c), &Val::Float(a)) => {
+                    (c - a).abs() < 1e-9 || (c.is_nan() && a.is_nan())
+                }
                 _ => false,
             };
             if !matches {

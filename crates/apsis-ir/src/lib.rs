@@ -113,7 +113,10 @@ mod tests {
         let ir = lower_module(&ast);
         let mut vm = Vm::new(&ir, Timeline::new_live());
         let (res, _) = vm.call_fn("main", vec![]).expect("train run ok");
-        assert!(res.as_f64() > 10.5, "expected MSE reduction + 10.0, got {res:?}");
+        assert!(
+            res.as_f64() > 10.5,
+            "expected MSE reduction + 10.0, got {res:?}"
+        );
 
         // 2. `@crystallize` distills after `min_traces: 4`, hits fast-path in-distribution (0 `!Infer` calls!),
         //    and falls back to `!Infer` on out-of-distribution (OOD) shift!
@@ -140,7 +143,9 @@ mod tests {
         assert_eq!(c_vm.crystal.state("smart_scale").unwrap().fast_path_hits, 1);
 
         // 6th call out-of-distribution (`x = 999.0`): Conformal OOD guard triggers fallback to `!Infer`!
-        let _ = c_vm.call_fn("smart_scale", vec![Val::Float(999.0)]).unwrap();
+        let _ = c_vm
+            .call_fn("smart_scale", vec![Val::Float(999.0)])
+            .unwrap();
         assert_eq!(c_vm.timeline.events.len(), 5);
         assert_eq!(c_vm.crystal.state("smart_scale").unwrap().ood_fallbacks, 1);
     }
@@ -484,14 +489,23 @@ mod tests {
             .try_fast_path_with_interval("quad_fn", 2.5)
             .expect("in-distribution quadratic fast path");
         let exact = 2.0 * 6.25 - 7.5 + 5.0; // 10.0
-        assert!((y_hat - exact).abs() < 1e-4, "expected {exact}, got {y_hat}");
+        assert!(
+            (y_hat - exact).abs() < 1e-4,
+            "expected {exact}, got {y_hat}"
+        );
         assert!(lo <= exact + 1e-4 && hi >= exact - 1e-4);
         // Out-of-distribution input triggers fallback
         assert!(tbl.try_fast_path("quad_fn", 100.0).is_none());
 
         // Wildly oscillatory / unfit function is refused crystallization
         tbl.register_fn("noisy_fn", 5);
-        for (x, y) in [(0.0, 0.0), (1.0, 100.0), (2.0, -100.0), (3.0, 100.0), (4.0, -100.0)] {
+        for (x, y) in [
+            (0.0, 0.0),
+            (1.0, 100.0),
+            (2.0, -100.0),
+            (3.0, 100.0),
+            (4.0, -100.0),
+        ] {
             tbl.record_verified_trace("noisy_fn", x, y);
         }
         assert!(tbl.try_fast_path("noisy_fn", 2.0).is_none());
@@ -721,7 +735,10 @@ mod tests {
             cf.ops[vid as usize].opcode == OpCode::Call
                 && cf.calls[cf.ops[vid as usize].a as usize].callee == "assert"
         });
-        assert!(!has_assert_call, "static `assert` must be zero-op erased from ApsisIR");
+        assert!(
+            !has_assert_call,
+            "static `assert` must be zero-op erased from ApsisIR"
+        );
         let live_branches = cf
             .blocks
             .iter()

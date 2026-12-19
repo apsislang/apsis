@@ -3,8 +3,8 @@
 //! Synthesizes `@grad_<name>` directly inside `ApsisIR` by cloning the forward primal tape
 //! and appending reverse-topological adjoint accumulation (`dL/dp0`) with zero mutable `.grad` state.
 
-use std::collections::BTreeMap;
 use crate::ir::*;
+use std::collections::BTreeMap;
 
 pub fn synthesize_grad_fn(primal: &IrFunction) -> Option<IrFunction> {
     if primal.blocks.is_empty() || primal.params.is_empty() {
@@ -104,10 +104,9 @@ pub fn synthesize_grad_fn(primal: &IrFunction) -> Option<IrFunction> {
     }
 
     // Find Param #0 instruction and return its accumulated gradient
-    let param0_vid = forward_ids
-        .iter()
-        .copied()
-        .find(|&vid| out.ops[vid as usize].opcode == OpCode::Param && out.ops[vid as usize].a == 0)?;
+    let param0_vid = forward_ids.iter().copied().find(|&vid| {
+        out.ops[vid as usize].opcode == OpCode::Param && out.ops[vid as usize].a == 0
+    })?;
     let d_param0 = adj.get(&param0_vid).copied().unwrap_or(zero_id);
     let ret_id = out.ops.len() as ValueId;
     out.ops.push(IrOp {
@@ -269,18 +268,16 @@ fn synthesize_cfg_grad_fn(primal: &IrFunction) -> Option<IrFunction> {
     for (bi, insts) in orig_blocks.iter().enumerate() {
         let mut local_d: BTreeMap<ValueId, ValueId> = BTreeMap::new();
 
-        let get_d = |func: &mut IrFunction,
-                     local_d: &BTreeMap<ValueId, ValueId>,
-                     v: ValueId|
-         -> ValueId {
-            if let Some(&dv) = local_d.get(&v) {
-                dv
-            } else if v < orig_num_ops {
-                emit_load(func, bi, val_dslot_base + v)
-            } else {
-                emit_f64_bb(func, bi, 0.0)
-            }
-        };
+        let get_d =
+            |func: &mut IrFunction, local_d: &BTreeMap<ValueId, ValueId>, v: ValueId| -> ValueId {
+                if let Some(&dv) = local_d.get(&v) {
+                    dv
+                } else if v < orig_num_ops {
+                    emit_load(func, bi, val_dslot_base + v)
+                } else {
+                    emit_f64_bb(func, bi, 0.0)
+                }
+            };
 
         for &vid in insts {
             let op = out.ops[vid as usize];

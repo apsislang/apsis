@@ -1,0 +1,83 @@
+// Golden Example 66: Orbital Lander Epistemic Safety-Envelope Simulator (Wasm32 Live Demo)
+//
+// Compiles directly to `apsislang.org/assets/drone_sim.wasm` (`apsis build --target wasm32`)
+// to drive the live 60 FPS browser flight-envelope simulator:
+//  - `verified_pd_thrust`: zero-heap `@envelope(wcet: 10_us, max_heap: 0_B)` PD hover law
+//  - `gated_ai_thrust`: wraps an untrusted neural proposal in `Claim[f64]` and enforces
+//    `.verify_or(...)` against both actuator limits `[0.0, 22.0]` and nominal margin `+-4.5`
+//  - `step_vel` / `step_alt`: symplectic semi-implicit Euler dynamics under lunar/Earth gravity
+
+@envelope(wcet: 10_us, max_heap: 0_B)
+fn clamp_thrust(u: f64) -> f64 {
+    return cond {
+        u < 0.0 => 0.0,
+        u > 22.0 => 22.0,
+        _ => u,
+    }
+}
+
+@envelope(wcet: 15_us, max_heap: 0_B)
+fn verified_pd_thrust(alt_m: f64, target_m: f64, vel_mps: f64) -> f64 {
+    err := target_m - alt_m
+    raw := 9.81 + 0.42 * err - 1.15 * vel_mps
+    return clamp_thrust(raw)
+}
+
+fn gated_ai_thrust(alt_m: f64, target_m: f64, vel_mps: f64, ai_proposal: f64) -> f64 {
+    fb := verified_pd_thrust(alt_m, target_m, vel_mps)
+    proposal: Claim[f64] = claim(ai_proposal)
+    return proposal.verify_or(
+        |u| u >= 0.0 && u <= 22.0 && (u - fb) >= -4.5 && (u - fb) <= 4.5,
+        fb,
+    )
+}
+
+@envelope(wcet: 10_us, max_heap: 0_B)
+fn step_vel(vel_mps: f64, thrust_mps2: f64, disturbance_mps2: f64, dt_s: f64) -> f64 {
+    accel := thrust_mps2 - 9.81 + disturbance_mps2
+    return vel_mps + accel * dt_s
+}
+
+@envelope(wcet: 10_us, max_heap: 0_B)
+fn step_alt(alt_m: f64, next_vel_mps: f64, dt_s: f64) -> f64 {
+    next_alt := alt_m + next_vel_mps * dt_s
+    return cond {
+        next_alt < 0.0 => 0.0,
+        next_alt > 220.0 => 220.0,
+        _ => next_alt,
+    }
+}
+
+fn is_within_corridor(alt_m: f64) -> i64
+    ensures |r| r >= 0 && r <= 1
+{
+    if alt_m >= 20.0 && alt_m <= 180.0 {
+        return 1
+    } else {
+        return 0
+    }
+}
+
+@test
+fn test_epistemic_lander_gate_intercepts_adversarial_spikes() {
+    nominal := gated_ai_thrust(100.0, 100.0, 0.0, 10.2)
+    assert(nominal > 10.1 && nominal < 10.3)
+
+    // Adversarial +48.0 m/s^2 hallucination is intercepted -> falls back to 9.81 hover!
+    intercepted := gated_ai_thrust(100.0, 100.0, 0.0, 48.0)
+    assert(intercepted > 9.80 && intercepted < 9.82)
+
+    v1 := step_vel(0.0, intercepted, 0.0, 0.05)
+    a1 := step_alt(100.0, v1, 0.05)
+    assert(is_within_corridor(a1) == 1)
+}
+
+fn main() -> i64 {
+    hover := gated_ai_thrust(100.0, 100.0, 0.0, 48.0)
+    v := step_vel(0.0, hover, 0.0, 0.05)
+    a := step_alt(100.0, v, 0.05)
+    if is_within_corridor(a) == 1 && hover > 9.80 && hover < 9.82 {
+        return 42
+    }
+    return 0
+}

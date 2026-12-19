@@ -2,8 +2,8 @@
 //! and freestanding bare-metal firmware emitter (`freestanding-riscv64`).
 //! Zero LLVM, zero `riscv64-unknown-elf-ld` — encodes 32-bit RV64IM words directly.
 
-use std::collections::BTreeMap;
 use apsis_ir::{BlockId, IrFunction, IrModule, IrType, OpCode, ValueId};
+use std::collections::BTreeMap;
 
 struct RvCallPatch {
     inst_idx: usize,
@@ -68,7 +68,7 @@ pub fn emit_linux_riscv64_elf(module: &IrModule) -> Result<Vec<u8>, String> {
     elf.push(1); // EV_CURRENT
     elf.push(0); // SYSV
     elf.extend_from_slice(&[0u8; 8]);
-    elf.extend_from_slice(&2u16.to_le_bytes());   // ET_EXEC
+    elf.extend_from_slice(&2u16.to_le_bytes()); // ET_EXEC
     elf.extend_from_slice(&243u16.to_le_bytes()); // EM_RISCV (243)
     elf.extend_from_slice(&1u32.to_le_bytes());
     elf.extend_from_slice(&entry_vaddr.to_le_bytes());
@@ -371,7 +371,9 @@ fn compile_fn_rv64(
                             words.push(enc_r(0x79, 0, 5, 0, 0, 0x53)); // fmv.d.x f0, t0
                             words.push(enc_r(0x79, 0, 6, 0, 1, 0x53)); // fmv.d.x f1, t1
                             words.push(enc_r(0x79, 0, 7, 0, 2, 0x53)); // fmv.d.x f2, t2
-                            words.push((2u32 << 27) | (1u32 << 25) | (1u32 << 20) | (7u32 << 12) | 0x43); // fmadd.d f0, f0, f1, f2
+                            words.push(
+                                (2u32 << 27) | (1u32 << 25) | (1u32 << 20) | (7u32 << 12) | 0x43,
+                            ); // fmadd.d f0, f0, f1, f2
                             words.push(enc_r(0x71, 0, 0, 0, 5, 0x53)); // fmv.x.d t0, f0
                             store_val(words, 5, vid);
                         } else {
@@ -423,7 +425,12 @@ fn compile_fn_rv64(
                         commit_val(words, rd, vid);
                     }
                 }
-                OpCode::Lt | OpCode::LtEq | OpCode::Gt | OpCode::GtEq | OpCode::Eq | OpCode::NotEq => {
+                OpCode::Lt
+                | OpCode::LtEq
+                | OpCode::Gt
+                | OpCode::GtEq
+                | OpCode::Eq
+                | OpCode::NotEq => {
                     load_val(words, 5, op.a);
                     load_val(words, 6, op.b);
                     if f.ops[op.a as usize].ty == IrType::F64
@@ -611,7 +618,7 @@ fn compile_fn_rv64(
                             words.push(enc_addi(28, 0, 0)); // t3 = i = 0
                             words.push(enc_addi(5, 5, 16)); // dst_data
                             words.push(enc_addi(6, 6, 16)); // src_data
-                            // loop:
+                                                            // loop:
                             words.push(0x007E_0E63); // beq t3, t2, +28 (7 insts)
                             words.push(enc_ld(29, 6, 0));
                             words.push(enc_sd(29, 5, 0));
@@ -640,7 +647,7 @@ fn compile_fn_rv64(
                             words.push(enc_ld(7, 5, 0));
                             words.push(enc_r(0x00, 6, 7, 2, 28, 0x33)); // slt t3, t2, t1 (rem < cost)
                             words.push(enc_xori(28, 28, 1)); // t3 = (cost <= rem)
-                            // if t3 == 0 skip update (+8 bytes = 2 insts)
+                                                             // if t3 == 0 skip update (+8 bytes = 2 insts)
                             words.push(0x000E_0663); // beq t3, x0, +12
                             words.push(enc_r(0x20, 6, 7, 0, 7, 0x33)); // sub t2, t2, t1
                             words.push(enc_sd(7, 5, 0)); // sd t2, 0(t0)
@@ -692,19 +699,19 @@ fn compile_fn_rv64(
                             words.push(enc_addi(7, 0, 1)); // is_neg = 1
                             words.push(enc_r(0x20, 10, 0, 0, 10, 0x33)); // sub a0, x0, a0
                             words.push(enc_addi(29, 0, 10)); // t4 = 10
-                            // loop:
+                                                             // loop:
                             words.push(enc_r(0x01, 29, 10, 7, 30, 0x33)); // remu t5, a0, t4
                             words.push(enc_r(0x01, 29, 10, 5, 10, 0x33)); // divu a0, a0, t4
                             words.push(enc_addi(30, 30, 48)); // t5 += '0'
                             words.push(enc_addi(5, 5, -1)); // p -= 1
                             words.push(enc_sb(30, 5, 0)); // *p = digit
                             words.push(enc_bne(10, 0, -20)); // bne a0, x0, loop
-                            // if is_neg:
+                                                             // if is_neg:
                             words.push(enc_beq(7, 0, 16)); // beq t2, x0, +16 (skip 3 insts)
                             words.push(enc_addi(30, 0, 45)); // '-'
                             words.push(enc_addi(5, 5, -1)); // p -= 1
                             words.push(enc_sb(30, 5, 0)); // *p = '-'
-                            // write(1, p, (sp + 32) - p)
+                                                          // write(1, p, (sp + 32) - p)
                             words.push(enc_addi(12, 2, 32)); // a2 = sp + 32
                             words.push(enc_r(0x20, 5, 12, 0, 12, 0x33)); // a2 -= p
                             words.push(enc_addi(11, 5, 0)); // a1 = p
@@ -874,10 +881,7 @@ fn enc_r(funct7: u8, rs2: u8, rs1: u8, funct3: u8, rd: u8, opcode: u8) -> u32 {
 }
 
 fn enc_addi(rd: u8, rs1: u8, imm12: i32) -> u32 {
-    (((imm12 as u32) & 0xFFF) << 20)
-        | (u32::from(rs1) << 15)
-        | (u32::from(rd) << 7)
-        | 0x13
+    (((imm12 as u32) & 0xFFF) << 20) | (u32::from(rs1) << 15) | (u32::from(rd) << 7) | 0x13
 }
 
 fn enc_xori(rd: u8, rs1: u8, imm12: i32) -> u32 {
@@ -900,23 +904,14 @@ fn enc_sd(rs2: u8, rs1: u8, imm12: i32) -> u32 {
     let u = (imm12 as u32) & 0xFFF;
     let hi = (u >> 5) & 0x7F;
     let lo = u & 0x1F;
-    (hi << 25)
-        | (u32::from(rs2) << 20)
-        | (u32::from(rs1) << 15)
-        | (3u32 << 12)
-        | (lo << 7)
-        | 0x23
+    (hi << 25) | (u32::from(rs2) << 20) | (u32::from(rs1) << 15) | (3u32 << 12) | (lo << 7) | 0x23
 }
 
 fn enc_sb(rs2: u8, rs1: u8, imm12: i32) -> u32 {
     let u = (imm12 as u32) & 0xFFF;
     let hi = (u >> 5) & 0x7F;
     let lo = u & 0x1F;
-    (hi << 25)
-        | (u32::from(rs2) << 20)
-        | (u32::from(rs1) << 15)
-        | (lo << 7)
-        | 0x23
+    (hi << 25) | (u32::from(rs2) << 20) | (u32::from(rs1) << 15) | (lo << 7) | 0x23
 }
 
 fn enc_bne(rs1: u8, rs2: u8, off: i32) -> u32 {
@@ -944,10 +939,5 @@ fn enc_jal(rd: u8, off: i32) -> u32 {
     let b19_12 = (u >> 12) & 0xFF;
     let b11 = (u >> 11) & 1;
     let b10_1 = (u >> 1) & 0x3FF;
-    (b20 << 31)
-        | (b10_1 << 21)
-        | (b11 << 20)
-        | (b19_12 << 12)
-        | (u32::from(rd) << 7)
-        | 0x6F
+    (b20 << 31) | (b10_1 << 21) | (b11 << 20) | (b19_12 << 12) | (u32::from(rd) << 7) | 0x6F
 }

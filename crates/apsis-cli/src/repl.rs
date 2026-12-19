@@ -69,8 +69,10 @@ impl ReplState {
                         return (ir.dump().trim_end().to_string(), false);
                     }
                     Err(diags) => {
-                        let rendered: Vec<String> =
-                            diags.iter().map(|d| format!("[{}] {}", d.kind, d.message)).collect();
+                        let rendered: Vec<String> = diags
+                            .iter()
+                            .map(|d| format!("[{}] {}", d.kind, d.message))
+                            .collect();
                         return (rendered.join("\n"), false);
                     }
                 }
@@ -80,8 +82,7 @@ impl ReplState {
 
         // Top-level declaration?
         let is_decl = [
-            "import ", "unit ", "space ", "type ", "enum ", "trait ", "impl ", "const ", "fn ",
-            "@",
+            "import ", "unit ", "space ", "type ", "enum ", "trait ", "impl ", "const ", "fn ", "@",
         ]
         .iter()
         .any(|p| line.starts_with(p));
@@ -89,7 +90,10 @@ impl ReplState {
         if is_decl {
             let mut trial_decls = self.decls.clone();
             trial_decls.push(line.to_string());
-            let src = format!("{}\nfn __repl_check__() -> i64 {{ return 0 }}\n", trial_decls.join("\n"));
+            let src = format!(
+                "{}\nfn __repl_check__() -> i64 {{ return 0 }}\n",
+                trial_decls.join("\n")
+            );
             let mut visited = BTreeSet::new();
             match resolve_source_with_imports(&src, None, &mut visited).and_then(|m| {
                 let mut chk = Checker::new();
@@ -101,15 +105,18 @@ impl ReplState {
                     return ("✓ Defined.".to_string(), false);
                 }
                 Err(diags) => {
-                    let rendered: Vec<String> =
-                        diags.iter().map(|d| format!("error[{}]: {}", d.kind, d.message)).collect();
+                    let rendered: Vec<String> = diags
+                        .iter()
+                        .map(|d| format!("error[{}]: {}", d.kind, d.message))
+                        .collect();
                     return (rendered.join("\n"), false);
                 }
             }
         }
 
         // Binding statement (`x := expr` or `mut x := expr`)?
-        let is_binding = line.contains(":=") || line.starts_with("let ") || line.starts_with("mut ");
+        let is_binding =
+            line.contains(":=") || line.starts_with("let ") || line.starts_with("mut ");
         if is_binding {
             let mut trial_stmts = self.stmts.clone();
             trial_stmts.push(line.to_string());
@@ -136,8 +143,10 @@ impl ReplState {
                     }
                 }
                 Err(diags) => {
-                    let rendered: Vec<String> =
-                        diags.iter().map(|d| format!("error[{}]: {}", d.kind, d.message)).collect();
+                    let rendered: Vec<String> = diags
+                        .iter()
+                        .map(|d| format!("error[{}]: {}", d.kind, d.message))
+                        .collect();
                     return (rendered.join("\n"), false);
                 }
             }
@@ -160,8 +169,10 @@ impl ReplState {
                 }
             }
             Err(diags) => {
-                let rendered: Vec<String> =
-                    diags.iter().map(|d| format!("error[{}]: {}", d.kind, d.message)).collect();
+                let rendered: Vec<String> = diags
+                    .iter()
+                    .map(|d| format!("error[{}]: {}", d.kind, d.message))
+                    .collect();
                 (rendered.join("\n"), false)
             }
         }
@@ -238,7 +249,8 @@ mod tests {
         assert_eq!(out, "48");
 
         // Live Secret[T] timing-leak error is caught without corrupting REPL state
-        let (err, _) = repl.eval_line("fn bad(s: Secret[i64]) -> i64 { if s == secret(1) { return 1 } return 0 }");
+        let (err, _) = repl
+            .eval_line("fn bad(s: Secret[i64]) -> i64 { if s == secret(1) { return 1 } return 0 }");
         assert!(err.contains("E0406"), "expected E0406, got: {err}");
 
         // Prior state remains intact

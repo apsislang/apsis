@@ -6,7 +6,9 @@
     { "include": "#comments" },
     { "include": "#attributes" },
     { "include": "#effects" },
+    { "include": "#domain-strings" },
     { "include": "#strings" },
+    { "include": "#labels" },
     { "include": "#chars" },
     { "include": "#numbers" },
     { "include": "#keywords" },
@@ -31,12 +33,31 @@
         { "name": "support.class.effect.apsis", "match": "![A-Z][a-zA-Z0-9_]*" }
       ]
     },
+    "domain-strings": {
+      "name": "string.quoted.double.domain.apsis",
+      "begin": "\\b(dna|rna|sql|regex|smiles|ip|ipv6|hex|uuid|json|semver)\"",
+      "beginCaptures": {
+        "1": { "name": "storage.type.literal-prefix.apsis" }
+      },
+      "end": "\"",
+      "patterns": [
+        { "name": "constant.character.escape.apsis", "match": "\\\\." }
+      ]
+    },
     "strings": {
       "name": "string.quoted.double.apsis",
       "begin": "\"",
       "end": "\"",
       "patterns": [
         { "name": "constant.character.escape.apsis", "match": "\\\\." }
+      ]
+    },
+    "labels": {
+      "patterns": [
+        {
+          "name": "entity.name.label.apsis",
+          "match": "'[a-zA-Z_][a-zA-Z0-9_]*\\b(?!')"
+        }
       ]
     },
     "chars": {
@@ -56,19 +77,19 @@
       "patterns": [
         {
           "name": "keyword.control.apsis",
-          "match": "\\b(if|else|match|while|for|in|return|break|continue|defer|handle|with)\\b"
+          "match": "\\b(if|else|cond|match|guard|or|while|for|in|return|break|continue|defer|errdefer|handle|with|unreachable)\\b"
         },
         {
           "name": "keyword.declaration.apsis",
-          "match": "\\b(fn|const|type|enum|trait|impl|unit|space|import|distinct|linear|ghost|comptime)\\b"
+          "match": "\\b(fn|const|type|enum|trait|impl|where|unit|space|import|allow|distinct|linear|ghost|calc|comptime)\\b"
         },
         {
           "name": "keyword.contract.apsis",
-          "match": "\\b(requires|ensures|invariant|verify_or)\\b"
+          "match": "\\b(requires|ensures|invariant|decreases|old|verify_or|sanitize|sanitize_with|declassify|freeze|proof_hole|ghost_assert|assert)\\b"
         },
         {
           "name": "storage.modifier.apsis",
-          "match": "\\b(mut|inout|take|let)\\b"
+          "match": "\\b(mut|inout|take|let|dyn)\\b"
         },
         {
           "name": "constant.language.boolean.apsis",
@@ -80,11 +101,11 @@
       "patterns": [
         {
           "name": "support.type.primitive.apsis",
-          "match": "\\b(i8|i16|i32|i64|u8|u16|u32|u64|f32|f64|bool|str|void)\\b"
+          "match": "\\b(i8|i16|i32|i64|u1|u2|u8|u13|u16|u32|u64|usize|f16|bf16|f32|f64|bool|str|Str|void)\\b"
         },
         {
           "name": "support.type.builtin.apsis",
-          "match": "\\b(Result|Option|Claim|Secret|Untrusted|Arena|Vec4|Ok|Err|Some|None)\\b"
+          "match": "\\b(Result|Option|Claim|Secret|Untrusted|Arena|Budget|Qubit|Tx|Grant|Task|Chan|Pose|Point3|Vec2|Vec3|Vec4|Tensor|Array|Ok|Err|Some|None)\\b"
         }
       ]
     },
@@ -100,7 +121,7 @@
       "patterns": [
         {
           "name": "keyword.operator.apsis",
-          "match": "(:=|=>|->|\\|>|\\.\\.=|\\.\\.|&&|\\|\\||==|!=|<=|>=|<<=|>>=|<<|>>|\\+=|-=|\\*=|/=|&=|\\|=|\\^=|[+\\-*/%&|^~!<>])"
+          "match": "(:=|=>|->|\\|>|\\.\\+|\\.-|\\.\\*|\\./|\\+%|-%|\\*%|\\+\\||-\\||\\*\\||\\.\\.=|\\.\\.|&&|\\|\\||==|!=|<=|>=|<<=|>>=|<<|>>|\\+=|-=|\\*=|/=|&=|\\|=|\\^=|[+\\-*/%&|^~!<>?])"
         }
       ]
     }

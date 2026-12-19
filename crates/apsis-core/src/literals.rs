@@ -111,7 +111,10 @@ fn pack_rna(seq: &str, span: Span) -> Result<PackedLiteral, Diagnostic> {
 }
 
 fn pack_hex(hex: &str, span: Span) -> Result<PackedLiteral, Diagnostic> {
-    let clean: String = hex.chars().filter(|c| !c.is_ascii_whitespace() && *c != '_').collect();
+    let clean: String = hex
+        .chars()
+        .filter(|c| !c.is_ascii_whitespace() && *c != '_')
+        .collect();
     if !clean.len().is_multiple_of(2) {
         return Err(Diagnostic::error(
             "E0603",
@@ -150,9 +153,11 @@ fn validate_sql(query: &str, span: Span) -> Result<PackedLiteral, Diagnostic> {
         ));
     }
     let upper = trimmed.to_ascii_uppercase();
-    let valid_start = ["SELECT ", "INSERT ", "UPDATE ", "DELETE ", "CREATE ", "WITH "]
-        .iter()
-        .any(|kw| upper.starts_with(kw));
+    let valid_start = [
+        "SELECT ", "INSERT ", "UPDATE ", "DELETE ", "CREATE ", "WITH ",
+    ]
+    .iter()
+    .any(|kw| upper.starts_with(kw));
     if !valid_start {
         return Err(Diagnostic::error(
             "E0604",
@@ -304,7 +309,11 @@ fn pack_uuid(s: &str, span: Span) -> Result<PackedLiteral, Diagnostic> {
 fn validate_semver(s: &str, span: Span) -> Result<PackedLiteral, Diagnostic> {
     let core = s.split(['-', '+']).next().unwrap_or("");
     let nums: Vec<&str> = core.split('.').collect();
-    if nums.len() != 3 || nums.iter().any(|n| n.is_empty() || n.parse::<u32>().is_err()) {
+    if nums.len() != 3
+        || nums
+            .iter()
+            .any(|n| n.is_empty() || n.parse::<u32>().is_err())
+    {
         return Err(Diagnostic::error(
             "E0607",
             format!("invalid SemVer literal `semver\"{s}\"` (expected MAJOR.MINOR.PATCH)"),
@@ -346,7 +355,11 @@ fn skip_json_ws(b: &[u8], pos: &mut usize) {
 fn parse_json_value(b: &[u8], pos: &mut usize, span: Span) -> Result<(), Diagnostic> {
     skip_json_ws(b, pos);
     if *pos >= b.len() {
-        return Err(Diagnostic::error("E0608", "unexpected end of `json\"...\"` literal", span));
+        return Err(Diagnostic::error(
+            "E0608",
+            "unexpected end of `json\"...\"` literal",
+            span,
+        ));
     }
     match b[*pos] {
         b'{' => {
@@ -361,7 +374,11 @@ fn parse_json_value(b: &[u8], pos: &mut usize, span: Span) -> Result<(), Diagnos
                 parse_json_string(b, pos, span)?;
                 skip_json_ws(b, pos);
                 if *pos >= b.len() || b[*pos] != b':' {
-                    return Err(Diagnostic::error("E0608", "expected `:` in JSON object", span));
+                    return Err(Diagnostic::error(
+                        "E0608",
+                        "expected `:` in JSON object",
+                        span,
+                    ));
                 }
                 *pos += 1;
                 parse_json_value(b, pos, span)?;
@@ -374,7 +391,11 @@ fn parse_json_value(b: &[u8], pos: &mut usize, span: Span) -> Result<(), Diagnos
                     *pos += 1;
                     return Ok(());
                 }
-                return Err(Diagnostic::error("E0608", "expected `,` or `}` in JSON object", span));
+                return Err(Diagnostic::error(
+                    "E0608",
+                    "expected `,` or `}` in JSON object",
+                    span,
+                ));
             }
         }
         b'[' => {
@@ -395,7 +416,11 @@ fn parse_json_value(b: &[u8], pos: &mut usize, span: Span) -> Result<(), Diagnos
                     *pos += 1;
                     return Ok(());
                 }
-                return Err(Diagnostic::error("E0608", "expected `,` or `]` in JSON array", span));
+                return Err(Diagnostic::error(
+                    "E0608",
+                    "expected `,` or `]` in JSON array",
+                    span,
+                ));
             }
         }
         b'"' => parse_json_string(b, pos, span),
@@ -434,7 +459,11 @@ fn parse_json_value(b: &[u8], pos: &mut usize, span: Span) -> Result<(), Diagnos
             }
             Ok(())
         }
-        _ => Err(Diagnostic::error("E0608", "invalid token in `json\"...\"` literal", span)),
+        _ => Err(Diagnostic::error(
+            "E0608",
+            "invalid token in `json\"...\"` literal",
+            span,
+        )),
     }
 }
 
@@ -455,7 +484,11 @@ fn parse_json_string(b: &[u8], pos: &mut usize, span: Span) -> Result<(), Diagno
             _ => *pos += 1,
         }
     }
-    Err(Diagnostic::error("E0608", "unterminated JSON string literal", span))
+    Err(Diagnostic::error(
+        "E0608",
+        "unterminated JSON string literal",
+        span,
+    ))
 }
 
 /// Validates regular expression syntax at compile time (`regex"..."`).
@@ -526,7 +559,9 @@ fn validate_regex(pat: &str, span: Span) -> Result<PackedLiteral, Diagnostic> {
                 if !prev_quantifiable {
                     return Err(Diagnostic::error(
                         "E0610",
-                        format!("quantifier `{ch}` has nothing to repeat in `regex\"...\"` literal"),
+                        format!(
+                            "quantifier `{ch}` has nothing to repeat in `regex\"...\"` literal"
+                        ),
                         span,
                     ));
                 }

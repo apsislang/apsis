@@ -17,12 +17,12 @@ pub mod sha256;
 pub mod sha3;
 pub mod smt;
 
-use std::collections::BTreeSet;
-use std::path::Path;
 use ast::Module;
 use checker::{CheckSummary, Checker};
 use diag::Diagnostic;
 use parser::Parser;
+use std::collections::BTreeSet;
+use std::path::Path;
 
 pub fn parse_source(source: &str) -> Result<Module, Diagnostic> {
     let tokens = lexer::tokenize(source)?;
@@ -289,7 +289,11 @@ mod tests {
         assert_eq!(imported.structs.len(), 1);
         assert_eq!(imported.functions.len(), 1);
         // Generated Apsis bindings must parse and typecheck cleanly!
-        assert!(check_source(&imported.rendered_apsis).is_ok(), "{}", imported.rendered_apsis);
+        assert!(
+            check_source(&imported.rendered_apsis).is_ok(),
+            "{}",
+            imported.rendered_apsis
+        );
 
         // Valid `@rewrite` equivalence + symbolic difference-logic `a > b && b >= c => a > c`
         let valid_rewrite_and_trans = r#"
@@ -880,7 +884,10 @@ mod tests {
             fn cruise() -> i64 { return thruster_burn() }
         "#;
         let e2 = check_source(bad_thermal).unwrap_err();
-        assert!(e2.iter().filter(|d| d.kind == "E0414").count() >= 2, "got: {e2:?}");
+        assert!(
+            e2.iter().filter(|d| d.kind == "E0414").count() >= 2,
+            "got: {e2:?}"
+        );
 
         // 3. Stack (`max_stack`) exceeded by `arena_new(64)` (528 B > 256 B) -> E0414
         let bad_stack = r#"
@@ -951,13 +958,22 @@ mod tests {
         check_source(ok).expect("valid uuid/json/semver/ipv6 literals should pass");
 
         let bad_uuid = r#"fn f() { _u := uuid"not-a-uuid" }"#;
-        assert!(check_source(bad_uuid).unwrap_err().iter().any(|d| d.kind == "E0606"));
+        assert!(check_source(bad_uuid)
+            .unwrap_err()
+            .iter()
+            .any(|d| d.kind == "E0606"));
 
         let bad_semver = r#"fn f() { _v := semver"1.2" }"#;
-        assert!(check_source(bad_semver).unwrap_err().iter().any(|d| d.kind == "E0607"));
+        assert!(check_source(bad_semver)
+            .unwrap_err()
+            .iter()
+            .any(|d| d.kind == "E0607"));
 
         let bad_json = r#"fn f() { _j := json"{\"a\": [1, 2, }" }"#;
-        assert!(check_source(bad_json).unwrap_err().iter().any(|d| d.kind == "E0608"));
+        assert!(check_source(bad_json)
+            .unwrap_err()
+            .iter()
+            .any(|d| d.kind == "E0608"));
     }
 
     #[test]
@@ -979,8 +995,14 @@ mod tests {
         let (ast, _) = check_source(src).expect("check ok");
         let md = docgen::render_module_docs("ctrl.apsis", &ast);
         assert!(md.contains("Merkle Root (SHA-256):"), "got:\n{md}");
-        assert!(md.contains("`type CtrlReg`") && md.contains("`@0..1`"), "got:\n{md}");
-        assert!(md.contains("`@rate(hz: 1000)`") && md.contains("watts: 15_W"), "got:\n{md}");
+        assert!(
+            md.contains("`type CtrlReg`") && md.contains("`@0..1`"),
+            "got:\n{md}"
+        );
+        assert!(
+            md.contains("`@rate(hz: 1000)`") && md.contains("watts: 15_W"),
+            "got:\n{md}"
+        );
         assert!(md.contains("1 req / 1 ens"), "got:\n{md}");
     }
 
@@ -999,7 +1021,8 @@ mod tests {
         "#;
         let e1 = check_source(non_exhaustive).unwrap_err();
         assert!(
-            e1.iter().any(|d| d.kind == "E0310" && d.message.contains("Mode.Turbo")),
+            e1.iter()
+                .any(|d| d.kind == "E0310" && d.message.contains("Mode.Turbo")),
             "expected E0310 missing Mode.Turbo, got: {e1:?}"
         );
 
@@ -1021,7 +1044,10 @@ mod tests {
             }
         "#;
         let e3 = check_source(bad_pipe).unwrap_err();
-        assert!(e3.iter().any(|d| d.kind == "E0406"), "expected E0406, got: {e3:?}");
+        assert!(
+            e3.iter().any(|d| d.kind == "E0406"),
+            "expected E0406, got: {e3:?}"
+        );
     }
 
     #[test]
@@ -1036,7 +1062,10 @@ mod tests {
             }
         "#;
         let e1 = check_source(bad_distinct).unwrap_err();
-        assert!(e1.iter().any(|d| d.kind == "E0207"), "expected E0207, got: {e1:?}");
+        assert!(
+            e1.iter().any(|d| d.kind == "E0207"),
+            "expected E0207, got: {e1:?}"
+        );
 
         let bad_raw = r#"
             distinct type PhysAddr = i64
@@ -1045,7 +1074,10 @@ mod tests {
             }
         "#;
         let e2 = check_source(bad_raw).unwrap_err();
-        assert!(e2.iter().any(|d| d.kind == "E0207"), "expected E0207, got: {e2:?}");
+        assert!(
+            e2.iter().any(|d| d.kind == "E0207"),
+            "expected E0207, got: {e2:?}"
+        );
 
         // 2. `?` operator misuse (E0208)
         let bad_try_ret = r#"
@@ -1056,7 +1088,10 @@ mod tests {
             }
         "#;
         let e3 = check_source(bad_try_ret).unwrap_err();
-        assert!(e3.iter().any(|d| d.kind == "E0208"), "expected E0208, got: {e3:?}");
+        assert!(
+            e3.iter().any(|d| d.kind == "E0208"),
+            "expected E0208, got: {e3:?}"
+        );
 
         let bad_try_non_res = r#"
             fn bad(x: i64) -> Result[i64, i64] {
@@ -1065,7 +1100,10 @@ mod tests {
             }
         "#;
         let e4 = check_source(bad_try_non_res).unwrap_err();
-        assert!(e4.iter().any(|d| d.kind == "E0208"), "expected E0208, got: {e4:?}");
+        assert!(
+            e4.iter().any(|d| d.kind == "E0208"),
+            "expected E0208, got: {e4:?}"
+        );
 
         // 3. Non-exhaustive `Result` and `Option` match (E0310)
         let bad_res_match = r#"
@@ -1077,7 +1115,10 @@ mod tests {
             }
         "#;
         let e5 = check_source(bad_res_match).unwrap_err();
-        assert!(e5.iter().any(|d| d.kind == "E0310"), "expected E0310, got: {e5:?}");
+        assert!(
+            e5.iter().any(|d| d.kind == "E0310"),
+            "expected E0310, got: {e5:?}"
+        );
 
         let bad_opt_match = r#"
             fn f(o: Option[i64]) -> i64 {
@@ -1088,7 +1129,10 @@ mod tests {
             }
         "#;
         let e6 = check_source(bad_opt_match).unwrap_err();
-        assert!(e6.iter().any(|d| d.kind == "E0310"), "expected E0310, got: {e6:?}");
+        assert!(
+            e6.iter().any(|d| d.kind == "E0310"),
+            "expected E0310, got: {e6:?}"
+        );
     }
 
     #[test]
@@ -1102,7 +1146,10 @@ mod tests {
             }
         "#;
         let e1 = check_source(bad_free).unwrap_err();
-        assert!(e1.iter().any(|d| d.kind == "E0420"), "expected E0420, got: {e1:?}");
+        assert!(
+            e1.iter().any(|d| d.kind == "E0420"),
+            "expected E0420, got: {e1:?}"
+        );
 
         // 2. `@profile(do178c_a)` forbids `!Infer`, recursion (E0421), and unbounded `while` (E0412)
         let bad_do178 = r#"
@@ -1121,8 +1168,14 @@ mod tests {
             }
         "#;
         let e2 = check_source(bad_do178).unwrap_err();
-        assert!(e2.iter().any(|d| d.kind == "E0421"), "expected E0421, got: {e2:?}");
-        assert!(e2.iter().any(|d| d.kind == "E0412"), "expected E0412, got: {e2:?}");
+        assert!(
+            e2.iter().any(|d| d.kind == "E0421"),
+            "expected E0421, got: {e2:?}"
+        );
+        assert!(
+            e2.iter().any(|d| d.kind == "E0412"),
+            "expected E0412, got: {e2:?}"
+        );
 
         // 3. `@enclave` forbids host I/O (E0422) and unverified `Claim` crossing boundary (E0403)
         let bad_enclave_io = r#"
@@ -1130,7 +1183,10 @@ mod tests {
             fn leak_net() with !Net {}
         "#;
         let e3 = check_source(bad_enclave_io).unwrap_err();
-        assert!(e3.iter().any(|d| d.kind == "E0422"), "expected E0422, got: {e3:?}");
+        assert!(
+            e3.iter().any(|d| d.kind == "E0422"),
+            "expected E0422, got: {e3:?}"
+        );
 
         let bad_enclave_claim = r#"
             @enclave
@@ -1140,7 +1196,10 @@ mod tests {
             }
         "#;
         let e4 = check_source(bad_enclave_claim).unwrap_err();
-        assert!(e4.iter().any(|d| d.kind == "E0403"), "expected E0403, got: {e4:?}");
+        assert!(
+            e4.iter().any(|d| d.kind == "E0403"),
+            "expected E0403, got: {e4:?}"
+        );
     }
 
     #[test]
@@ -1154,7 +1213,10 @@ mod tests {
             }
         "#;
         let e1 = check_source(bad_let).unwrap_err();
-        assert!(e1.iter().any(|d| d.kind == "E0503"), "expected E0503, got: {e1:?}");
+        assert!(
+            e1.iter().any(|d| d.kind == "E0503"),
+            "expected E0503, got: {e1:?}"
+        );
 
         // 2. Unguarded parameter returned as refined type
         let bad_ret = r#"
@@ -1164,7 +1226,10 @@ mod tests {
             }
         "#;
         let e2 = check_source(bad_ret).unwrap_err();
-        assert!(e2.iter().any(|d| d.kind == "E0503"), "expected E0503, got: {e2:?}");
+        assert!(
+            e2.iter().any(|d| d.kind == "E0503"),
+            "expected E0503, got: {e2:?}"
+        );
 
         // 3. Out-of-range call argument to refined parameter
         let bad_call = r#"
@@ -1175,7 +1240,10 @@ mod tests {
             }
         "#;
         let e3 = check_source(bad_call).unwrap_err();
-        assert!(e3.iter().any(|d| d.kind == "E0503"), "expected E0503, got: {e3:?}");
+        assert!(
+            e3.iter().any(|d| d.kind == "E0503"),
+            "expected E0503, got: {e3:?}"
+        );
 
         // 4. Out-of-range mutable reassignment on refined local
         let bad_assign = r#"
@@ -1187,7 +1255,10 @@ mod tests {
             }
         "#;
         let e4 = check_source(bad_assign).unwrap_err();
-        assert!(e4.iter().any(|d| d.kind == "E0503"), "expected E0503, got: {e4:?}");
+        assert!(
+            e4.iter().any(|d| d.kind == "E0503"),
+            "expected E0503, got: {e4:?}"
+        );
     }
 
     #[test]
@@ -1199,7 +1270,10 @@ mod tests {
             const BAD: f64[m] = 9.8_s
         "#;
         let e1 = check_source(bad_unit_const).unwrap_err();
-        assert!(e1.iter().any(|d| d.kind == "E0204"), "expected E0204, got: {e1:?}");
+        assert!(
+            e1.iter().any(|d| d.kind == "E0204"),
+            "expected E0204, got: {e1:?}"
+        );
 
         // 2. `const` exceeding refinement subtype rejected (E0503)
         let bad_ref_const = r#"
@@ -1210,7 +1284,10 @@ mod tests {
             }
         "#;
         let e2 = check_source(bad_ref_const).unwrap_err();
-        assert!(e2.iter().any(|d| d.kind == "E0503"), "expected E0503, got: {e2:?}");
+        assert!(
+            e2.iter().any(|d| d.kind == "E0503"),
+            "expected E0503, got: {e2:?}"
+        );
 
         // 3. Valid `const` inside refinement subtype succeeds
         let good_const = r#"
@@ -1235,7 +1312,10 @@ mod tests {
             }
         "#;
         let e1 = check_source(bad_mut).unwrap_err();
-        assert!(e1.iter().any(|d| d.kind == "E0305"), "expected E0305, got: {e1:?}");
+        assert!(
+            e1.iter().any(|d| d.kind == "E0305"),
+            "expected E0305, got: {e1:?}"
+        );
 
         // 2. Struct field SI unit mismatch on StructInit and field assignment (E0204)
         let bad_field_unit = r#"
@@ -1249,7 +1329,10 @@ mod tests {
             }
         "#;
         let e2 = check_source(bad_field_unit).unwrap_err();
-        assert!(e2.iter().filter(|d| d.kind == "E0204").count() >= 2, "expected E0204, got: {e2:?}");
+        assert!(
+            e2.iter().filter(|d| d.kind == "E0204").count() >= 2,
+            "expected E0204, got: {e2:?}"
+        );
 
         // 3. Uppercase `const` directly before `{` in `if`/`while` parses cleanly
         let ok_upper = r#"
@@ -1282,7 +1365,10 @@ mod tests {
             }
         "#;
         let e1 = check_source(bad_trait).unwrap_err();
-        assert!(e1.iter().any(|d| d.kind == "E0601"), "expected E0601, got: {e1:?}");
+        assert!(
+            e1.iter().any(|d| d.kind == "E0601"),
+            "expected E0601, got: {e1:?}"
+        );
 
         // 2. Calling `inout self` method on immutable binding rejected (E0305)
         let bad_inout_method = r#"
@@ -1297,7 +1383,10 @@ mod tests {
             }
         "#;
         let e2 = check_source(bad_inout_method).unwrap_err();
-        assert!(e2.iter().any(|d| d.kind == "E0305"), "expected E0305, got: {e2:?}");
+        assert!(
+            e2.iter().any(|d| d.kind == "E0305"),
+            "expected E0305, got: {e2:?}"
+        );
     }
 
     #[test]
@@ -1317,7 +1406,10 @@ mod tests {
             }
         "#;
         let err = check_source(bad_inv).unwrap_err();
-        assert!(err.iter().any(|d| d.kind == "E0504"), "expected E0504, got: {err:?}");
+        assert!(
+            err.iter().any(|d| d.kind == "E0504"),
+            "expected E0504, got: {err:?}"
+        );
 
         let good_inv = r#"
             type SafeAltitude = {
@@ -1340,11 +1432,17 @@ mod tests {
     fn rejects_break_and_continue_outside_loops_e0311() {
         let bad_break = "fn f() -> i64 { break\n return 0 }";
         let e1 = check_source(bad_break).unwrap_err();
-        assert!(e1.iter().any(|d| d.kind == "E0311"), "expected E0311, got: {e1:?}");
+        assert!(
+            e1.iter().any(|d| d.kind == "E0311"),
+            "expected E0311, got: {e1:?}"
+        );
 
         let bad_cont = "fn f() -> i64 { continue\n return 0 }";
         let e2 = check_source(bad_cont).unwrap_err();
-        assert!(e2.iter().any(|d| d.kind == "E0311"), "expected E0311, got: {e2:?}");
+        assert!(
+            e2.iter().any(|d| d.kind == "E0311"),
+            "expected E0311, got: {e2:?}"
+        );
     }
 
     #[test]
@@ -1391,6 +1489,7 @@ mod tests {
             "../../examples/39_dsp_net_and_ir_opt.apsis",
             "../../examples/64_omega_grind_cc_lemmas.apsis",
             "../../examples/65_clojure_and_polyglot_ten.apsis",
+            "../../examples/66_orbital_safety_sim.apsis",
         ] {
             let src = std::fs::read_to_string(
                 std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(file),
@@ -1489,7 +1588,10 @@ mod tests {
         let rep = repair::repair_source(broken_contract).expect("repair runs");
         assert_eq!(rep.patches.len(), 1);
         assert!(rep.patches[0].after.contains("clamp_i64"));
-        assert!(rep.verified, "repaired source must pass full static verification");
+        assert!(
+            rep.verified,
+            "repaired source must pass full static verification"
+        );
     }
 
     #[test]
@@ -1512,7 +1614,10 @@ mod tests {
             r#"fn f() { _r := regex"[abc" }"#,
         ] {
             let diags = check_source(bad).expect_err("invalid regex must fail");
-            assert!(diags.iter().any(|d| d.kind == "E0610"), "expected E0610 for {bad}");
+            assert!(
+                diags.iter().any(|d| d.kind == "E0610"),
+                "expected E0610 for {bad}"
+            );
         }
 
         // 3. Invalid smiles (unclosed ring, invalid atom) -> E0611
@@ -1521,7 +1626,10 @@ mod tests {
             r#"fn f() { _s := smiles"C(Q)C" }"#,
         ] {
             let diags = check_source(bad).expect_err("invalid smiles must fail");
-            assert!(diags.iter().any(|d| d.kind == "E0611"), "expected E0611 for {bad}");
+            assert!(
+                diags.iter().any(|d| d.kind == "E0611"),
+                "expected E0611 for {bad}"
+            );
         }
 
         // 4. apsis-smt proves `ensures` on `Expr::MatchExpr` and catches violations (`E0501`)
@@ -1744,7 +1852,8 @@ mod tests {
                 return t
             }
         "#;
-        let diags = check_source(bad_depends).expect_err("undeclared @depends flow must fail E0510");
+        let diags =
+            check_source(bad_depends).expect_err("undeclared @depends flow must fail E0510");
         assert!(diags.iter().any(|d| d.kind == "E0510"), "got {diags:?}");
 
         let leaked_tx = r#"
@@ -1961,8 +2070,8 @@ mod tests {
                 return res
             }
         "#;
-        let diags = check_source(implicit_leak)
-            .expect_err("implicit control-flow leak must fail E0510");
+        let diags =
+            check_source(implicit_leak).expect_err("implicit control-flow leak must fail E0510");
         assert!(diags.iter().any(|d| d.kind == "E0510"), "got {diags:?}");
     }
 
@@ -2023,7 +2132,8 @@ mod tests {
                 return d
             }
         "#;
-        let diags = check_source(bad_comp).expect_err("assert contradicting callee ensures must fail E0513");
+        let diags = check_source(bad_comp)
+            .expect_err("assert contradicting callee ensures must fail E0513");
         assert!(diags.iter().any(|d| d.kind == "E0513"), "got {diags:?}");
 
         let bad_oob = r#"
@@ -2040,7 +2150,8 @@ mod tests {
                 return arr[d + 4]
             }
         "#;
-        let diags = check_source(bad_oob).expect_err("OOB index from callee ensures must fail E0508");
+        let diags =
+            check_source(bad_oob).expect_err("OOB index from callee ensures must fail E0508");
         assert!(diags.iter().any(|d| d.kind == "E0508"), "got {diags:?}");
     }
 
@@ -2214,7 +2325,8 @@ mod tests {
                 return id_poly[i64](x)
             }
         "#;
-        check_source(koka_ok).expect("Koka effect-polymorphic function must work in pure & IO callers");
+        check_source(koka_ok)
+            .expect("Koka effect-polymorphic function must work in pure & IO callers");
 
         // 2. Hylo mutable projections: disjoint `inout arr[0], inout arr[1]` and `inout p.x, inout p.y` pass
         let hylo_ok = r#"
@@ -2246,7 +2358,8 @@ mod tests {
                 swap(inout arr[0], inout arr[0])
             }
         "#;
-        let diags = check_source(hylo_overlap).expect_err("overlapping inout arr[0] must fail E0304");
+        let diags =
+            check_source(hylo_overlap).expect_err("overlapping inout arr[0] must fail E0304");
         assert!(diags.iter().any(|d| d.kind == "E0304"), "got {diags:?}");
     }
 
@@ -2268,7 +2381,8 @@ mod tests {
                 return fs_exists("/tmp/x")
             }
         "#;
-        let diags = check_source(no_ambient).expect_err("@no_ambient_effects with !FS must fail E0426");
+        let diags =
+            check_source(no_ambient).expect_err("@no_ambient_effects with !FS must fail E0426");
         assert!(diags.iter().any(|d| d.kind == "E0426"), "got {diags:?}");
 
         // 3. `Untrusted[Str]` path into `fs_exists` -> E0403
@@ -2300,7 +2414,8 @@ mod tests {
                 return x
             }
         "#;
-        let diags = check_source(bad_unused).expect_err("unused local under @strict_unused must fail E0515");
+        let diags = check_source(bad_unused)
+            .expect_err("unused local under @strict_unused must fail E0515");
         assert!(diags.iter().any(|d| d.kind == "E0515"), "got {diags:?}");
 
         let ok_unused = r#"
@@ -2389,8 +2504,12 @@ mod tests {
                 return x
             }
         "#;
-        let diags = check_source(bad_perceive).expect_err("@perceive without !Sensor/Claim must fail E0428");
-        assert!(diags.iter().filter(|d| d.kind == "E0428").count() >= 2, "got {diags:?}");
+        let diags = check_source(bad_perceive)
+            .expect_err("@perceive without !Sensor/Claim must fail E0428");
+        assert!(
+            diags.iter().filter(|d| d.kind == "E0428").count() >= 2,
+            "got {diags:?}"
+        );
 
         // 2. `with_ancilla` without `!QPU` -> E0401
         let bad_anc = r#"
@@ -2492,14 +2611,17 @@ mod tests {
         )
         .unwrap();
 
-        let (root, manifest) =
-            loader::find_workspace_manifest(&app_src).expect("find apsis.toml");
+        let (root, manifest) = loader::find_workspace_manifest(&app_src).expect("find apsis.toml");
         assert_eq!(manifest.name, "myapp");
         assert_eq!(root, base.join("myapp"));
         let (_, ast) = loader::load_and_resolve_file(&main_path).expect("resolve dep import");
         let mut checker = checker::Checker::new();
         let _ = checker.check_module(&ast);
-        assert!(checker.diagnostics.is_empty(), "got: {:?}", checker.diagnostics);
+        assert!(
+            checker.diagnostics.is_empty(),
+            "got: {:?}",
+            checker.diagnostics
+        );
         let _ = std::fs::remove_dir_all(&base);
     }
 
@@ -2660,7 +2782,10 @@ mod tests {
             }
         "#;
         let e_bad = check_source(bad_omega).unwrap_err();
-        assert!(e_bad.iter().any(|e| e.kind == "E0501"), "expected E0501, got: {e_bad:?}");
+        assert!(
+            e_bad.iter().any(|e| e.kind == "E0501"),
+            "expected E0501, got: {e_bad:?}"
+        );
 
         // 3. `proof_hole()` reports live context and postcondition goal via E0518
         let hole_src = r#"
@@ -2675,7 +2800,9 @@ mod tests {
         "#;
         let e_hole = check_source(hole_src).unwrap_err();
         assert!(
-            e_hole.iter().any(|e| e.kind == "E0518" && e.message.contains("proof hole")),
+            e_hole
+                .iter()
+                .any(|e| e.kind == "E0518" && e.message.contains("proof hole")),
             "expected E0518 proof hole context, got: {e_hole:?}"
         );
 
@@ -2694,41 +2821,65 @@ mod tests {
         // 1. E0212: array destructuring length mismatch
         let bad_arr_let = "fn f() -> i64 { [a, b, c] := [1, 2]; return a + b + c }\n";
         let e1 = check_source(bad_arr_let).unwrap_err();
-        assert!(e1.iter().any(|e| e.kind == "E0212"), "expected E0212, got: {e1:?}");
+        assert!(
+            e1.iter().any(|e| e.kind == "E0212"),
+            "expected E0212, got: {e1:?}"
+        );
 
         // 2. E0213: broadcast dot-operator length mismatch
         let bad_bcast = "fn f() -> i64 { _c := [1, 2, 3] .+ [4, 5]; return 0 }\n";
         let e2 = check_source(bad_bcast).unwrap_err();
-        assert!(e2.iter().any(|e| e.kind == "E0213"), "expected E0213, got: {e2:?}");
+        assert!(
+            e2.iter().any(|e| e.kind == "E0213"),
+            "expected E0213, got: {e2:?}"
+        );
 
         // 3. E0214: struct spread `..base` with unknown field or non-struct base
         let bad_spread = "type Cfg = { a: i64, b: i64 }\nfn f() -> i64 { c := Cfg { a: 1, b: 2 }; _d := Cfg { ..c, bogus: 3 }; return 0 }\n";
         let e3 = check_source(bad_spread).unwrap_err();
-        assert!(e3.iter().any(|e| e.kind == "E0214"), "expected E0214, got: {e3:?}");
+        assert!(
+            e3.iter().any(|e| e.kind == "E0214"),
+            "expected E0214, got: {e3:?}"
+        );
 
         // 4. E0301: reading or mutating a `draft` binding after `freeze(take draft)`
         let bad_freeze = "fn f() -> i64 { mut draft := [1, 2]; _s := freeze(take draft); draft[0] = 9; return 0 }\n";
         let e4 = check_source(bad_freeze).unwrap_err();
-        assert!(e4.iter().any(|e| e.kind == "E0301"), "expected E0301, got: {e4:?}");
+        assert!(
+            e4.iter().any(|e| e.kind == "E0301"),
+            "expected E0301, got: {e4:?}"
+        );
 
         // 5. E0318: `cond { ... }` missing `_` or `else` fallback arm
         let bad_cond = "fn f(x: i64) -> i64 { return cond { x > 0 => 1, x < 0 => -1 } }\n";
         let e5 = check_source(bad_cond).unwrap_err();
-        assert!(e5.iter().any(|e| e.kind == "E0318"), "expected E0318, got: {e5:?}");
+        assert!(
+            e5.iter().any(|e| e.kind == "E0318"),
+            "expected E0318, got: {e5:?}"
+        );
 
         // 6. E0319: non-exhaustive enum-indexed array literal OR integer indexing into `[Enum]T`
         let bad_enum_arr = "enum Phase { Idle, Active, Fault }\nfn f() -> i64 { _g: [Phase]i64 = [.Idle: 1, .Active: 2]; return 0 }\n";
         let e6 = check_source(bad_enum_arr).unwrap_err();
-        assert!(e6.iter().any(|e| e.kind == "E0319"), "expected E0319, got: {e6:?}");
+        assert!(
+            e6.iter().any(|e| e.kind == "E0319"),
+            "expected E0319, got: {e6:?}"
+        );
 
         let bad_enum_idx = "enum Phase { Idle, Active }\nfn f() -> i64 { g: [Phase]i64 = [.Idle: 1, .Active: 2]; return g[0] }\n";
         let e6b = check_source(bad_enum_idx).unwrap_err();
-        assert!(e6b.iter().any(|e| e.kind == "E0319"), "expected E0319 on int index, got: {e6b:?}");
+        assert!(
+            e6b.iter().any(|e| e.kind == "E0319"),
+            "expected E0319 on int index, got: {e6b:?}"
+        );
 
         // 7. E0430: bitstring pack exceeding 64-bit word limit
         let bad_bits = "fn f() -> i64 { return <<1:32, 2:32, 3:8>> }\n";
         let e7 = check_source(bad_bits).unwrap_err();
-        assert!(e7.iter().any(|e| e.kind == "E0430"), "expected E0430, got: {e7:?}");
+        assert!(
+            e7.iter().any(|e| e.kind == "E0430"),
+            "expected E0430, got: {e7:?}"
+        );
 
         // 8. E0519: unsound `calc` proof step or conflicting relational directions
         let bad_calc = r#"
@@ -2743,15 +2894,25 @@ mod tests {
             }
         "#;
         let e8 = check_source(bad_calc).unwrap_err();
-        assert!(e8.iter().any(|e| e.kind == "E0519"), "expected E0519, got: {e8:?}");
+        assert!(
+            e8.iter().any(|e| e.kind == "E0519"),
+            "expected E0519, got: {e8:?}"
+        );
 
         // 9. E0520: `@unroll(N)` not dividing static trip count, or `@simd` loop-carried hazard
-        let bad_unroll = "fn f() -> i64 { mut s := 0; @unroll(4) for i in 0..10 { s += i }; return s }\n";
+        let bad_unroll =
+            "fn f() -> i64 { mut s := 0; @unroll(4) for i in 0..10 { s += i }; return s }\n";
         let e9 = check_source(bad_unroll).unwrap_err();
-        assert!(e9.iter().any(|e| e.kind == "E0520"), "expected E0520 on @unroll, got: {e9:?}");
+        assert!(
+            e9.iter().any(|e| e.kind == "E0520"),
+            "expected E0520 on @unroll, got: {e9:?}"
+        );
 
         let bad_simd = "fn f() -> i64 { mut arr := [1, 2, 3, 4]; @simd for i in 1..4 { arr[i] = arr[i - 1] + 1 }; return arr[3] }\n";
         let e9b = check_source(bad_simd).unwrap_err();
-        assert!(e9b.iter().any(|e| e.kind == "E0520"), "expected E0520 on @simd loop-carried read, got: {e9b:?}");
+        assert!(
+            e9b.iter().any(|e| e.kind == "E0520"),
+            "expected E0520 on @simd loop-carried read, got: {e9b:?}"
+        );
     }
 }

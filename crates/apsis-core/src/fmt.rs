@@ -20,9 +20,8 @@ pub fn format_source(src: &str) -> String {
         prev_blank = false;
 
         // Dedent before lines starting with closing delimiters
-        let starts_closing = trimmed.starts_with('}')
-            || trimmed.starts_with(')')
-            || trimmed.starts_with(']');
+        let starts_closing =
+            trimmed.starts_with('}') || trimmed.starts_with(')') || trimmed.starts_with(']');
         if starts_closing {
             indent = indent.saturating_sub(1);
         }

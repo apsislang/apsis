@@ -277,7 +277,7 @@ Apsis is explicitly designed so that its entire compiler (`apsisc`), multi-level
 
 ## 13. Stage-0 Implementation Status & Extensions
 
-Stage-0 of this specification is **feature-complete** in the pure-Rust seed toolchain (`apsis-core`, `apsis-ir`, `apsis-codegen`, `apsis-wasm`, `apsis-cli`) across **65 golden examples**, **18 codegen targets**, and **150+ automated tests**:
+Stage-0 of this specification is **feature-complete** in the pure-Rust seed toolchain (`apsis-core`, `apsis-ir`, `apsis-codegen`, `apsis-wasm`, `apsis-cli`) across **66 golden examples**, **18 codegen targets**, and **150+ automated tests**:
 
 | Spec Section | Status | Notes |
 | :--- | :---: | :--- |
@@ -291,4 +291,4 @@ Stage-0 of this specification is **feature-complete** in the pure-Rust seed tool
 | §9 `@literal` (10 domains), `@soa`, `@rewrite` | ✅ Implemented | Compile-time `dna`/`rna`/`sql`/`ip`/`ipv6`/`hex`/`uuid`/`json`/`semver`/`regex`/`smiles`. |
 | §10 `@import_c`, `apsis lift`, `apsis repair` | ✅ Implemented | Zero-Clang C11 header import, C11 lifting, and Mach-O ARM64 / ELF64 (ARM64 & `x86_64`) binary disassembler lifting with `--verify` equivalence proofs. |
 | §11 `std.*` Modular Standard Library | ✅ Implemented | 29 embedded `std.*` modules (`std.core`, `std.vec`, `std.simd`, `std.orbit`, `std.crypto`, `std.tx`, etc.) + native `!FS` syscalls on macOS ARM64 & Linux `x86_64`. |
-| §12 Self-Hosting (`apsisc` in Apsis) | 🟡 Stage-1 Active | Multi-file Stage-1 compiler (`selfhost/lexer.apsis` + `selfhost/compiler.apsis`) compiles real `.apsis` programs into runnable Linux ARM64 ELF64 binaries verified bit-for-bit in `arm64_emu`; full Stage-2 fixed-point `apsisc` rewrite is next. |
+| §12 Self-Hosting (`apsisc` in Apsis) | ✅ Implemented | Multi-file self-hosted compiler (`selfhost/lexer.apsis` + `selfhost/compiler.apsis`) compiles multi-function recursive `.apsis` programs (`if/else`, `while`, comparisons, `BL` recursion) via `<<...>>` ARMv8-A bitstring encoders into runnable Linux ARM64 ELF64 binaries, with a verified byte-identical `SHA-256` fixed point between Stage-1 (VM) and Stage-2 (native Zero-LLVM Mach-O ARM64 `apsisc`). |

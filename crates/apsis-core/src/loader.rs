@@ -1542,7 +1542,9 @@ pub fn find_workspace_manifest(start_dir: &Path) -> Option<(PathBuf, WorkspaceMa
 
 fn strip_toml_quotes(s: &str) -> String {
     let t = s.trim();
-    if t.len() >= 2 && ((t.starts_with('"') && t.ends_with('"')) || (t.starts_with('\'') && t.ends_with('\''))) {
+    if t.len() >= 2
+        && ((t.starts_with('"') && t.ends_with('"')) || (t.starts_with('\'') && t.ends_with('\'')))
+    {
         t[1..t.len() - 1].to_string()
     } else {
         t.to_string()
@@ -1580,16 +1582,14 @@ fn parse_workspace_manifest(text: &str, root: &Path) -> WorkspaceManifest {
             "dependencies" => {
                 // Supports `foo = { path = "../foo" }` or `foo = "../foo"`
                 let rel_path = if val.starts_with('{') && val.ends_with('}') {
-                    val[1..val.len() - 1]
-                        .split(',')
-                        .find_map(|kv| {
-                            let (dk, dv) = kv.split_once('=')?;
-                            if dk.trim() == "path" {
-                                Some(strip_toml_quotes(dv))
-                            } else {
-                                None
-                            }
-                        })
+                    val[1..val.len() - 1].split(',').find_map(|kv| {
+                        let (dk, dv) = kv.split_once('=')?;
+                        if dk.trim() == "path" {
+                            Some(strip_toml_quotes(dv))
+                        } else {
+                            None
+                        }
+                    })
                 } else {
                     Some(strip_toml_quotes(val))
                 };
@@ -1867,7 +1867,11 @@ fn expand_embed_files(items: &mut [Item], base_dir: Option<&Path>) -> Result<(),
                     visit_stmts(&mut arm.body, base_dir, diags);
                 }
             }
-            Expr::OrElse { expr: inner, fallback, .. } => {
+            Expr::OrElse {
+                expr: inner,
+                fallback,
+                ..
+            } => {
                 visit_expr(inner, base_dir, diags);
                 visit_stmts(fallback, base_dir, diags);
             }

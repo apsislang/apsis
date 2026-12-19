@@ -36,6 +36,8 @@ const TOK_SHL: i64 = 31
 const TOK_SHR: i64 = 32
 const TOK_COMMA: i64 = 33
 const TOK_SEMI: i64 = 34
+const TOK_PLUSEQ: i64 = 35
+const TOK_MINUSEQ: i64 = 36
 
 fn is_space(ch: i64) -> bool {
     return ch == 32 || ch == 9 || ch == 10 || ch == 13
@@ -126,6 +128,8 @@ fn classify_ident(inout src: ~Arena, start: i64, end: i64) -> i64 {
 
 fn lex_bytes(inout src: ~Arena, inout kinds: ~Arena, inout vals: ~Arena) -> i64 {
     n := arena_len(src)
+    arena_push(inout src, 0)
+    arena_push(inout src, 0)
     mut i: i64 = 0
     while i < n {
         ch := arena_get(src, i)
@@ -167,6 +171,14 @@ fn lex_bytes(inout src: ~Arena, inout kinds: ~Arena, inout vals: ~Arena) -> i64 
             }
         } else if ch == 58 && (i + 1) < n && arena_get(src, i + 1) == 61 {
             arena_push(inout kinds, TOK_COLONEQ)
+            arena_push(inout vals, 0)
+            i += 2
+        } else if ch == 43 && (i + 1) < n && arena_get(src, i + 1) == 61 {
+            arena_push(inout kinds, TOK_PLUSEQ)
+            arena_push(inout vals, 0)
+            i += 2
+        } else if ch == 45 && (i + 1) < n && arena_get(src, i + 1) == 61 {
+            arena_push(inout kinds, TOK_MINUSEQ)
             arena_push(inout vals, 0)
             i += 2
         } else if ch == 45 && (i + 1) < n && arena_get(src, i + 1) == 62 {
@@ -223,6 +235,12 @@ fn lex_bytes(inout src: ~Arena, inout kinds: ~Arena, inout vals: ~Arena) -> i64 
             i += 1
         }
     }
+    arena_push(inout kinds, TOK_EOF)
+    arena_push(inout vals, 0)
+    arena_push(inout kinds, TOK_EOF)
+    arena_push(inout vals, 0)
+    arena_push(inout kinds, TOK_EOF)
+    arena_push(inout vals, 0)
     arena_push(inout kinds, TOK_EOF)
     arena_push(inout vals, 0)
     return arena_len(kinds)

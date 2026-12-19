@@ -3,8 +3,8 @@
 //! Operates directly over flat 16-byte `IrOp` arrays in-place, shrinking synthesized
 //! `@grad_*` reverse-mode autodiff kernels (`1.0 * x -> x`, `0.0 + x -> x`) before codegen.
 
-use std::collections::{BTreeMap, BTreeSet};
 use crate::ir::*;
+use std::collections::{BTreeMap, BTreeSet};
 
 #[derive(Debug, Clone, Copy, Default)]
 pub struct OptStats {
@@ -74,9 +74,11 @@ pub fn optimize_module(module: &mut IrModule) -> OptStats {
     // Pass 1.75: Constant-trip-count loop unrolling (`N <= 32`) + 4x dynamic loop unrolling.
     let mut unrolled = 0usize;
     for f in &mut module.functions {
-        unrolled += unroll_const_loops(f);
-        unrolled += unroll_4x_loops(f);
-        unrolled += unroll_4x_diamond_loops(f);
+        if f.blocks.len() <= 256 {
+            unrolled += unroll_const_loops(f);
+            unrolled += unroll_4x_loops(f);
+            unrolled += unroll_4x_diamond_loops(f);
+        }
     }
     total.unrolled_loops += unrolled;
 
@@ -211,13 +213,25 @@ fn eliminate_redundant_loop_masks(f: &mut IrFunction) -> usize {
                             ((m as u64) & !max_mask) == 0
                         } else {
                             demands_le_bits(
-                                f, use_vid, bits, required_k, target_slot, rec_store_vid,
-                                consumers, visiting,
+                                f,
+                                use_vid,
+                                bits,
+                                required_k,
+                                target_slot,
+                                rec_store_vid,
+                                consumers,
+                                visiting,
                             )
                         }
                     } else {
                         demands_le_bits(
-                            f, use_vid, bits, required_k, target_slot, rec_store_vid, consumers,
+                            f,
+                            use_vid,
+                            bits,
+                            required_k,
+                            target_slot,
+                            rec_store_vid,
+                            consumers,
                             visiting,
                         )
                     }
@@ -251,13 +265,25 @@ fn eliminate_redundant_loop_masks(f: &mut IrFunction) -> usize {
                     if uop.ty == IrType::I64 =>
                 {
                     demands_le_bits(
-                        f, use_vid, bits, required_k, target_slot, rec_store_vid, consumers,
+                        f,
+                        use_vid,
+                        bits,
+                        required_k,
+                        target_slot,
+                        rec_store_vid,
+                        consumers,
                         visiting,
                     )
                 }
                 OpCode::Shl if uop.a == vid && uop.b != vid && uop.ty == IrType::I64 => {
                     demands_le_bits(
-                        f, use_vid, bits, required_k, target_slot, rec_store_vid, consumers,
+                        f,
+                        use_vid,
+                        bits,
+                        required_k,
+                        target_slot,
+                        rec_store_vid,
+                        consumers,
                         visiting,
                     )
                 }
@@ -304,9 +330,7 @@ fn eliminate_redundant_loop_masks(f: &mut IrFunction) -> usize {
                 .get(&slot)
                 .map(|ls| {
                     ls.iter().all(|&lv| {
-                        demands_le_bits(
-                            f, lv, k, k, slot, rec_st, &consumers, &mut visiting,
-                        )
+                        demands_le_bits(f, lv, k, k, slot, rec_st, &consumers, &mut visiting)
                     })
                 })
                 .unwrap_or(true);
@@ -392,11 +416,9 @@ fn unroll_const_loops(f: &mut IrFunction) -> usize {
             } else {
                 h_preds[0]
             };
-            if f.blocks[pred_idx]
-                .insts
-                .last()
-                .is_none_or(|&v| f.ops[v as usize].opcode != OpCode::Jump || f.ops[v as usize].a != header_id)
-            {
+            if f.blocks[pred_idx].insts.last().is_none_or(|&v| {
+                f.ops[v as usize].opcode != OpCode::Jump || f.ops[v as usize].a != header_id
+            }) {
                 continue;
             }
             // Check `cmp_vid` in `header_bb`: `load(i_slot) < ConstInt(limit)` (or `<=`)
@@ -479,8 +501,10 @@ fn unroll_const_loops(f: &mut IrFunction) -> usize {
                     }
                     OpCode::Call | OpCode::EffectCall => {
                         let callee = f.calls[bop.a as usize].callee.as_str();
-                        if matches!(callee, "arena_new" | "place_sram" | "place_dram" | "budget_new")
-                        {
+                        if matches!(
+                            callee,
+                            "arena_new" | "place_sram" | "place_dram" | "budget_new"
+                        ) {
                             body_ok = false;
                             break;
                         }
@@ -556,12 +580,13 @@ fn unroll_const_loops(f: &mut IrFunction) -> usize {
                     _ => false,
                 }
             });
-            let i_used_after_inc = body_insts[i_store_k + 1..body_insts.len() - 1]
-                .iter()
-                .any(|&v| {
-                    let op = f.ops[v as usize];
-                    op.opcode == OpCode::Move && op.flags == 1 && op.a == i_slot
-                });
+            let i_used_after_inc =
+                body_insts[i_store_k + 1..body_insts.len() - 1]
+                    .iter()
+                    .any(|&v| {
+                        let op = f.ops[v as usize];
+                        op.opcode == OpCode::Move && op.flags == 1 && op.a == i_slot
+                    });
             if i_used_after_inc || inc_used_elsewhere {
                 continue;
             }
@@ -819,7 +844,7 @@ fn unroll_4x_loops(f: &mut IrFunction) -> usize {
                 continue;
             }
             let br = &f.branches[br_op.a as usize];
-            let (body_id, _exit_id) = (br.then_bb, br.else_bb);
+            let (body_id, exit_id) = (br.then_bb, br.else_bb);
             let Some(&body_idx) = bb_by_id.get(&body_id) else {
                 continue;
             };
@@ -985,20 +1010,85 @@ fn unroll_4x_loops(f: &mut IrFunction) -> usize {
                     _ => false,
                 }
             });
-            let i_used_after_inc = body_insts[i_store_k + 1..body_insts.len() - 1]
-                .iter()
-                .any(|&v| {
-                    let op = f.ops[v as usize];
-                    op.opcode == OpCode::Move && op.flags == 1 && op.a == i_slot
-                });
+            let i_used_after_inc =
+                body_insts[i_store_k + 1..body_insts.len() - 1]
+                    .iter()
+                    .any(|&v| {
+                        let op = f.ops[v as usize];
+                        op.opcode == OpCode::Move && op.flags == 1 && op.a == i_slot
+                    });
             if i_used_after_inc || inc_used_elsewhere {
                 continue;
             }
+            let body_clone: Vec<ValueId> = body_insts[..body_insts.len() - 1].to_vec();
 
-            // Build `u4_hdr` (`i + 3 < limit` -> `BranchIf(u4_body, orig_header)`) and `u4_body`
+            // Build `u4_hdr` (`i < limit - 3` when constant, else `i + 3 < limit`) and `u4_body`
             // (4 copies of `body` with `i`, `i+1`, `i+2`, `i+3` + `i += 4` + `Jump(u4_hdr)`).
             let u4_hdr_id = f.blocks.len() as BlockId;
             let u4_body_id = u4_hdr_id + 1;
+
+            let mut init_is_zero = false;
+            for &pvid in f.blocks[pred_idx].insts.iter().rev() {
+                let pop = f.ops[pvid as usize];
+                if pop.opcode == OpCode::Move && pop.flags == 0 && pop.a == i_slot {
+                    init_is_zero = const_i64_of(f, pop.b) == Some(0);
+                    break;
+                }
+                if matches!(pop.opcode, OpCode::Call | OpCode::EffectCall)
+                    && f.calls[pop.a as usize]
+                        .inout_slots
+                        .iter()
+                        .any(|&(_, s)| s == i_slot)
+                {
+                    break;
+                }
+            }
+            let h_defs: BTreeSet<ValueId> = f.blocks[header_idx].insts.iter().copied().collect();
+            let mut header_defs_escape = false;
+            for (bi, bb) in f.blocks.iter().enumerate() {
+                if bi == header_idx || bi == body_idx {
+                    continue;
+                }
+                for &v in &bb.insts {
+                    let op = f.ops[v as usize];
+                    let chk = |u: ValueId| h_defs.contains(&u);
+                    let hit = match op.opcode {
+                        OpCode::Move if op.flags == 0 => chk(op.b),
+                        OpCode::Neg | OpCode::Not | OpCode::Ret | OpCode::ClaimWrap => chk(op.a),
+                        OpCode::Add
+                        | OpCode::Sub
+                        | OpCode::Mul
+                        | OpCode::Div
+                        | OpCode::Rem
+                        | OpCode::BitAnd
+                        | OpCode::BitOr
+                        | OpCode::BitXor
+                        | OpCode::Shl
+                        | OpCode::Shr
+                        | OpCode::Eq
+                        | OpCode::NotEq
+                        | OpCode::Lt
+                        | OpCode::LtEq
+                        | OpCode::Gt
+                        | OpCode::GtEq
+                        | OpCode::And
+                        | OpCode::Or
+                        | OpCode::ArrayGet => chk(op.a) || chk(op.b),
+                        OpCode::BranchIf => chk(f.branches[op.a as usize].cond),
+                        OpCode::Call | OpCode::EffectCall => {
+                            f.calls[op.a as usize].args.iter().any(|&a| chk(a))
+                        }
+                        _ => false,
+                    };
+                    if hit {
+                        header_defs_escape = true;
+                        break;
+                    }
+                }
+                if header_defs_escape {
+                    break;
+                }
+            }
 
             let mut hdr_insts = Vec::new();
             let load_i_hdr = f.ops.len() as ValueId;
@@ -1010,40 +1100,74 @@ fn unroll_4x_loops(f: &mut IrFunction) -> usize {
                 b: 0,
             });
             hdr_insts.push(load_i_hdr);
-            let c3_pidx = f.int_pool.len() as u32;
-            f.int_pool.push(3);
-            let c3_vid = f.ops.len() as ValueId;
-            f.ops.push(IrOp {
-                opcode: OpCode::ConstInt,
-                ty: IrType::I64,
-                flags: 0,
-                a: c3_pidx,
-                b: 0,
-            });
-            hdr_insts.push(c3_vid);
-            let i_plus_3 = f.ops.len() as ValueId;
-            f.ops.push(IrOp {
-                opcode: OpCode::Add,
-                ty: IrType::I64,
-                flags: 0,
-                a: load_i_hdr,
-                b: c3_vid,
-            });
-            hdr_insts.push(i_plus_3);
-            let cmp4_vid = f.ops.len() as ValueId;
-            f.ops.push(IrOp {
-                opcode: OpCode::Lt,
-                ty: IrType::Bool,
-                flags: 0,
-                a: i_plus_3,
-                b: limit_vid,
-            });
+            let const_lim = const_i64_of(f, limit_vid);
+            let cmp4_vid = if let Some(lim_c) = const_lim.filter(|&c| c >= i64::MIN + 3) {
+                let cm3_pidx = f.int_pool.len() as u32;
+                f.int_pool.push(lim_c - 3);
+                let cm3_vid = f.ops.len() as ValueId;
+                f.ops.push(IrOp {
+                    opcode: OpCode::ConstInt,
+                    ty: IrType::I64,
+                    flags: 0,
+                    a: cm3_pidx,
+                    b: 0,
+                });
+                let pre_ins = f.blocks[pred_idx].insts.len().saturating_sub(1);
+                f.blocks[pred_idx].insts.insert(pre_ins, cm3_vid);
+                let cv = f.ops.len() as ValueId;
+                f.ops.push(IrOp {
+                    opcode: OpCode::Lt,
+                    ty: IrType::Bool,
+                    flags: 0,
+                    a: load_i_hdr,
+                    b: cm3_vid,
+                });
+                cv
+            } else {
+                let c3_pidx = f.int_pool.len() as u32;
+                f.int_pool.push(3);
+                let c3_vid = f.ops.len() as ValueId;
+                f.ops.push(IrOp {
+                    opcode: OpCode::ConstInt,
+                    ty: IrType::I64,
+                    flags: 0,
+                    a: c3_pidx,
+                    b: 0,
+                });
+                hdr_insts.push(c3_vid);
+                let i_plus_3 = f.ops.len() as ValueId;
+                f.ops.push(IrOp {
+                    opcode: OpCode::Add,
+                    ty: IrType::I64,
+                    flags: 0,
+                    a: load_i_hdr,
+                    b: c3_vid,
+                });
+                hdr_insts.push(i_plus_3);
+                let cv = f.ops.len() as ValueId;
+                f.ops.push(IrOp {
+                    opcode: OpCode::Lt,
+                    ty: IrType::Bool,
+                    flags: 0,
+                    a: i_plus_3,
+                    b: limit_vid,
+                });
+                cv
+            };
             hdr_insts.push(cmp4_vid);
+            let u4_else_bb = if init_is_zero
+                && !header_defs_escape
+                && const_lim.is_some_and(|c| c >= 0 && c % 4 == 0)
+            {
+                exit_id
+            } else {
+                header_id
+            };
             let br4_idx = f.branches.len() as u32;
             f.branches.push(BranchExtra {
                 cond: cmp4_vid,
                 then_bb: u4_body_id,
-                else_bb: header_id,
+                else_bb: u4_else_bb,
             });
             let br4_vid = f.ops.len() as ValueId;
             f.ops.push(IrOp {
@@ -1064,7 +1188,6 @@ fn unroll_4x_loops(f: &mut IrFunction) -> usize {
                     op.opcode == OpCode::Move && op.flags == 1 && op.a != i_slot
                 })
                 .collect();
-            let body_clone: Vec<ValueId> = body_insts[..body_insts.len() - 1].to_vec();
             let mut u4_insts = Vec::with_capacity(body_clone.len() * 4 + 16);
 
             let base_i_vid = f.ops.len() as ValueId;
@@ -1409,9 +1532,24 @@ fn unroll_4x_diamond_loops(f: &mut IrFunction) -> usize {
             .iter()
             .flat_map(|&bi| f.blocks[bi].insts.iter().copied())
             .collect();
-        if loop_defs.contains(&limit_vid) && const_i64_of(f, limit_vid).is_none() {
-            continue;
-        }
+        let inv_limit_slot: Option<u32> =
+            if loop_defs.contains(&limit_vid) && const_i64_of(f, limit_vid).is_none() {
+                let lop = f.ops[limit_vid as usize];
+                if lop.opcode == OpCode::Move
+                    && lop.flags == 1
+                    && lop.a != i_slot
+                    && !loop_defs.iter().any(|&dv| {
+                        let dop = f.ops[dv as usize];
+                        dop.opcode == OpCode::Move && dop.flags == 0 && dop.a == lop.a
+                    })
+                {
+                    Some(lop.a)
+                } else {
+                    continue;
+                }
+            } else {
+                None
+            };
 
         let header_clean = f.blocks[header_idx].insts.iter().all(|&v| {
             v == hdr_br_vid
@@ -1425,9 +1563,9 @@ fn unroll_4x_diamond_loops(f: &mut IrFunction) -> usize {
         if !header_clean {
             continue;
         }
-        if f.blocks[body_idx].insts.len() > 16
-            || f.blocks[then_idx].insts.len() > 10
-            || f.blocks[else_idx].insts.len() > 10
+        if f.blocks[body_idx].insts.len() > 20
+            || f.blocks[then_idx].insts.len() > 16
+            || f.blocks[else_idx].insts.len() > 16
         {
             continue;
         }
@@ -1506,34 +1644,74 @@ fn unroll_4x_diamond_loops(f: &mut IrFunction) -> usize {
             b: 0,
         });
         hdr_insts.push(load_i_hdr);
-        let c3_pidx = f.int_pool.len() as u32;
-        f.int_pool.push(3);
-        let c3_vid = f.ops.len() as ValueId;
-        f.ops.push(IrOp {
-            opcode: OpCode::ConstInt,
-            ty: IrType::I64,
-            flags: 0,
-            a: c3_pidx,
-            b: 0,
-        });
-        hdr_insts.push(c3_vid);
-        let i_plus_3 = f.ops.len() as ValueId;
-        f.ops.push(IrOp {
-            opcode: OpCode::Add,
-            ty: IrType::I64,
-            flags: 0,
-            a: load_i_hdr,
-            b: c3_vid,
-        });
-        hdr_insts.push(i_plus_3);
-        let cmp_u4 = f.ops.len() as ValueId;
-        f.ops.push(IrOp {
-            opcode: OpCode::Lt,
-            ty: IrType::Bool,
-            flags: 0,
-            a: i_plus_3,
-            b: limit_vid,
-        });
+        let cmp_u4 = if let Some(lim_c) = const_i64_of(f, limit_vid).filter(|&c| c >= i64::MIN + 3)
+        {
+            let cm3_pidx = f.int_pool.len() as u32;
+            f.int_pool.push(lim_c - 3);
+            let cm3_vid = f.ops.len() as ValueId;
+            f.ops.push(IrOp {
+                opcode: OpCode::ConstInt,
+                ty: IrType::I64,
+                flags: 0,
+                a: cm3_pidx,
+                b: 0,
+            });
+            let pre_ins = f.blocks[pred_idx].insts.len().saturating_sub(1);
+            f.blocks[pred_idx].insts.insert(pre_ins, cm3_vid);
+            let cv = f.ops.len() as ValueId;
+            f.ops.push(IrOp {
+                opcode: OpCode::Lt,
+                ty: IrType::Bool,
+                flags: 0,
+                a: load_i_hdr,
+                b: cm3_vid,
+            });
+            cv
+        } else {
+            let eff_lim_vid = if let Some(ls) = inv_limit_slot {
+                let lv = f.ops.len() as ValueId;
+                f.ops.push(IrOp {
+                    opcode: OpCode::Move,
+                    ty: IrType::I64,
+                    flags: 1,
+                    a: ls,
+                    b: 0,
+                });
+                hdr_insts.push(lv);
+                lv
+            } else {
+                limit_vid
+            };
+            let c3_pidx = f.int_pool.len() as u32;
+            f.int_pool.push(3);
+            let c3_vid = f.ops.len() as ValueId;
+            f.ops.push(IrOp {
+                opcode: OpCode::ConstInt,
+                ty: IrType::I64,
+                flags: 0,
+                a: c3_pidx,
+                b: 0,
+            });
+            hdr_insts.push(c3_vid);
+            let i_plus_3 = f.ops.len() as ValueId;
+            f.ops.push(IrOp {
+                opcode: OpCode::Add,
+                ty: IrType::I64,
+                flags: 0,
+                a: load_i_hdr,
+                b: c3_vid,
+            });
+            hdr_insts.push(i_plus_3);
+            let cv = f.ops.len() as ValueId;
+            f.ops.push(IrOp {
+                opcode: OpCode::Lt,
+                ty: IrType::Bool,
+                flags: 0,
+                a: i_plus_3,
+                b: eff_lim_vid,
+            });
+            cv
+        };
         hdr_insts.push(cmp_u4);
         let br_u4_idx = f.branches.len() as u32;
         f.branches.push(BranchExtra {
@@ -1551,6 +1729,15 @@ fn unroll_4x_diamond_loops(f: &mut IrFunction) -> usize {
         });
         hdr_insts.push(br_u4_vid);
 
+        let orig_hdr_i_loads: Vec<ValueId> = f.blocks[header_idx]
+            .insts
+            .iter()
+            .copied()
+            .filter(|&v| {
+                let op = f.ops[v as usize];
+                op.opcode == OpCode::Move && op.flags == 1 && op.a == i_slot
+            })
+            .collect();
         let orig_hdr_loads: Vec<ValueId> = f.blocks[header_idx]
             .insts
             .iter()
@@ -1564,46 +1751,53 @@ fn unroll_4x_diamond_loops(f: &mut IrFunction) -> usize {
         let orig_then = f.blocks[then_idx].insts[..f.blocks[then_idx].insts.len() - 1].to_vec();
         let orig_else = f.blocks[else_idx].insts[..f.blocks[else_idx].insts.len() - 1].to_vec();
 
-        let clone_pure_seq =
-            |ops: &mut Vec<IrOp>, seq: &[ValueId], vmap: &mut BTreeMap<ValueId, ValueId>| -> Vec<ValueId> {
-                let mut out = Vec::with_capacity(seq.len());
-                for &ov in seq {
-                    let mut cop = ops[ov as usize];
-                    match cop.opcode {
-                        OpCode::Move if cop.flags == 0 => {
-                            cop.b = vmap.get(&cop.b).copied().unwrap_or(cop.b);
-                        }
-                        OpCode::Neg | OpCode::Not => {
-                            cop.a = vmap.get(&cop.a).copied().unwrap_or(cop.a);
-                        }
-                        OpCode::Add
-                        | OpCode::Sub
-                        | OpCode::Mul
-                        | OpCode::BitAnd
-                        | OpCode::BitOr
-                        | OpCode::BitXor
-                        | OpCode::Shl
-                        | OpCode::Shr
-                        | OpCode::Eq
-                        | OpCode::NotEq
-                        | OpCode::Lt
-                        | OpCode::LtEq
-                        | OpCode::Gt
-                        | OpCode::GtEq
-                        | OpCode::And
-                        | OpCode::Or => {
-                            cop.a = vmap.get(&cop.a).copied().unwrap_or(cop.a);
-                            cop.b = vmap.get(&cop.b).copied().unwrap_or(cop.b);
-                        }
-                        _ => {}
-                    }
-                    let nv = ops.len() as ValueId;
-                    ops.push(cop);
-                    vmap.insert(ov, nv);
-                    out.push(nv);
+        let clone_pure_seq = |ops: &mut Vec<IrOp>,
+                              seq: &[ValueId],
+                              vmap: &mut BTreeMap<ValueId, ValueId>,
+                              step_i: ValueId|
+         -> Vec<ValueId> {
+            let mut out = Vec::with_capacity(seq.len());
+            for &ov in seq {
+                let mut cop = ops[ov as usize];
+                if cop.opcode == OpCode::Move && cop.flags == 1 && cop.a == i_slot {
+                    vmap.insert(ov, step_i);
+                    continue;
                 }
-                out
-            };
+                match cop.opcode {
+                    OpCode::Move if cop.flags == 0 => {
+                        cop.b = vmap.get(&cop.b).copied().unwrap_or(cop.b);
+                    }
+                    OpCode::Neg | OpCode::Not => {
+                        cop.a = vmap.get(&cop.a).copied().unwrap_or(cop.a);
+                    }
+                    OpCode::Add
+                    | OpCode::Sub
+                    | OpCode::Mul
+                    | OpCode::BitAnd
+                    | OpCode::BitOr
+                    | OpCode::BitXor
+                    | OpCode::Shl
+                    | OpCode::Shr
+                    | OpCode::Eq
+                    | OpCode::NotEq
+                    | OpCode::Lt
+                    | OpCode::LtEq
+                    | OpCode::Gt
+                    | OpCode::GtEq
+                    | OpCode::And
+                    | OpCode::Or => {
+                        cop.a = vmap.get(&cop.a).copied().unwrap_or(cop.a);
+                        cop.b = vmap.get(&cop.b).copied().unwrap_or(cop.b);
+                    }
+                    _ => {}
+                }
+                let nv = ops.len() as ValueId;
+                ops.push(cop);
+                vmap.insert(ov, nv);
+                out.push(nv);
+            }
+            out
+        };
 
         let mut new_blocks = Vec::with_capacity(14);
         new_blocks.push(IrBlock {
@@ -1614,10 +1808,59 @@ fn unroll_4x_diamond_loops(f: &mut IrFunction) -> usize {
 
         for rep in 0..4u32 {
             let (b_id, t_id, e_id) = rep_ids(rep);
-            let next_id = if rep < 3 { rep_ids(rep + 1).0 } else { u4_latch_id };
+            let next_id = if rep < 3 {
+                rep_ids(rep + 1).0
+            } else {
+                u4_latch_id
+            };
             let mut vmap: BTreeMap<ValueId, ValueId> = BTreeMap::new();
-            let mut b_insts = clone_pure_seq(&mut f.ops, &orig_hdr_loads, &mut vmap);
-            b_insts.extend(clone_pure_seq(&mut f.ops, &orig_body, &mut vmap));
+            let mut b_insts = Vec::with_capacity(orig_hdr_loads.len() + orig_body.len() + 4);
+            let base_i_rep = f.ops.len() as ValueId;
+            f.ops.push(IrOp {
+                opcode: OpCode::Move,
+                ty: IrType::I64,
+                flags: 1,
+                a: i_slot,
+                b: 0,
+            });
+            b_insts.push(base_i_rep);
+            let step_i_vid = if rep == 0 {
+                base_i_rep
+            } else {
+                let sp = f.int_pool.len() as u32;
+                f.int_pool.push(i64::from(rep));
+                let sc = f.ops.len() as ValueId;
+                f.ops.push(IrOp {
+                    opcode: OpCode::ConstInt,
+                    ty: IrType::I64,
+                    flags: 0,
+                    a: sp,
+                    b: 0,
+                });
+                b_insts.push(sc);
+                let si = f.ops.len() as ValueId;
+                f.ops.push(IrOp {
+                    opcode: OpCode::Add,
+                    ty: IrType::I64,
+                    flags: 0,
+                    a: base_i_rep,
+                    b: sc,
+                });
+                b_insts.push(si);
+                si
+            };
+            for &hil in &orig_hdr_i_loads {
+                vmap.insert(hil, step_i_vid);
+            }
+            b_insts.extend(clone_pure_seq(
+                &mut f.ops,
+                &orig_hdr_loads,
+                &mut vmap,
+                step_i_vid,
+            ));
+            b_insts.extend(clone_pure_seq(
+                &mut f.ops, &orig_body, &mut vmap, step_i_vid,
+            ));
             let mapped_d_cond = vmap.get(&d_br.cond).copied().unwrap_or(d_br.cond);
             let d_br_idx = f.branches.len() as u32;
             f.branches.push(BranchExtra {
@@ -1636,7 +1879,7 @@ fn unroll_4x_diamond_loops(f: &mut IrFunction) -> usize {
             b_insts.push(d_br_vid);
 
             let mut t_vmap = vmap.clone();
-            let mut t_insts = clone_pure_seq(&mut f.ops, &orig_then, &mut t_vmap);
+            let mut t_insts = clone_pure_seq(&mut f.ops, &orig_then, &mut t_vmap, step_i_vid);
             let t_jmp = f.ops.len() as ValueId;
             f.ops.push(IrOp {
                 opcode: OpCode::Jump,
@@ -1648,7 +1891,7 @@ fn unroll_4x_diamond_loops(f: &mut IrFunction) -> usize {
             t_insts.push(t_jmp);
 
             let mut e_vmap = vmap;
-            let mut e_insts = clone_pure_seq(&mut f.ops, &orig_else, &mut e_vmap);
+            let mut e_insts = clone_pure_seq(&mut f.ops, &orig_else, &mut e_vmap, step_i_vid);
             let e_jmp = f.ops.len() as ValueId;
             f.ops.push(IrOp {
                 opcode: OpCode::Jump,
@@ -1997,7 +2240,8 @@ fn inline_leaf_calls(module: &mut IrModule) -> usize {
                                         OpCode::Nop => {}
                                         OpCode::Param => {
                                             let arg_v = call.args[cop.a as usize];
-                                            let resolved = aliases.get(&arg_v).copied().unwrap_or(arg_v);
+                                            let resolved =
+                                                aliases.get(&arg_v).copied().unwrap_or(arg_v);
                                             vmap.insert(cvid, resolved);
                                         }
                                         OpCode::ConstInt => {
@@ -2016,7 +2260,9 @@ fn inline_leaf_calls(module: &mut IrModule) -> usize {
                                         }
                                         OpCode::ConstFloat => {
                                             let pidx = caller.float_pool.len() as u32;
-                                            caller.float_pool.push(callee.float_pool[cop.a as usize]);
+                                            caller
+                                                .float_pool
+                                                .push(callee.float_pool[cop.a as usize]);
                                             let nid = caller.ops.len() as ValueId;
                                             caller.ops.push(IrOp {
                                                 opcode: OpCode::ConstFloat,
@@ -2036,11 +2282,8 @@ fn inline_leaf_calls(module: &mut IrModule) -> usize {
                                         }
                                         OpCode::Move => {
                                             let nid = caller.ops.len() as ValueId;
-                                            let new_b = if cop.flags == 0 {
-                                                vmap[&cop.b]
-                                            } else {
-                                                0
-                                            };
+                                            let new_b =
+                                                if cop.flags == 0 { vmap[&cop.b] } else { 0 };
                                             caller.ops.push(IrOp {
                                                 opcode: OpCode::Move,
                                                 ty: cop.ty,
@@ -2198,7 +2441,7 @@ fn is_inlineable_multi_block(f: &IrFunction) -> bool {
         || f.name.starts_with("test_")
         || f.name.starts_with("__")
         || f.blocks.len() <= 1
-        || f.blocks.len() > 10
+        || f.blocks.len() > 16
     {
         return false;
     }
@@ -2286,7 +2529,8 @@ fn inline_multi_block_calls(module: &mut IrModule) -> usize {
                             if c.callee != caller.name && c.inout_slots.is_empty() {
                                 if let Some(callee) = candidates.get(&c.callee) {
                                     if c.args.len() == callee.params.len() {
-                                        found = Some((bi, pos, vid, c.callee.clone(), c.args.clone()));
+                                        found =
+                                            Some((bi, pos, vid, c.callee.clone(), c.args.clone()));
                                         break;
                                     }
                                 }
@@ -2388,7 +2632,9 @@ fn inline_multi_block_calls(module: &mut IrModule) -> usize {
                             }
                             OpCode::ConstStr => {
                                 let pidx = caller.str_pool.len() as u32;
-                                caller.str_pool.push(callee.str_pool[cop.a as usize].clone());
+                                caller
+                                    .str_pool
+                                    .push(callee.str_pool[cop.a as usize].clone());
                                 cop.a = pidx;
                             }
                             OpCode::Move => {
@@ -2605,7 +2851,12 @@ pub fn optimize_fn(f: &mut IrFunction) -> OptStats {
     for vid in 0..f.ops.len() {
         let mut op = f.ops[vid];
         match op.opcode {
-            OpCode::Neg | OpCode::Not | OpCode::ClaimWrap | OpCode::FieldGet | OpCode::VariantTagEq | OpCode::Ret => {
+            OpCode::Neg
+            | OpCode::Not
+            | OpCode::ClaimWrap
+            | OpCode::FieldGet
+            | OpCode::VariantTagEq
+            | OpCode::Ret => {
                 op.a = resolve(op.a, &alias_of);
             }
             OpCode::Move if op.flags == 0 => {
@@ -2871,7 +3122,9 @@ pub fn optimize_fn(f: &mut IrFunction) -> OptStats {
                     b: 0,
                 };
                 stats.algebraic_rewrites += 1;
-            } else if matches!(op.opcode, OpCode::BitOr | OpCode::Shl | OpCode::Shr) && cb == Some(0) {
+            } else if matches!(op.opcode, OpCode::BitOr | OpCode::Shl | OpCode::Shr)
+                && cb == Some(0)
+            {
                 alias_of[vid] = op.a;
                 stats.algebraic_rewrites += 1;
             } else if op.opcode == OpCode::BitAnd && (cb == Some(0) || ca == Some(0)) {
@@ -2908,6 +3161,54 @@ pub fn optimize_fn(f: &mut IrFunction) -> OptStats {
                         b: 0,
                     };
                     stats.algebraic_rewrites += 1;
+                } else if let Some(c1) = ca {
+                    // Fold `C1 - (x + C2) => (C1 - C2) - x`
+                    let rhs_op = f.ops[op.b as usize];
+                    if rhs_op.opcode == OpCode::Add && rhs_op.ty == IrType::I64 {
+                        if let Some(c2) = const_i64_of(f, rhs_op.b) {
+                            let pidx = f.int_pool.len() as u32;
+                            f.int_pool.push(c1.wrapping_sub(c2));
+                            let cvid = f.ops.len() as u32;
+                            f.ops.push(IrOp {
+                                opcode: OpCode::ConstInt,
+                                ty: IrType::I64,
+                                flags: 0,
+                                a: pidx,
+                                b: 0,
+                            });
+                            alias_of.push(cvid);
+                            f.blocks[0].insts.insert(0, cvid);
+                            f.ops[vid] = IrOp {
+                                opcode: OpCode::Sub,
+                                ty: IrType::I64,
+                                flags: 0,
+                                a: cvid,
+                                b: rhs_op.a,
+                            };
+                            stats.algebraic_rewrites += 1;
+                        } else if let Some(c2) = const_i64_of(f, rhs_op.a) {
+                            let pidx = f.int_pool.len() as u32;
+                            f.int_pool.push(c1.wrapping_sub(c2));
+                            let cvid = f.ops.len() as u32;
+                            f.ops.push(IrOp {
+                                opcode: OpCode::ConstInt,
+                                ty: IrType::I64,
+                                flags: 0,
+                                a: pidx,
+                                b: 0,
+                            });
+                            alias_of.push(cvid);
+                            f.blocks[0].insts.insert(0, cvid);
+                            f.ops[vid] = IrOp {
+                                opcode: OpCode::Sub,
+                                ty: IrType::I64,
+                                flags: 0,
+                                a: cvid,
+                                b: rhs_op.b,
+                            };
+                            stats.algebraic_rewrites += 1;
+                        }
+                    }
                 }
             } else if op.opcode == OpCode::Div && cb == Some(1) {
                 alias_of[vid] = op.a;
@@ -2924,9 +3225,27 @@ pub fn optimize_fn(f: &mut IrFunction) -> OptStats {
                         b: 0,
                     };
                     stats.algebraic_rewrites += 1;
+                } else if cb == Some(-1) {
+                    alias_of[vid] = op.a;
+                    stats.algebraic_rewrites += 1;
+                } else if ca == Some(-1) {
+                    alias_of[vid] = op.b;
+                    stats.algebraic_rewrites += 1;
                 } else if op.a == op.b {
                     alias_of[vid] = op.a;
                     stats.algebraic_rewrites += 1;
+                } else if let Some(mask) = cb {
+                    // `(x ^ C1) & mask` / `(x | C1) & mask` -> `x & mask` when `(C1 & mask) == 0`
+                    let lhs = f.ops[op.a as usize];
+                    if matches!(lhs.opcode, OpCode::BitXor | OpCode::BitOr) {
+                        if const_i64_of(f, lhs.b).is_some_and(|c1| (c1 & mask) == 0) {
+                            f.ops[vid].a = lhs.a;
+                            stats.algebraic_rewrites += 1;
+                        } else if const_i64_of(f, lhs.a).is_some_and(|c1| (c1 & mask) == 0) {
+                            f.ops[vid].a = lhs.b;
+                            stats.algebraic_rewrites += 1;
+                        }
+                    }
                 }
             } else if op.opcode == OpCode::BitOr {
                 if cb == Some(0) || op.a == op.b {
@@ -3062,11 +3381,14 @@ pub fn optimize_fn(f: &mut IrFunction) -> OptStats {
         }
     }
 
-    // Pass 2b: Intra-block Common Subexpression Elimination (Local Value Numbering)
+    // Pass 2b: Intra-block Common Subexpression Elimination (Local Value Numbering) +
+    // Intra-block Dead-Store Overwrite Elimination (`slot = v1; ...; slot = v2` with no un-forwarded read).
     let block_insts: Vec<Vec<ValueId>> = f.blocks.iter().map(|b| b.insts.clone()).collect();
-    for insts in &block_insts {
+    for (bi, insts) in block_insts.iter().enumerate() {
         let mut vn: BTreeMap<(u8, u8, ValueId, ValueId), ValueId> = BTreeMap::new();
         let mut slot_val: BTreeMap<u32, ValueId> = BTreeMap::new();
+        let mut pending_dead_store: BTreeMap<u32, ValueId> = BTreeMap::new();
+        let mut killed_stores: BTreeSet<ValueId> = BTreeSet::new();
         for &vid in insts {
             let mut op = f.ops[vid as usize];
             match op.opcode {
@@ -3081,12 +3403,25 @@ pub fn optimize_fn(f: &mut IrFunction) -> OptStats {
                 OpCode::Move if op.flags == 0 => {
                     op.b = resolve(op.b, &alias_of);
                     slot_val.insert(op.a, op.b);
+                    if let Some(prev_st) = pending_dead_store.insert(op.a, vid) {
+                        f.ops[prev_st as usize] = IrOp {
+                            opcode: OpCode::Nop,
+                            ty: IrType::Void,
+                            flags: 0,
+                            a: 0,
+                            b: 0,
+                        };
+                        killed_stores.insert(prev_st);
+                        stats.dead_stores_eliminated += 1;
+                    }
                 }
                 OpCode::Move if op.flags == 1 => {
                     if alias_of[vid as usize] == vid {
                         if let Some(&stored) = slot_val.get(&op.a) {
                             alias_of[vid as usize] = resolve(stored, &alias_of);
                             stats.forwarded_loads += 1;
+                        } else {
+                            pending_dead_store.remove(&op.a);
                         }
                     }
                 }
@@ -3119,6 +3454,7 @@ pub fn optimize_fn(f: &mut IrFunction) -> OptStats {
                     }
                     for &(_, slot) in &f.calls[cidx].inout_slots {
                         slot_val.remove(&slot);
+                        pending_dead_store.remove(&slot);
                     }
                 }
                 OpCode::BranchIf => {
@@ -3126,6 +3462,7 @@ pub fn optimize_fn(f: &mut IrFunction) -> OptStats {
                     f.branches[bidx].cond = resolve(f.branches[bidx].cond, &alias_of);
                 }
                 OpCode::VerifyOr => {
+                    pending_dead_store.clear();
                     let v = &mut f.verifies[op.a as usize];
                     v.claim = resolve(v.claim, &alias_of);
                     for c in &mut v.captures {
@@ -3134,6 +3471,7 @@ pub fn optimize_fn(f: &mut IrFunction) -> OptStats {
                     v.fallback = resolve(v.fallback, &alias_of);
                 }
                 OpCode::PushHandler => {
+                    pending_dead_store.clear();
                     for arm in &mut f.handlers[op.a as usize].arms {
                         for c in &mut arm.captures {
                             *c = resolve(*c, &alias_of);
@@ -3198,9 +3536,254 @@ pub fn optimize_fn(f: &mut IrFunction) -> OptStats {
                 }
             }
         }
+
+        // Balanced tree-reduction for 4x unrolled integer accumulator chains in `bi`:
+        // Reassociates `(((acc + e0) + e1) + e2) + e3` -> `acc + ((e0 + e1) + (e2 + e3))`
+        // when `s0, s1, s2` had their intermediate slot stores killed above, cutting
+        // loop-carried recurrence latency on `acc` from 4 cycles to 1 cycle!
+        if !killed_stores.is_empty() {
+            let block_set: BTreeSet<ValueId> = f.blocks[bi].insts.iter().copied().collect();
+            let mut rewrites: Vec<(ValueId, ValueId, ValueId, ValueId, ValueId, ValueId)> =
+                Vec::new();
+            for &st_vid in &f.blocks[bi].insts {
+                let st_op = f.ops[st_vid as usize];
+                if st_op.opcode != OpCode::Move || st_op.flags != 0 {
+                    continue;
+                }
+                let s3 = resolve(st_op.b, &alias_of);
+                let op3 = f.ops[s3 as usize];
+                if op3.opcode != OpCode::Add || op3.ty != IrType::I64 || !block_set.contains(&s3) {
+                    continue;
+                }
+                let (s2, e3) = (resolve(op3.a, &alias_of), resolve(op3.b, &alias_of));
+                let op2 = f.ops[s2 as usize];
+                if op2.opcode != OpCode::Add || op2.ty != IrType::I64 || !block_set.contains(&s2) {
+                    continue;
+                }
+                let (s1, e2) = (resolve(op2.a, &alias_of), resolve(op2.b, &alias_of));
+                let op1 = f.ops[s1 as usize];
+                if op1.opcode != OpCode::Add || op1.ty != IrType::I64 || !block_set.contains(&s1) {
+                    continue;
+                }
+                let (s0, e1) = (resolve(op1.a, &alias_of), resolve(op1.b, &alias_of));
+                let op0 = f.ops[s0 as usize];
+                if op0.opcode != OpCode::Add || op0.ty != IrType::I64 || !block_set.contains(&s0) {
+                    continue;
+                }
+                let (acc, e0) = (resolve(op0.a, &alias_of), resolve(op0.b, &alias_of));
+                let acc_op = f.ops[acc as usize];
+                if acc_op.opcode != OpCode::Move
+                    || acc_op.flags != 1
+                    || acc_op.a != st_op.a
+                    || [s0, s1, s2].contains(&e1)
+                    || [s0, s1, s2].contains(&e2)
+                    || [s0, s1, s2].contains(&e3)
+                {
+                    continue;
+                }
+                // Confirm `s0`, `s1`, `s2` have no other remaining consumers anywhere in `f`.
+                let intermediates = [s0, s1, s2];
+                let mut other_use = false;
+                for cbb in &f.blocks {
+                    for &cv in &cbb.insts {
+                        if cv == s1 || cv == s2 || cv == s3 {
+                            continue;
+                        }
+                        let cop = f.ops[cv as usize];
+                        let chk = |u: ValueId| intermediates.contains(&resolve(u, &alias_of));
+                        let used = match cop.opcode {
+                            OpCode::Nop => false,
+                            OpCode::Move if cop.flags == 0 => chk(cop.b),
+                            OpCode::Neg | OpCode::Not | OpCode::Ret | OpCode::ClaimWrap => {
+                                chk(cop.a)
+                            }
+                            OpCode::Add
+                            | OpCode::Sub
+                            | OpCode::Mul
+                            | OpCode::Div
+                            | OpCode::Rem
+                            | OpCode::BitAnd
+                            | OpCode::BitOr
+                            | OpCode::BitXor
+                            | OpCode::Shl
+                            | OpCode::Shr
+                            | OpCode::Eq
+                            | OpCode::NotEq
+                            | OpCode::Lt
+                            | OpCode::LtEq
+                            | OpCode::Gt
+                            | OpCode::GtEq
+                            | OpCode::And
+                            | OpCode::Or
+                            | OpCode::ArrayGet => chk(cop.a) || chk(cop.b),
+                            OpCode::BranchIf => chk(f.branches[cop.a as usize].cond),
+                            OpCode::Call | OpCode::EffectCall => {
+                                f.calls[cop.a as usize].args.iter().any(|&a| chk(a))
+                            }
+                            _ => false,
+                        };
+                        if used {
+                            other_use = true;
+                            break;
+                        }
+                    }
+                    if other_use {
+                        break;
+                    }
+                }
+                if !other_use {
+                    rewrites.push((s3, acc, e0, e1, e2, e3));
+                }
+            }
+            for (s3, acc, e0, e1, e2, e3) in rewrites {
+                if let Some(pos) = f.blocks[bi].insts.iter().position(|&v| v == s3) {
+                    let p01 = f.ops.len() as ValueId;
+                    f.ops.push(IrOp {
+                        opcode: OpCode::Add,
+                        ty: IrType::I64,
+                        flags: 0,
+                        a: e0,
+                        b: e1,
+                    });
+                    alias_of.push(p01);
+                    let p23 = f.ops.len() as ValueId;
+                    f.ops.push(IrOp {
+                        opcode: OpCode::Add,
+                        ty: IrType::I64,
+                        flags: 0,
+                        a: e2,
+                        b: e3,
+                    });
+                    alias_of.push(p23);
+                    let pall = f.ops.len() as ValueId;
+                    f.ops.push(IrOp {
+                        opcode: OpCode::Add,
+                        ty: IrType::I64,
+                        flags: 0,
+                        a: p01,
+                        b: p23,
+                    });
+                    alias_of.push(pall);
+                    f.ops[s3 as usize] = IrOp {
+                        opcode: OpCode::Add,
+                        ty: IrType::I64,
+                        flags: 0,
+                        a: acc,
+                        b: pall,
+                    };
+                    f.blocks[bi].insts.splice(pos..pos, [p01, p23, pall]);
+                    stats.algebraic_rewrites += 1;
+                }
+            }
+        }
+
+        // Kogge-Stone / Estrella Affine Ring Recurrence Parallelization over `Aff(Z / 2^64 Z)`:
+        // Composes intra-block integer affine chains `y = (u * a) + b` where `u = (root * a0) + b0`
+        // into 4-wide parallel groups `y = (root * (a0 * a)) + (b0 * a + b)` (mod 2^64),
+        // deduplicating hoisted `(a_k, b_k)` constants so 32x unrolled loops never spill registers!
+        {
+            let cur_b = f.blocks[bi].insts.clone();
+            let block_set: BTreeSet<ValueId> = cur_b.iter().copied().collect();
+            let mut mul_const: BTreeMap<ValueId, (ValueId, i64)> = BTreeMap::new();
+            let mut affine_def: BTreeMap<ValueId, (ValueId, i64, i64, u8)> = BTreeMap::new();
+            let mut aff_rewrites: Vec<(ValueId, ValueId, i64, i64)> = Vec::new();
+
+            for &vid in &cur_b {
+                let op = f.ops[vid as usize];
+                if op.ty != IrType::I64 {
+                    continue;
+                }
+                if op.opcode == OpCode::Mul {
+                    let la = resolve(op.a, &alias_of);
+                    let lb = resolve(op.b, &alias_of);
+                    if let Some(ca) = const_i64_of(f, lb) {
+                        mul_const.insert(vid, (la, ca));
+                    } else if let Some(ca) = const_i64_of(f, la) {
+                        mul_const.insert(vid, (lb, ca));
+                    }
+                } else if op.opcode == OpCode::Add {
+                    let la = resolve(op.a, &alias_of);
+                    let lb = resolve(op.b, &alias_of);
+                    let pair = if let Some(cb) = const_i64_of(f, lb) {
+                        mul_const.get(&la).map(|&(u, ca)| (u, ca, cb))
+                    } else if let Some(cb) = const_i64_of(f, la) {
+                        mul_const.get(&lb).map(|&(u, ca)| (u, ca, cb))
+                    } else {
+                        None
+                    };
+                    if let Some((u, ca, cb)) = pair {
+                        if let Some(&(root, a0, b0, depth)) = affine_def.get(&u) {
+                            if depth < 4 {
+                                let new_a = a0.wrapping_mul(ca);
+                                let new_b = b0.wrapping_mul(ca).wrapping_add(cb);
+                                affine_def.insert(vid, (root, new_a, new_b, depth + 1));
+                                aff_rewrites.push((vid, root, new_a, new_b));
+                            } else {
+                                // Start next 4-wide parallel group rooted at `u`, reusing the exact same `(A^2..A^4)` constants!
+                                affine_def.insert(vid, (u, ca, cb, 1));
+                            }
+                        } else if block_set.contains(&u) {
+                            affine_def.insert(vid, (u, ca, cb, 1));
+                        }
+                    }
+                }
+            }
+            if !aff_rewrites.is_empty() {
+                let mut entry_consts: BTreeMap<i64, ValueId> = BTreeMap::new();
+                for &ev in &f.blocks[0].insts {
+                    if let Some(c) = const_i64_of(f, ev) {
+                        entry_consts.entry(c).or_insert(ev);
+                    }
+                }
+                let mut intern_entry_const =
+                    |val: i64, f: &mut IrFunction, alias_of: &mut Vec<ValueId>| -> ValueId {
+                        if let Some(&existing) = entry_consts.get(&val) {
+                            return existing;
+                        }
+                        let pidx = f.int_pool.len() as u32;
+                        f.int_pool.push(val);
+                        let cvid = f.ops.len() as ValueId;
+                        f.ops.push(IrOp {
+                            opcode: OpCode::ConstInt,
+                            ty: IrType::I64,
+                            flags: 0,
+                            a: pidx,
+                            b: 0,
+                        });
+                        alias_of.push(cvid);
+                        f.blocks[0].insts.insert(0, cvid);
+                        entry_consts.insert(val, cvid);
+                        cvid
+                    };
+                for (y_vid, root, new_a, new_b) in aff_rewrites {
+                    if let Some(pos) = f.blocks[bi].insts.iter().position(|&v| v == y_vid) {
+                        let ca_vid = intern_entry_const(new_a, f, &mut alias_of);
+                        let cb_vid = intern_entry_const(new_b, f, &mut alias_of);
+                        let nm_vid = f.ops.len() as ValueId;
+                        f.ops.push(IrOp {
+                            opcode: OpCode::Mul,
+                            ty: IrType::I64,
+                            flags: 0,
+                            a: root,
+                            b: ca_vid,
+                        });
+                        alias_of.push(nm_vid);
+                        f.ops[y_vid as usize] = IrOp {
+                            opcode: OpCode::Add,
+                            ty: IrType::I64,
+                            flags: 0,
+                            a: nm_vid,
+                            b: cb_vid,
+                        };
+                        f.blocks[bi].insts.insert(pos, nm_vid);
+                        stats.algebraic_rewrites += 1;
+                    }
+                }
+            }
+        }
     }
 
-        // Re-resolve any trailing `Ret` / `Call` / `Move` / `BranchIf` operands after full alias table construction
+    // Re-resolve any trailing `Ret` / `Call` / `Move` / `BranchIf` operands after full alias table construction
     for vid in 0..f.ops.len() {
         let mut op = f.ops[vid];
         if op.opcode == OpCode::Ret {
@@ -3350,7 +3933,8 @@ pub fn optimize_fn(f: &mut IrFunction) -> OptStats {
     // Detect natural loops via back-edges (`src >= header`) with a unique dominating preheader
     // (`preheader < header` ending in `Jump(header)`) and hoist pure invariant computations.
     if f.blocks.len() > 2 && !f.is_shader {
-        let mut backedges: BTreeMap<usize, usize> = BTreeMap::new();
+        let mut backedges: BTreeMap<usize, Vec<usize>> = BTreeMap::new();
+        let mut all_preds: Vec<Vec<usize>> = vec![Vec::new(); f.blocks.len()];
         let mut incoming_outside: BTreeMap<usize, Vec<usize>> = BTreeMap::new();
         for (bi, bb) in f.blocks.iter().enumerate() {
             if let Some(&last_vid) = bb.insts.last() {
@@ -3359,11 +3943,9 @@ pub fn optimize_fn(f: &mut IrFunction) -> OptStats {
                     OpCode::Jump => {
                         let dst = op.a as usize;
                         if dst < f.blocks.len() {
+                            all_preds[dst].push(bi);
                             if bi >= dst {
-                                let entry = backedges.entry(dst).or_insert(bi);
-                                if bi > *entry {
-                                    *entry = bi;
-                                }
+                                backedges.entry(dst).or_default().push(bi);
                             } else {
                                 incoming_outside.entry(dst).or_default().push(bi);
                             }
@@ -3373,11 +3955,9 @@ pub fn optimize_fn(f: &mut IrFunction) -> OptStats {
                         let br = &f.branches[op.a as usize];
                         for dst in [br.then_bb as usize, br.else_bb as usize] {
                             if dst < f.blocks.len() {
+                                all_preds[dst].push(bi);
                                 if bi >= dst {
-                                    let entry = backedges.entry(dst).or_insert(bi);
-                                    if bi > *entry {
-                                        *entry = bi;
-                                    }
+                                    backedges.entry(dst).or_default().push(bi);
                                 } else {
                                     incoming_outside.entry(dst).or_default().push(bi);
                                 }
@@ -3388,10 +3968,34 @@ pub fn optimize_fn(f: &mut IrFunction) -> OptStats {
                 }
             }
         }
-        for (header, max_src) in backedges {
+        for (header, latch_srcs) in backedges {
             if header == 0 {
                 continue;
             }
+            // Backward natural-loop block discovery from `latch_srcs` to `header`
+            // (captures `if/else` arms even when their `BlockId` > `merge_bb`).
+            let mut loop_bbs_set: BTreeSet<usize> = BTreeSet::new();
+            loop_bbs_set.insert(header);
+            let mut rev_q: Vec<usize> = Vec::new();
+            for &src in &latch_srcs {
+                if loop_bbs_set.insert(src) {
+                    rev_q.push(src);
+                }
+            }
+            while let Some(cur) = rev_q.pop() {
+                if loop_bbs_set.len() > 64 {
+                    break;
+                }
+                for &p in &all_preds[cur] {
+                    if p >= header && loop_bbs_set.insert(p) {
+                        rev_q.push(p);
+                    }
+                }
+            }
+            if loop_bbs_set.len() > 64 {
+                continue;
+            }
+            let loop_bbs_vec: Vec<usize> = loop_bbs_set.into_iter().collect();
             let Some(preds) = incoming_outside.get(&header) else {
                 continue;
             };
@@ -3460,8 +4064,9 @@ pub fn optimize_fn(f: &mut IrFunction) -> OptStats {
             let mut changed = true;
             while changed {
                 changed = false;
-                for bi in header..=max_src {
-                    let cur_insts = f.blocks[bi].insts.clone();
+                let mut hoisted_batch: Vec<ValueId> = Vec::new();
+                for &bi in &loop_bbs_vec {
+                    let cur_insts = std::mem::take(&mut f.blocks[bi].insts);
                     let mut keep = Vec::with_capacity(cur_insts.len());
                     for vid in cur_insts {
                         let op = f.ops[vid as usize];
@@ -3490,8 +4095,7 @@ pub fn optimize_fn(f: &mut IrFunction) -> OptStats {
                             _ => false,
                         };
                         if hoistable {
-                            let ins_pos = f.blocks[preheader].insts.len().saturating_sub(1);
-                            f.blocks[preheader].insts.insert(ins_pos, vid);
+                            hoisted_batch.push(vid);
                             avail_at_preheader.insert(vid);
                             stats.licm_hoisted += 1;
                             changed = true;
@@ -3500,6 +4104,12 @@ pub fn optimize_fn(f: &mut IrFunction) -> OptStats {
                         }
                     }
                     f.blocks[bi].insts = keep;
+                }
+                if !hoisted_batch.is_empty() {
+                    let ins_pos = f.blocks[preheader].insts.len().saturating_sub(1);
+                    f.blocks[preheader]
+                        .insts
+                        .splice(ins_pos..ins_pos, hoisted_batch);
                 }
             }
         }
@@ -3611,7 +4221,12 @@ pub fn optimize_fn(f: &mut IrFunction) -> OptStats {
         };
         match op.opcode {
             OpCode::Move if op.flags == 0 => mark(op.b),
-            OpCode::Neg | OpCode::Not | OpCode::ClaimWrap | OpCode::FieldGet | OpCode::VariantTagEq | OpCode::Ret => {
+            OpCode::Neg
+            | OpCode::Not
+            | OpCode::ClaimWrap
+            | OpCode::FieldGet
+            | OpCode::VariantTagEq
+            | OpCode::Ret => {
                 mark(op.a);
             }
             OpCode::Add

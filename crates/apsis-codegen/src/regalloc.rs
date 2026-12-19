@@ -4,8 +4,8 @@
 //! intervals across loop back-edges so loop-carried values stay live across the entire loop)
 //! and assigns non-overlapping intervals to callee-saved hardware registers.
 
-use std::collections::{BTreeMap, BTreeSet};
 use apsis_ir::{IrFunction, OpCode, ValueId};
+use std::collections::{BTreeMap, BTreeSet};
 
 #[derive(Debug, Clone, Default)]
 pub struct RegAllocPlan {
@@ -187,6 +187,7 @@ pub fn allocate_registers_opts(
 
     // 2. Extend intervals across loop back-edges to fixpoint (handles nested loops).
     let mut backedges = Vec::new();
+    let mut backedges_bb: Vec<(usize, usize, usize, usize)> = Vec::new();
     for (bi, bb) in f.blocks.iter().enumerate() {
         if let Some(&last_vid) = bb.insts.last() {
             let op = f.ops[last_vid as usize];
@@ -195,6 +196,7 @@ pub fn allocate_registers_opts(
                     let dst = op.a as usize;
                     if dst <= bi && dst < f.blocks.len() {
                         backedges.push((bb_start[dst], bb_end[bi]));
+                        backedges_bb.push((dst, bi, bb_start[dst], bb_end[bi]));
                     }
                 }
                 OpCode::BranchIf => {
@@ -202,6 +204,7 @@ pub fn allocate_registers_opts(
                     for dst in [br.then_bb as usize, br.else_bb as usize] {
                         if dst <= bi && dst < f.blocks.len() {
                             backedges.push((bb_start[dst], bb_end[bi]));
+                            backedges_bb.push((dst, bi, bb_start[dst], bb_end[bi]));
                         }
                     }
                 }
@@ -225,9 +228,15 @@ pub fn allocate_registers_opts(
         }
     }
 
-    // 2b. Promote hottest mutable local slots (`OpCode::Move`) into dedicated callee-saved registers
-    // so loop induction variables & accumulators never touch the stack frame.
+    // 2b. Promote hottest mutable local slots (`OpCode::Move`) into dedicated registers,
+    // sharing physical registers across slots with provably disjoint live intervals.
     let mut slot_weight: BTreeMap<u32, usize> = BTreeMap::new();
+    let mut slot_bounds: BTreeMap<u32, (usize, usize)> = BTreeMap::new();
+    for (pi, (_, _, is_inout)) in f.params.iter().enumerate() {
+        if *is_inout {
+            slot_bounds.insert(pi as u32, (0, pos));
+        }
+    }
     let mut scan_pos = 0usize;
     for bb in &f.blocks {
         for &vid in &bb.insts {
@@ -238,27 +247,134 @@ pub fn allocate_registers_opts(
                     .any(|&(ls, le)| scan_pos >= ls && scan_pos < le);
                 let w = if in_loop { 16 } else { 1 };
                 *slot_weight.entry(op.a).or_insert(0) += w;
+                let end_p = if op.flags == 1 {
+                    last_use
+                        .get(&vid)
+                        .copied()
+                        .unwrap_or(scan_pos)
+                        .max(scan_pos)
+                } else {
+                    scan_pos
+                };
+                let e = slot_bounds.entry(op.a).or_insert((scan_pos, end_p));
+                e.0 = e.0.min(scan_pos);
+                e.1 = e.1.max(end_p);
+            } else if matches!(op.opcode, OpCode::Call | OpCode::EffectCall) {
+                for &(_, s) in &f.calls[op.a as usize].inout_slots {
+                    let e = slot_bounds.entry(s).or_insert((scan_pos, scan_pos));
+                    e.0 = e.0.min(scan_pos);
+                    e.1 = e.1.max(scan_pos);
+                }
             }
             scan_pos += 1;
         }
     }
+
+    let is_upward_exposed_in_loop = |slot: u32, hdr_bi: usize, latch_bi: usize| -> bool {
+        let mut visited: BTreeSet<usize> = BTreeSet::new();
+        let mut queue: Vec<usize> = vec![hdr_bi];
+        visited.insert(hdr_bi);
+        while let Some(b) = queue.pop() {
+            let mut killed = false;
+            for &ivid in &f.blocks[b].insts {
+                let iop = f.ops[ivid as usize];
+                if (iop.opcode == OpCode::Move && iop.flags == 1 && iop.a == slot)
+                    || (matches!(iop.opcode, OpCode::Call | OpCode::EffectCall)
+                        && f.calls[iop.a as usize]
+                            .inout_slots
+                            .iter()
+                            .any(|&(_, s)| s == slot))
+                {
+                    return true;
+                }
+                if iop.opcode == OpCode::Move && iop.flags == 0 && iop.a == slot {
+                    killed = true;
+                    break;
+                }
+            }
+            if !killed {
+                if let Some(&last_v) = f.blocks[b].insts.last() {
+                    let lop = f.ops[last_v as usize];
+                    match lop.opcode {
+                        OpCode::Jump => {
+                            let d = lop.a as usize;
+                            if d >= hdr_bi && d <= latch_bi && visited.insert(d) {
+                                queue.push(d);
+                            }
+                        }
+                        OpCode::BranchIf => {
+                            let br = &f.branches[lop.a as usize];
+                            for d in [br.then_bb as usize, br.else_bb as usize] {
+                                if d >= hdr_bi && d <= latch_bi && visited.insert(d) {
+                                    queue.push(d);
+                                }
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
+        false
+    };
+
+    let mut s_changed = true;
+    while s_changed {
+        s_changed = false;
+        for &(hdr_bi, latch_bi, loop_start, loop_end) in &backedges_bb {
+            for (&slot, bounds) in &mut slot_bounds {
+                let (mut ss, mut se) = *bounds;
+                if ss < loop_start && se >= loop_start {
+                    se = se.max(loop_end);
+                } else if ss <= loop_end
+                    && se >= loop_start
+                    && is_upward_exposed_in_loop(slot, hdr_bi, latch_bi)
+                {
+                    ss = ss.min(loop_start);
+                    se = se.max(loop_end);
+                } else if ss >= loop_start && ss < loop_end && se > loop_end {
+                    ss = ss.min(loop_start);
+                }
+                if (ss, se) != *bounds {
+                    *bounds = (ss, se);
+                    s_changed = true;
+                }
+            }
+        }
+    }
+
     let mut ranked_slots: Vec<(u32, usize)> = slot_weight.into_iter().collect();
     ranked_slots.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
 
     let mut slot_regs: BTreeMap<u32, u8> = BTreeMap::new();
     let mut used_set: BTreeSet<u8> = BTreeSet::new();
     let mut remaining_regs: Vec<u8> = avail_regs.to_vec();
-    // Keep at least 2 registers for SSA temporaries when `avail_regs` has >= 4 regs.
-    let max_slot_regs = if avail_regs.len() >= 4 {
+    let max_slot_regs = if avail_regs.len() >= 12 {
+        avail_regs.len() - 6
+    } else if avail_regs.len() >= 4 {
         avail_regs.len() - 2
     } else {
         avail_regs.len() / 2
     };
-    for (slot, _weight) in ranked_slots.into_iter().take(max_slot_regs) {
-        if let Some(reg) = remaining_regs.first().copied() {
-            remaining_regs.remove(0);
-            slot_regs.insert(slot, reg);
-            used_set.insert(reg);
+    let mut reg_slot_intervals: Vec<(u8, Vec<(usize, usize)>)> = Vec::new();
+    for (slot, _weight) in ranked_slots {
+        let &(ss, se) = slot_bounds.get(&slot).unwrap_or(&(0, pos));
+        let mut reused = false;
+        for (reg, ivs) in &mut reg_slot_intervals {
+            if ivs.iter().all(|&(a, b)| se < a || ss > b) {
+                ivs.push((ss, se));
+                slot_regs.insert(slot, *reg);
+                reused = true;
+                break;
+            }
+        }
+        if !reused && reg_slot_intervals.len() < max_slot_regs {
+            if let Some(reg) = remaining_regs.first().copied() {
+                remaining_regs.remove(0);
+                reg_slot_intervals.push((reg, vec![(ss, se)]));
+                slot_regs.insert(slot, reg);
+                used_set.insert(reg);
+            }
         }
     }
 

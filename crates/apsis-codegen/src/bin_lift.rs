@@ -92,7 +92,9 @@ pub fn lift_binary_to_apsis(bytes: &[u8]) -> Result<LiftedBinary, String> {
 fn lift_macho_arm64(bytes: &[u8]) -> Result<LiftedBinary, String> {
     let cputype = read_u32_le(bytes, 4)?;
     if cputype != 0x0100_000C {
-        return Err(format!("unsupported Mach-O cputype 0x{cputype:x} (expected ARM64)"));
+        return Err(format!(
+            "unsupported Mach-O cputype 0x{cputype:x} (expected ARM64)"
+        ));
     }
     let ncmds = read_u32_le(bytes, 16)? as usize;
     let mut off = 32usize; // sizeof(mach_header_64)
@@ -171,7 +173,11 @@ fn lift_elf64(bytes: &[u8]) -> Result<LiftedBinary, String> {
         let p_offset = read_u64_le(bytes, ph + 8)? as usize;
         let p_vaddr = read_u64_le(bytes, ph + 16)?;
         let p_filesz = read_u64_le(bytes, ph + 32)? as usize;
-        if p_type == 1 && (p_flags & 1) != 0 && e_entry >= p_vaddr && e_entry < p_vaddr + p_filesz as u64 {
+        if p_type == 1
+            && (p_flags & 1) != 0
+            && e_entry >= p_vaddr
+            && e_entry < p_vaddr + p_filesz as u64
+        {
             seg_range = Some((p_offset, p_filesz, p_vaddr));
             break;
         }
@@ -202,7 +208,9 @@ fn lift_elf64(bytes: &[u8]) -> Result<LiftedBinary, String> {
             lift_arm64_code(BinaryArch::Elf64Arm64, code_slice, entry)
         }
         62 => lift_x86_64_code(code_slice),
-        other => Err(format!("unsupported ELF64 e_machine {other} (expected AArch64=183 or x86_64=62)")),
+        other => Err(format!(
+            "unsupported ELF64 e_machine {other} (expected AArch64=183 or x86_64=62)"
+        )),
     }
 }
 
@@ -410,10 +418,15 @@ fn lift_single_arm64_fn(
             let target = (off as i64 + delta) as usize;
             let r = reg_read(rd, &mut used_regs);
             let op_cmp = if is_cbnz { "!=" } else { "==" };
-            asm = format!("{} {r}, 0x{target:04x}", if is_cbnz { "cbnz" } else { "cbz" });
+            asm = format!(
+                "{} {r}, 0x{target:04x}",
+                if is_cbnz { "cbnz" } else { "cbz" }
+            );
             has_branches = true;
             branch_target = Some(target);
-            lines.push(format!("if {r} {op_cmp} 0 {{ pc = {target} }} else {{ pc = {next} }}"));
+            lines.push(format!(
+                "if {r} {op_cmp} 0 {{ pc = {target} }} else {{ pc = {next} }}"
+            ));
         } else if (w & 0xFF80_0000) == 0xD280_0000 {
             // MOVZ
             let hw = (w >> 21) & 0x3;
@@ -527,7 +540,11 @@ fn lift_single_arm64_fn(
             // AND imm low mask
             let imms = (w >> 10) & 0x3F;
             let k = imms + 1;
-            let mask = if k >= 64 { -1i64 } else { ((1u64 << k) - 1) as i64 };
+            let mask = if k >= 64 {
+                -1i64
+            } else {
+                ((1u64 << k) - 1) as i64
+            };
             let a = reg_read(rn, &mut used_regs);
             asm = format!("and x{rd}, {a}, #0x{:x}", mask as u64);
             if rd < 31 {
@@ -541,7 +558,11 @@ fn lift_single_arm64_fn(
             let a = reg_read(rn, &mut used_regs);
             if imms >= immr {
                 let width = imms - immr + 1;
-                let mask = if width >= 64 { -1i64 } else { ((1u64 << width) - 1) as i64 };
+                let mask = if width >= 64 {
+                    -1i64
+                } else {
+                    ((1u64 << width) - 1) as i64
+                };
                 asm = format!("ubfx x{rd}, {a}, #{immr}, #{width}");
                 if rd < 31 {
                     used_regs.insert(rd);
@@ -570,7 +591,10 @@ fn lift_single_arm64_fn(
             } else {
                 let c = reg_read(ra, &mut used_regs);
                 let op = if o0 == 0 { "+" } else { "-" };
-                asm = format!("{} x{rd}, {a}, {b}, {c}", if o0 == 0 { "madd" } else { "msub" });
+                asm = format!(
+                    "{} x{rd}, {a}, {b}, {c}",
+                    if o0 == 0 { "madd" } else { "msub" }
+                );
                 if rd < 31 {
                     used_regs.insert(rd);
                     lines.push(format!("x{rd} = {c} {op} ({a} * {b})"));
@@ -766,7 +790,10 @@ fn lift_single_arm64_fn(
             let kw = if first { "if" } else { "} else if" };
             first = false;
             out.push_str(&format!("        {kw} pc == {} {{\n", inst.off));
-            out.push_str(&format!("            // 0x{:04x}: {}\n", inst.off, inst.asm));
+            out.push_str(&format!(
+                "            // 0x{:04x}: {}\n",
+                inst.off, inst.asm
+            ));
             for l in &inst.apsis_lines {
                 out.push_str(&format!("            {l}\n"));
             }
@@ -1266,7 +1293,10 @@ fn lift_x86_64_code(code: &[u8]) -> Result<LiftedBinary, String> {
             let kw = if first { "if" } else { "} else if" };
             first = false;
             out.push_str(&format!("        {kw} pc == {} {{\n", inst.off));
-            out.push_str(&format!("            // 0x{:04x}: {}\n", inst.off, inst.asm));
+            out.push_str(&format!(
+                "            // 0x{:04x}: {}\n",
+                inst.off, inst.asm
+            ));
             for l in &inst.lines {
                 out.push_str(&format!("            {l}\n"));
             }
@@ -1295,10 +1325,7 @@ fn lift_x86_64_code(code: &[u8]) -> Result<LiftedBinary, String> {
 
 /// Proves bit-for-bit equivalence between the original Mach-O/ELF64 binary (executed in Apsis's
 /// in-repo native emulator) and the lifted `.apsis` code (checked, lowered, and run in `ApsisIR` VM).
-pub fn verify_binary_lift_equivalence(
-    bytes: &[u8],
-    lifted: &LiftedBinary,
-) -> Result<i64, String> {
+pub fn verify_binary_lift_equivalence(bytes: &[u8], lifted: &LiftedBinary) -> Result<i64, String> {
     let native_res = match lifted.arch {
         BinaryArch::MachoArm64 | BinaryArch::Elf64Arm64 => {
             let (text, entry) = lifted

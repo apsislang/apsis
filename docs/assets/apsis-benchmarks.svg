@@ -1,0 +1,160 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 474" width="960" height="474" role="img" aria-label="Apsis Zero-LLVM ARM64 Native Benchmarks vs Apple Clang -O3 and Rust rustc -O">
+  <defs>
+    <linearGradient id="b-bg" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#060a17" />
+      <stop offset="100%" stop-color="#0d152e" />
+    </linearGradient>
+    <linearGradient id="bar-apsis" x1="0%" y1="0%" x2="100%" y2="0%">
+      <stop offset="0%" stop-color="#0ea5e9" />
+      <stop offset="100%" stop-color="#38bdf8" />
+    </linearGradient>
+  </defs>
+
+  <rect x="2" y="2" width="956" height="470" rx="20" fill="url(#b-bg)" stroke="#1e293b" stroke-width="1.5" />
+
+  <g font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, Roboto, sans-serif">
+    <!-- Header & Legend -->
+    <text x="28" y="34" fill="#f8fafc" font-size="16" font-weight="700">Zero-LLVM Native ARM64 Benchmarks — Apple Silicon (Lower is Faster)</text>
+    <text x="28" y="53" fill="#94a3b8" font-size="11.5">Normalized per workload (median of 3 runs, bit-exact exit codes verified via <tspan font-family="ui-monospace, Menlo, monospace" fill="#cbd5e1">bash benches/run_bench.sh</tspan>)</text>
+
+    <!-- Legend Top-Right -->
+    <g transform="translate(612, 22)" font-size="11.5" font-weight="600">
+      <rect x="0" y="0" width="12" height="12" rx="3" fill="url(#bar-apsis)" />
+      <text x="18" y="10" fill="#e2e8f0">Apsis (0-LLVM)</text>
+
+      <rect x="118" y="0" width="12" height="12" rx="3" fill="#f59e0b" fill-opacity="0.82" />
+      <text x="136" y="10" fill="#cbd5e1">rustc -O</text>
+
+      <rect x="206" y="0" width="12" height="12" rx="3" fill="#64748b" fill-opacity="0.85" />
+      <text x="224" y="10" fill="#94a3b8">clang++ -O3</text>
+    </g>
+
+    <line x1="28" y1="68" x2="932" y2="68" stroke="#1e293b" stroke-width="1" />
+
+    <!-- Row 1: bench_verified_index -->
+    <g transform="translate(28, 82)">
+      <text x="0" y="15" fill="#f8fafc" font-family="ui-monospace, Menlo, monospace" font-size="12.5" font-weight="700">bench_verified_index</text>
+      <text x="0" y="32" fill="#94a3b8" font-size="11">100M dynamic indirect lookups</text>
+
+      <rect x="236" y="2" width="63" height="11" rx="3" fill="url(#bar-apsis)" />
+      <text x="305" y="11.5" fill="#7dd3fc" font-family="ui-monospace, Menlo, monospace" font-size="10.5" font-weight="700">23.8 ms</text>
+
+      <rect x="236" y="16" width="75" height="10" rx="3" fill="#f59e0b" fill-opacity="0.82" />
+      <text x="317" y="25" fill="#cbd5e1" font-family="ui-monospace, Menlo, monospace" font-size="10">28.5 ms</text>
+
+      <rect x="236" y="29" width="420" height="10" rx="3" fill="#64748b" fill-opacity="0.85" />
+      <text x="662" y="38" fill="#94a3b8" font-family="ui-monospace, Menlo, monospace" font-size="10">159.6 ms</text>
+
+      <rect x="744" y="8" width="160" height="24" rx="12" fill="#064e3b" fill-opacity="0.55" stroke="#34d399" stroke-opacity="0.55" />
+      <text x="824" y="24" text-anchor="middle" fill="#6ee7b7" font-family="ui-monospace, Menlo, monospace" font-size="11" font-weight="700">#1 · 6.71× vs Clang</text>
+    </g>
+
+    <!-- Row 2: bench_arena_32 -->
+    <g transform="translate(28, 136)">
+      <text x="0" y="15" fill="#f8fafc" font-family="ui-monospace, Menlo, monospace" font-size="12.5" font-weight="700">bench_arena_32</text>
+      <text x="0" y="32" fill="#94a3b8" font-size="11">2M scoped ~Arena frames × 32</text>
+
+      <rect x="236" y="2" width="187" height="11" rx="3" fill="url(#bar-apsis)" />
+      <text x="429" y="11.5" fill="#7dd3fc" font-family="ui-monospace, Menlo, monospace" font-size="10.5" font-weight="700">21.7 ms</text>
+
+      <rect x="236" y="16" width="376" height="10" rx="3" fill="#f59e0b" fill-opacity="0.82" />
+      <text x="618" y="25" fill="#cbd5e1" font-family="ui-monospace, Menlo, monospace" font-size="10">43.6 ms</text>
+
+      <rect x="236" y="29" width="420" height="10" rx="3" fill="#64748b" fill-opacity="0.85" />
+      <text x="662" y="38" fill="#94a3b8" font-family="ui-monospace, Menlo, monospace" font-size="10">48.7 ms</text>
+
+      <rect x="744" y="8" width="160" height="24" rx="12" fill="#064e3b" fill-opacity="0.55" stroke="#34d399" stroke-opacity="0.55" />
+      <text x="824" y="24" text-anchor="middle" fill="#6ee7b7" font-family="ui-monospace, Menlo, monospace" font-size="11" font-weight="700">#1 · 2.24× vs Clang</text>
+    </g>
+
+    <!-- Row 3: bench_transducer -->
+    <g transform="translate(28, 190)">
+      <text x="0" y="15" fill="#f8fafc" font-family="ui-monospace, Menlo, monospace" font-size="12.5" font-weight="700">bench_transducer</text>
+      <text x="0" y="32" fill="#94a3b8" font-size="11">200M fused filter · map · fold</text>
+
+      <rect x="236" y="2" width="250" height="11" rx="3" fill="url(#bar-apsis)" />
+      <text x="492" y="11.5" fill="#7dd3fc" font-family="ui-monospace, Menlo, monospace" font-size="10.5" font-weight="700">64.8 ms</text>
+
+      <rect x="236" y="16" width="267" height="10" rx="3" fill="#f59e0b" fill-opacity="0.82" />
+      <text x="509" y="25" fill="#cbd5e1" font-family="ui-monospace, Menlo, monospace" font-size="10">69.4 ms</text>
+
+      <rect x="236" y="29" width="420" height="10" rx="3" fill="#64748b" fill-opacity="0.85" />
+      <text x="662" y="38" fill="#94a3b8" font-family="ui-monospace, Menlo, monospace" font-size="10">109.0 ms</text>
+
+      <rect x="744" y="8" width="160" height="24" rx="12" fill="#064e3b" fill-opacity="0.55" stroke="#34d399" stroke-opacity="0.55" />
+      <text x="824" y="24" text-anchor="middle" fill="#6ee7b7" font-family="ui-monospace, Menlo, monospace" font-size="11" font-weight="700">#1 · 1.68× vs Clang</text>
+    </g>
+
+    <!-- Row 4: bench_arena_256 -->
+    <g transform="translate(28, 244)">
+      <text x="0" y="15" fill="#f8fafc" font-family="ui-monospace, Menlo, monospace" font-size="12.5" font-weight="700">bench_arena_256</text>
+      <text x="0" y="32" fill="#94a3b8" font-size="11">500K frames × 256 cross-fn</text>
+
+      <rect x="236" y="2" width="286" height="11" rx="3" fill="url(#bar-apsis)" />
+      <text x="528" y="11.5" fill="#7dd3fc" font-family="ui-monospace, Menlo, monospace" font-size="10.5" font-weight="700">96.7 ms</text>
+
+      <rect x="236" y="16" width="420" height="10" rx="3" fill="#f59e0b" fill-opacity="0.82" />
+      <text x="662" y="25" fill="#cbd5e1" font-family="ui-monospace, Menlo, monospace" font-size="10">142.1 ms</text>
+
+      <rect x="236" y="29" width="408" height="10" rx="3" fill="#64748b" fill-opacity="0.85" />
+      <text x="650" y="38" fill="#94a3b8" font-family="ui-monospace, Menlo, monospace" font-size="10">138.0 ms</text>
+
+      <rect x="744" y="8" width="160" height="24" rx="12" fill="#064e3b" fill-opacity="0.55" stroke="#34d399" stroke-opacity="0.55" />
+      <text x="824" y="24" text-anchor="middle" fill="#6ee7b7" font-family="ui-monospace, Menlo, monospace" font-size="11" font-weight="700">#1 · 1.43× vs Clang</text>
+    </g>
+
+    <!-- Row 5: bench_arena -->
+    <g transform="translate(28, 298)">
+      <text x="0" y="15" fill="#f8fafc" font-family="ui-monospace, Menlo, monospace" font-size="12.5" font-weight="700">bench_arena</text>
+      <text x="0" y="32" fill="#94a3b8" font-size="11">2M frames × 16 reverse XOR</text>
+
+      <rect x="236" y="2" width="140" height="11" rx="3" fill="url(#bar-apsis)" />
+      <text x="382" y="11.5" fill="#7dd3fc" font-family="ui-monospace, Menlo, monospace" font-size="10.5" font-weight="700">22.1 ms</text>
+
+      <rect x="236" y="16" width="107" height="10" rx="3" fill="#f59e0b" fill-opacity="0.82" />
+      <text x="349" y="25" fill="#cbd5e1" font-family="ui-monospace, Menlo, monospace" font-size="10">16.8 ms</text>
+
+      <rect x="236" y="29" width="420" height="10" rx="3" fill="#64748b" fill-opacity="0.85" />
+      <text x="662" y="38" fill="#94a3b8" font-family="ui-monospace, Menlo, monospace" font-size="10">66.2 ms</text>
+
+      <rect x="744" y="8" width="160" height="24" rx="12" fill="#0c243c" stroke="#38bdf8" stroke-opacity="0.45" />
+      <text x="824" y="24" text-anchor="middle" fill="#7dd3fc" font-family="ui-monospace, Menlo, monospace" font-size="11" font-weight="700">3.00× vs Clang</text>
+    </g>
+
+    <!-- Row 6: bench_hash_mix -->
+    <g transform="translate(28, 352)">
+      <text x="0" y="15" fill="#f8fafc" font-family="ui-monospace, Menlo, monospace" font-size="12.5" font-weight="700">bench_hash_mix</text>
+      <text x="0" y="32" fill="#94a3b8" font-size="11">200M 64-bit LCG + CSEL</text>
+
+      <rect x="236" y="2" width="410" height="11" rx="3" fill="url(#bar-apsis)" />
+      <text x="652" y="11.5" fill="#7dd3fc" font-family="ui-monospace, Menlo, monospace" font-size="10.5" font-weight="700">191.1 ms</text>
+
+      <rect x="236" y="16" width="420" height="10" rx="3" fill="#f59e0b" fill-opacity="0.82" />
+      <text x="662" y="25" fill="#cbd5e1" font-family="ui-monospace, Menlo, monospace" font-size="10">195.7 ms</text>
+
+      <rect x="236" y="29" width="411" height="10" rx="3" fill="#64748b" fill-opacity="0.85" />
+      <text x="653" y="38" fill="#94a3b8" font-family="ui-monospace, Menlo, monospace" font-size="10">191.7 ms</text>
+
+      <rect x="744" y="8" width="160" height="24" rx="12" fill="#064e3b" fill-opacity="0.55" stroke="#34d399" stroke-opacity="0.55" />
+      <text x="824" y="24" text-anchor="middle" fill="#6ee7b7" font-family="ui-monospace, Menlo, monospace" font-size="11" font-weight="700">#1 Fastest Overall</text>
+    </g>
+
+    <!-- Row 7: bench_lcg -->
+    <g transform="translate(28, 406)">
+      <text x="0" y="15" fill="#f8fafc" font-family="ui-monospace, Menlo, monospace" font-size="12.5" font-weight="700">bench_lcg</text>
+      <text x="0" y="32" fill="#94a3b8" font-size="11">200M LCG + branchy sum</text>
+
+      <rect x="236" y="2" width="400" height="11" rx="3" fill="url(#bar-apsis)" />
+      <text x="642" y="11.5" fill="#7dd3fc" font-family="ui-monospace, Menlo, monospace" font-size="10.5" font-weight="700">191.8 ms</text>
+
+      <rect x="236" y="16" width="420" height="10" rx="3" fill="#f59e0b" fill-opacity="0.82" />
+      <text x="662" y="25" fill="#cbd5e1" font-family="ui-monospace, Menlo, monospace" font-size="10">201.3 ms</text>
+
+      <rect x="236" y="29" width="402" height="10" rx="3" fill="#64748b" fill-opacity="0.85" />
+      <text x="644" y="38" fill="#94a3b8" font-family="ui-monospace, Menlo, monospace" font-size="10">192.5 ms</text>
+
+      <rect x="744" y="8" width="160" height="24" rx="12" fill="#064e3b" fill-opacity="0.55" stroke="#34d399" stroke-opacity="0.55" />
+      <text x="824" y="24" text-anchor="middle" fill="#6ee7b7" font-family="ui-monospace, Menlo, monospace" font-size="11" font-weight="700">#1 Fastest Overall</text>
+    </g>
+  </g>
+</svg>

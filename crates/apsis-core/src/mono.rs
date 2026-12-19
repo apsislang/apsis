@@ -4,8 +4,8 @@
 //! so all downstream verification (`checker`, `smt`), SROA struct scalarization, and zero-LLVM
 //! backends (ARM64, x86_64, RISC-V, Wasm32, Metal, PTX, SPIR-V, WGSL) see concrete types.
 
-use std::collections::{BTreeMap, BTreeSet};
 use crate::ast::*;
+use std::collections::{BTreeMap, BTreeSet};
 
 fn has_type_generics(f: &FnDecl) -> bool {
     f.generics.iter().any(|(g, _)| !g.starts_with('!'))
@@ -17,9 +17,7 @@ pub fn monomorphize_module(module: &Module) -> Module {
 
     for item in &module.items {
         match item {
-            Item::TypeDecl {
-                name, generics, ..
-            } if !generics.is_empty() => {
+            Item::TypeDecl { name, generics, .. } if !generics.is_empty() => {
                 generic_types.insert(name.clone(), item.clone());
             }
             Item::FnDecl(f) if has_type_generics(f) => {
@@ -69,14 +67,12 @@ pub fn monomorphize_module(module: &Module) -> Module {
     // `fn f[B, M, K](...)`) so the type checker still verifies them directly.
     for item in &module.items {
         match item {
-            Item::TypeDecl {
-                name, generics, ..
-            } if !generics.is_empty() && !mono.used_generic_types.contains(name) => {
+            Item::TypeDecl { name, generics, .. }
+                if !generics.is_empty() && !mono.used_generic_types.contains(name) =>
+            {
                 out_items.push(item.clone());
             }
-            Item::FnDecl(f)
-                if has_type_generics(f) && !mono.used_generic_fns.contains(&f.name) =>
-            {
+            Item::FnDecl(f) if has_type_generics(f) && !mono.used_generic_fns.contains(&f.name) => {
                 out_items.push(item.clone());
             }
             _ => {}
@@ -560,9 +556,7 @@ fn subst_stmt(stmt: &mut Stmt, subst: &BTreeMap<String, TypeExpr>) {
             }
             subst_expr(init, subst);
         }
-        Stmt::TupleLet { init, .. }
-        | Stmt::ArrayLet { init, .. }
-        | Stmt::BitLet { init, .. } => {
+        Stmt::TupleLet { init, .. } | Stmt::ArrayLet { init, .. } | Stmt::BitLet { init, .. } => {
             subst_expr(init, subst);
         }
         Stmt::Calc {
@@ -721,9 +715,9 @@ fn subst_expr(expr: &mut Expr, subst: &BTreeMap<String, TypeExpr>) {
             subst_expr(lhs, subst);
             subst_expr(rhs, subst);
         }
-        Expr::UnaryNeg { inner, .. }
-        | Expr::UnaryNot { inner, .. }
-        | Expr::Try { inner, .. } => subst_expr(inner, subst),
+        Expr::UnaryNeg { inner, .. } | Expr::UnaryNot { inner, .. } | Expr::Try { inner, .. } => {
+            subst_expr(inner, subst)
+        }
         Expr::OrElse { expr, fallback, .. } => {
             subst_expr(expr, subst);
             for s in fallback {

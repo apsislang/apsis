@@ -3,9 +3,9 @@
 //! Delivers sub-millisecond live diagnostics (`SI units`, `Pose` frames, `Claim[T]` gates,
 //! `@envelope(wcet)`, and contract counterexamples) plus `hover` summaries to any LSP editor.
 
+use apsis_core::{ast::*, check_source, fmt::format_source, parse_source};
 use std::collections::BTreeMap;
 use std::io::{self, BufRead, Write};
-use apsis_core::{ast::*, check_source, fmt::format_source, parse_source};
 
 pub fn run_stdio_lsp() -> io::Result<()> {
     let stdin = io::stdin();
@@ -36,7 +36,7 @@ pub fn handle_lsp_message(
         "initialize" => {
             let id = req_id.unwrap_or_else(|| "1".to_string());
             let body = format!(
-                "{{\"jsonrpc\":\"2.0\",\"id\":{id},\"result\":{{\"capabilities\":{{\"textDocumentSync\":1,\"hoverProvider\":true,\"definitionProvider\":true,\"documentSymbolProvider\":true,\"documentFormattingProvider\":true,\"inlayHintProvider\":true,\"completionProvider\":{{\"triggerCharacters\":[\".\",\"!\",\"@\"]}}}},\"serverInfo\":{{\"name\":\"apsis-lsp\",\"version\":\"0.1.0\"}}}}}}"
+                "{{\"jsonrpc\":\"2.0\",\"id\":{id},\"result\":{{\"capabilities\":{{\"textDocumentSync\":1,\"hoverProvider\":true,\"definitionProvider\":true,\"documentSymbolProvider\":true,\"documentFormattingProvider\":true,\"inlayHintProvider\":true,\"codeActionProvider\":true,\"signatureHelpProvider\":{{\"triggerCharacters\":[\"(\",\",\"]}},\"completionProvider\":{{\"triggerCharacters\":[\".\",\"!\",\"@\"]}}}},\"serverInfo\":{{\"name\":\"apsis-lsp\",\"version\":\"0.2.0\"}}}}}}"
             );
             write_lsp_frame(out, &body)?;
         }
@@ -47,7 +47,8 @@ pub fn handle_lsp_message(
         }
         "exit" => return Ok(Some(true)),
         "textDocument/didOpen" | "textDocument/didChange" => {
-            if let (Some(uri), Some(text)) = (extract_json_str(msg, "uri"), extract_json_str(msg, "text"))
+            if let (Some(uri), Some(text)) =
+                (extract_json_str(msg, "uri"), extract_json_str(msg, "text"))
             {
                 docs.insert(uri.clone(), text.clone());
                 let notif = build_diagnostics_notification(&uri, &text);
@@ -101,7 +102,10 @@ pub fn handle_lsp_message(
                 .get(&uri)
                 .map(|src| collect_inlay_hints(src))
                 .unwrap_or_default();
-            let body = format!("{{\"jsonrpc\":\"2.0\",\"id\":{id},\"result\":[{}]}}", hints.join(","));
+            let body = format!(
+                "{{\"jsonrpc\":\"2.0\",\"id\":{id},\"result\":[{}]}}",
+                hints.join(",")
+            );
             write_lsp_frame(out, &body)?;
         }
         "textDocument/documentSymbol" => {
@@ -152,6 +156,61 @@ pub fn handle_lsp_message(
             let body = format!("{{\"jsonrpc\":\"2.0\",\"id\":{id},\"result\":{result}}}");
             write_lsp_frame(out, &body)?;
         }
+        "textDocument/codeAction" => {
+            let id = req_id.unwrap_or_else(|| "null".to_string());
+            let uri = extract_json_str(msg, "uri").unwrap_or_default();
+            let req_line = extract_json_usize(msg, "line");
+            let mut actions: Vec<String> = Vec::new();
+            if let Some(src) = docs.get(&uri) {
+                let end_line = src.lines().count();
+                if let Ok(repaired) = apsis_core::repair::repair_source(src) {
+                    if !repaired.patches.is_empty() && repaired.verified {
+                        let fn_list = repaired
+                            .patches
+                            .iter()
+                            .map(|p| format!("`{}`", p.fn_name))
+                            .collect::<Vec<_>>()
+                            .join(", ");
+                        let title =
+                            format!("Apsis Repair: synthesize & verify contract fix for {fn_list}");
+                        actions.push(format!(
+                            "{{\"title\":\"{}\",\"kind\":\"quickfix\",\"isPreferred\":true,\"edit\":{{\"changes\":{{\"{}\":[{{\"range\":{{\"start\":{{\"line\":0,\"character\":0}},\"end\":{{\"line\":{end_line},\"character\":0}}}},\"newText\":\"{}\"}}]}}}}}}",
+                            escape_json(&title),
+                            escape_json(&uri),
+                            escape_json(&repaired.patched_source),
+                        ));
+                    }
+                }
+                if let Some(ln) = req_line {
+                    if let Some(line_str) = src.lines().nth(ln) {
+                        if line_str.contains("proof_hole()") {
+                            actions.push(format!(
+                                "{{\"title\":\"Remove `proof_hole()` inspection marker\",\"kind\":\"quickfix\",\"edit\":{{\"changes\":{{\"{}\":[{{\"range\":{{\"start\":{{\"line\":{ln},\"character\":0}},\"end\":{{\"line\":{},\"character\":0}}}},\"newText\":\"\"}}]}}}}}}",
+                                escape_json(&uri),
+                                ln + 1,
+                            ));
+                        }
+                    }
+                }
+            }
+            let body = format!(
+                "{{\"jsonrpc\":\"2.0\",\"id\":{id},\"result\":[{}]}}",
+                actions.join(",")
+            );
+            write_lsp_frame(out, &body)?;
+        }
+        "textDocument/signatureHelp" => {
+            let id = req_id.unwrap_or_else(|| "null".to_string());
+            let uri = extract_json_str(msg, "uri").unwrap_or_default();
+            let line = extract_json_usize(msg, "line").unwrap_or(0);
+            let ch = extract_json_usize(msg, "character").unwrap_or(0);
+            let result = docs
+                .get(&uri)
+                .and_then(|src| build_signature_help_json(src, line, ch))
+                .unwrap_or_else(|| "null".to_string());
+            let body = format!("{{\"jsonrpc\":\"2.0\",\"id\":{id},\"result\":{result}}}");
+            write_lsp_frame(out, &body)?;
+        }
         "textDocument/completion" => {
             let id = req_id.unwrap_or_else(|| "null".to_string());
             let uri = extract_json_str(msg, "uri").unwrap_or_default();
@@ -159,11 +218,11 @@ pub fn handle_lsp_message(
             if let Some(src) = docs.get(&uri) {
                 for sym in collect_document_symbols(src) {
                     let comp_kind = match sym.kind {
-                        12 => 3, // Function
-                        5 => 22, // Struct
+                        12 => 3,  // Function
+                        5 => 22,  // Struct
                         10 => 13, // Enum
-                        11 => 8, // Interface
-                        _ => 21, // Constant
+                        11 => 8,  // Interface
+                        _ => 21,  // Constant
                     };
                     entries.push((sym.name, comp_kind, sym.detail));
                 }
@@ -382,9 +441,7 @@ fn parse_unescaped_json_string(s: &str) -> Option<String> {
 fn extract_json_raw_id(json: &str) -> Option<String> {
     let idx = json.find("\"id\"")?;
     let rest = json[idx + 4..].trim_start().strip_prefix(':')?.trim_start();
-    let end = rest
-        .find([',', '}', ' ', '\r', '\n'])
-        .unwrap_or(rest.len());
+    let end = rest.find([',', '}', ' ', '\r', '\n']).unwrap_or(rest.len());
     Some(rest[..end].to_string())
 }
 
@@ -396,7 +453,10 @@ fn extract_json_usize(json: &str, key: &str) -> Option<usize> {
         let rest = json[after_key..].trim_start();
         if let Some(after_colon) = rest.strip_prefix(':') {
             let val_part = after_colon.trim_start();
-            let digits: String = val_part.chars().take_while(|c| c.is_ascii_digit()).collect();
+            let digits: String = val_part
+                .chars()
+                .take_while(|c| c.is_ascii_digit())
+                .collect();
             if let Ok(n) = digits.parse::<usize>() {
                 return Some(n);
             }
@@ -458,9 +518,18 @@ fn collect_inlay_hints(src: &str) -> Vec<String> {
             "~Qubit"
         } else if rhs.starts_with("tensor_2d(") || rhs.starts_with("flash_attention(") {
             "Tensor"
-        } else if rhs.contains('.') && rhs.chars().next().is_some_and(|c| c.is_ascii_digit() || c == '-') {
+        } else if rhs.contains('.')
+            && rhs
+                .chars()
+                .next()
+                .is_some_and(|c| c.is_ascii_digit() || c == '-')
+        {
             "f64"
-        } else if rhs.chars().next().is_some_and(|c| c.is_ascii_digit() || c == '-') {
+        } else if rhs
+            .chars()
+            .next()
+            .is_some_and(|c| c.is_ascii_digit() || c == '-')
+        {
             "i64"
         } else {
             continue;
@@ -605,6 +674,101 @@ fn describe_symbol_in_source(src: &str, name: &str) -> Option<String> {
     Some(format!("```apsis\n{}\n```", sym.detail))
 }
 
+fn build_signature_help_json(src: &str, line: usize, ch: usize) -> Option<String> {
+    let line_str = src.lines().nth(line)?;
+    let prefix = &line_str[..ch.min(line_str.len())];
+    let bytes = prefix.as_bytes();
+    let mut depth = 0i32;
+    let mut commas = 0usize;
+    let mut open_idx = None;
+    for (i, &b) in bytes.iter().enumerate().rev() {
+        match b {
+            b')' => depth += 1,
+            b'(' => {
+                if depth == 0 {
+                    open_idx = Some(i);
+                    break;
+                }
+                depth -= 1;
+            }
+            b',' if depth == 0 => commas += 1,
+            _ => {}
+        }
+    }
+    let open = open_idx?;
+    let before_paren = prefix[..open].trim_end();
+    let fn_start = before_paren
+        .rfind(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+        .map(|p| p + 1)
+        .unwrap_or(0);
+    let callee = &before_paren[fn_start..];
+    if callee.is_empty() {
+        return None;
+    }
+
+    let (sig_label, doc_text, param_labels): (String, String, Vec<String>) =
+        if let Some((mod_name, sig, doc)) = apsis_core::docgen::lookup_std_fn_doc(callee) {
+            let inner = sig
+                .find('(')
+                .and_then(|l| sig.rfind(')').map(|r| &sig[l + 1..r]))
+                .unwrap_or("");
+            let params: Vec<String> = inner
+                .split(',')
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToString::to_string)
+                .collect();
+            let full_doc = if doc.is_empty() {
+                format!("({mod_name})")
+            } else {
+                format!("({mod_name}) {doc}")
+            };
+            (sig, full_doc, params)
+        } else if let Ok(module) = parse_source(src) {
+            let f = module.items.iter().find_map(|it| match it {
+                Item::FnDecl(fd) if fd.name == callee => Some(fd),
+                _ => None,
+            })?;
+            let params: Vec<String> = f
+                .params
+                .iter()
+                .map(|p| {
+                    let m = match p.mode {
+                        ParamMode::Inout => "inout ",
+                        ParamMode::Take => "take ",
+                        ParamMode::Mut => "mut ",
+                        ParamMode::Let => "",
+                    };
+                    format!("{m}{}: {}", p.name, p.ty.name)
+                })
+                .collect();
+            let ret = f
+                .ret_ty
+                .as_ref()
+                .map(|t| format!(" -> {}", t.name))
+                .unwrap_or_default();
+            (
+                format!("fn {}({}){ret}", f.name, params.join(", ")),
+                String::new(),
+                params,
+            )
+        } else {
+            return None;
+        };
+
+    let active_param = commas.min(param_labels.len().saturating_sub(1));
+    let params_json = param_labels
+        .iter()
+        .map(|p| format!("{{\"label\":\"{}\"}}", escape_json(p)))
+        .collect::<Vec<_>>()
+        .join(",");
+    Some(format!(
+        "{{\"signatures\":[{{\"label\":\"{}\",\"documentation\":\"{}\",\"parameters\":[{params_json}]}}],\"activeSignature\":0,\"activeParameter\":{active_param}}}",
+        escape_json(&sig_label),
+        escape_json(&doc_text),
+    ))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -616,7 +780,10 @@ mod tests {
         let mut out = Vec::new();
         handle_lsp_message(msg, &mut docs, &mut out).unwrap();
         let resp = String::from_utf8(out).unwrap();
-        assert!(resp.contains("publishDiagnostics") && resp.contains("E0205"), "got: {resp}");
+        assert!(
+            resp.contains("publishDiagnostics") && resp.contains("E0205"),
+            "got: {resp}"
+        );
     }
 
     #[test]
@@ -639,7 +806,10 @@ mod tests {
         )
         .unwrap();
         let sym_resp = String::from_utf8(out.clone()).unwrap();
-        assert!(sym_resp.contains("compute_thrust") && sym_resp.contains("\"kind\":12"), "got: {sym_resp}");
+        assert!(
+            sym_resp.contains("compute_thrust") && sym_resp.contains("\"kind\":12"),
+            "got: {sym_resp}"
+        );
 
         // 2. definition (cursor on `compute_thrust` call on line 5, char 10)
         out.clear();
@@ -650,7 +820,10 @@ mod tests {
         )
         .unwrap();
         let def_resp = String::from_utf8(out.clone()).unwrap();
-        assert!(def_resp.contains("\"line\":1"), "expected def on line 1, got: {def_resp}");
+        assert!(
+            def_resp.contains("\"line\":1"),
+            "expected def on line 1, got: {def_resp}"
+        );
 
         // 3. symbol-aware hover on `compute_thrust`
         out.clear();
@@ -661,7 +834,10 @@ mod tests {
         )
         .unwrap();
         let hover_resp = String::from_utf8(out.clone()).unwrap();
-        assert!(hover_resp.contains("compute_thrust") && hover_resp.contains("!Actuator"), "got: {hover_resp}");
+        assert!(
+            hover_resp.contains("compute_thrust") && hover_resp.contains("!Actuator"),
+            "got: {hover_resp}"
+        );
 
         // 4. completion
         out.clear();
@@ -672,7 +848,10 @@ mod tests {
         )
         .unwrap();
         let comp_resp = String::from_utf8(out.clone()).unwrap();
-        assert!(comp_resp.contains("compute_thrust") && comp_resp.contains("std.crypto"), "got: {comp_resp}");
+        assert!(
+            comp_resp.contains("compute_thrust") && comp_resp.contains("std.crypto"),
+            "got: {comp_resp}"
+        );
 
         // 5. formatting
         out.clear();
@@ -683,7 +862,10 @@ mod tests {
         )
         .unwrap();
         let fmt_resp = String::from_utf8(out).unwrap();
-        assert!(fmt_resp.contains("    return x * 2"), "expected indented formatting, got: {fmt_resp}");
+        assert!(
+            fmt_resp.contains("    return x * 2"),
+            "expected indented formatting, got: {fmt_resp}"
+        );
     }
 
     #[test]
@@ -702,7 +884,9 @@ mod tests {
         .unwrap();
         let hover = String::from_utf8(out.clone()).unwrap();
         assert!(
-            hover.contains("clamp_f64") && hover.contains("std.math") && hover.contains("inclusive range"),
+            hover.contains("clamp_f64")
+                && hover.contains("std.math")
+                && hover.contains("inclusive range"),
             "expected std.math doc hover, got: {hover}"
         );
 
@@ -715,6 +899,54 @@ mod tests {
         )
         .unwrap();
         let hints = String::from_utf8(out).unwrap();
-        assert!(hints.contains("\": i64\""), "expected : i64 inlay hint, got: {hints}");
+        assert!(
+            hints.contains("\": i64\""),
+            "expected : i64 inlay hint, got: {hints}"
+        );
+
+        // 3. signatureHelp on `clamp_f64(3.5, ` highlights active parameter 1 (`lo: f64`)
+        let mut sig_out = Vec::new();
+        handle_lsp_message(
+            r#"{"jsonrpc":"2.0","id":12,"method":"textDocument/signatureHelp","params":{"textDocument":{"uri":"file:///std_test.apsis"},"position":{"line":3,"character":24}}}"#,
+            &mut docs,
+            &mut sig_out,
+        )
+        .unwrap();
+        let sig_resp = String::from_utf8(sig_out).unwrap();
+        assert!(
+            sig_resp.contains("clamp_f64") && sig_resp.contains("\"activeParameter\":1"),
+            "expected signatureHelp activeParameter 1, got: {sig_resp}"
+        );
+
+        // 4. codeAction synthesizes verified `apsis repair` contract quickfix + `proof_hole()` removal
+        let broken_src = "fn clamp_pct(x: i64) -> i64 ensures |r| r >= 0 && r <= 100 {\n    proof_hole()\n    return x\n}\n";
+        docs.insert("file:///broken.apsis".to_string(), broken_src.to_string());
+        let mut ca_out = Vec::new();
+        handle_lsp_message(
+            r#"{"jsonrpc":"2.0","id":13,"method":"textDocument/codeAction","params":{"textDocument":{"uri":"file:///broken.apsis"},"range":{"start":{"line":1,"character":4},"end":{"line":1,"character":16}}}}"#,
+            &mut docs,
+            &mut ca_out,
+        )
+        .unwrap();
+        let ca_resp = String::from_utf8(ca_out).unwrap();
+        assert!(
+            ca_resp.contains("proof_hole()"),
+            "expected proof_hole quickfix in codeAction, got: {ca_resp}"
+        );
+
+        let repairable = "@synthesize\nfn pct(x: i64) -> i64 ensures |r| r >= 0 && r <= 100 {\n    return x\n}\n";
+        docs.insert("file:///repair.apsis".to_string(), repairable.to_string());
+        let mut rep_out = Vec::new();
+        handle_lsp_message(
+            r#"{"jsonrpc":"2.0","id":14,"method":"textDocument/codeAction","params":{"textDocument":{"uri":"file:///repair.apsis"},"range":{"start":{"line":1,"character":0},"end":{"line":1,"character":10}}}}"#,
+            &mut docs,
+            &mut rep_out,
+        )
+        .unwrap();
+        let rep_resp = String::from_utf8(rep_out).unwrap();
+        assert!(
+            rep_resp.contains("Apsis Repair"),
+            "expected Apsis Repair quickfix in codeAction, got: {rep_resp}"
+        );
     }
 }

@@ -1,5 +1,5 @@
-use std::collections::BTreeMap;
 use crate::diag::Span;
+use std::collections::BTreeMap;
 
 /// Canonical Abelian-group representation of physical SI / domain units:
 /// e.g. `m / s^2` => `{"m": 1, "s": -2}`. Empty map = dimensionless (`1`).
@@ -555,8 +555,7 @@ pub fn desugar_pipe_expr(lhs: &Expr, rhs: &Expr, span: Span) -> Option<Expr> {
         Expr::Try { inner, span: tspan } => (inner.as_ref(), Some(*tspan)),
         other => (other, None),
     };
-    let is_placeholder =
-        |e: &Expr| matches!(e, Expr::Path { segments, .. } if segments.len() == 1 && segments[0] == "_");
+    let is_placeholder = |e: &Expr| matches!(e, Expr::Path { segments, .. } if segments.len() == 1 && segments[0] == "_");
     let call_expr = match rhs_core {
         Expr::Call {
             callee,
@@ -842,6 +841,51 @@ pub fn extract_transducer_pipeline(expr: &Expr) -> Option<TransducerPipeline> {
 }
 
 impl TransducerPipeline {
+    /// Substitutes a closure parameter `target` with `repl` across pure scalar ALU expressions,
+    /// returning `None` if the expression contains calls, blocks, or nested bindings so callers
+    /// can safely fall back to `Stmt::Let` without duplicating side effects.
+    fn subst_pure_scalar_expr(expr: &Expr, target: &str, repl: &Expr) -> Option<Expr> {
+        match expr {
+            Expr::IntLit { .. }
+            | Expr::FloatLit { .. }
+            | Expr::StringLit { .. }
+            | Expr::BoolLit { .. } => Some(expr.clone()),
+            Expr::Path { segments, .. } => {
+                if segments.len() == 1 && segments[0] == target {
+                    Some(repl.clone())
+                } else {
+                    Some(expr.clone())
+                }
+            }
+            Expr::UnaryNeg { inner, span } => Some(Expr::UnaryNeg {
+                inner: Box::new(Self::subst_pure_scalar_expr(inner, target, repl)?),
+                span: *span,
+            }),
+            Expr::UnaryNot { inner, span } => Some(Expr::UnaryNot {
+                inner: Box::new(Self::subst_pure_scalar_expr(inner, target, repl)?),
+                span: *span,
+            }),
+            Expr::Binary { op, lhs, rhs, span } => Some(Expr::Binary {
+                op: *op,
+                lhs: Box::new(Self::subst_pure_scalar_expr(lhs, target, repl)?),
+                rhs: Box::new(Self::subst_pure_scalar_expr(rhs, target, repl)?),
+                span: *span,
+            }),
+            Expr::IfExpr {
+                cond,
+                then_expr,
+                else_expr,
+                span,
+            } => Some(Expr::IfExpr {
+                cond: Box::new(Self::subst_pure_scalar_expr(cond, target, repl)?),
+                then_expr: Box::new(Self::subst_pure_scalar_expr(then_expr, target, repl)?),
+                else_expr: Box::new(Self::subst_pure_scalar_expr(else_expr, target, repl)?),
+                span: *span,
+            }),
+            _ => None,
+        }
+    }
+
     /// Fuses the entire transducer pipeline into a single zero-allocation `Expr::Block`
     /// loop with zero intermediate arrays and zero runtime closures.
     pub fn desugar_to_fused_block(&self, sum_is_float: bool) -> Expr {
@@ -890,6 +934,403 @@ impl TransducerPipeline {
             init: Box::new(init_expr),
             span: sp,
         });
+
+        // Branchless diamond fast-path for exclusive integer range reductions
+        // `(start..end) |> [drop_while*] |> [filter/map*] |> (fold | sum | count)`:
+        // Hoists leading `drop_while` into a zero-overhead pre-loop advance and lowers `filter`
+        // into a clean 2-arm diamond `if pred { acc = ... } else { acc = acc }` so `ApsisIR` O3
+        // unrolls 4x and emits branchless `TST` + `CSEL` / `CMOVcc` with zero mispredictions!
+        if let TransducerSource::Range {
+            start,
+            end,
+            inclusive: false,
+            span: rspan,
+        } = &self.source
+        {
+            let is_reduce_term = matches!(
+                self.term,
+                TransducerTerm::Fold { .. } | TransducerTerm::Sum(_) | TransducerTerm::Count(_)
+            );
+            let mut drop_prefix_len = 0usize;
+            while drop_prefix_len < self.stages.len()
+                && matches!(
+                    self.stages[drop_prefix_len],
+                    TransducerStage::DropWhile { .. }
+                )
+            {
+                drop_prefix_len += 1;
+            }
+            let rest = &self.stages[drop_prefix_len..];
+            let filter_cnt = rest
+                .iter()
+                .filter(|s| matches!(s, TransducerStage::Filter { .. }))
+                .count();
+            let all_filter_or_map = rest.iter().all(|s| {
+                matches!(
+                    s,
+                    TransducerStage::Filter { .. } | TransducerStage::Map { .. }
+                )
+            });
+            if is_reduce_term && all_filter_or_map && filter_cnt <= 1 {
+                let idx_name = format!("__td_i_{uid}");
+                outer_stmts.push(Stmt::Let {
+                    is_mut: true,
+                    is_ghost: false,
+                    name: idx_name.clone(),
+                    ty: None,
+                    init: Box::new(start.clone()),
+                    span: *rspan,
+                });
+                let end_bound_expr =
+                    if Self::subst_pure_scalar_expr(end, "__never__", end).is_some() {
+                        end.clone()
+                    } else {
+                        let end_name = format!("__td_end_{uid}");
+                        outer_stmts.push(Stmt::Let {
+                            is_mut: false,
+                            is_ghost: false,
+                            name: end_name.clone(),
+                            ty: None,
+                            init: Box::new(end.clone()),
+                            span: *rspan,
+                        });
+                        Expr::Path {
+                            segments: vec![end_name],
+                            span: *rspan,
+                        }
+                    };
+                let mk_lt_cond = |sp_c: Span| {
+                    Box::new(Expr::Binary {
+                        op: BinOp::Lt,
+                        lhs: Box::new(Expr::Path {
+                            segments: vec![idx_name.clone()],
+                            span: sp_c,
+                        }),
+                        rhs: Box::new(end_bound_expr.clone()),
+                        span: sp_c,
+                    })
+                };
+                let mk_inc_idx = |sp_c: Span| Stmt::Assign {
+                    target: idx_name.clone(),
+                    op: AssignOp::AddAssign,
+                    value: Box::new(Expr::IntLit {
+                        value: 1,
+                        unit: None,
+                        span: sp_c,
+                    }),
+                    span: sp_c,
+                };
+                for st in &self.stages[..drop_prefix_len] {
+                    if let TransducerStage::DropWhile { param, pred, span } = st {
+                        outer_stmts.push(Stmt::While {
+                            attrs: Vec::new(),
+                            label: None,
+                            cond: mk_lt_cond(*span),
+                            invariant: None,
+                            decreases: None,
+                            body: vec![
+                                Stmt::Let {
+                                    is_mut: false,
+                                    is_ghost: false,
+                                    name: param.clone(),
+                                    ty: None,
+                                    init: Box::new(Expr::Path {
+                                        segments: vec![idx_name.clone()],
+                                        span: *span,
+                                    }),
+                                    span: *span,
+                                },
+                                Stmt::If {
+                                    cond: Box::new(Expr::UnaryNot {
+                                        inner: Box::new(pred.clone()),
+                                        span: *span,
+                                    }),
+                                    then_body: vec![Stmt::Break {
+                                        label: None,
+                                        span: *span,
+                                    }],
+                                    else_body: Vec::new(),
+                                    span: *span,
+                                },
+                                mk_inc_idx(*span),
+                            ],
+                            span: *span,
+                        });
+                    }
+                }
+
+                // Try pure scalar expression composition first (`P(__td_i)` -> `__td_acc = F(__td_acc, M(__td_i))`)
+                // so zero temporary `Stmt::Let` stack slots pollute the 2-arm `CSEL` diamond!
+                let idx_path = Expr::Path {
+                    segments: vec![idx_name.clone()],
+                    span: *rspan,
+                };
+                let acc_path = Expr::Path {
+                    segments: vec![acc_name.clone()],
+                    span: sp,
+                };
+                let mut pure_ok = true;
+                let mut cur_expr = idx_path.clone();
+                let mut pure_filter: Option<(Expr, Span)> = None;
+                for st in rest {
+                    match st {
+                        TransducerStage::Filter { param, pred, span } => {
+                            if let Some(sub_p) =
+                                Self::subst_pure_scalar_expr(pred, param, &cur_expr)
+                            {
+                                pure_filter = Some((sub_p, *span));
+                            } else {
+                                pure_ok = false;
+                                break;
+                            }
+                        }
+                        TransducerStage::Map { param, body, .. } => {
+                            if let Some(sub_m) =
+                                Self::subst_pure_scalar_expr(body, param, &cur_expr)
+                            {
+                                cur_expr = sub_m;
+                            } else {
+                                pure_ok = false;
+                                break;
+                            }
+                        }
+                        _ => {
+                            pure_ok = false;
+                            break;
+                        }
+                    }
+                }
+                let pure_term_stmt: Option<Stmt> = if pure_ok {
+                    match &self.term {
+                        TransducerTerm::Fold {
+                            acc_param,
+                            elem_param,
+                            body,
+                            span,
+                            ..
+                        } => Self::subst_pure_scalar_expr(body, acc_param, &acc_path)
+                            .and_then(|b1| Self::subst_pure_scalar_expr(&b1, elem_param, &cur_expr))
+                            .map(|rhs_val| Stmt::Assign {
+                                target: acc_name.clone(),
+                                op: AssignOp::Assign,
+                                value: Box::new(rhs_val),
+                                span: *span,
+                            }),
+                        TransducerTerm::Sum(span) => Some(Stmt::Assign {
+                            target: acc_name.clone(),
+                            op: AssignOp::AddAssign,
+                            value: Box::new(cur_expr.clone()),
+                            span: *span,
+                        }),
+                        TransducerTerm::Count(span) => Some(Stmt::Assign {
+                            target: acc_name.clone(),
+                            op: AssignOp::AddAssign,
+                            value: Box::new(Expr::IntLit {
+                                value: 1,
+                                unit: None,
+                                span: *span,
+                            }),
+                            span: *span,
+                        }),
+                        _ => None,
+                    }
+                } else {
+                    None
+                };
+
+                if let Some(term_assign) = pure_term_stmt {
+                    let mut fast_body = Vec::with_capacity(2);
+                    if let Some((f_cond, f_span)) = pure_filter {
+                        fast_body.push(Stmt::If {
+                            cond: Box::new(f_cond),
+                            then_body: vec![term_assign],
+                            else_body: vec![Stmt::Assign {
+                                target: acc_name.clone(),
+                                op: AssignOp::Assign,
+                                value: Box::new(acc_path),
+                                span: f_span,
+                            }],
+                            span: f_span,
+                        });
+                    } else {
+                        fast_body.push(term_assign);
+                    }
+                    fast_body.push(mk_inc_idx(*rspan));
+                    outer_stmts.push(Stmt::While {
+                        attrs: Vec::new(),
+                        label: None,
+                        cond: mk_lt_cond(*rspan),
+                        invariant: None,
+                        decreases: None,
+                        body: fast_body,
+                        span: *rspan,
+                    });
+                    outer_stmts.push(Stmt::Expr {
+                        expr: Box::new(Expr::Path {
+                            segments: vec![acc_name],
+                            span: sp,
+                        }),
+                        span: sp,
+                    });
+                    return Expr::Block {
+                        stmts: outer_stmts,
+                        span: sp,
+                    };
+                }
+
+                // Compute variable names forward, then nest `Filter` as a 2-arm `if/else` diamond.
+                let mut stage_in_vars: Vec<String> = Vec::with_capacity(rest.len());
+                let mut cur_v = idx_name.clone();
+                for (ri, st) in rest.iter().enumerate() {
+                    stage_in_vars.push(cur_v.clone());
+                    if matches!(st, TransducerStage::Map { .. }) {
+                        cur_v = format!("__td_m_{uid}_{ri}");
+                    }
+                }
+                let final_v = cur_v;
+                let mut inner_stmts: Vec<Stmt> = match &self.term {
+                    TransducerTerm::Fold {
+                        acc_param,
+                        elem_param,
+                        body,
+                        span,
+                        ..
+                    } => vec![
+                        Stmt::Let {
+                            is_mut: false,
+                            is_ghost: false,
+                            name: acc_param.clone(),
+                            ty: None,
+                            init: Box::new(Expr::Path {
+                                segments: vec![acc_name.clone()],
+                                span: *span,
+                            }),
+                            span: *span,
+                        },
+                        Stmt::Let {
+                            is_mut: false,
+                            is_ghost: false,
+                            name: elem_param.clone(),
+                            ty: None,
+                            init: Box::new(Expr::Path {
+                                segments: vec![final_v],
+                                span: *span,
+                            }),
+                            span: *span,
+                        },
+                        Stmt::Assign {
+                            target: acc_name.clone(),
+                            op: AssignOp::Assign,
+                            value: Box::new(body.clone()),
+                            span: *span,
+                        },
+                    ],
+                    TransducerTerm::Sum(span) => vec![Stmt::Assign {
+                        target: acc_name.clone(),
+                        op: AssignOp::AddAssign,
+                        value: Box::new(Expr::Path {
+                            segments: vec![final_v],
+                            span: *span,
+                        }),
+                        span: *span,
+                    }],
+                    TransducerTerm::Count(span) => vec![Stmt::Assign {
+                        target: acc_name.clone(),
+                        op: AssignOp::AddAssign,
+                        value: Box::new(Expr::IntLit {
+                            value: 1,
+                            unit: None,
+                            span: *span,
+                        }),
+                        span: *span,
+                    }],
+                    _ => unreachable!(),
+                };
+
+                for (ri, st) in rest.iter().enumerate().rev() {
+                    let in_v = &stage_in_vars[ri];
+                    match st {
+                        TransducerStage::Map { param, body, span } => {
+                            let out_v = format!("__td_m_{uid}_{ri}");
+                            let mut next_inner = vec![
+                                Stmt::Let {
+                                    is_mut: false,
+                                    is_ghost: false,
+                                    name: param.clone(),
+                                    ty: None,
+                                    init: Box::new(Expr::Path {
+                                        segments: vec![in_v.clone()],
+                                        span: *span,
+                                    }),
+                                    span: *span,
+                                },
+                                Stmt::Let {
+                                    is_mut: false,
+                                    is_ghost: false,
+                                    name: out_v,
+                                    ty: None,
+                                    init: Box::new(body.clone()),
+                                    span: *span,
+                                },
+                            ];
+                            next_inner.extend(inner_stmts);
+                            inner_stmts = next_inner;
+                        }
+                        TransducerStage::Filter { param, pred, span } => {
+                            inner_stmts = vec![
+                                Stmt::Let {
+                                    is_mut: false,
+                                    is_ghost: false,
+                                    name: param.clone(),
+                                    ty: None,
+                                    init: Box::new(Expr::Path {
+                                        segments: vec![in_v.clone()],
+                                        span: *span,
+                                    }),
+                                    span: *span,
+                                },
+                                Stmt::If {
+                                    cond: Box::new(pred.clone()),
+                                    then_body: inner_stmts,
+                                    else_body: vec![Stmt::Assign {
+                                        target: acc_name.clone(),
+                                        op: AssignOp::Assign,
+                                        value: Box::new(Expr::Path {
+                                            segments: vec![acc_name.clone()],
+                                            span: *span,
+                                        }),
+                                        span: *span,
+                                    }],
+                                    span: *span,
+                                },
+                            ];
+                        }
+                        _ => {}
+                    }
+                }
+                inner_stmts.push(mk_inc_idx(*rspan));
+                outer_stmts.push(Stmt::While {
+                    attrs: Vec::new(),
+                    label: None,
+                    cond: mk_lt_cond(*rspan),
+                    invariant: None,
+                    decreases: None,
+                    body: inner_stmts,
+                    span: *rspan,
+                });
+                outer_stmts.push(Stmt::Expr {
+                    expr: Box::new(Expr::Path {
+                        segments: vec![acc_name],
+                        span: sp,
+                    }),
+                    span: sp,
+                });
+                return Expr::Block {
+                    stmts: outer_stmts,
+                    span: sp,
+                };
+            }
+        }
 
         let mut loop_body: Vec<Stmt> = Vec::new();
         let mut live_var = cur_var.clone();

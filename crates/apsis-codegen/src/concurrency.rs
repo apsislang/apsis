@@ -355,7 +355,12 @@ fn build_par_sum_helper(worker: &str) -> IrFunction {
         ],
         2,
     );
-    for (id, name) in [(0, "entry"), (1, "loop_hdr"), (2, "loop_body"), (3, "loop_exit")] {
+    for (id, name) in [
+        (0, "entry"),
+        (1, "loop_hdr"),
+        (2, "loop_body"),
+        (3, "loop_exit"),
+    ] {
         f.blocks.push(IrBlock {
             id,
             name: name.into(),
@@ -705,7 +710,12 @@ fn build_secret_zeroize_helper() -> IrFunction {
         vec![("sb".into(), IrType::I64, false)],
         1,
     );
-    for (id, name) in [(0, "entry"), (1, "zero_hdr"), (2, "zero_body"), (3, "zero_done")] {
+    for (id, name) in [
+        (0, "entry"),
+        (1, "zero_hdr"),
+        (2, "zero_body"),
+        (3, "zero_done"),
+    ] {
         f.blocks.push(IrBlock {
             id,
             name: name.into(),
@@ -1147,7 +1157,13 @@ fn build_chan_select2_helper() -> IrFunction {
         ],
         0,
     );
-    for (id, name) in [(0, "entry"), (1, "hit1"), (2, "check2"), (3, "hit2"), (4, "none")] {
+    for (id, name) in [
+        (0, "entry"),
+        (1, "hit1"),
+        (2, "check2"),
+        (3, "hit2"),
+        (4, "none"),
+    ] {
         f.blocks.push(IrBlock {
             id,
             name: name.into(),

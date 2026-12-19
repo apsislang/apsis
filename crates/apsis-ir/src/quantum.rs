@@ -78,8 +78,26 @@ impl QuantumSimulator {
         self.apply_1q(
             q,
             [
-                [Complex { re: inv_sqrt2, im: 0.0 }, Complex { re: inv_sqrt2, im: 0.0 }],
-                [Complex { re: inv_sqrt2, im: 0.0 }, Complex { re: -inv_sqrt2, im: 0.0 }],
+                [
+                    Complex {
+                        re: inv_sqrt2,
+                        im: 0.0,
+                    },
+                    Complex {
+                        re: inv_sqrt2,
+                        im: 0.0,
+                    },
+                ],
+                [
+                    Complex {
+                        re: inv_sqrt2,
+                        im: 0.0,
+                    },
+                    Complex {
+                        re: -inv_sqrt2,
+                        im: 0.0,
+                    },
+                ],
             ],
         );
     }
@@ -87,10 +105,7 @@ impl QuantumSimulator {
     pub fn apply_x(&mut self, q: usize) {
         self.apply_1q(
             q,
-            [
-                [Complex::ZERO, Complex::ONE],
-                [Complex::ONE, Complex::ZERO],
-            ],
+            [[Complex::ZERO, Complex::ONE], [Complex::ONE, Complex::ZERO]],
         );
     }
 

@@ -1,7 +1,7 @@
-use std::collections::{BTreeMap, BTreeSet};
 use crate::ast::*;
 use crate::diag::{Diagnostic, Span};
 use crate::smt;
+use std::collections::{BTreeMap, BTreeSet};
 
 #[derive(Debug, Clone, Default)]
 pub struct CheckSummary {
@@ -145,10 +145,8 @@ impl Checker {
 
     pub fn check_module(&mut self, module: &Module) -> Result<CheckSummary, Vec<Diagnostic>> {
         self.module_profiles = collect_profiles(&module.attrs);
-        self.module_no_ambient_effects = module
-            .attrs
-            .iter()
-            .any(|a| a.name == "no_ambient_effects");
+        self.module_no_ambient_effects =
+            module.attrs.iter().any(|a| a.name == "no_ambient_effects");
         for item in &module.items {
             match item {
                 Item::UnitDecl { name, .. } => {
@@ -183,7 +181,10 @@ impl Checker {
                         methods.iter().map(|m| m.name.clone()).collect(),
                     );
                 }
-                Item::ImportDecl { .. } | Item::ConstDecl { .. } | Item::ImplDecl { .. } | Item::FnDecl(_) => {}
+                Item::ImportDecl { .. }
+                | Item::ConstDecl { .. }
+                | Item::ImplDecl { .. }
+                | Item::FnDecl(_) => {}
             }
         }
 
@@ -233,7 +234,7 @@ impl Checker {
                     has_wcet: false,
                     has_zero_heap: true,
                     in_loop: false,
-            loop_labels: Vec::new(),
+                    loop_labels: Vec::new(),
                     in_ghost: false,
                     is_enclave: false,
                     authorize_role: None,
@@ -496,7 +497,10 @@ impl Checker {
         }
         if let Some(prof) = &safety_profile {
             for eff in &f.effects {
-                if matches!(eff.as_str(), "Infer" | "Entropy" | "Unsafe" | "Alloc" | "Net") {
+                if matches!(
+                    eff.as_str(),
+                    "Infer" | "Entropy" | "Unsafe" | "Alloc" | "Net"
+                ) {
                     self.diagnostics.push(Diagnostic::error(
                         "E0421",
                         format!(
@@ -725,7 +729,10 @@ impl Checker {
                 }
                 for (k, v) in &attr.args {
                     if k.as_deref() == Some("align") {
-                        if let Expr::IntLit { value, span: vspan, .. } = v {
+                        if let Expr::IntLit {
+                            value, span: vspan, ..
+                        } = v
+                        {
                             if *value <= 0 || (*value & (*value - 1)) != 0 {
                                 self.diagnostics.push(Diagnostic::error(
                                     "E0423",
@@ -868,8 +875,8 @@ impl Checker {
                 Ty::Tuple(elems)
             }
             "f32" | "f64" | "bf16" | "f16" | "fp8_e4m3" | "fp8_e5m2" | "mxfp4" | "i2" | "i4"
-            | "i8" | "i16" | "i32" | "i64" | "u1" | "u2" | "u8" | "u13" | "u16" | "u32"
-            | "u64" | "usize" => {
+            | "i8" | "i16" | "i32" | "i64" | "u1" | "u2" | "u8" | "u13" | "u16" | "u32" | "u64"
+            | "usize" => {
                 let unit = if let Some(first) = te.args.first() {
                     self.extract_unit_arg(first, te.span)
                 } else {
@@ -1317,7 +1324,9 @@ impl Checker {
                         if *w == 0 || *w > 64 {
                             self.diagnostics.push(Diagnostic::error(
                                 "E0430",
-                                format!("bitstring segment `{bname}:{w}` width must be in `1..=64`"),
+                                format!(
+                                    "bitstring segment `{bname}:{w}` width must be in `1..=64`"
+                                ),
                                 *sspan,
                             ));
                         }
@@ -1737,7 +1746,13 @@ impl Checker {
                     }
                     if let Some(inv) = invariant {
                         let inv_ty = self.check_expr(inv, scope, ctx);
-                        self.verify_assignable(&Ty::Named { name: "bool".to_string() }, &inv_ty, inv.span());
+                        self.verify_assignable(
+                            &Ty::Named {
+                                name: "bool".to_string(),
+                            },
+                            &inv_ty,
+                            inv.span(),
+                        );
                     }
                     if let Some(dec) = decreases {
                         let _ = self.check_expr(dec, scope, ctx);
@@ -1795,7 +1810,9 @@ impl Checker {
                                         stack.push(a);
                                     }
                                 }
-                                Pattern::IntLit(_, _) | Pattern::Range { .. } | Pattern::BitString { .. } => {}
+                                Pattern::IntLit(_, _)
+                                | Pattern::Range { .. }
+                                | Pattern::BitString { .. } => {}
                             }
                         }
                     }
@@ -1891,9 +1908,18 @@ impl Checker {
                                     },
                                 );
                             }
-                        } else if let Pattern::BitString { segments, span: pspan } = &arm.pattern {
-            self.verify_bitpat_segments(segments, *pspan, &mut arm_scope, ctx.in_ghost);
-        } else if let Pattern::Ident(b, pspan) = &arm.pattern {
+                        } else if let Pattern::BitString {
+                            segments,
+                            span: pspan,
+                        } = &arm.pattern
+                        {
+                            self.verify_bitpat_segments(
+                                segments,
+                                *pspan,
+                                &mut arm_scope,
+                                ctx.in_ghost,
+                            );
+                        } else if let Pattern::Ident(b, pspan) = &arm.pattern {
                             arm_scope.insert(
                                 b.clone(),
                                 VarBinding {
@@ -1915,7 +1941,13 @@ impl Checker {
                                     guard.span(),
                                 ));
                             }
-                            self.verify_assignable(&Ty::Named { name: "bool".to_string() }, &gty, guard.span());
+                            self.verify_assignable(
+                                &Ty::Named {
+                                    name: "bool".to_string(),
+                                },
+                                &gty,
+                                guard.span(),
+                            );
                         }
                         self.check_stmts(&arm.body, &mut arm_scope, ctx);
                     }
@@ -1949,7 +1981,11 @@ impl Checker {
                             *span,
                         ));
                     } else if let Some(lbl) = label {
-                        if !ctx.loop_labels.iter().any(|l| l.as_deref() == Some(lbl.as_str())) {
+                        if !ctx
+                            .loop_labels
+                            .iter()
+                            .any(|l| l.as_deref() == Some(lbl.as_str()))
+                        {
                             self.diagnostics.push(Diagnostic::error(
                                 "E0317",
                                 format!("unknown loop label `'{lbl}` in `break`"),
@@ -1966,7 +2002,11 @@ impl Checker {
                             *span,
                         ));
                     } else if let Some(lbl) = label {
-                        if !ctx.loop_labels.iter().any(|l| l.as_deref() == Some(lbl.as_str())) {
+                        if !ctx
+                            .loop_labels
+                            .iter()
+                            .any(|l| l.as_deref() == Some(lbl.as_str()))
+                        {
                             self.diagnostics.push(Diagnostic::error(
                                 "E0317",
                                 format!("unknown loop label `'{lbl}` in `continue`"),
@@ -1998,10 +2038,7 @@ impl Checker {
             return;
         }
         match (expected, actual) {
-            (
-                Ty::Scalar { unit: u_exp, .. },
-                Ty::Scalar { unit: u_act, .. },
-            ) if u_exp != u_act => {
+            (Ty::Scalar { unit: u_exp, .. }, Ty::Scalar { unit: u_act, .. }) if u_exp != u_act => {
                 self.diagnostics.push(Diagnostic::error(
                     "E0204",
                     format!(
@@ -2098,7 +2135,9 @@ impl Checker {
                 if e1 != e2 {
                     self.diagnostics.push(Diagnostic::error(
                         "E0319",
-                        format!("enum-indexed array type mismatch: expected `[{e1}]`, found `[{e2}]`"),
+                        format!(
+                            "enum-indexed array type mismatch: expected `[{e1}]`, found `[{e2}]`"
+                        ),
                         span,
                     ));
                 }
@@ -2121,9 +2160,7 @@ impl Checker {
                     span,
                 ));
             }
-            (Ty::Named { name: e_name }, actual_ty)
-                if self.distinct_types.contains_key(e_name) =>
-            {
+            (Ty::Named { name: e_name }, actual_ty) if self.distinct_types.contains_key(e_name) => {
                 let same = matches!(actual_ty, Ty::Named { name: a_name } if a_name == e_name);
                 if !same {
                     self.diagnostics.push(Diagnostic::error(
@@ -2253,7 +2290,9 @@ impl Checker {
                     if !seen_variants.insert(vname.clone()) {
                         self.diagnostics.push(Diagnostic::error(
                             "E0319",
-                            format!("duplicate enum variant `{vname}` in enum-indexed array literal"),
+                            format!(
+                                "duplicate enum variant `{vname}` in enum-indexed array literal"
+                            ),
                             *kspan,
                         ));
                     }
@@ -2397,9 +2436,7 @@ impl Checker {
                 span,
                 ..
             } => {
-                let base_ty = base
-                    .as_deref()
-                    .map(|b| self.check_expr(b, scope, ctx));
+                let base_ty = base.as_deref().map(|b| self.check_expr(b, scope, ctx));
                 let mut resolved_sname = path.first().cloned().unwrap_or_default();
                 if resolved_sname.is_empty() {
                     if let Some(Ty::Named { name }) = &base_ty {
@@ -2684,7 +2721,9 @@ impl Checker {
                                     stack.push(a);
                                 }
                             }
-                            Pattern::IntLit(_, _) | Pattern::Range { .. } | Pattern::BitString { .. } => {}
+                            Pattern::IntLit(_, _)
+                            | Pattern::Range { .. }
+                            | Pattern::BitString { .. } => {}
                         }
                     }
                 }
@@ -2759,9 +2798,13 @@ impl Checker {
                                 },
                             );
                         }
-                    } else if let Pattern::BitString { segments, span: pspan } = &arm.pattern {
-            self.verify_bitpat_segments(segments, *pspan, &mut arm_scope, ctx.in_ghost);
-        } else if let Pattern::Ident(b, pspan) = &arm.pattern {
+                    } else if let Pattern::BitString {
+                        segments,
+                        span: pspan,
+                    } = &arm.pattern
+                    {
+                        self.verify_bitpat_segments(segments, *pspan, &mut arm_scope, ctx.in_ghost);
+                    } else if let Pattern::Ident(b, pspan) = &arm.pattern {
                         arm_scope.insert(
                             b.clone(),
                             VarBinding {
@@ -2783,7 +2826,13 @@ impl Checker {
                                 guard.span(),
                             ));
                         }
-                        self.verify_assignable(&Ty::Named { name: "bool".to_string() }, &gty, guard.span());
+                        self.verify_assignable(
+                            &Ty::Named {
+                                name: "bool".to_string(),
+                            },
+                            &gty,
+                            guard.span(),
+                        );
                     }
                     if let Some((last, init_stmts)) = arm.body.split_last() {
                         self.check_stmts(init_stmts, &mut arm_scope, ctx);
@@ -2970,7 +3019,10 @@ impl Checker {
                             return underlying.clone();
                         }
                     }
-                    if let Some(sig) = self.impl_methods.get(&(name.clone(), method.clone())).cloned()
+                    if let Some(sig) = self
+                        .impl_methods
+                        .get(&(name.clone(), method.clone()))
+                        .cloned()
                     {
                         for eff in &sig.effects {
                             if !ctx.caller_effects.contains(eff) {
@@ -3097,8 +3149,9 @@ impl Checker {
                 for a in args {
                     if a.mode == ArgMode::Inout {
                         if let Some(place) = extract_place_path(&a.expr) {
-                            if let Some(prev) =
-                                inout_places.iter().find(|p| place_paths_may_overlap(p, &place))
+                            if let Some(prev) = inout_places
+                                .iter()
+                                .find(|p| place_paths_may_overlap(p, &place))
                             {
                                 self.diagnostics.push(Diagnostic::error(
                                     "E0304",
@@ -3141,7 +3194,9 @@ impl Checker {
                     return self.check_call_arg(&args[0], scope, ctx);
                 }
 
-                if matches!(callee_name.as_str(), "__range_excl" | "__range_incl") && args.len() == 2 {
+                if matches!(callee_name.as_str(), "__range_excl" | "__range_incl")
+                    && args.len() == 2
+                {
                     let _ = self.check_call_arg(&args[0], scope, ctx);
                     let _ = self.check_call_arg(&args[1], scope, ctx);
                     return Ty::Array {
@@ -3153,7 +3208,9 @@ impl Checker {
                     };
                 }
 
-                if matches!(callee_name.as_str(), "bswap16" | "bswap32" | "bswap64") && args.len() == 1 {
+                if matches!(callee_name.as_str(), "bswap16" | "bswap32" | "bswap64")
+                    && args.len() == 1
+                {
                     let _ = self.check_call_arg(&args[0], scope, ctx);
                     return Ty::Scalar {
                         base: "i64".to_string(),
@@ -3316,12 +3373,8 @@ impl Checker {
                         };
                     }
                     // Native `!FS` file I/O (capability-gated, blocked by @no_ambient_effects / @enclave / freestanding)
-                    "fs_write_str"
-                    | "fs_read_len"
-                    | "fs_read_byte"
-                    | "fs_exists"
-                    | "fs_read_arena_u8"
-                    | "fs_write_arena_u32" => {
+                    "fs_write_str" | "fs_read_len" | "fs_read_byte" | "fs_exists"
+                    | "fs_read_arena_u8" | "fs_write_arena_u32" => {
                         if !ctx.caller_effects.contains("FS") {
                             self.diagnostics.push(Diagnostic::error(
                                 "E0401",
@@ -3361,7 +3414,10 @@ impl Checker {
                     }
                     "arena_push" | "arena_get" | "arena_len" | "arena_cap" | "len" | "str_len"
                     | "str_byte_at" => {
-                        if callee_name == "arena_get" && arg_tys.len() >= 2 && arg_tys[1].1.is_secret() {
+                        if callee_name == "arena_get"
+                            && arg_tys.len() >= 2
+                            && arg_tys[1].1.is_secret()
+                        {
                             self.diagnostics.push(Diagnostic::error(
                                 "E0406",
                                 "Constant-Time violation: cannot index `~Arena` with `Secret` offset (cache-timing leak)",
@@ -3374,7 +3430,10 @@ impl Checker {
                         };
                     }
                     "arena_set" | "arena_reset" | "arena_free" => {
-                        if callee_name == "arena_set" && arg_tys.len() >= 2 && arg_tys[1].1.is_secret() {
+                        if callee_name == "arena_set"
+                            && arg_tys.len() >= 2
+                            && arg_tys[1].1.is_secret()
+                        {
                             self.diagnostics.push(Diagnostic::error(
                                 "E0406",
                                 "Constant-Time violation: cannot index `~Arena` with `Secret` offset (cache-timing leak)",
@@ -3390,7 +3449,10 @@ impl Checker {
                         };
                     }
                     "place_push" | "place_get" | "place_len" | "place_cap" | "place_dma_copy" => {
-                        if callee_name == "place_get" && arg_tys.len() >= 2 && arg_tys[1].1.is_secret() {
+                        if callee_name == "place_get"
+                            && arg_tys.len() >= 2
+                            && arg_tys[1].1.is_secret()
+                        {
                             self.diagnostics.push(Diagnostic::error(
                                 "E0406",
                                 "Constant-Time violation: cannot index `~Place` with `Secret` offset (cache-timing leak)",
@@ -3403,7 +3465,10 @@ impl Checker {
                         };
                     }
                     "place_set" | "place_reset" | "place_free" => {
-                        if callee_name == "place_set" && arg_tys.len() >= 2 && arg_tys[1].1.is_secret() {
+                        if callee_name == "place_set"
+                            && arg_tys.len() >= 2
+                            && arg_tys[1].1.is_secret()
+                        {
                             self.diagnostics.push(Diagnostic::error(
                                 "E0406",
                                 "Constant-Time violation: cannot index `~Place` with `Secret` offset (cache-timing leak)",
@@ -3717,7 +3782,10 @@ impl Checker {
                         }
                         self.diagnostics.push(Diagnostic::error(
                             "E0211",
-                            format!("`transpose` requires a rank-2 tensor, found shape {:?}", shape),
+                            format!(
+                                "`transpose` requires a rank-2 tensor, found shape {:?}",
+                                shape
+                            ),
                             *span,
                         ));
                     }
@@ -3786,9 +3854,7 @@ impl Checker {
                     if arg_tys.len() == 1 {
                         self.verify_assignable(&underlying, &arg_tys[0].1, arg_tys[0].0);
                     }
-                    return Ty::Named {
-                        name: callee_name,
-                    };
+                    return Ty::Named { name: callee_name };
                 }
 
                 if let Some(base) = callee_name.strip_prefix("adjoint_") {
@@ -3829,15 +3895,21 @@ impl Checker {
                             *span,
                         ));
                     }
-                    self.check_envelope_call(&ctx.fn_name, &ctx.envelope, &callee_name, &sig, *span);
+                    self.check_envelope_call(
+                        &ctx.fn_name,
+                        &ctx.envelope,
+                        &callee_name,
+                        &sig,
+                        *span,
+                    );
 
                     // Academic AURA: `@authorize(Role)` principal authorization gate (E0425)
                     if let Some(req_role) = &sig.authorize_role {
                         let caller_authorized = ctx.is_enclave
                             || ctx.authorize_role.as_deref() == Some(req_role.as_str())
-                            || arg_tys.iter().any(|(_, ty)| {
-                                matches!(ty, Ty::Linear { name } if name == "Grant")
-                            });
+                            || arg_tys.iter().any(
+                                |(_, ty)| matches!(ty, Ty::Linear { name } if name == "Grant"),
+                            );
                         if !caller_authorized {
                             self.diagnostics.push(Diagnostic::error(
                                 "E0425",
@@ -3867,9 +3939,10 @@ impl Checker {
                     }
 
                     let touches_world = sig.is_enclave
-                        || sig.effects.iter().any(|e| {
-                            matches!(e.as_str(), "Actuator" | "DB" | "Net" | "MMIO")
-                        });
+                        || sig
+                            .effects
+                            .iter()
+                            .any(|e| matches!(e.as_str(), "Actuator" | "DB" | "Net" | "MMIO"));
 
                     let mut provided = vec![false; sig.params.len()];
                     for (idx, ((aspan, aty), call_arg)) in
@@ -3911,7 +3984,9 @@ impl Checker {
                             .map(|(_, pty)| pty.is_epistemically_unverified())
                             .unwrap_or(false);
 
-                        if touches_world && aty.is_epistemically_unverified() && !param_expects_claim
+                        if touches_world
+                            && aty.is_epistemically_unverified()
+                            && !param_expects_claim
                         {
                             self.diagnostics.push(Diagnostic::error(
                                 "E0403",
@@ -4048,12 +4123,13 @@ impl Checker {
 
     fn check_binary_inner(&mut self, op: BinOp, lt: Ty, rt: Ty, span: Span) -> Ty {
         match op {
-            BinOp::Add | BinOp::Sub | BinOp::WrapAdd | BinOp::WrapSub | BinOp::SatAdd | BinOp::SatSub => {
-                if let (
-                    Ty::Scalar { base, unit: u1 },
-                    Ty::Scalar { unit: u2, .. },
-                ) = (&lt, &rt)
-                {
+            BinOp::Add
+            | BinOp::Sub
+            | BinOp::WrapAdd
+            | BinOp::WrapSub
+            | BinOp::SatAdd
+            | BinOp::SatSub => {
+                if let (Ty::Scalar { base, unit: u1 }, Ty::Scalar { unit: u2, .. }) = (&lt, &rt) {
                     if u1 != u2 {
                         self.diagnostics.push(Diagnostic::error(
                             "E0204",
@@ -4098,10 +4174,7 @@ impl Checker {
                 lt
             }
             BinOp::Mul | BinOp::WrapMul | BinOp::SatMul => match (&lt, &rt) {
-                (
-                    Ty::Scalar { base, unit: u1 },
-                    Ty::Scalar { unit: u2, .. },
-                ) => Ty::Scalar {
+                (Ty::Scalar { base, unit: u1 }, Ty::Scalar { unit: u2, .. }) => Ty::Scalar {
                     base: base.clone(),
                     unit: combine_units(u1, u2, 1),
                 },
@@ -4133,11 +4206,7 @@ impl Checker {
                     }
                 }
                 (
-                    Ty::Pose {
-                        from,
-                        to,
-                        unit: u1,
-                    },
+                    Ty::Pose { from, to, unit: u1 },
                     Ty::SpatialVec {
                         kind,
                         space,
@@ -4192,11 +4261,7 @@ impl Checker {
                 _ => Ty::Unknown,
             },
             BinOp::Div => {
-                if let (
-                    Ty::Scalar { base, unit: u1 },
-                    Ty::Scalar { unit: u2, .. },
-                ) = (&lt, &rt)
-                {
+                if let (Ty::Scalar { base, unit: u1 }, Ty::Scalar { unit: u2, .. }) = (&lt, &rt) {
                     return Ty::Scalar {
                         base: base.clone(),
                         unit: combine_units(u1, u2, -1),
@@ -4212,10 +4277,7 @@ impl Checker {
                     _ => BinOp::Div,
                 };
                 match (&lt, &rt) {
-                    (
-                        Ty::Array { elem: e1, len: l1 },
-                        Ty::Array { elem: e2, len: l2 },
-                    ) => {
+                    (Ty::Array { elem: e1, len: l1 }, Ty::Array { elem: e2, len: l2 }) => {
                         if let (Some(n1), Some(n2)) = (l1, l2) {
                             if n1 != n2 {
                                 self.diagnostics.push(Diagnostic::error(
@@ -4227,21 +4289,36 @@ impl Checker {
                                 ));
                             }
                         }
-                        let res_elem = self.check_binary_inner(scalar_op, (**e1).clone(), (**e2).clone(), span);
+                        let res_elem = self.check_binary_inner(
+                            scalar_op,
+                            (**e1).clone(),
+                            (**e2).clone(),
+                            span,
+                        );
                         Ty::Array {
                             elem: Box::new(res_elem),
                             len: l1.or(*l2),
                         }
                     }
                     (Ty::Array { elem, len }, other) => {
-                        let res_elem = self.check_binary_inner(scalar_op, (**elem).clone(), other.clone(), span);
+                        let res_elem = self.check_binary_inner(
+                            scalar_op,
+                            (**elem).clone(),
+                            other.clone(),
+                            span,
+                        );
                         Ty::Array {
                             elem: Box::new(res_elem),
                             len: *len,
                         }
                     }
                     (other, Ty::Array { elem, len }) => {
-                        let res_elem = self.check_binary_inner(scalar_op, other.clone(), (**elem).clone(), span);
+                        let res_elem = self.check_binary_inner(
+                            scalar_op,
+                            other.clone(),
+                            (**elem).clone(),
+                            span,
+                        );
                         Ty::Array {
                             elem: Box::new(res_elem),
                             len: *len,
@@ -4296,7 +4373,10 @@ impl Checker {
             if seg.width == 0 || seg.width > 64 {
                 self.diagnostics.push(Diagnostic::error(
                     "E0430",
-                    format!("bitstring pattern segment width `{}` must be in `1..=64`", seg.width),
+                    format!(
+                        "bitstring pattern segment width `{}` must be in `1..=64`",
+                        seg.width
+                    ),
                     seg.span,
                 ));
             }
@@ -4321,7 +4401,9 @@ impl Checker {
         if total_bits == 0 || total_bits > 64 {
             self.diagnostics.push(Diagnostic::error(
                 "E0430",
-                format!("bitstring pattern total width must be in `1..=64` bits (found {total_bits})"),
+                format!(
+                    "bitstring pattern total width must be in `1..=64` bits (found {total_bits})"
+                ),
                 span,
             ));
         }
@@ -4459,7 +4541,9 @@ impl Checker {
                 other => {
                     self.diagnostics.push(Diagnostic::error(
                         "E0520",
-                        format!("unknown loop attribute `@{other}` (expected `@simd` or `@unroll(N)`)"),
+                        format!(
+                            "unknown loop attribute `@{other}` (expected `@simd` or `@unroll(N)`)"
+                        ),
                         attr.span,
                     ));
                 }
@@ -4699,7 +4783,9 @@ struct EnvelopeSpec {
 
 impl EnvelopeSpec {
     fn period_us(&self) -> Option<f64> {
-        self.rate_hz.filter(|&hz| hz > 0.0).map(|hz| 1_000_000.0 / hz)
+        self.rate_hz
+            .filter(|&hz| hz > 0.0)
+            .map(|hz| 1_000_000.0 / hz)
     }
 
     fn effective_time_ceiling_us(&self) -> Option<f64> {
@@ -4943,8 +5029,20 @@ fn eval_static_const_i64(expr: &Expr, env: &BTreeMap<String, i64>) -> Option<i64
                 BinOp::Add => l.checked_add(r),
                 BinOp::Sub => l.checked_sub(r),
                 BinOp::Mul => l.checked_mul(r),
-                BinOp::Div => if r == 0 { None } else { l.checked_div(r) },
-                BinOp::Rem => if r == 0 { None } else { l.checked_rem(r) },
+                BinOp::Div => {
+                    if r == 0 {
+                        None
+                    } else {
+                        l.checked_div(r)
+                    }
+                }
+                BinOp::Rem => {
+                    if r == 0 {
+                        None
+                    } else {
+                        l.checked_rem(r)
+                    }
+                }
                 BinOp::BitAnd => Some(l & r),
                 BinOp::BitOr => Some(l | r),
                 BinOp::BitXor => Some(l ^ r),
@@ -4962,8 +5060,12 @@ fn eval_static_const_bool(expr: &Expr, env: &BTreeMap<String, i64>) -> Option<bo
         Expr::BoolLit { value, .. } => Some(*value),
         Expr::UnaryNot { inner, .. } => Some(!eval_static_const_bool(inner, env)?),
         Expr::Binary { op, lhs, rhs, .. } => match op {
-            BinOp::And => Some(eval_static_const_bool(lhs, env)? && eval_static_const_bool(rhs, env)?),
-            BinOp::Or => Some(eval_static_const_bool(lhs, env)? || eval_static_const_bool(rhs, env)?),
+            BinOp::And => {
+                Some(eval_static_const_bool(lhs, env)? && eval_static_const_bool(rhs, env)?)
+            }
+            BinOp::Or => {
+                Some(eval_static_const_bool(lhs, env)? || eval_static_const_bool(rhs, env)?)
+            }
             BinOp::Eq | BinOp::NotEq | BinOp::Lt | BinOp::LtEq | BinOp::Gt | BinOp::GtEq => {
                 let l = eval_static_const_i64(lhs, env)?;
                 let r = eval_static_const_i64(rhs, env)?;
@@ -5110,9 +5212,7 @@ fn collect_declared_and_used_locals(
                     }
                 }
             }
-            Stmt::BitLet {
-                segments, init, ..
-            } => {
+            Stmt::BitLet { segments, init, .. } => {
                 visit_expr(init, declared, used);
                 for (n, _, sp) in segments {
                     if n != "_" {
@@ -5298,9 +5398,9 @@ fn estimate_expr_cycles(expr: &Expr) -> u64 {
         | Expr::BoolLit { .. }
         | Expr::Path { .. }
         | Expr::EmbedFile { .. } => 1,
-        Expr::UnaryNeg { inner, .. }
-        | Expr::UnaryNot { inner, .. }
-        | Expr::Try { inner, .. } => 1 + estimate_expr_cycles(inner),
+        Expr::UnaryNeg { inner, .. } | Expr::UnaryNot { inner, .. } | Expr::Try { inner, .. } => {
+            1 + estimate_expr_cycles(inner)
+        }
         Expr::Binary { op, lhs, rhs, .. } => {
             let op_cost = match op {
                 BinOp::Mul => 3,
@@ -5352,17 +5452,19 @@ fn estimate_expr_cycles(expr: &Expr) -> u64 {
         }
         Expr::StructInit { fields, base, .. } => {
             base.as_ref().map_or(0, |b| estimate_expr_cycles(b))
-                + fields.iter().map(|(_, e)| estimate_expr_cycles(e)).sum::<u64>()
+                + fields
+                    .iter()
+                    .map(|(_, e)| estimate_expr_cycles(e))
+                    .sum::<u64>()
         }
-        Expr::EnumArrayLit { entries, .. } => {
-            entries.iter().map(|(_, e, _)| estimate_expr_cycles(e)).sum()
-        }
-        Expr::BitPack { segments, .. } => {
-            segments
-                .iter()
-                .map(|(e, _, _)| 2 + estimate_expr_cycles(e))
-                .sum()
-        }
+        Expr::EnumArrayLit { entries, .. } => entries
+            .iter()
+            .map(|(_, e, _)| estimate_expr_cycles(e))
+            .sum(),
+        Expr::BitPack { segments, .. } => segments
+            .iter()
+            .map(|(e, _, _)| 2 + estimate_expr_cycles(e))
+            .sum(),
         Expr::InferredVariant { payload, .. } => {
             1 + payload.as_ref().map_or(0, |p| estimate_expr_cycles(p))
         }
@@ -5459,17 +5561,21 @@ impl InferCtx {
         self.struct_fields.contains_key(name) || self.enum_names.contains(name)
     }
 
-    fn infer_expr_type<'a>(&'a self, e: &'a Expr, locals: &'a BTreeMap<String, String>) -> Option<&'a str> {
+    fn infer_expr_type<'a>(
+        &'a self,
+        e: &'a Expr,
+        locals: &'a BTreeMap<String, String>,
+    ) -> Option<&'a str> {
         match e {
             Expr::Path { segments, .. } if segments.len() == 1 => {
                 locals.get(&segments[0]).map(String::as_str)
             }
-            Expr::Path { segments, .. } if segments.len() == 2 && self.enum_names.contains(&segments[0]) => {
+            Expr::Path { segments, .. }
+                if segments.len() == 2 && self.enum_names.contains(&segments[0]) =>
+            {
                 Some(segments[0].as_str())
             }
-            Expr::StructInit {
-                path, base, ..
-            } => {
+            Expr::StructInit { path, base, .. } => {
                 if let Some(first) = path.first() {
                     Some(first.as_str())
                 } else if let Some(b) = base.as_deref() {
@@ -5482,7 +5588,9 @@ impl InferCtx {
                 Expr::Path { segments, .. } if segments.len() == 1 => {
                     self.fn_rets.get(&segments[0]).map(String::as_str)
                 }
-                Expr::Path { segments, .. } if segments.len() == 2 && self.enum_names.contains(&segments[0]) => {
+                Expr::Path { segments, .. }
+                    if segments.len() == 2 && self.enum_names.contains(&segments[0]) =>
+                {
                     Some(segments[0].as_str())
                 }
                 _ => None,
@@ -5594,9 +5702,7 @@ fn resolve_stmts_inferred(
             Stmt::Return { expr: Some(e), .. } => {
                 resolve_expr_inferred(e, ret_ty, locals, ctx);
             }
-            Stmt::Expr { expr, .. }
-            | Stmt::Defer { expr, .. }
-            | Stmt::ErrDefer { expr, .. } => {
+            Stmt::Expr { expr, .. } | Stmt::Defer { expr, .. } | Stmt::ErrDefer { expr, .. } => {
                 resolve_expr_inferred(expr, None, locals, ctx);
             }
             Stmt::If {
@@ -5836,9 +5942,7 @@ fn resolve_expr_inferred(
                 resolve_expr_inferred(rhs, None, locals, ctx);
             }
         }
-        Expr::UnaryNeg { inner, .. }
-        | Expr::UnaryNot { inner, .. }
-        | Expr::Try { inner, .. } => {
+        Expr::UnaryNeg { inner, .. } | Expr::UnaryNot { inner, .. } | Expr::Try { inner, .. } => {
             resolve_expr_inferred(inner, None, locals, ctx);
         }
         Expr::FieldAccess { receiver, .. } => {

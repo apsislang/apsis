@@ -1,14 +1,19 @@
-//! Zero-dependency WebAssembly & C-ABI bridge for the Apsis compiler, SMT verifier, and VM.
+//! Zero-dependency WebAssembly & C-ABI bridge for the Apsis compiler, SMT verifier,
+//! O3 IR optimizer, 18-target zero-LLVM code generator, and multi-ISA hardware emulators.
 //!
 //! Compile for browsers with:
 //! `cargo build -p apsis-wasm --target wasm32-unknown-unknown --release`
 
+use apsis_codegen::{
+    arm64_emu, bin_lift, emit_target_binary, gpu, qasm, qir, r1cs, rv64_emu, x86_64_emu, Target,
+};
+use apsis_core::{ast::Item, check_source, sha256::sha256};
+use apsis_ir::{lower_module, IrModule, Timeline, Val, Vm};
 use std::alloc::{alloc, dealloc, Layout};
-use apsis_core::check_source;
-use apsis_ir::{lower_module, Timeline, Val, Vm};
 
-/// Check, SMT-verify, lower to `ApsisIR`, optimize, and execute `main()` on the Apsis VM.
-/// Returns a compact JSON string with diagnostics, summary counts, stdout lines, and return value.
+/// Check, SMT-verify, lower to `ApsisIR`, optimize at O3, execute `main()` on the Apsis VM,
+/// and synthesize live multi-target inspector views (`O3 ApsisIR`, `ARM64/x86_64/RV64/Wasm32`,
+/// `GPU PTX/WGSL/Metal`, `Quantum QASM3/QIR & R1CS`, and `SMT-LIB2`).
 pub fn check_and_run_json(source: &str) -> String {
     match check_source(source) {
         Ok((ast, summary)) => {
@@ -24,8 +29,14 @@ pub fn check_and_run_json(source: &str) -> String {
                 ("(no main)".to_string(), None)
             };
             let stdout_joined = vm.timeline.stdout_log.join("\n");
+            let ir_dump = ir.dump();
+            let native_dump = render_native_inspector(&ir, has_main);
+            let gpu_dump = render_gpu_inspector(&ir);
+            let qasm_dump = render_quantum_and_wasm_inspector(&ast, &ir);
+            let smt_dump = render_smt_inspector(&ast, &summary);
+
             format!(
-                "{{\"ok\":{},\"types\":{},\"functions\":{},\"contracts\":{},\"units\":{},\"spaces\":{},\"result\":\"{}\",\"stdout\":\"{}\",\"error\":\"{}\"}}",
+                "{{\"ok\":{},\"types\":{},\"functions\":{},\"contracts\":{},\"units\":{},\"spaces\":{},\"result\":\"{}\",\"stdout\":\"{}\",\"error\":\"\",\"ir\":\"{}\",\"native\":\"{}\",\"gpu\":\"{}\",\"qasm\":\"{}\",\"smt\":\"{}\"}}",
                 run_err.is_none(),
                 summary.types,
                 summary.functions,
@@ -34,7 +45,16 @@ pub fn check_and_run_json(source: &str) -> String {
                 summary.spaces,
                 escape_json(&ret_str),
                 escape_json(&stdout_joined),
-                escape_json(run_err.as_deref().unwrap_or("")),
+                escape_json(&ir_dump),
+                escape_json(&native_dump),
+                escape_json(&gpu_dump),
+                escape_json(&qasm_dump),
+                escape_json(&smt_dump),
+            )
+            .replacen(
+                "\"error\":\"\"",
+                &format!("\"error\":\"{}\"", escape_json(run_err.as_deref().unwrap_or(""))),
+                1,
             )
         }
         Err(diags) => {
@@ -43,11 +63,235 @@ pub fn check_and_run_json(source: &str) -> String {
                 .map(|d| format!("[{}] line {}: {}", d.kind, d.span.line, d.message))
                 .collect();
             format!(
-                "{{\"ok\":false,\"types\":0,\"functions\":0,\"contracts\":0,\"units\":0,\"spaces\":0,\"result\":\"\",\"stdout\":\"\",\"error\":\"{}\"}}",
+                "{{\"ok\":false,\"types\":0,\"functions\":0,\"contracts\":0,\"units\":0,\"spaces\":0,\"result\":\"\",\"stdout\":\"\",\"error\":\"{}\",\"ir\":\"\",\"native\":\"\",\"gpu\":\"\",\"qasm\":\"\",\"smt\":\"\"}}",
                 escape_json(&rendered.join("\n"))
             )
         }
     }
+}
+
+fn hex_digest(bytes: &[u8]) -> String {
+    let d = sha256(bytes);
+    let mut s = String::with_capacity(64);
+    for b in d {
+        use std::fmt::Write;
+        let _ = write!(&mut s, "{b:02x}");
+    }
+    s
+}
+
+fn render_native_inspector(ir: &IrModule, has_main: bool) -> String {
+    use std::fmt::Write;
+    let mut out = String::from("; === Zero-LLVM Multi-ISA Native Machine-Code Synthesis ===\n");
+
+    let arm_elf = emit_target_binary(ir, Target::LinuxArm64);
+    let arm_raw = emit_target_binary(ir, Target::FreestandingArm64);
+    let x86_elf = emit_target_binary(ir, Target::LinuxX86_64);
+    let rv_raw = emit_target_binary(ir, Target::FreestandingRiscv64);
+    let wasm_bin = emit_target_binary(ir, Target::Wasm32);
+
+    if let Ok(b) = &arm_elf {
+        let _ = writeln!(
+            &mut out,
+            "; Linux ARM64 ELF64    : {:>5} bytes | sha256: {}...",
+            b.len(),
+            &hex_digest(b)[..24]
+        );
+    }
+    if let Ok(b) = &x86_elf {
+        let _ = writeln!(
+            &mut out,
+            "; Linux x86_64 ELF64   : {:>5} bytes | sha256: {}...",
+            b.len(),
+            &hex_digest(b)[..24]
+        );
+    }
+    if let Ok(b) = &rv_raw {
+        let _ = writeln!(
+            &mut out,
+            "; Bare-Metal RV64IMFD  : {:>5} bytes | sha256: {}...",
+            b.len(),
+            &hex_digest(b)[..24]
+        );
+    }
+    if let Ok(b) = &wasm_bin {
+        let _ = writeln!(
+            &mut out,
+            "; WebAssembly (Wasm32) : {:>5} bytes | sha256: {}...",
+            b.len(),
+            &hex_digest(b)[..24]
+        );
+    }
+
+    if has_main {
+        let mut emu_notes = Vec::new();
+        if let Ok(raw) = &arm_raw {
+            if let Ok(v) = arm64_emu::execute_freestanding_arm64(raw, 200_000) {
+                emu_notes.push(format!("ARM64={v}"));
+            }
+        }
+        if let Ok(elf) = &x86_elf {
+            if let Ok(res) = x86_64_emu::run_linux_x86_64_elf(elf, 200_000) {
+                emu_notes.push(format!("x86_64={}", res.exit_code));
+            }
+        }
+        if let Ok(raw) = &rv_raw {
+            let mut cpu = rv64_emu::Rv64Emu::new(raw, 128 * 1024);
+            if let Ok(v) = cpu.run(200_000) {
+                emu_notes.push(format!("RV64IMFD={v}"));
+            }
+        }
+        if !emu_notes.is_empty() {
+            let _ = writeln!(
+                &mut out,
+                "; In-Browser Hardware Emulators : {}",
+                emu_notes.join(" | ")
+            );
+        }
+    }
+
+    out.push('\n');
+    if let Ok(elf) = &arm_elf {
+        match bin_lift::lift_binary_to_apsis(elf) {
+            Ok(lifted) => {
+                let _ = writeln!(
+                    &mut out,
+                    "// Disassembled {} ({} fns, {} instructions):",
+                    lifted.arch.label(),
+                    lifted.fn_count,
+                    lifted.inst_count
+                );
+                for line in lifted.apsis_source.lines() {
+                    let t = line.trim();
+                    if t.starts_with("fn ") || t.starts_with("// 0x") || t == "}" {
+                        let _ = writeln!(&mut out, "{line}");
+                    }
+                }
+            }
+            Err(_) => {
+                if let Ok(raw) = &arm_raw {
+                    let _ = writeln!(
+                        &mut out,
+                        "// Freestanding ARMv8-A 32-bit Instruction Words ({} bytes):",
+                        raw.len()
+                    );
+                    for (idx, chunk) in raw.chunks_exact(4).take(96).enumerate() {
+                        let w = u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
+                        let _ = writeln!(&mut out, "  0x{:04x}:  0x{w:08x}", idx * 4);
+                    }
+                }
+            }
+        }
+    } else if let Err(e) = arm_elf {
+        let _ = writeln!(&mut out, "; Native ARM64 emission note: {e}");
+    }
+    out
+}
+
+fn render_gpu_inspector(ir: &IrModule) -> String {
+    let mut out = String::new();
+    match gpu::emit_webgpu_wgsl(ir) {
+        Ok(wgsl) => {
+            out.push_str("// === 1. WebGPU WGSL 1.0 Compute Shader ===\n");
+            out.push_str(&wgsl);
+            out.push('\n');
+        }
+        Err(e) => {
+            out.push_str(&format!("// WebGPU WGSL note: {e}\n\n"));
+        }
+    }
+    if let Ok(ptx) = gpu::emit_nvidia_ptx(ir) {
+        out.push_str("\n// === 2. NVIDIA PTX 8.0 (sm_90) Kernel ===\n");
+        out.push_str(&ptx);
+        out.push('\n');
+    }
+    if let Ok(msl) = gpu::emit_apple_metal(ir) {
+        out.push_str("\n// === 3. Apple Metal Shading Language (MSL) ===\n");
+        out.push_str(&msl);
+    }
+    out
+}
+
+fn render_quantum_and_wasm_inspector(ast: &apsis_core::ast::Module, ir: &IrModule) -> String {
+    use std::fmt::Write;
+    let has_quantum = ast.items.iter().any(|it| match it {
+        Item::FnDecl(f) => {
+            f.attrs.iter().any(|a| a.name == "quantum") || f.effects.iter().any(|e| e == "QPU")
+        }
+        _ => false,
+    });
+    let mut out = String::new();
+    if has_quantum {
+        out.push_str("// === OpenQASM 3.0 Hardware Circuit ===\n");
+        out.push_str(&qasm::emit_openqasm3(ir));
+        out.push_str("\n// === QIR 1.0 Base Profile (LLVM IR) ===\n");
+        out.push_str(&qir::emit_qir(ir));
+    } else {
+        out.push_str("// === OpenQASM 3.0 & QIR 1.0 + BN254 R1CS + Wasm32 ===\n");
+        out.push_str("// Tip: select the `Quantum with_ancilla` preset (or mark a function `@quantum` with `!QPU`) to view synthesized OpenQASM 3.0 & QIR 1.0 circuits.\n\n");
+        if let Ok(zk) = r1cs::emit_zk_r1cs(ir) {
+            out.push_str("// --- BN254 Zero-Knowledge R1CS Circuit ---\n");
+            let preview: String = zk.lines().take(28).collect::<Vec<_>>().join("\n");
+            out.push_str(&preview);
+            out.push_str("\n\n");
+        }
+        if let Ok(wasm) = emit_target_binary(ir, Target::Wasm32) {
+            let _ = writeln!(
+                &mut out,
+                "// --- Direct Wasm32 Binary ({} bytes, magic \\0asm v1) ---",
+                wasm.len()
+            );
+            for (row, chunk) in wasm.chunks(16).take(16).enumerate() {
+                let hex: Vec<String> = chunk.iter().map(|b| format!("{b:02x}")).collect();
+                let _ = writeln!(&mut out, "  {:04x}: {}", row * 16, hex.join(" "));
+            }
+        }
+    }
+    out
+}
+
+fn render_smt_inspector(
+    ast: &apsis_core::ast::Module,
+    summary: &apsis_core::checker::CheckSummary,
+) -> String {
+    use std::fmt::Write;
+    let mut out = String::new();
+    let _ = writeln!(
+        &mut out,
+        "; === Apsis Formal Verification Engine (`omega` + `grind` + `cc` + `calc` + SPARK AoRTE) ==="
+    );
+    let _ = writeln!(
+        &mut out,
+        "; Verified: {} types | {} functions | {} contracts | {} SI units | {} 3D coordinate spaces\n",
+        summary.types,
+        summary.functions,
+        summary.contracts_verified,
+        summary.units,
+        summary.spaces
+    );
+    let mut count = 0usize;
+    for item in &ast.items {
+        if let Item::FnDecl(f) = item {
+            if !f.requires.is_empty() || !f.ensures.is_empty() {
+                let _ = writeln!(
+                    &mut out,
+                    "; --- SMT-LIB2 Obligation for `fn {}` ---",
+                    f.name
+                );
+                out.push_str(&apsis_core::smt::export_fn_contract_smtlib2(f));
+                out.push('\n');
+                count += 1;
+            }
+        }
+    }
+    if count == 0 {
+        out.push_str(
+            "; All Tier-1 type, SI unit, Pose[A -> B] frame, MVS ownership, linear `~` resource,\n",
+        );
+        out.push_str("; SPARK AoRTE (divide-by-zero/bounds/overflow), and epistemic `Claim[T]` checks passed.\n");
+        out.push_str("; Add `requires ...` / `ensures |r| ...` on any function to export SMT-LIB2 obligations.\n");
+    }
+    out
 }
 
 fn format_val(v: &Val) -> String {
@@ -70,6 +314,10 @@ fn escape_json(s: &str) -> String {
             '\n' => out.push_str("\\n"),
             '\r' => out.push_str("\\r"),
             '\t' => out.push_str("\\t"),
+            c if (c as u32) < 0x20 => {
+                use std::fmt::Write;
+                let _ = write!(&mut out, "\\u{:04x}", c as u32);
+            }
             c => out.push(c),
         }
     }
@@ -98,7 +346,7 @@ pub unsafe extern "C" fn apsis_free(ptr: *mut u8, len: usize) {
     }
 }
 
-/// Compile, SMT-verify, and run UTF-8 Apsis source in linear memory.
+/// Compile, SMT-verify, run on ApsisVM, and synthesize multi-target inspector views.
 /// Returns a packed `u64`: `(out_ptr << 32) | out_len` pointing to UTF-8 JSON.
 ///
 /// # Safety
@@ -121,14 +369,29 @@ mod tests {
     use super::*;
 
     #[test]
-    fn runs_const_fn_and_contracts_through_wasm_bridge() {
+    fn runs_const_fn_and_contracts_and_emits_all_five_inspector_tabs() {
         let src = r#"
             const fn sq(x: i64) -> i64 { return x * x }
-            fn main() -> i64 { return comptime { sq(9) } }
+            fn checked_add(a: i64, b: i64) -> i64
+                requires a >= 0 && b >= 0
+                ensures |r| r >= a
+            {
+                return a + b
+            }
+            fn main() -> i64 { return comptime { sq(6) } + checked_add(2, 4) }
         "#;
         let out = check_and_run_json(src);
         assert!(out.contains("\"ok\":true"), "got {out}");
-        assert!(out.contains("\"result\":\"81\""), "got {out}");
+        assert!(out.contains("\"result\":\"42\""), "got {out}");
+        assert!(
+            out.contains("Linux ARM64 ELF64"),
+            "missing native tab: {out}"
+        );
+        assert!(out.contains("WebGPU WGSL 1.0"), "missing gpu tab: {out}");
+        assert!(
+            out.contains("SMT-LIB2 Obligation"),
+            "missing smt tab: {out}"
+        );
     }
 
     #[test]

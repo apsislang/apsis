@@ -54,14 +54,14 @@ impl Nzcv {
 
     fn holds(&self, cond: u32) -> bool {
         let base = match cond & 0xE {
-            0x0 => self.z,                         // EQ / NE
-            0x2 => self.c,                         // CS / CC
-            0x4 => self.n,                         // MI / PL
-            0x6 => self.v,                         // VS / VC
-            0x8 => self.c && !self.z,              // HI / LS
-            0xA => self.n == self.v,               // GE / LT
-            0xC => !self.z && (self.n == self.v),  // GT / LE
-            _ => true,                             // AL / NV
+            0x0 => self.z,                        // EQ / NE
+            0x2 => self.c,                        // CS / CC
+            0x4 => self.n,                        // MI / PL
+            0x6 => self.v,                        // VS / VC
+            0x8 => self.c && !self.z,             // HI / LS
+            0xA => self.n == self.v,              // GE / LT
+            0xC => !self.z && (self.n == self.v), // GT / LE
+            _ => true,                            // AL / NV
         };
         if (cond & 1) == 1 && (cond & 0xE) != 0xE {
             !base
@@ -93,10 +93,18 @@ pub fn execute_freestanding_arm64(image: &[u8], max_steps: usize) -> Result<i64,
     let mut pc: u64 = 0;
 
     let read_x_zr = |regs: &[u64; 31], r: usize| -> u64 {
-        if r == 31 { 0 } else { regs[r] }
+        if r == 31 {
+            0
+        } else {
+            regs[r]
+        }
     };
     let read_x_sp = |regs: &[u64; 31], sp_v: u64, r: usize| -> u64 {
-        if r == 31 { sp_v } else { regs[r] }
+        if r == 31 {
+            sp_v
+        } else {
+            regs[r]
+        }
     };
     let read_u64 = |m: &[u8], addr: u64| -> Result<u64, String> {
         let a = addr as usize;
@@ -438,7 +446,11 @@ pub fn execute_freestanding_arm64(image: &[u8], max_steps: usize) -> Result<i64,
                 read_x_zr(&x, rn)
             } else {
                 let v = read_x_zr(&x, rm);
-                if is_inc { v.wrapping_add(1) } else { v }
+                if is_inc {
+                    v.wrapping_add(1)
+                } else {
+                    v
+                }
             };
             if rd < 31 {
                 x[rd] = res;

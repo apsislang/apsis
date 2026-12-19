@@ -344,7 +344,12 @@ fn analyze_fn(f: &IrFunction, module_fns: &BTreeSet<String>) -> Result<GpuFn, St
                         kind: GKind::Bin(k, a, b),
                     });
                 }
-                OpCode::Eq | OpCode::NotEq | OpCode::Lt | OpCode::LtEq | OpCode::Gt | OpCode::GtEq => {
+                OpCode::Eq
+                | OpCode::NotEq
+                | OpCode::Lt
+                | OpCode::LtEq
+                | OpCode::Gt
+                | OpCode::GtEq => {
                     let k = match op.opcode {
                         OpCode::Eq => CmpKind::Eq,
                         OpCode::NotEq => CmpKind::NotEq,
@@ -355,7 +360,9 @@ fn analyze_fn(f: &IrFunction, module_fns: &BTreeSet<String>) -> Result<GpuFn, St
                     };
                     let a = get(op.a)?;
                     let b = get(op.b)?;
-                    let cmp_ty = if op_ty(&temp_tys, a) == IrType::F64 || op_ty(&temp_tys, b) == IrType::F64 {
+                    let cmp_ty = if op_ty(&temp_tys, a) == IrType::F64
+                        || op_ty(&temp_tys, b) == IrType::F64
+                    {
                         IrType::F64
                     } else {
                         IrType::I64
@@ -392,7 +399,11 @@ fn analyze_fn(f: &IrFunction, module_fns: &BTreeSet<String>) -> Result<GpuFn, St
                             f.name, c.callee
                         ));
                     }
-                    let args = c.args.iter().map(|&a| get(a)).collect::<Result<Vec<_>, _>>()?;
+                    let args = c
+                        .args
+                        .iter()
+                        .map(|&a| get(a))
+                        .collect::<Result<Vec<_>, _>>()?;
                     insts.push(GInst {
                         dst: vid,
                         ty: scalar_ty(op.ty)?,
@@ -478,8 +489,11 @@ fn analyze_fn(f: &IrFunction, module_fns: &BTreeSet<String>) -> Result<GpuFn, St
 
 /// Selects kernels + transitive callees in callee-first order and analyzes them.
 fn analyze_gpu_module(module: &IrModule) -> Result<Vec<GpuFn>, String> {
-    let by_name: BTreeMap<&str, &IrFunction> =
-        module.functions.iter().map(|f| (f.name.as_str(), f)).collect();
+    let by_name: BTreeMap<&str, &IrFunction> = module
+        .functions
+        .iter()
+        .map(|f| (f.name.as_str(), f))
+        .collect();
 
     let mut roots: Vec<&str> = module
         .functions
@@ -545,9 +559,10 @@ fn analyze_gpu_module(module: &IrModule) -> Result<Vec<GpuFn>, String> {
         for bb in &g.blocks {
             for inst in &bb.insts {
                 match &inst.kind {
-                    GKind::Call(callee, _) | GKind::Select { pred_fn: callee, .. }
-                        if by_name[callee.as_str()].is_shader =>
-                    {
+                    GKind::Call(callee, _)
+                    | GKind::Select {
+                        pred_fn: callee, ..
+                    } if by_name[callee.as_str()].is_shader => {
                         return Err(format!(
                             "`{}` calls kernel `{callee}`; kernels cannot be called from GPU code",
                             g.name
@@ -676,7 +691,11 @@ fn msl_emit_inst(out: &mut String, indent: &str, inst: &GInst, predeclared: bool
             ));
         }
         GKind::Call(callee, args) => {
-            let arg_str = args.iter().map(|a| msl_operand(*a)).collect::<Vec<_>>().join(", ");
+            let arg_str = args
+                .iter()
+                .map(|a| msl_operand(*a))
+                .collect::<Vec<_>>()
+                .join(", ");
             if inst.ty == IrType::Void {
                 out.push_str(&format!("{indent}{callee}({arg_str});\n"));
             } else {
@@ -734,9 +753,16 @@ pub fn emit_apple_metal(module: &IrModule) -> Result<String, String> {
                 ));
             }
             params.push("uint tid [[thread_position_in_grid]]".to_string());
-            out.push_str(&format!("kernel void {}({}) {{\n", g.name, params.join(", ")));
+            out.push_str(&format!(
+                "kernel void {}({}) {{\n",
+                g.name,
+                params.join(", ")
+            ));
             for (i, n) in g.param_names.iter().enumerate() {
-                out.push_str(&format!("    {} p{i} = in_{n}[tid];\n", msl_ty(g.param_tys[i])));
+                out.push_str(&format!(
+                    "    {} p{i} = in_{n}[tid];\n",
+                    msl_ty(g.param_tys[i])
+                ));
             }
         } else {
             let params = g
@@ -746,7 +772,11 @@ pub fn emit_apple_metal(module: &IrModule) -> Result<String, String> {
                 .map(|(i, t)| format!("{} p{i}", msl_ty(*t)))
                 .collect::<Vec<_>>()
                 .join(", ");
-            out.push_str(&format!("inline {} {}({params}) {{\n", msl_ty(g.ret_ty), g.name));
+            out.push_str(&format!(
+                "inline {} {}({params}) {{\n",
+                msl_ty(g.ret_ty),
+                g.name
+            ));
         }
 
         for (&s, &ty) in &g.slot_tys {
@@ -782,7 +812,9 @@ pub fn emit_apple_metal(module: &IrModule) -> Result<String, String> {
                 }
                 match bb.term {
                     GTerm::Jump(target) => {
-                        out.push_str(&format!("            _bb = {target}u;\n            break;\n"));
+                        out.push_str(&format!(
+                            "            _bb = {target}u;\n            break;\n"
+                        ));
                     }
                     GTerm::BranchIf {
                         cond,
@@ -797,7 +829,10 @@ pub fn emit_apple_metal(module: &IrModule) -> Result<String, String> {
                     GTerm::Ret(opt_r) => {
                         if g.is_kernel {
                             if let (Some(r), true) = (opt_r, g.ret_ty != IrType::Void) {
-                                out.push_str(&format!("            out[tid] = {};\n", msl_operand(r)));
+                                out.push_str(&format!(
+                                    "            out[tid] = {};\n",
+                                    msl_operand(r)
+                                ));
                             }
                             out.push_str("            return;\n");
                         } else if let (Some(r), true) = (opt_r, g.ret_ty != IrType::Void) {
@@ -875,8 +910,10 @@ fn ptx_operand(g: &GpuFn, o: Operand, want: IrType) -> Result<String, String> {
 pub fn emit_nvidia_ptx(module: &IrModule) -> Result<String, String> {
     let fns = analyze_gpu_module(module)?;
     let ret_tys: BTreeMap<&str, IrType> = fns.iter().map(|g| (g.name.as_str(), g.ret_ty)).collect();
-    let param_tys: BTreeMap<&str, &Vec<IrType>> =
-        fns.iter().map(|g| (g.name.as_str(), &g.param_tys)).collect();
+    let param_tys: BTreeMap<&str, &Vec<IrType>> = fns
+        .iter()
+        .map(|g| (g.name.as_str(), &g.param_tys))
+        .collect();
 
     let mut out = String::from(
         "// Generated by Apsis Zero-LLVM PTX backend (https://apsislang.org)\n\
@@ -943,7 +980,11 @@ pub fn emit_nvidia_ptx(module: &IrModule) -> Result<String, String> {
             }
         } else {
             for (i, t) in g.param_tys.iter().enumerate() {
-                out.push_str(&format!("    ld.param.{} %a{i}, [{}_p{i}];\n", ptx_ty(*t), g.name));
+                out.push_str(&format!(
+                    "    ld.param.{} %a{i}, [{}_p{i}];\n",
+                    ptx_ty(*t),
+                    g.name
+                ));
             }
         }
 
@@ -1021,9 +1062,9 @@ pub fn emit_nvidia_ptx(module: &IrModule) -> Result<String, String> {
                                     (BinKind::BitXor, false) => "xor.b64".to_string(),
                                     _ => {
                                         return Err(format!(
-                                            "float bitwise/rem op `{k:?}` unsupported in PTX in `{}`",
-                                            g.name
-                                        ))
+                                        "float bitwise/rem op `{k:?}` unsupported in PTX in `{}`",
+                                        g.name
+                                    ))
                                     }
                                 };
                                 out.push_str(&format!("    {mnem} %v{}, {av}, {bv};\n", inst.dst));
@@ -1253,7 +1294,13 @@ pub fn emit_vulkan_spirv(module: &IrModule) -> Result<Vec<u8>, String> {
         IrType::Void => t_void,
         _ => t_i64,
     };
-    let ptr_ty_id = |t: IrType| if t == IrType::F64 { t_ptr_f64 } else { t_ptr_i64 };
+    let ptr_ty_id = |t: IrType| {
+        if t == IrType::F64 {
+            t_ptr_f64
+        } else {
+            t_ptr_i64
+        }
+    };
     let sb_blk_ptr_id = |t: IrType| {
         if t == IrType::F64 {
             t_ptr_sb_blk_f64
@@ -1280,7 +1327,9 @@ pub fn emit_vulkan_spirv(module: &IrModule) -> Result<Vec<u8>, String> {
     // Ensure 0 and 1 constants exist for bool->i64 conversions, zero-init, and dispatch.
     let c_i64_0 = *consts64.entry((t_i64, 0)).or_insert_with(|| b.id());
     let c_i64_1 = *consts64.entry((t_i64, 1)).or_insert_with(|| b.id());
-    let c_f64_0 = *consts64.entry((t_f64, 0.0_f64.to_bits())).or_insert_with(|| b.id());
+    let c_f64_0 = *consts64
+        .entry((t_f64, 0.0_f64.to_bits()))
+        .or_insert_with(|| b.id());
     let _ = *consts32.entry(0).or_insert_with(|| b.id());
 
     let mut add_const64 = |b: &mut SpvBuilder, t: IrType, o: Operand| {
@@ -1478,9 +1527,10 @@ pub fn emit_vulkan_spirv(module: &IrModule) -> Result<Vec<u8>, String> {
                     Ok(consts64[&(t_f64, (v as f64).to_bits())])
                 }
                 Operand::ConstI(v) => Ok(consts64[&(t_i64, v as u64)]),
-                Operand::ConstF(_) => {
-                    Err(format!("float constant in integer SPIR-V op in `{}`", g.name))
-                }
+                Operand::ConstF(_) => Err(format!(
+                    "float constant in integer SPIR-V op in `{}`",
+                    g.name
+                )),
             }
         };
 
@@ -1530,9 +1580,9 @@ pub fn emit_vulkan_spirv(module: &IrModule) -> Result<Vec<u8>, String> {
                             (BinKind::Div, true) => 136,
                             (BinKind::Div, false) => 135,
                             (BinKind::Rem, false) => 139,
-                            (BinKind::Shr, false) => 194,    // OpShiftRightLogical
-                            (BinKind::Shl, false) => 196,    // OpShiftLeftLogical
-                            (BinKind::BitOr, false) => 197,  // OpBitwiseOr
+                            (BinKind::Shr, false) => 194, // OpShiftRightLogical
+                            (BinKind::Shl, false) => 196, // OpShiftLeftLogical
+                            (BinKind::BitOr, false) => 197, // OpBitwiseOr
                             (BinKind::BitXor, false) => 198, // OpBitwiseXor
                             (BinKind::BitAnd, false) => 199, // OpBitwiseAnd
                             (_, true) => {
@@ -1706,7 +1756,8 @@ pub fn emit_vulkan_spirv(module: &IrModule) -> Result<Vec<u8>, String> {
                         then_bb,
                         else_bb,
                     } => {
-                        let cv = emit_operand(&mut b, &mut body_words, cond, IrType::I64, &ssa_temps)?;
+                        let cv =
+                            emit_operand(&mut b, &mut body_words, cond, IrType::I64, &ssa_temps)?;
                         let cb = b.id();
                         spv_inst(&mut body_words, 171, &[t_bool, cb, cv, c_i64_0]);
                         let next_bb = b.id();
@@ -1814,7 +1865,11 @@ pub fn emit_vulkan_spirv(module: &IrModule) -> Result<Vec<u8>, String> {
             let lbl = b.id();
             spv_inst(&mut body_words, 248, &[lbl]);
             let gid_ptr = b.id();
-            spv_inst(&mut body_words, 65, &[t_ptr_in_u32, gid_ptr, gl_gid_var, c_u32_0]); // OpAccessChain
+            spv_inst(
+                &mut body_words,
+                65,
+                &[t_ptr_in_u32, gid_ptr, gl_gid_var, c_u32_0],
+            ); // OpAccessChain
             let tid = b.id();
             spv_inst(&mut body_words, 61, &[t_u32, tid, gid_ptr]); // OpLoad
 
@@ -2018,7 +2073,10 @@ fn wgsl_emit_inst(out: &mut String, indent: &str, inst: &GInst, predeclared: boo
             }
         }
         GKind::Neg(a) => {
-            out.push_str(&format!("{indent}{assign_lhs} = -({});\n", wgsl_operand(*a)));
+            out.push_str(&format!(
+                "{indent}{assign_lhs} = -({});\n",
+                wgsl_operand(*a)
+            ));
         }
         GKind::Not(a) => {
             out.push_str(&format!(
@@ -2190,7 +2248,11 @@ pub fn emit_webgpu_wgsl(module: &IrModule) -> Result<String, String> {
             if g.ret_ty == IrType::Void {
                 out.push_str(&format!("fn {}({params}) {{\n", g.name));
             } else {
-                out.push_str(&format!("fn {}({params}) -> {} {{\n", g.name, wgsl_ty(g.ret_ty)));
+                out.push_str(&format!(
+                    "fn {}({params}) -> {} {{\n",
+                    g.name,
+                    wgsl_ty(g.ret_ty)
+                ));
             }
             wgsl_emit_fn_body(&mut out, g, None);
         }
@@ -2203,7 +2265,11 @@ pub fn emit_webgpu_wgsl(module: &IrModule) -> Result<String, String> {
 fn wgsl_emit_fn_body(out: &mut String, g: &GpuFn, out_buf: Option<&str>) {
     for (&s, &ty) in &g.slot_tys {
         if ty != IrType::Void {
-            out.push_str(&format!("    var s{s}: {} = {};\n", wgsl_ty(ty), wgsl_zero(ty)));
+            out.push_str(&format!(
+                "    var s{s}: {} = {};\n",
+                wgsl_ty(ty),
+                wgsl_zero(ty)
+            ));
         }
     }
 
@@ -2222,7 +2288,11 @@ fn wgsl_emit_fn_body(out: &mut String, g: &GpuFn, out_buf: Option<&str>) {
     } else {
         for (&vid, &ty) in &g.temp_tys {
             if ty != IrType::Void {
-                out.push_str(&format!("    var v{vid}: {} = {};\n", wgsl_ty(ty), wgsl_zero(ty)));
+                out.push_str(&format!(
+                    "    var v{vid}: {} = {};\n",
+                    wgsl_ty(ty),
+                    wgsl_zero(ty)
+                ));
             }
         }
         out.push_str("    var _bb: u32 = 0u;\n    loop {\n        switch (_bb) {\n");
@@ -2248,7 +2318,10 @@ fn wgsl_emit_fn_body(out: &mut String, g: &GpuFn, out_buf: Option<&str>) {
                 GTerm::Ret(opt_r) => {
                     if g.is_kernel {
                         if let (Some(r), Some(buf)) = (opt_r, out_buf) {
-                            out.push_str(&format!("            {buf}[tid] = {};\n", wgsl_operand(r)));
+                            out.push_str(&format!(
+                                "            {buf}[tid] = {};\n",
+                                wgsl_operand(r)
+                            ));
                         }
                         out.push_str("            return;\n");
                     } else if let (Some(r), true) = (opt_r, g.ret_ty != IrType::Void) {

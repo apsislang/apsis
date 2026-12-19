@@ -223,7 +223,8 @@ mod tests {
             return Some(std::path::PathBuf::from("node"));
         }
         if let Ok(home) = std::env::var("HOME") {
-            let fnm = std::path::PathBuf::from(home).join(".local/share/fnm/aliases/default/bin/node");
+            let fnm =
+                std::path::PathBuf::from(home).join(".local/share/fnm/aliases/default/bin/node");
             if fnm.exists() {
                 return Some(fnm);
             }
@@ -237,16 +238,18 @@ mod tests {
         static COUNTER: AtomicUsize = AtomicUsize::new(0);
         let node = find_node()?;
         let seq = COUNTER.fetch_add(1, Ordering::Relaxed);
-        let path = std::env::temp_dir().join(format!(
-            "apsis_wasm_test_{}_{seq}.wasm",
-            std::process::id()
-        ));
+        let path =
+            std::env::temp_dir().join(format!("apsis_wasm_test_{}_{seq}.wasm", std::process::id()));
         std::fs::write(&path, wasm).ok()?;
         let script = format!(
             "const fs=require('fs');WebAssembly.instantiate(fs.readFileSync({:?}),{{}}).then(({{instance}})=>{{const e=instance.exports;{js_body}}}).catch(err=>{{console.log('ERR:'+err.message);}});",
             path.to_string_lossy()
         );
-        let out = std::process::Command::new(node).arg("-e").arg(script).output().ok()?;
+        let out = std::process::Command::new(node)
+            .arg("-e")
+            .arg(script)
+            .output()
+            .ok()?;
         let _ = std::fs::remove_file(&path);
         Some(String::from_utf8_lossy(&out.stdout).trim().to_string())
     }
@@ -322,10 +325,8 @@ mod tests {
             eprintln!("skipping WASI execution test: `node` not available");
             return;
         };
-        let path = std::env::temp_dir().join(format!(
-            "apsis_wasip1_test_{}.wasm",
-            std::process::id()
-        ));
+        let path =
+            std::env::temp_dir().join(format!("apsis_wasip1_test_{}.wasm", std::process::id()));
         std::fs::write(&path, &wasm).expect("write wasip1");
         let script = format!(
             concat!(
@@ -365,8 +366,7 @@ mod tests {
         );
         let stdout = String::from_utf8_lossy(&out.stdout).trim().to_string();
         assert_eq!(
-            stdout,
-            r#"{"out":"apsis-wasip1-ok\n32\n-12345\n","exitCode":0}"#,
+            stdout, r#"{"out":"apsis-wasip1-ok\n32\n-12345\n","exitCode":0}"#,
             "WASI Preview 1 output mismatch"
         );
     }
@@ -414,7 +414,8 @@ mod tests {
     }
 
     fn validate_metal_source(msl: &str, tag: &str) {
-        let msl_path = std::env::temp_dir().join(format!("apsis_{tag}_{}.metal", std::process::id()));
+        let msl_path =
+            std::env::temp_dir().join(format!("apsis_{tag}_{}.metal", std::process::id()));
         let air_path = std::env::temp_dir().join(format!("apsis_{tag}_{}.air", std::process::id()));
         std::fs::write(&msl_path, msl).unwrap();
 
@@ -452,7 +453,12 @@ mod tests {
         let cpp_path = std::env::temp_dir().join(format!("apsis_{tag}_{}.cpp", std::process::id()));
         std::fs::write(&cpp_path, format!("{shim}{body}")).unwrap();
         let out = std::process::Command::new("clang++")
-            .args(["-fsyntax-only", "-std=c++17", "-Wno-unknown-attributes", "-Werror"])
+            .args([
+                "-fsyntax-only",
+                "-std=c++17",
+                "-Wno-unknown-attributes",
+                "-Werror",
+            ])
             .arg(&cpp_path)
             .output();
         let _ = std::fs::remove_file(&cpp_path);
@@ -558,7 +564,10 @@ mod tests {
         validate_metal_source(&msl, "straight");
 
         let ptx = gpu::emit_nvidia_ptx(&ir).expect("ptx emit");
-        assert!(ptx.contains("call.uni"), "PTX must contain real calls: {ptx}");
+        assert!(
+            ptx.contains("call.uni"),
+            "PTX must contain real calls: {ptx}"
+        );
         assert!(
             ptx.find(".func (.param .f64 scale_ret) scale(").unwrap()
                 < ptx.find(".visible .entry").unwrap()
@@ -579,11 +588,17 @@ mod tests {
         let ir = lower_module(&ast);
 
         let msl = gpu::emit_apple_metal(&ir).expect("metal emit");
-        assert!(msl.contains("switch (_bb)"), "expected structured switch loop in Metal");
+        assert!(
+            msl.contains("switch (_bb)"),
+            "expected structured switch loop in Metal"
+        );
         validate_metal_source(&msl, "cf");
 
         let ptx = gpu::emit_nvidia_ptx(&ir).expect("ptx emit");
-        assert!(ptx.contains("@%p0 bra $BB_"), "expected conditional branch in PTX");
+        assert!(
+            ptx.contains("@%p0 bra $BB_"),
+            "expected conditional branch in PTX"
+        );
         validate_ptx_source(&ptx, "cf");
 
         let spv = gpu::emit_vulkan_spirv(&ir).expect("spirv emit");
@@ -631,7 +646,9 @@ mod tests {
             let bin = std::env::temp_dir().join(format!("apsis_diff_mac_{}", std::process::id()));
             std::fs::write(&bin, &macho).unwrap();
             std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
-            let out = std::process::Command::new(&bin).output().expect("run macos-arm64");
+            let out = std::process::Command::new(&bin)
+                .output()
+                .expect("run macos-arm64");
             let _ = std::fs::remove_file(&bin);
             assert_eq!(out.status.code(), Some(0));
             assert_eq!(
@@ -729,7 +746,9 @@ mod tests {
             let bin = std::env::temp_dir().join(format!("apsis_eff_mac_{}", std::process::id()));
             std::fs::write(&bin, &macho).unwrap();
             std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
-            let out = std::process::Command::new(&bin).output().expect("run macos-arm64");
+            let out = std::process::Command::new(&bin)
+                .output()
+                .expect("run macos-arm64");
             let _ = std::fs::remove_file(&bin);
             assert_eq!(out.status.code(), Some(0));
             assert_eq!(String::from_utf8_lossy(&out.stdout), expected);
@@ -854,7 +873,9 @@ mod tests {
             let bin = std::env::temp_dir().join(format!("apsis_layout_mac_{}", std::process::id()));
             std::fs::write(&bin, &macho).unwrap();
             std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
-            let out = std::process::Command::new(&bin).output().expect("run macos-arm64");
+            let out = std::process::Command::new(&bin)
+                .output()
+                .expect("run macos-arm64");
             let _ = std::fs::remove_file(&bin);
             assert_eq!(out.status.code(), Some(0));
             assert_eq!(String::from_utf8_lossy(&out.stdout), expected);
@@ -978,7 +999,9 @@ mod tests {
             let bin = std::env::temp_dir().join(format!("apsis_arena_mac_{}", std::process::id()));
             std::fs::write(&bin, &macho).unwrap();
             std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
-            let out = std::process::Command::new(&bin).output().expect("run macos-arm64");
+            let out = std::process::Command::new(&bin)
+                .output()
+                .expect("run macos-arm64");
             let _ = std::fs::remove_file(&bin);
             assert_eq!(out.status.code(), Some(0));
             assert_eq!(String::from_utf8_lossy(&out.stdout), expected);
@@ -1047,7 +1070,9 @@ mod tests {
             let bin = std::env::temp_dir().join(format!("apsis_sov_mac_{}", std::process::id()));
             std::fs::write(&bin, &macho).unwrap();
             std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
-            let out = std::process::Command::new(&bin).output().expect("run macos-arm64");
+            let out = std::process::Command::new(&bin)
+                .output()
+                .expect("run macos-arm64");
             let _ = std::fs::remove_file(&bin);
             assert_eq!(out.status.code(), Some(0));
             assert_eq!(String::from_utf8_lossy(&out.stdout), expected);
@@ -1318,7 +1343,9 @@ mod tests {
             let bin = std::env::temp_dir().join(format!("apsis_dma_mac_{}", std::process::id()));
             std::fs::write(&bin, &macho).unwrap();
             std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
-            let out = std::process::Command::new(&bin).output().expect("run macos-arm64");
+            let out = std::process::Command::new(&bin)
+                .output()
+                .expect("run macos-arm64");
             let _ = std::fs::remove_file(&bin);
             assert_eq!(out.status.code(), Some(0));
             assert_eq!(String::from_utf8_lossy(&out.stdout), expected);
@@ -1412,14 +1439,23 @@ mod tests {
 
         let ptx = String::from_utf8(emit_target_binary(&ir, Target::NvidiaPtx).unwrap()).unwrap();
         assert!(ptx.contains(".version 8.0") && ptx.contains(".visible .entry saxpy_kernel"));
-        assert!(ptx.contains("st.global.f64"), "kernel must write its result: {ptx}");
+        assert!(
+            ptx.contains("st.global.f64"),
+            "kernel must write its result: {ptx}"
+        );
 
         let msl = String::from_utf8(emit_target_binary(&ir, Target::AppleMetal).unwrap()).unwrap();
         assert!(msl.contains("kernel void saxpy_kernel") && msl.contains("out[tid] ="));
-        assert!(!msl.contains(" main("), "host `main` must not be emitted to GPU");
+        assert!(
+            !msl.contains(" main("),
+            "host `main` must not be emitted to GPU"
+        );
 
         let spv = emit_target_binary(&ir, Target::VulkanSpirv).unwrap();
-        assert_eq!(u32::from_le_bytes([spv[0], spv[1], spv[2], spv[3]]), 0x0723_0203);
+        assert_eq!(
+            u32::from_le_bytes([spv[0], spv[1], spv[2], spv[3]]),
+            0x0723_0203
+        );
     }
 
     #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
@@ -1615,7 +1651,9 @@ mod tests {
             let bin = std::env::temp_dir().join(format!("apsis_conc_mac_{}", std::process::id()));
             std::fs::write(&bin, &macho).unwrap();
             std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
-            let out = std::process::Command::new(&bin).output().expect("run macos-arm64");
+            let out = std::process::Command::new(&bin)
+                .output()
+                .expect("run macos-arm64");
             let _ = std::fs::remove_file(&bin);
             assert_eq!(out.status.code(), Some(0));
             assert_eq!(String::from_utf8_lossy(&out.stdout), expected);
@@ -1741,7 +1779,9 @@ mod tests {
             let bin = std::env::temp_dir().join(format!("apsis_pqc_mac_{}", std::process::id()));
             std::fs::write(&bin, &macho).unwrap();
             std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
-            let out = std::process::Command::new(&bin).output().expect("run macos-arm64");
+            let out = std::process::Command::new(&bin)
+                .output()
+                .expect("run macos-arm64");
             let _ = std::fs::remove_file(&bin);
             assert_eq!(out.status.code(), Some(0));
             assert_eq!(String::from_utf8_lossy(&out.stdout), expected);
@@ -1882,7 +1922,9 @@ mod tests {
             let bin = std::env::temp_dir().join(format!("apsis_sel_mac_{}", std::process::id()));
             std::fs::write(&bin, &macho).unwrap();
             std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
-            let out = std::process::Command::new(&bin).output().expect("run macos-arm64");
+            let out = std::process::Command::new(&bin)
+                .output()
+                .expect("run macos-arm64");
             let _ = std::fs::remove_file(&bin);
             assert_eq!(out.status.code(), Some(0));
             assert_eq!(String::from_utf8_lossy(&out.stdout), expected);
@@ -1976,7 +2018,9 @@ mod tests {
             let bin = std::env::temp_dir().join(format!("apsis_defer_mac_{}", std::process::id()));
             std::fs::write(&bin, &macho).unwrap();
             std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
-            let out = std::process::Command::new(&bin).output().expect("run macos-arm64");
+            let out = std::process::Command::new(&bin)
+                .output()
+                .expect("run macos-arm64");
             let _ = std::fs::remove_file(&bin);
             assert_eq!(out.status.code(), Some(0));
             assert_eq!(String::from_utf8_lossy(&out.stdout), expected);
@@ -2057,7 +2101,9 @@ mod tests {
             let bin = std::env::temp_dir().join(format!("apsis_res_mac_{}", std::process::id()));
             std::fs::write(&bin, &macho).unwrap();
             std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
-            let out = std::process::Command::new(&bin).output().expect("run macos-arm64");
+            let out = std::process::Command::new(&bin)
+                .output()
+                .expect("run macos-arm64");
             let _ = std::fs::remove_file(&bin);
             assert_eq!(out.status.code(), Some(0));
             assert_eq!(String::from_utf8_lossy(&out.stdout), expected);
@@ -2108,18 +2154,19 @@ mod tests {
     #[test]
     fn emits_webgpu_wgsl_for_straight_line_and_multi_block_bitwise_kernels() {
         // 1. Straight-line autodiff shader (example 08)
-        let ex08 = std::fs::read_to_string(workspace_root().join("examples/08_gpu_shader_kernel.apsis"))
-            .expect("read example 08");
+        let ex08 =
+            std::fs::read_to_string(workspace_root().join("examples/08_gpu_shader_kernel.apsis"))
+                .expect("read example 08");
         let (ast08, _) = check_source(&ex08).expect("check ex08");
         let ir08 = lower_module(&ast08);
-        let wgsl08 = String::from_utf8(
-            emit_target_binary(&ir08, Target::WebGpuWgsl).expect("wgsl ex08"),
-        )
-        .expect("utf8 wgsl");
+        let wgsl08 =
+            String::from_utf8(emit_target_binary(&ir08, Target::WebGpuWgsl).expect("wgsl ex08"))
+                .expect("utf8 wgsl");
         assert!(wgsl08.contains("@group(0) @binding(0) var<storage, read>"));
         assert!(wgsl08.contains("var<storage, read_write> spring_force_kernel_out: array<f32>"));
         assert!(wgsl08.contains("@compute @workgroup_size(64)"));
-        assert!(wgsl08.contains("fn spring_force_kernel(@builtin(global_invocation_id) gid: vec3<u32>)"));
+        assert!(wgsl08
+            .contains("fn spring_force_kernel(@builtin(global_invocation_id) gid: vec3<u32>)"));
         assert!(wgsl08.contains("fn grad_energy_term("));
 
         // 2. Multi-block control-flow + bitwise + verify_or kernel
@@ -2138,10 +2185,9 @@ mod tests {
         "#;
         let (ast_cfg, _) = check_source(cfg_src).expect("check cfg wgsl");
         let ir_cfg = lower_module(&ast_cfg);
-        let wgsl_cfg = String::from_utf8(
-            emit_target_binary(&ir_cfg, Target::WebGpuWgsl).expect("wgsl cfg"),
-        )
-        .expect("utf8 wgsl cfg");
+        let wgsl_cfg =
+            String::from_utf8(emit_target_binary(&ir_cfg, Target::WebGpuWgsl).expect("wgsl cfg"))
+                .expect("utf8 wgsl cfg");
         assert!(wgsl_cfg.contains("loop {\n        switch (_bb) {"));
         assert!(wgsl_cfg.contains("bitcast<u32>"));
         assert!(wgsl_cfg.contains("select("));
@@ -2152,10 +2198,9 @@ mod tests {
     fn executes_refinement_subtypes_across_all_six_targets() {
         use std::os::unix::fs::PermissionsExt;
 
-        let core_src = std::fs::read_to_string(
-            workspace_root().join("examples/19_refinement_subtypes.apsis"),
-        )
-        .expect("read example 19");
+        let core_src =
+            std::fs::read_to_string(workspace_root().join("examples/19_refinement_subtypes.apsis"))
+                .expect("read example 19");
         let io_src = core_src.replace(
             "fn main() -> i64 {\n    return test_refinement_subtypes()\n}",
             "fn main() -> i64 with !IO {\n    print_i64(test_refinement_subtypes())\n    return 0\n}",
@@ -2177,7 +2222,9 @@ mod tests {
             let bin = std::env::temp_dir().join(format!("apsis_ref_mac_{}", std::process::id()));
             std::fs::write(&bin, &macho).unwrap();
             std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
-            let out = std::process::Command::new(&bin).output().expect("run macos-arm64");
+            let out = std::process::Command::new(&bin)
+                .output()
+                .expect("run macos-arm64");
             let _ = std::fs::remove_file(&bin);
             assert_eq!(out.status.code(), Some(0));
             assert_eq!(String::from_utf8_lossy(&out.stdout), expected);
@@ -2229,10 +2276,9 @@ mod tests {
     fn executes_const_std_fin_and_std_bio_across_all_six_targets() {
         use std::os::unix::fs::PermissionsExt;
 
-        let core_src = std::fs::read_to_string(
-            workspace_root().join("examples/20_const_fin_bio.apsis"),
-        )
-        .expect("read example 20");
+        let core_src =
+            std::fs::read_to_string(workspace_root().join("examples/20_const_fin_bio.apsis"))
+                .expect("read example 20");
         let io_src = core_src.replace(
             "fn main() -> i64 {\n    return test_const_fin_and_bio()\n}",
             "fn main() -> i64 with !IO {\n    print_i64(test_const_fin_and_bio())\n    return 0\n}",
@@ -2254,7 +2300,9 @@ mod tests {
             let bin = std::env::temp_dir().join(format!("apsis_finbio_mac_{}", std::process::id()));
             std::fs::write(&bin, &macho).unwrap();
             std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
-            let out = std::process::Command::new(&bin).output().expect("run macos-arm64");
+            let out = std::process::Command::new(&bin)
+                .output()
+                .expect("run macos-arm64");
             let _ = std::fs::remove_file(&bin);
             assert_eq!(out.status.code(), Some(0));
             assert_eq!(String::from_utf8_lossy(&out.stdout), expected);
@@ -2306,10 +2354,9 @@ mod tests {
     fn executes_scalarized_structs_and_inout_field_mutation_across_all_six_targets() {
         use std::os::unix::fs::PermissionsExt;
 
-        let core_src = std::fs::read_to_string(
-            workspace_root().join("examples/21_scalarized_structs.apsis"),
-        )
-        .expect("read example 21");
+        let core_src =
+            std::fs::read_to_string(workspace_root().join("examples/21_scalarized_structs.apsis"))
+                .expect("read example 21");
         let io_src = core_src.replace(
             "fn main() -> i64 {\n    return test_scalarized_structs()\n}",
             "fn main() -> i64 with !IO {\n    print_i64(test_scalarized_structs())\n    return 0\n}",
@@ -2331,7 +2378,9 @@ mod tests {
             let bin = std::env::temp_dir().join(format!("apsis_sroa_mac_{}", std::process::id()));
             std::fs::write(&bin, &macho).unwrap();
             std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
-            let out = std::process::Command::new(&bin).output().expect("run macos-arm64");
+            let out = std::process::Command::new(&bin)
+                .output()
+                .expect("run macos-arm64");
             let _ = std::fs::remove_file(&bin);
             assert_eq!(out.status.code(), Some(0));
             assert_eq!(String::from_utf8_lossy(&out.stdout), expected);
@@ -2383,10 +2432,9 @@ mod tests {
     fn executes_traits_and_impl_methods_across_all_six_targets() {
         use std::os::unix::fs::PermissionsExt;
 
-        let core_src = std::fs::read_to_string(
-            workspace_root().join("examples/22_traits_and_impls.apsis"),
-        )
-        .expect("read example 22");
+        let core_src =
+            std::fs::read_to_string(workspace_root().join("examples/22_traits_and_impls.apsis"))
+                .expect("read example 22");
         let io_src = core_src.replace(
             "fn main() -> i64 {\n    return test_traits_and_impls()\n}",
             "fn main() -> i64 with !IO {\n    print_i64(test_traits_and_impls())\n    return 0\n}",
@@ -2408,7 +2456,9 @@ mod tests {
             let bin = std::env::temp_dir().join(format!("apsis_impl_mac_{}", std::process::id()));
             std::fs::write(&bin, &macho).unwrap();
             std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
-            let out = std::process::Command::new(&bin).output().expect("run macos-arm64");
+            let out = std::process::Command::new(&bin)
+                .output()
+                .expect("run macos-arm64");
             let _ = std::fs::remove_file(&bin);
             assert_eq!(out.status.code(), Some(0));
             assert_eq!(String::from_utf8_lossy(&out.stdout), expected);
@@ -2460,10 +2510,9 @@ mod tests {
     fn executes_for_range_and_mutable_indexed_arrays_across_all_six_targets() {
         use std::os::unix::fs::PermissionsExt;
 
-        let core_src = std::fs::read_to_string(
-            workspace_root().join("examples/23_for_and_arrays.apsis"),
-        )
-        .expect("read example 23");
+        let core_src =
+            std::fs::read_to_string(workspace_root().join("examples/23_for_and_arrays.apsis"))
+                .expect("read example 23");
         let io_src = core_src.replace(
             "fn main() -> i64 {\n    return test_for_and_mutable_arrays()\n}",
             "fn main() -> i64 with !IO {\n    print_i64(test_for_and_mutable_arrays())\n    return 0\n}",
@@ -2485,7 +2534,9 @@ mod tests {
             let bin = std::env::temp_dir().join(format!("apsis_for_mac_{}", std::process::id()));
             std::fs::write(&bin, &macho).unwrap();
             std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
-            let out = std::process::Command::new(&bin).output().expect("run macos-arm64");
+            let out = std::process::Command::new(&bin)
+                .output()
+                .expect("run macos-arm64");
             let _ = std::fs::remove_file(&bin);
             assert_eq!(out.status.code(), Some(0));
             assert_eq!(String::from_utf8_lossy(&out.stdout), expected);
@@ -2537,10 +2588,9 @@ mod tests {
     fn executes_monomorphized_generics_across_all_six_targets() {
         use std::os::unix::fs::PermissionsExt;
 
-        let core_src = std::fs::read_to_string(
-            workspace_root().join("examples/24_generics_monomorph.apsis"),
-        )
-        .expect("read example 24");
+        let core_src =
+            std::fs::read_to_string(workspace_root().join("examples/24_generics_monomorph.apsis"))
+                .expect("read example 24");
         let io_src = core_src.replace(
             "fn main() -> i64 {\n    return test_generics_monomorph()\n}",
             "fn main() -> i64 with !IO {\n    print_i64(test_generics_monomorph())\n    return 0\n}",
@@ -2562,7 +2612,9 @@ mod tests {
             let bin = std::env::temp_dir().join(format!("apsis_mono_mac_{}", std::process::id()));
             std::fs::write(&bin, &macho).unwrap();
             std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
-            let out = std::process::Command::new(&bin).output().expect("run macos-arm64");
+            let out = std::process::Command::new(&bin)
+                .output()
+                .expect("run macos-arm64");
             let _ = std::fs::remove_file(&bin);
             assert_eq!(out.status.code(), Some(0));
             assert_eq!(String::from_utf8_lossy(&out.stdout), expected);
@@ -2639,7 +2691,9 @@ mod tests {
             let bin = std::env::temp_dir().join(format!("apsis_s1_mac_{}", std::process::id()));
             std::fs::write(&bin, &macho).unwrap();
             std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
-            let out = std::process::Command::new(&bin).output().expect("run macos-arm64");
+            let out = std::process::Command::new(&bin)
+                .output()
+                .expect("run macos-arm64");
             let _ = std::fs::remove_file(&bin);
             assert_eq!(out.status.code(), Some(0));
             assert_eq!(String::from_utf8_lossy(&out.stdout), expected);
@@ -2689,16 +2743,13 @@ mod tests {
 
     #[test]
     fn emits_and_verifies_zk_r1cs_circuit_and_rejects_tampered_witness() {
-        let src = std::fs::read_to_string(
-            workspace_root().join("examples/26_zk_r1cs_circuit.apsis"),
-        )
-        .expect("read example 26");
+        let src =
+            std::fs::read_to_string(workspace_root().join("examples/26_zk_r1cs_circuit.apsis"))
+                .expect("read example 26");
         let (ast, _) = check_source(&src).expect("check ex26");
         let ir = lower_module(&ast);
-        let json = String::from_utf8(
-            emit_target_binary(&ir, Target::ZkR1cs).expect("r1cs emit"),
-        )
-        .expect("utf8 r1cs");
+        let json = String::from_utf8(emit_target_binary(&ir, Target::ZkR1cs).expect("r1cs emit"))
+            .expect("utf8 r1cs");
         assert!(json.contains("\"format\": \"apsis-r1cs-v1\""));
         assert!(json.contains("\"function\": \"cubic_zk_gadget\""));
 
@@ -2713,7 +2764,9 @@ mod tests {
 
         let mut witness = circuit.compute_witness(&[3, 4]).expect("valid witness");
         assert_eq!(witness[1], 51); // public output = 3^3 + 3 + 4^2 + 5 = 51
-        circuit.verify_witness(&witness).expect("verify valid witness");
+        circuit
+            .verify_witness(&witness)
+            .expect("verify valid witness");
 
         // Tamper with public output wire: 51 -> 52 must fail R1CS verification!
         witness[1] = 52;
@@ -2749,7 +2802,9 @@ mod tests {
             let bin = std::env::temp_dir().join(format!("apsis_g2_mac_{}", std::process::id()));
             std::fs::write(&bin, &macho).unwrap();
             std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
-            let out = std::process::Command::new(&bin).output().expect("run macos-arm64");
+            let out = std::process::Command::new(&bin)
+                .output()
+                .expect("run macos-arm64");
             let _ = std::fs::remove_file(&bin);
             assert_eq!(out.status.code(), Some(0));
             assert_eq!(String::from_utf8_lossy(&out.stdout), expected);
@@ -2814,7 +2869,11 @@ mod tests {
         let expected = "322\n";
 
         // Verify `double_fast` was algebraically strength-reduced (`x * 2` -> `Add`, zero `Mul` ops!)
-        let df = ir.functions.iter().find(|f| f.name == "double_fast").unwrap();
+        let df = ir
+            .functions
+            .iter()
+            .find(|f| f.name == "double_fast")
+            .unwrap();
         assert!(
             !df.ops.iter().any(|op| op.opcode == apsis_ir::OpCode::Mul),
             "expected active algebraic rewrite to eliminate Mul in double_fast"
@@ -2833,7 +2892,9 @@ mod tests {
             let bin = std::env::temp_dir().join(format!("apsis_dp_mac_{}", std::process::id()));
             std::fs::write(&bin, &macho).unwrap();
             std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
-            let out = std::process::Command::new(&bin).output().expect("run macos-arm64");
+            let out = std::process::Command::new(&bin)
+                .output()
+                .expect("run macos-arm64");
             let _ = std::fs::remove_file(&bin);
             assert_eq!(out.status.code(), Some(0));
             assert_eq!(String::from_utf8_lossy(&out.stdout), expected);
@@ -2910,7 +2971,9 @@ mod tests {
             let bin = std::env::temp_dir().join(format!("apsis_dist_mac_{}", std::process::id()));
             std::fs::write(&bin, &macho).unwrap();
             std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
-            let out = std::process::Command::new(&bin).output().expect("run macos-arm64");
+            let out = std::process::Command::new(&bin)
+                .output()
+                .expect("run macos-arm64");
             let _ = std::fs::remove_file(&bin);
             assert_eq!(out.status.code(), Some(0));
             assert_eq!(String::from_utf8_lossy(&out.stdout), expected);
@@ -2985,7 +3048,9 @@ mod tests {
             let bin = std::env::temp_dir().join(format!("apsis_s31_mac_{}", std::process::id()));
             std::fs::write(&bin, &macho).unwrap();
             std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
-            let out = std::process::Command::new(&bin).output().expect("run ex31 mac");
+            let out = std::process::Command::new(&bin)
+                .output()
+                .expect("run ex31 mac");
             let _ = std::fs::remove_file(&bin);
             assert_eq!(out.status.code(), Some(0));
             assert_eq!(String::from_utf8_lossy(&out.stdout), "1402\n");
@@ -3011,7 +3076,10 @@ mod tests {
         let has_ios_platform = ios_bin
             .windows(12)
             .any(|w| w == [0x32, 0, 0, 0, 24, 0, 0, 0, 2, 0, 0, 0]);
-        assert!(has_ios_platform, "expected LC_BUILD_VERSION PLATFORM_IOS=2 in ios-arm64 Mach-O");
+        assert!(
+            has_ios_platform,
+            "expected LC_BUILD_VERSION PLATFORM_IOS=2 in ios-arm64 Mach-O"
+        );
 
         // Verify Android ARM64 ELF64 (`\x7fELF`, EM_AARCH64 = 183)
         let and_bin = emit_target_binary(&ir32, Target::AndroidArm64).expect("android-arm64 emit");
@@ -3019,9 +3087,13 @@ mod tests {
         assert_eq!(u16::from_le_bytes([and_bin[18], and_bin[19]]), 183);
 
         // Verify WebGPU WGSL & Apple Metal SDF shader output
-        let wgsl = String::from_utf8(emit_target_binary(&ir32, Target::WebGpuWgsl).expect("wgsl ex32")).unwrap();
+        let wgsl =
+            String::from_utf8(emit_target_binary(&ir32, Target::WebGpuWgsl).expect("wgsl ex32"))
+                .unwrap();
         assert!(wgsl.contains("fn sdf_button_kernel"));
-        let metal = String::from_utf8(emit_target_binary(&ir32, Target::AppleMetal).expect("metal ex32")).unwrap();
+        let metal =
+            String::from_utf8(emit_target_binary(&ir32, Target::AppleMetal).expect("metal ex32"))
+                .unwrap();
         assert!(metal.contains("kernel void sdf_button_kernel"));
 
         // Verify Wasm32 execution of GUI layout + RGBA blending
@@ -3057,7 +3129,10 @@ mod tests {
         let pe_off = u32::from_le_bytes([pe[0x3C], pe[0x3D], pe[0x3E], pe[0x3F]]) as usize;
         assert_eq!(&pe[pe_off..pe_off + 4], b"PE\0\0");
         assert_eq!(u16::from_le_bytes([pe[pe_off + 4], pe[pe_off + 5]]), 0x8664); // AMD64
-        assert_eq!(u16::from_le_bytes([pe[pe_off + 24], pe[pe_off + 25]]), 0x020B); // PE32+
+        assert_eq!(
+            u16::from_le_bytes([pe[pe_off + 24], pe[pe_off + 25]]),
+            0x020B
+        ); // PE32+
     }
 
     #[test]
@@ -3079,10 +3154,9 @@ mod tests {
         }
 
         // 3. std.os + @isr ring buffer & EDF scheduler on RV64IMFD and Wasm32
-        let s35 = std::fs::read_to_string(
-            workspace_root().join("examples/35_os_optim_world.apsis"),
-        )
-        .expect("read example 35");
+        let s35 =
+            std::fs::read_to_string(workspace_root().join("examples/35_os_optim_world.apsis"))
+                .expect("read example 35");
         let (ast35, _) = check_source(&s35).expect("check ex35");
         let ir35 = lower_module(&ast35);
         assert_eq!(compile_and_emulate_rv64(&s35).unwrap(), 8196);
@@ -3129,8 +3203,8 @@ mod tests {
             use std::os::unix::fs::PermissionsExt;
             for (tag, ir, expected_code) in [("ex36", &ir36, 218), ("ex37", &ir37, 48)] {
                 let macho = emit_target_binary(ir, Target::MacosArm64).expect("macho emit");
-                let bin = std::env::temp_dir()
-                    .join(format!("apsis_native_{tag}_{}", std::process::id()));
+                let bin =
+                    std::env::temp_dir().join(format!("apsis_native_{tag}_{}", std::process::id()));
                 std::fs::write(&bin, &macho).unwrap();
                 std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
                 let out = std::process::Command::new(&bin)
@@ -3224,10 +3298,9 @@ mod tests {
         assert_eq!(run_arm64(&s38), 122);
         assert_eq!(compile_and_emulate_rv64(&s38).unwrap(), 122);
 
-        let s39 = std::fs::read_to_string(
-            workspace_root().join("examples/39_dsp_net_and_ir_opt.apsis"),
-        )
-        .unwrap();
+        let s39 =
+            std::fs::read_to_string(workspace_root().join("examples/39_dsp_net_and_ir_opt.apsis"))
+                .unwrap();
         assert_eq!(run_arm64(&s39), 113);
         assert_eq!(compile_and_emulate_rv64(&s39).unwrap(), 113);
     }
@@ -3268,7 +3341,10 @@ mod tests {
         assert_eq!(run_win_x64(&s40), 82);
         assert_eq!(compile_and_emulate_rv64(&s40).unwrap(), 82);
         let arm64_img = emit_target_binary(&ir40, Target::FreestandingArm64).unwrap();
-        assert_eq!(arm64_emu::execute_freestanding_arm64(&arm64_img, 200_000).unwrap(), 82);
+        assert_eq!(
+            arm64_emu::execute_freestanding_arm64(&arm64_img, 200_000).unwrap(),
+            82
+        );
 
         // 2. SSE2 IEEE-754 f64 autodiff + NaN-safe comparison on both Linux x86_64 & Windows PE32+
         let fp_src = r#"
@@ -3568,10 +3644,14 @@ mod tests {
         let (ast_b, _) = apsis_core::check_source(bin_fs_src).expect("check ok");
         let ir_b = apsis_ir::lower_module(&ast_b);
         let elf_b = emit_target_binary(&ir_b, Target::LinuxX86_64).expect("linux x64 bin fs emit");
-        let res_b = x86_64_emu::run_linux_x86_64_elf(&elf_b, 200_000).expect("linux x64 bin fs emu");
+        let res_b =
+            x86_64_emu::run_linux_x86_64_elf(&elf_b, 200_000).expect("linux x64 bin fs emu");
         let _ = std::fs::remove_file("/tmp/apsis_linux_x64_bin_src.txt");
         let _ = std::fs::remove_file("/tmp/apsis_linux_x64_bin_out.bin");
-        assert_eq!(res_b.exit_code, 42, "linux x64 binary arena !FS must exit 42");
+        assert_eq!(
+            res_b.exit_code, 42,
+            "linux x64 binary arena !FS must exit 42"
+        );
 
         // 2. RISC-V RV64D hardware `FMADD.D` fusion (`a * b + c`)
         let fma_src = r#"
@@ -3617,20 +3697,52 @@ mod tests {
         let ir = apsis_ir::lower_module(&ast);
         let qir_bytes = emit_target_binary(&ir, Target::Qir).expect("qir emit");
         let qir_str = String::from_utf8(qir_bytes).expect("utf8 qir");
-        assert!(qir_str.contains("%Qubit = type opaque"), "missing %Qubit:\n{qir_str}");
-        assert!(qir_str.contains("define void @vqe_bell() #0"), "missing entry:\n{qir_str}");
-        assert!(qir_str.contains("@__quantum__qis__h__body(%Qubit* null)"), "missing H:\n{qir_str}");
-        assert!(qir_str.contains("@__quantum__qis__ry__body(double "), "missing RY:\n{qir_str}");
         assert!(
-            qir_str.contains("@__quantum__qis__cnot__body(%Qubit* null, %Qubit* inttoptr (i64 1 to %Qubit*))"),
+            qir_str.contains("%Qubit = type opaque"),
+            "missing %Qubit:\n{qir_str}"
+        );
+        assert!(
+            qir_str.contains("define void @vqe_bell() #0"),
+            "missing entry:\n{qir_str}"
+        );
+        assert!(
+            qir_str.contains("@__quantum__qis__h__body(%Qubit* null)"),
+            "missing H:\n{qir_str}"
+        );
+        assert!(
+            qir_str.contains("@__quantum__qis__ry__body(double "),
+            "missing RY:\n{qir_str}"
+        );
+        assert!(
+            qir_str.contains(
+                "@__quantum__qis__cnot__body(%Qubit* null, %Qubit* inttoptr (i64 1 to %Qubit*))"
+            ),
             "missing CNOT:\n{qir_str}"
         );
-        assert!(qir_str.contains("@__quantum__qis__mz__body("), "missing MZ:\n{qir_str}");
-        assert!(qir_str.contains("@__quantum__rt__result_record_output("), "missing record:\n{qir_str}");
-        assert!(qir_str.contains("\"qir_profiles\"=\"base_profile\""), "missing profile:\n{qir_str}");
-        assert!(qir_str.contains("\"required_num_qubits\"=\"2\""), "missing qubit count:\n{qir_str}");
-        assert!(qir_str.contains("\"required_num_results\"=\"2\""), "missing result count:\n{qir_str}");
-        assert!(qir_str.contains("!\"qir_major_version\", i32 1"), "missing flags:\n{qir_str}");
+        assert!(
+            qir_str.contains("@__quantum__qis__mz__body("),
+            "missing MZ:\n{qir_str}"
+        );
+        assert!(
+            qir_str.contains("@__quantum__rt__result_record_output("),
+            "missing record:\n{qir_str}"
+        );
+        assert!(
+            qir_str.contains("\"qir_profiles\"=\"base_profile\""),
+            "missing profile:\n{qir_str}"
+        );
+        assert!(
+            qir_str.contains("\"required_num_qubits\"=\"2\""),
+            "missing qubit count:\n{qir_str}"
+        );
+        assert!(
+            qir_str.contains("\"required_num_results\"=\"2\""),
+            "missing result count:\n{qir_str}"
+        );
+        assert!(
+            qir_str.contains("!\"qir_major_version\", i32 1"),
+            "missing flags:\n{qir_str}"
+        );
     }
 
     #[test]
@@ -3651,8 +3763,10 @@ mod tests {
             assert!(bin_lift::is_binary_executable(&bin));
             let lifted = bin_lift::lift_binary_to_apsis(&bin)
                 .unwrap_or_else(|e| panic!("lift {target:?} failed: {e}"));
-            let verified = bin_lift::verify_binary_lift_equivalence(&bin, &lifted)
-                .unwrap_or_else(|e| panic!("verify {target:?} failed: {e}\n{}", lifted.apsis_source));
+            let verified =
+                bin_lift::verify_binary_lift_equivalence(&bin, &lifted).unwrap_or_else(|e| {
+                    panic!("verify {target:?} failed: {e}\n{}", lifted.apsis_source)
+                });
             assert_eq!(verified, 42, "{target:?} lifted value mismatch");
         }
 
@@ -3674,8 +3788,13 @@ mod tests {
             let bin = emit_target_binary(&ir_l, target).expect("emit loop bin");
             let lifted = bin_lift::lift_binary_to_apsis(&bin)
                 .unwrap_or_else(|e| panic!("loop lift {target:?} failed: {e}"));
-            let verified = bin_lift::verify_binary_lift_equivalence(&bin, &lifted)
-                .unwrap_or_else(|e| panic!("loop verify {target:?} failed: {e}\n{}", lifted.apsis_source));
+            let verified =
+                bin_lift::verify_binary_lift_equivalence(&bin, &lifted).unwrap_or_else(|e| {
+                    panic!(
+                        "loop verify {target:?} failed: {e}\n{}",
+                        lifted.apsis_source
+                    )
+                });
             assert_eq!(verified, 55, "{target:?} loop lifted value mismatch");
         }
 
@@ -3695,10 +3814,22 @@ mod tests {
             let bin = emit_target_binary(&ir_c, target).expect("emit call bin");
             let lifted = bin_lift::lift_binary_to_apsis(&bin)
                 .unwrap_or_else(|e| panic!("call lift {target:?} failed: {e}"));
-            assert!(lifted.fn_count >= 2, "expected >= 2 lifted fns, got {}", lifted.fn_count);
-            let verified = bin_lift::verify_binary_lift_equivalence(&bin, &lifted)
-                .unwrap_or_else(|e| panic!("call verify {target:?} failed: {e}\n{}", lifted.apsis_source));
-            assert_eq!(verified, 21, "{target:?} recursive fib lifted value mismatch");
+            assert!(
+                lifted.fn_count >= 2,
+                "expected >= 2 lifted fns, got {}",
+                lifted.fn_count
+            );
+            let verified =
+                bin_lift::verify_binary_lift_equivalence(&bin, &lifted).unwrap_or_else(|e| {
+                    panic!(
+                        "call verify {target:?} failed: {e}\n{}",
+                        lifted.apsis_source
+                    )
+                });
+            assert_eq!(
+                verified, 21,
+                "{target:?} recursive fib lifted value mismatch"
+            );
         }
     }
 
@@ -3722,19 +3853,41 @@ mod tests {
         // 1. 2^n state-vector simulator verifies ancilla is disentangled back to |0>
         let mut vm = apsis_ir::vm::Vm::new(&ir, apsis_ir::vm::Timeline::new_live());
         let (val, _) = vm.call_fn("main", vec![]).expect("quantum vm ok");
-        assert!(val.as_f64().abs() < 1e-9, "expected <Z>=0.0, got {}", val.as_f64());
+        assert!(
+            val.as_f64().abs() < 1e-9,
+            "expected <Z>=0.0, got {}",
+            val.as_f64()
+        );
 
         // 2. OpenQASM 3.0 contains both forward `rz(0.5...)` and adjoint `rz(-0.5...)`
         let qasm = String::from_utf8(emit_target_binary(&ir, Target::OpenQasm3).unwrap()).unwrap();
-        assert!(qasm.contains("rz(0.50000000) q[1];"), "missing forward rz:\n{qasm}");
-        assert!(qasm.contains("rz(-0.50000000) q[1];"), "missing adjoint rz:\n{qasm}");
-        assert!(qasm.contains("verified disentangled back to |0>"), "missing uncompute:\n{qasm}");
+        assert!(
+            qasm.contains("rz(0.50000000) q[1];"),
+            "missing forward rz:\n{qasm}"
+        );
+        assert!(
+            qasm.contains("rz(-0.50000000) q[1];"),
+            "missing adjoint rz:\n{qasm}"
+        );
+        assert!(
+            qasm.contains("verified disentangled back to |0>"),
+            "missing uncompute:\n{qasm}"
+        );
 
         // 3. QIR 1.0 Base Profile contains both forward and adjoint `rz` + 2 qubits
         let qir = String::from_utf8(emit_target_binary(&ir, Target::Qir).unwrap()).unwrap();
-        assert!(qir.contains("5.00000000e-1"), "missing forward QIR rz:\n{qir}");
-        assert!(qir.contains("-5.00000000e-1"), "missing adjoint QIR rz:\n{qir}");
-        assert!(qir.contains("\"required_num_qubits\"=\"2\""), "missing 2 qubits:\n{qir}");
+        assert!(
+            qir.contains("5.00000000e-1"),
+            "missing forward QIR rz:\n{qir}"
+        );
+        assert!(
+            qir.contains("-5.00000000e-1"),
+            "missing adjoint QIR rz:\n{qir}"
+        );
+        assert!(
+            qir.contains("\"required_num_qubits\"=\"2\""),
+            "missing 2 qubits:\n{qir}"
+        );
     }
 
     #[test]
@@ -3767,12 +3920,62 @@ mod tests {
         assert_eq!(&elf_bytes[0..4], b"\x7FELF");
         // Verify via Stage-0's binary lifter + ARM64 emulator: lifted & emulated `main() == 42`!
         let lifted = bin_lift::lift_binary_to_apsis(&elf_bytes).expect("lift stage1 elf");
-        let verified =
-            bin_lift::verify_binary_lift_equivalence(&elf_bytes, &lifted).expect("verify stage1 elf");
+        let verified = bin_lift::verify_binary_lift_equivalence(&elf_bytes, &lifted)
+            .expect("verify stage1 elf");
         assert_eq!(
             verified, 42,
             "Stage-1 self-hosted compiler emitted ARM64 ELF64 must evaluate to 42!"
         );
+
+        // 2. Stage-2 Turing-complete multi-function (`fib` recursion + `while` loop + `if/else`) compilation
+        let (ret2, _) = vm
+            .call_fn("test_stage2_multi_fn_recursion_loops_and_branches", vec![])
+            .expect("stage2 vm compiler run");
+        assert_eq!(ret2.as_i64(), 0, "stage2 multi-fn self-test must return 0");
+        let vm_stage2_elf =
+            std::fs::read("/tmp/apsis_stage2_output.elf").expect("read stage2 vm elf");
+        let lifted2 =
+            bin_lift::lift_binary_to_apsis(&vm_stage2_elf).expect("lift stage2 multi-fn elf");
+        let verified2 = bin_lift::verify_binary_lift_equivalence(&vm_stage2_elf, &lifted2)
+            .expect("verify stage2 multi-fn elf");
+        assert_eq!(
+            verified2, 42,
+            "Stage-2 recursive `fib(8) + tri_sum(5) + 6` ARM64 ELF64 must evaluate to 42!"
+        );
+
+        // 3. Native Stage-2 Bootstrap Fixed-Point on Apple Silicon:
+        // Compile `selfhost/compiler.apsis` itself to a standalone Zero-LLVM Mach-O ARM64 binary,
+        // execute that native self-hosted compiler on bare OS syscalls, and verify that the
+        // ELF64 binary it emits has the EXACT SAME SHA-256 as Stage-1 (`vm_stage2_elf`)!
+        #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::remove_file("/tmp/apsis_stage2_output.elf");
+            let native_compiler =
+                emit_target_binary(&ir, Target::MacosArm64).expect("emit native stage2 apsisc");
+            let bin_path =
+                std::env::temp_dir().join(format!("apsisc_stage2_{}", std::process::id()));
+            std::fs::write(&bin_path, &native_compiler).expect("write native apsisc");
+            std::fs::set_permissions(&bin_path, std::fs::Permissions::from_mode(0o755)).unwrap();
+            let status = std::process::Command::new(&bin_path)
+                .status()
+                .expect("run native stage2 apsisc");
+            let _ = std::fs::remove_file(&bin_path);
+            assert_eq!(status.code(), Some(0), "native stage2 apsisc must exit 0");
+
+            let native_stage2_elf =
+                std::fs::read("/tmp/apsis_stage2_output.elf").expect("read native stage2 elf");
+            assert_eq!(
+                sha256::sha256(&vm_stage2_elf),
+                sha256::sha256(&native_stage2_elf),
+                "Stage-1 (VM) vs Stage-2 (Native ARM64 apsisc) ELF64 fixed-point SHA-256 mismatch!"
+            );
+        }
+
+        let _ = std::fs::remove_file("/tmp/apsis_stage1_input.apsis");
+        let _ = std::fs::remove_file("/tmp/apsis_stage1_output.elf");
+        let _ = std::fs::remove_file("/tmp/apsis_stage2_input.apsis");
+        let _ = std::fs::remove_file("/tmp/apsis_stage2_output.elf");
     }
 
     #[test]
@@ -3803,7 +4006,8 @@ mod tests {
         assert_eq!(x86_res.exit_code, 42);
 
         let arm_bin = emit_target_binary(&ir, Target::FreestandingArm64).unwrap();
-        let arm_ret = arm64_emu::execute_freestanding_arm64(&arm_bin, 1_000_000).expect("arm64 emu");
+        let arm_ret =
+            arm64_emu::execute_freestanding_arm64(&arm_bin, 1_000_000).expect("arm64 emu");
         assert_eq!(arm_ret, 42);
 
         let rv_bin = emit_target_binary(&ir, Target::FreestandingRiscv64).unwrap();

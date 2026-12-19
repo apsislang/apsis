@@ -129,11 +129,16 @@ impl Rv64Emu {
                 0x13 => {
                     let a = self.x[rs1];
                     let v = match funct3 {
-                        0 => a.wrapping_add(imm_i as u64),          // addi
-                        1 => a << ((inst >> 20) & 0x3F),            // slli
-                        3 => u64::from(a < (imm_i as u64)),         // sltiu
-                        4 => a ^ (imm_i as u64),                    // xori
-                        _ => return Err(format!("unsupported OP-IMM funct3={funct3} @ {:#x}", self.pc)),
+                        0 => a.wrapping_add(imm_i as u64),  // addi
+                        1 => a << ((inst >> 20) & 0x3F),    // slli
+                        3 => u64::from(a < (imm_i as u64)), // sltiu
+                        4 => a ^ (imm_i as u64),            // xori
+                        _ => {
+                            return Err(format!(
+                                "unsupported OP-IMM funct3={funct3} @ {:#x}",
+                                self.pc
+                            ))
+                        }
                     };
                     if rd != 0 {
                         self.x[rd] = v;
@@ -155,14 +160,27 @@ impl Rv64Emu {
                         (0x00, 7) => a & b,
                         (0x01, 0) => sa.wrapping_mul(sb) as u64,
                         (0x01, 4) => {
-                            if sb == 0 { u64::MAX } else { sa.wrapping_div(sb) as u64 }
+                            if sb == 0 {
+                                u64::MAX
+                            } else {
+                                sa.wrapping_div(sb) as u64
+                            }
                         }
                         (0x01, 5) => a.checked_div(b).unwrap_or(u64::MAX),
                         (0x01, 6) => {
-                            if sb == 0 { a } else { sa.wrapping_rem(sb) as u64 }
+                            if sb == 0 {
+                                a
+                            } else {
+                                sa.wrapping_rem(sb) as u64
+                            }
                         }
                         (0x01, 7) => a.checked_rem(b).unwrap_or(a),
-                        _ => return Err(format!("unsupported OP f7={funct7:#x} f3={funct3} @ {:#x}", self.pc)),
+                        _ => {
+                            return Err(format!(
+                                "unsupported OP f7={funct7:#x} f3={funct3} @ {:#x}",
+                                self.pc
+                            ))
+                        }
                     };
                     if rd != 0 {
                         self.x[rd] = v;
@@ -227,11 +245,11 @@ impl Rv64Emu {
                                 self.x[rd] = self.f[rs1].to_bits();
                             }
                         } // fmv.x.d
-                        (0x01, _, _) => self.f[rd] = self.f[rs1] + self.f[rs2], // fadd.d
-                        (0x05, _, _) => self.f[rd] = self.f[rs1] - self.f[rs2], // fsub.d
-                        (0x09, _, _) => self.f[rd] = self.f[rs1] * self.f[rs2], // fmul.d
-                        (0x0D, _, _) => self.f[rd] = self.f[rs1] / self.f[rs2], // fdiv.d
-                        (0x11, _, 1) => self.f[rd] = -self.f[rs1],              // fsgnjn.d
+                        (0x01, _, _) => self.f[rd] = self.f[rs1] + self.f[rs2],   // fadd.d
+                        (0x05, _, _) => self.f[rd] = self.f[rs1] - self.f[rs2],   // fsub.d
+                        (0x09, _, _) => self.f[rd] = self.f[rs1] * self.f[rs2],   // fmul.d
+                        (0x0D, _, _) => self.f[rd] = self.f[rs1] / self.f[rs2],   // fdiv.d
+                        (0x11, _, 1) => self.f[rd] = -self.f[rs1],                // fsgnjn.d
                         (0x51, _, 2) => {
                             if rd != 0 {
                                 self.x[rd] = u64::from(self.f[rs1] == self.f[rs2]);
@@ -287,7 +305,12 @@ impl Rv64Emu {
                         nr => return Err(format!("unsupported Linux RV64 syscall {nr}")),
                     }
                 }
-                _ => return Err(format!("unsupported instruction {inst:#010x} @ {:#x}", self.pc)),
+                _ => {
+                    return Err(format!(
+                        "unsupported instruction {inst:#010x} @ {:#x}",
+                        self.pc
+                    ))
+                }
             }
             self.pc = next;
         }

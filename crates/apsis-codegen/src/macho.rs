@@ -2,12 +2,12 @@
 //! Binds `_write` from `libSystem.B.dylib` via `LC_DYLD_CHAINED_FIXUPS` (`__DATA_CONST,__got`)
 //! so `print_str` and `print_i64` write directly to `stdout` with zero LLVM, `ld`, or `codesign`.
 
-use apsis_ir::IrModule;
 use crate::arm64::{compile_module_arm64, Arm64Abi};
 use crate::sha256::sha256;
+use apsis_ir::IrModule;
 
 const PAGE_SIZE_ARM64: usize = 0x4000; // 16 KB VM page alignment on Apple Silicon
-const TEXT_OFFSET: usize = 0x800;      // Machine code offset inside `__TEXT`
+const TEXT_OFFSET: usize = 0x800; // Machine code offset inside `__TEXT`
 
 pub fn emit_macos_arm64_macho(module: &IrModule) -> Result<Vec<u8>, String> {
     emit_apple_arm64_macho(module, 1, 0x000E_0000) // PLATFORM_MACOS = 1, macOS 14.0
@@ -17,11 +17,7 @@ pub fn emit_ios_arm64_macho(module: &IrModule) -> Result<Vec<u8>, String> {
     emit_apple_arm64_macho(module, 2, 0x0011_0000) // PLATFORM_IOS = 2, iOS 17.0
 }
 
-fn emit_apple_arm64_macho(
-    module: &IrModule,
-    platform: u32,
-    minos: u32,
-) -> Result<Vec<u8>, String> {
+fn emit_apple_arm64_macho(module: &IrModule, platform: u32, minos: u32) -> Result<Vec<u8>, String> {
     // First pass determines code size so `__TEXT` scales dynamically across N x 16KB pages
     let probe = compile_module_arm64(
         module,
@@ -107,7 +103,7 @@ fn emit_apple_arm64_macho(
         addr: 0x1_0000_0000 + (data_const_off as u64),
         size: 8,
         offset: data_const_off as u32,
-        align: 3, // 8-byte aligned
+        align: 3,    // 8-byte aligned
         flags: 0x06, // S_NON_LAZY_SYMBOL_POINTERS
     };
     push_segment_64(
@@ -138,7 +134,12 @@ fn emit_apple_arm64_macho(
     ncmds += 1;
 
     // 5. LC_DYLD_CHAINED_FIXUPS
-    push_linkedit_data_cmd(&mut cmds, 0x8000_0034, fixups_off as u32, fixups_size as u32);
+    push_linkedit_data_cmd(
+        &mut cmds,
+        0x8000_0034,
+        fixups_off as u32,
+        fixups_size as u32,
+    );
     ncmds += 1;
 
     // 6. LC_DYLD_EXPORTS_TRIE
@@ -220,7 +221,8 @@ fn emit_apple_arm64_macho(
     bin[TEXT_OFFSET..TEXT_OFFSET + compiled.code.len()].copy_from_slice(&compiled.code);
 
     // `__DATA_CONST,__got[0]`: `dyld_chained_ptr_64_bind` (bit 63 = 1, ordinal = 0, next = 0)
-    bin[data_const_off..data_const_off + 8].copy_from_slice(&0x8000_0000_0000_0000u64.to_le_bytes());
+    bin[data_const_off..data_const_off + 8]
+        .copy_from_slice(&0x8000_0000_0000_0000u64.to_le_bytes());
 
     // Populate `dyld_chained_fixups` at `fixups_off`:
     //   +0..28  : dyld_chained_fixups_header
@@ -229,29 +231,29 @@ fn emit_apple_arm64_macho(
     //   +80..84 : dyld_chained_import (lib_ordinal = 1, name_offset = 1 -> "_write")
     //   +84..92 : "\0_write\0"
     let fx = &mut bin[fixups_off..fixups_off + fixups_size];
-    fx[0..4].copy_from_slice(&0u32.to_le_bytes());   // fixups_version = 0
-    fx[4..8].copy_from_slice(&32u32.to_le_bytes());  // starts_offset = 32
+    fx[0..4].copy_from_slice(&0u32.to_le_bytes()); // fixups_version = 0
+    fx[4..8].copy_from_slice(&32u32.to_le_bytes()); // starts_offset = 32
     fx[8..12].copy_from_slice(&80u32.to_le_bytes()); // imports_offset = 80
-    fx[12..16].copy_from_slice(&84u32.to_le_bytes());// symbols_offset = 84
+    fx[12..16].copy_from_slice(&84u32.to_le_bytes()); // symbols_offset = 84
     fx[16..20].copy_from_slice(&1u32.to_le_bytes()); // imports_count = 1
     fx[20..24].copy_from_slice(&1u32.to_le_bytes()); // imports_format = DYLD_CHAINED_IMPORT
     fx[24..28].copy_from_slice(&0u32.to_le_bytes()); // symbols_format = 0
 
     // starts_in_image at +32
-    fx[32..36].copy_from_slice(&4u32.to_le_bytes());  // seg_count = 4
-    fx[36..40].copy_from_slice(&0u32.to_le_bytes());  // seg 0 (__PAGEZERO)
-    fx[40..44].copy_from_slice(&0u32.to_le_bytes());  // seg 1 (__TEXT)
+    fx[32..36].copy_from_slice(&4u32.to_le_bytes()); // seg_count = 4
+    fx[36..40].copy_from_slice(&0u32.to_le_bytes()); // seg 0 (__PAGEZERO)
+    fx[40..44].copy_from_slice(&0u32.to_le_bytes()); // seg 1 (__TEXT)
     fx[44..48].copy_from_slice(&24u32.to_le_bytes()); // seg 2 (__DATA_CONST -> 32 + 24 = 56)
-    fx[48..52].copy_from_slice(&0u32.to_le_bytes());  // seg 3 (__LINKEDIT)
+    fx[48..52].copy_from_slice(&0u32.to_le_bytes()); // seg 3 (__LINKEDIT)
 
     // starts_in_segment at +56 (24 bytes)
     fx[56..60].copy_from_slice(&24u32.to_le_bytes()); // size = 24
     fx[60..62].copy_from_slice(&(PAGE_SIZE_ARM64 as u16).to_le_bytes()); // page_size = 0x4000
-    fx[62..64].copy_from_slice(&6u16.to_le_bytes());  // pointer_format = DYLD_CHAINED_PTR_64_OFFSET (6)
+    fx[62..64].copy_from_slice(&6u16.to_le_bytes()); // pointer_format = DYLD_CHAINED_PTR_64_OFFSET (6)
     fx[64..72].copy_from_slice(&(data_const_off as u64).to_le_bytes()); // segment_offset
-    fx[72..76].copy_from_slice(&0u32.to_le_bytes());  // max_valid_pointer = 0
-    fx[76..78].copy_from_slice(&1u16.to_le_bytes());  // page_count = 1
-    fx[78..80].copy_from_slice(&0u16.to_le_bytes());  // page_start[0] = 0
+    fx[72..76].copy_from_slice(&0u32.to_le_bytes()); // max_valid_pointer = 0
+    fx[76..78].copy_from_slice(&1u16.to_le_bytes()); // page_count = 1
+    fx[78..80].copy_from_slice(&0u16.to_le_bytes()); // page_start[0] = 0
 
     // import[0] at +80: lib_ordinal=1 (bits 0..8), weak=0 (bit 8), name_offset=1 (bits 9..32)
     let imp0: u32 = 1 | (1 << 9);

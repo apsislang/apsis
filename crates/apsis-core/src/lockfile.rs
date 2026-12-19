@@ -81,7 +81,14 @@ impl Lockfile {
         }
     }
 
-    pub fn record(&mut self, path: &str, src: &str, types: usize, functions: usize, contracts: usize) {
+    pub fn record(
+        &mut self,
+        path: &str,
+        src: &str,
+        types: usize,
+        functions: usize,
+        contracts: usize,
+    ) {
         self.entries.insert(
             path.to_string(),
             LockEntry {

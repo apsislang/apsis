@@ -54,13 +54,15 @@ impl CrystallizeTable {
     }
 
     pub fn register_fn(&mut self, fn_name: &str, min_traces: usize) {
-        self.models.entry(fn_name.to_string()).or_insert(FnCrystalState {
-            min_traces: min_traces.max(2),
-            traces: Vec::new(),
-            distilled: None,
-            fast_path_hits: 0,
-            ood_fallbacks: 0,
-        });
+        self.models
+            .entry(fn_name.to_string())
+            .or_insert(FnCrystalState {
+                min_traces: min_traces.max(2),
+                traces: Vec::new(),
+                distilled: None,
+                fast_path_hits: 0,
+                ood_fallbacks: 0,
+            });
     }
 
     /// Queries the crystallized fast path if active and input lies inside conformal OOD bounds.
@@ -70,7 +72,11 @@ impl CrystallizeTable {
     }
 
     /// Queries the crystallized fast path and returns `(y_hat, y_hat - q_hat, y_hat + q_hat)`.
-    pub fn try_fast_path_with_interval(&mut self, fn_name: &str, x: f64) -> Option<(f64, f64, f64)> {
+    pub fn try_fast_path_with_interval(
+        &mut self,
+        fn_name: &str,
+        x: f64,
+    ) -> Option<(f64, f64, f64)> {
         let state = self.models.get_mut(fn_name)?;
         let kernel = state.distilled?;
         if x.is_finite() && x >= kernel.conformal_min && x <= kernel.conformal_max {

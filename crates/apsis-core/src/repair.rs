@@ -63,9 +63,13 @@ fn collect_bounds(e: &Expr, ret_var: &str, out: &mut RetBounds) {
                 if let Some(v) = extract_num(rhs) {
                     match op {
                         BinOp::GtEq => out.lo = Some(out.lo.map_or(v, |prev| prev.max(v))),
-                        BinOp::Gt => out.lo = Some(out.lo.map_or(v + 1.0, |prev| prev.max(v + 1.0))),
+                        BinOp::Gt => {
+                            out.lo = Some(out.lo.map_or(v + 1.0, |prev| prev.max(v + 1.0)))
+                        }
                         BinOp::LtEq => out.hi = Some(out.hi.map_or(v, |prev| prev.min(v))),
-                        BinOp::Lt => out.hi = Some(out.hi.map_or(v - 1.0, |prev| prev.min(v - 1.0))),
+                        BinOp::Lt => {
+                            out.hi = Some(out.hi.map_or(v - 1.0, |prev| prev.min(v - 1.0)))
+                        }
                         _ => {}
                     }
                 }
@@ -73,9 +77,13 @@ fn collect_bounds(e: &Expr, ret_var: &str, out: &mut RetBounds) {
                 if let Some(v) = extract_num(lhs) {
                     match op {
                         BinOp::LtEq => out.lo = Some(out.lo.map_or(v, |prev| prev.max(v))),
-                        BinOp::Lt => out.lo = Some(out.lo.map_or(v + 1.0, |prev| prev.max(v + 1.0))),
+                        BinOp::Lt => {
+                            out.lo = Some(out.lo.map_or(v + 1.0, |prev| prev.max(v + 1.0)))
+                        }
                         BinOp::GtEq => out.hi = Some(out.hi.map_or(v, |prev| prev.min(v))),
-                        BinOp::Gt => out.hi = Some(out.hi.map_or(v - 1.0, |prev| prev.min(v - 1.0))),
+                        BinOp::Gt => {
+                            out.hi = Some(out.hi.map_or(v - 1.0, |prev| prev.min(v - 1.0)))
+                        }
                         _ => {}
                     }
                 }

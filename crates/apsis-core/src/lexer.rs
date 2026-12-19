@@ -43,64 +43,73 @@ pub enum TokenKind {
 
     // Identifiers & Literals
     Ident(String),
-    IntLit { value: i64, unit: Option<String> },
-    FloatLit { value: f64, unit: Option<String> },
-    StringLit { prefix: Option<String>, value: String },
+    IntLit {
+        value: i64,
+        unit: Option<String>,
+    },
+    FloatLit {
+        value: f64,
+        unit: Option<String>,
+    },
+    StringLit {
+        prefix: Option<String>,
+        value: String,
+    },
     Label(String),
 
     // Punctuation & Operators
-    At,        // @
-    Tilde,     // ~
-    Bang,      // !
-    Question,  // ?
-    Colon,     // :
-    ColonEq,   // :=
-    Semi,      // ;
-    Comma,     // ,
-    Dot,       // .
-    DotDot,    // ..
-    DotDotEq,  // ..=
-    Arrow,     // ->
-    FatArrow,  // =>
-    Pipe,      // |
-    PipePipe,  // ||
-    PipeGt,    // |>
-    Amp,       // &
-    AmpAmp,    // &&
-    Shl,       // <<
-    Shr,       // >>
-    Eq,        // =
-    PlusEq,    // +=
-    MinusEq,   // -=
-    StarEq,    // *=
-    SlashEq,   // /=
-    AmpEq,     // &=
-    PipeEq,    // |=
-    CaretEq,   // ^=
-    ShlEq,     // <<=
-    ShrEq,     // >>=
-    EqEq,      // ==
-    NotEq,     // !=
-    Lt,        // <
-    LtEq,      // <=
-    Gt,        // >
-    GtEq,      // >=
-    Plus,        // +
-    Minus,       // -
-    Star,        // *
-    PlusPercent, // +%
-    MinusPercent,// -%
-    StarPercent, // *%
-    PlusPipe,    // +|
-    MinusPipe,   // -|
-    StarPipe,    // *|
-    DotPlus,     // .+
-    DotMinus,    // .-
-    DotStar,     // .*
-    DotSlash,    // ./
-    Slash,       // /
-    Percent,   // %
-    Caret,     // ^
+    At,           // @
+    Tilde,        // ~
+    Bang,         // !
+    Question,     // ?
+    Colon,        // :
+    ColonEq,      // :=
+    Semi,         // ;
+    Comma,        // ,
+    Dot,          // .
+    DotDot,       // ..
+    DotDotEq,     // ..=
+    Arrow,        // ->
+    FatArrow,     // =>
+    Pipe,         // |
+    PipePipe,     // ||
+    PipeGt,       // |>
+    Amp,          // &
+    AmpAmp,       // &&
+    Shl,          // <<
+    Shr,          // >>
+    Eq,           // =
+    PlusEq,       // +=
+    MinusEq,      // -=
+    StarEq,       // *=
+    SlashEq,      // /=
+    AmpEq,        // &=
+    PipeEq,       // |=
+    CaretEq,      // ^=
+    ShlEq,        // <<=
+    ShrEq,        // >>=
+    EqEq,         // ==
+    NotEq,        // !=
+    Lt,           // <
+    LtEq,         // <=
+    Gt,           // >
+    GtEq,         // >=
+    Plus,         // +
+    Minus,        // -
+    Star,         // *
+    PlusPercent,  // +%
+    MinusPercent, // -%
+    StarPercent,  // *%
+    PlusPipe,     // +|
+    MinusPipe,    // -|
+    StarPipe,     // *|
+    DotPlus,      // .+
+    DotMinus,     // .-
+    DotStar,      // .*
+    DotSlash,     // ./
+    Slash,        // /
+    Percent,      // %
+    Caret,        // ^
 
     // Delimiters
     LParen,
@@ -152,7 +161,8 @@ pub fn tokenize(src: &str) -> Result<Vec<Token>, Diagnostic> {
         let start_col = col;
 
         if ch.is_ascii_alphabetic() || ch == '_' {
-            while i < bytes.len() && ((bytes[i] as char).is_ascii_alphanumeric() || bytes[i] == b'_')
+            while i < bytes.len()
+                && ((bytes[i] as char).is_ascii_alphanumeric() || bytes[i] == b'_')
             {
                 i += 1;
                 col += 1;

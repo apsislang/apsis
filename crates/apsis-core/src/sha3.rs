@@ -83,7 +83,12 @@ fn sponge(rate: usize, domain_sep: u8, input: &[u8], out_len: usize) -> Vec<u8> 
     // Absorb full blocks
     let mut offset = 0;
     while offset + rate <= input.len() {
-        for (i, chunk) in input[offset..offset + rate].as_chunks::<8>().0.iter().enumerate() {
+        for (i, chunk) in input[offset..offset + rate]
+            .as_chunks::<8>()
+            .0
+            .iter()
+            .enumerate()
+        {
             state[i] ^= u64::from_le_bytes(*chunk);
         }
         keccak_f1600(&mut state);

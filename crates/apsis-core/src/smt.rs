@@ -6,9 +6,9 @@
 //! 2. Multi-dimensional refinement/boundary counterexample search (`E0501`) + `@rewrite`
 //!    algebraic soundness equivalence verification (`E0502`).
 
-use std::collections::BTreeMap;
 use crate::ast::*;
 use crate::diag::{Diagnostic, Span};
+use std::collections::BTreeMap;
 
 /// Module-wide refinement subtype metadata collected from `type Alias = T in lo..=hi`
 /// and function parameter / return refinement bounds.
@@ -76,10 +76,7 @@ impl RefinementCtx {
     }
 
     fn register_fn(&mut self, f: &FnDecl) {
-        if f.params
-            .first()
-            .is_some_and(|p| p.mode == ParamMode::Inout)
-        {
+        if f.params.first().is_some_and(|p| p.mode == ParamMode::Inout) {
             self.inout_first_methods.insert(f.name.clone());
         }
         let pranges: Vec<Option<(f64, f64)>> = f
@@ -159,7 +156,14 @@ pub fn verify_fn_contracts_with_ctx(
     // Verify `@rewrite(lhs: ..., rhs: ...)` soundness obligations on annotated functions
     for attr in &f.attrs {
         if attr.name == "rewrite" && attr.args.len() == 2 {
-            verify_rewrite_equivalence(&f.name, &f.params, &attr.args[0].1, &attr.args[1].1, attr.span, diagnostics);
+            verify_rewrite_equivalence(
+                &f.name,
+                &f.params,
+                &attr.args[0].1,
+                &attr.args[1].1,
+                attr.span,
+                diagnostics,
+            );
         }
     }
 
@@ -266,8 +270,7 @@ fn sample_domain(ty: &TypeExpr) -> Option<Vec<f64>> {
         ])
     } else {
         Some(vec![
-            -1000.0, -100.0, -50.0, -10.0, -1.0, 0.0, 1.0, 10.0, 10.001, 50.0, 100.0, 500.0,
-            1000.0,
+            -1000.0, -100.0, -50.0, -10.0, -1.0, 0.0, 1.0, 10.0, 10.001, 50.0, 100.0, 500.0, 1000.0,
         ])
     }
 }
@@ -370,7 +373,9 @@ fn eval_stmts(stmts: &[Stmt], env: &mut BTreeMap<String, f64>) -> Option<f64> {
                     AssignOp::BitOrAssign => ((cur as i64) | (rhs as i64)) as f64,
                     AssignOp::BitXorAssign => ((cur as i64) ^ (rhs as i64)) as f64,
                     AssignOp::ShlAssign => ((cur as i64).wrapping_shl((rhs as u32) & 63)) as f64,
-                    AssignOp::ShrAssign => (((cur as u64).wrapping_shr((rhs as u32) & 63)) as i64) as f64,
+                    AssignOp::ShrAssign => {
+                        (((cur as u64).wrapping_shr((rhs as u32) & 63)) as i64) as f64
+                    }
                 };
                 env.insert(target.clone(), next);
             }
@@ -524,10 +529,14 @@ fn eval_expr(expr: &Expr, env: &BTreeMap<String, f64>) -> Option<f64> {
                     return Some(eval_expr(&args[0].expr, env)?.abs());
                 }
                 if name == "min" && args.len() == 2 {
-                    return Some(eval_expr(&args[0].expr, env)?.min(eval_expr(&args[1].expr, env)?));
+                    return Some(
+                        eval_expr(&args[0].expr, env)?.min(eval_expr(&args[1].expr, env)?),
+                    );
                 }
                 if name == "max" && args.len() == 2 {
-                    return Some(eval_expr(&args[0].expr, env)?.max(eval_expr(&args[1].expr, env)?));
+                    return Some(
+                        eval_expr(&args[0].expr, env)?.max(eval_expr(&args[1].expr, env)?),
+                    );
                 }
             }
             None
@@ -552,14 +561,62 @@ fn eval_expr(expr: &Expr, env: &BTreeMap<String, f64>) -> Option<f64> {
                     l / r
                 }
                 BinOp::Rem => l % r,
-                BinOp::Eq => if (l - r).abs() < 1e-9 { 1.0 } else { 0.0 },
-                BinOp::NotEq => if (l - r).abs() >= 1e-9 { 1.0 } else { 0.0 },
-                BinOp::Lt => if l < r { 1.0 } else { 0.0 },
-                BinOp::LtEq => if l <= r { 1.0 } else { 0.0 },
-                BinOp::Gt => if l > r { 1.0 } else { 0.0 },
-                BinOp::GtEq => if l >= r { 1.0 } else { 0.0 },
-                BinOp::And => if l > 0.5 && r > 0.5 { 1.0 } else { 0.0 },
-                BinOp::Or => if l > 0.5 || r > 0.5 { 1.0 } else { 0.0 },
+                BinOp::Eq => {
+                    if (l - r).abs() < 1e-9 {
+                        1.0
+                    } else {
+                        0.0
+                    }
+                }
+                BinOp::NotEq => {
+                    if (l - r).abs() >= 1e-9 {
+                        1.0
+                    } else {
+                        0.0
+                    }
+                }
+                BinOp::Lt => {
+                    if l < r {
+                        1.0
+                    } else {
+                        0.0
+                    }
+                }
+                BinOp::LtEq => {
+                    if l <= r {
+                        1.0
+                    } else {
+                        0.0
+                    }
+                }
+                BinOp::Gt => {
+                    if l > r {
+                        1.0
+                    } else {
+                        0.0
+                    }
+                }
+                BinOp::GtEq => {
+                    if l >= r {
+                        1.0
+                    } else {
+                        0.0
+                    }
+                }
+                BinOp::And => {
+                    if l > 0.5 && r > 0.5 {
+                        1.0
+                    } else {
+                        0.0
+                    }
+                }
+                BinOp::Or => {
+                    if l > 0.5 || r > 0.5 {
+                        1.0
+                    } else {
+                        0.0
+                    }
+                }
                 BinOp::BitAnd => (((l as i64 as u64) & (r as i64 as u64)) as i64) as f64,
                 BinOp::BitOr => (((l as i64 as u64) | (r as i64 as u64)) as i64) as f64,
                 BinOp::BitXor => (((l as i64 as u64) ^ (r as i64 as u64)) as i64) as f64,
@@ -944,7 +1001,13 @@ fn grind_verify_stmts(
                 let mut else_vars = vars.clone();
                 let mut else_edges = edges.clone();
                 let mut else_calls = call_terms.clone();
-                collect_omega_fact(cond, false, &mut else_vars, &mut else_edges, &mut else_calls);
+                collect_omega_fact(
+                    cond,
+                    false,
+                    &mut else_vars,
+                    &mut else_edges,
+                    &mut else_calls,
+                );
                 if !grind_verify_stmts(
                     else_body,
                     ensures,
@@ -974,8 +1037,9 @@ fn grind_verify_stmts(
                 let mut te = edges.clone();
                 let mut tc = call_terms.clone();
                 collect_omega_fact(cond, true, &mut tv, &mut te, &mut tc);
-                if !grind_verify_stmts(&then_seq, ensures, ctx, &mut tv, &mut te, &mut tc, saw_return)
-                {
+                if !grind_verify_stmts(
+                    &then_seq, ensures, ctx, &mut tv, &mut te, &mut tc, saw_return,
+                ) {
                     return false;
                 }
 
@@ -1181,7 +1245,9 @@ struct CalcLinearForm {
 
 impl CalcLinearForm {
     fn add_scaled(&mut self, other: &Self, scale: i128) {
-        self.const_c = self.const_c.saturating_add(other.const_c.saturating_mul(scale));
+        self.const_c = self
+            .const_c
+            .saturating_add(other.const_c.saturating_mul(scale));
         for (&v, &c) in &other.coeffs {
             let entry = self.coeffs.entry(v).or_insert(0);
             *entry = entry.saturating_add(c.saturating_mul(scale));
@@ -1547,7 +1613,9 @@ fn omega_goal_holds(
                         BinOp::GtEq => reach[ru][rv].is_some_and(|c| c >= needed),
                         BinOp::Gt => reach[ru][rv].is_some_and(|c| c >= needed.saturating_add(1)),
                         BinOp::LtEq => reach[rv][ru].is_some_and(|c| c >= -needed),
-                        BinOp::Lt => reach[rv][ru].is_some_and(|c| c >= (-needed).saturating_add(1)),
+                        BinOp::Lt => {
+                            reach[rv][ru].is_some_and(|c| c >= (-needed).saturating_add(1))
+                        }
                         BinOp::Eq => {
                             reach[ru][rv].is_some_and(|c| c >= needed)
                                 && reach[rv][ru].is_some_and(|c| c >= -needed)
@@ -1668,7 +1736,14 @@ fn walk_stmts_for_proof_holes(
                 let mut efacts = facts.clone();
                 refine_interval_env(cond, false, &mut eenv);
                 efacts.push(format!("!{}", fmt_hole_expr(cond)));
-                walk_stmts_for_proof_holes(else_body, &mut eenv, &mut efacts, goals, fn_name, diagnostics);
+                walk_stmts_for_proof_holes(
+                    else_body,
+                    &mut eenv,
+                    &mut efacts,
+                    goals,
+                    fn_name,
+                    diagnostics,
+                );
                 refine_interval_env(cond, true, env);
                 facts.push(fmt_hole_expr(cond));
             }
@@ -1682,13 +1757,27 @@ fn walk_stmts_for_proof_holes(
                 let mut tfacts = facts.clone();
                 refine_interval_env(cond, true, &mut tenv);
                 tfacts.push(fmt_hole_expr(cond));
-                walk_stmts_for_proof_holes(then_body, &mut tenv, &mut tfacts, goals, fn_name, diagnostics);
+                walk_stmts_for_proof_holes(
+                    then_body,
+                    &mut tenv,
+                    &mut tfacts,
+                    goals,
+                    fn_name,
+                    diagnostics,
+                );
 
                 let mut eenv = env.clone();
                 let mut efacts = facts.clone();
                 refine_interval_env(cond, false, &mut eenv);
                 efacts.push(format!("!{}", fmt_hole_expr(cond)));
-                walk_stmts_for_proof_holes(else_body, &mut eenv, &mut efacts, goals, fn_name, diagnostics);
+                walk_stmts_for_proof_holes(
+                    else_body,
+                    &mut eenv,
+                    &mut efacts,
+                    goals,
+                    fn_name,
+                    diagnostics,
+                );
             }
             Stmt::GhostBlock { body, .. } => {
                 walk_stmts_for_proof_holes(body, env, facts, goals, fn_name, diagnostics);
@@ -1741,7 +1830,10 @@ fn verify_rewrite_equivalence(
     let mut env = BTreeMap::new();
     for (idx, &v) in test_vals.iter().enumerate() {
         for (pi, p) in params.iter().enumerate() {
-            env.insert(p.name.clone(), test_vals[(idx + pi * 3) % test_vals.len()] + v * 0.1);
+            env.insert(
+                p.name.clone(),
+                test_vals[(idx + pi * 3) % test_vals.len()] + v * 0.1,
+            );
         }
         if let (Some(lv), Some(rv)) = (eval_expr(lhs, &env), eval_expr(rhs, &env)) {
             if (lv - rv).abs() > 1e-8 {
@@ -2386,11 +2478,7 @@ fn eval_expr_interval_ctx(
     eval_expr_interval_inner(expr, env, Some(ctx))
 }
 
-fn verify_refinement_subtypes(
-    f: &FnDecl,
-    ctx: &RefinementCtx,
-    diagnostics: &mut Vec<Diagnostic>,
-) {
+fn verify_refinement_subtypes(f: &FnDecl, ctx: &RefinementCtx, diagnostics: &mut Vec<Diagnostic>) {
     let mut env: BTreeMap<String, Interval> = BTreeMap::new();
     for (cname, &cval) in &ctx.const_vals {
         env.insert(cname.clone(), Interval::point(cval));
@@ -2763,7 +2851,9 @@ fn verify_refinement_stmts(
             | Stmt::Continue { .. }
             | Stmt::GhostBlock { .. }
             | Stmt::Calc { .. } => {}
-            Stmt::Match { scrutinee, arms, .. } => {
+            Stmt::Match {
+                scrutinee, arms, ..
+            } => {
                 check_expr_call_refinements(scrutinee, env, ctx, diagnostics);
                 for arm in arms {
                     let mut ae = env.clone();
@@ -2911,7 +3001,9 @@ fn check_stmts_loop_invariants(
                         AssignOp::BitOrAssign => ((cur as i64) | (v as i64)) as f64,
                         AssignOp::BitXorAssign => ((cur as i64) ^ (v as i64)) as f64,
                         AssignOp::ShlAssign => ((cur as i64).wrapping_shl((v as u32) & 63)) as f64,
-                        AssignOp::ShrAssign => (((cur as u64).wrapping_shr((v as u32) & 63)) as i64) as f64,
+                        AssignOp::ShrAssign => {
+                            (((cur as u64).wrapping_shr((v as u32) & 63)) as i64) as f64
+                        }
                     };
                     env.insert(target.clone(), next);
                 } else {
@@ -2937,7 +3029,9 @@ fn check_stmts_loop_invariants(
                 cond, else_body, ..
             } => {
                 if let Some(cv) = eval_expr(cond, env) {
-                    if cv <= 0.5 && check_stmts_loop_invariants(fn_name, else_body, env, diagnostics) {
+                    if cv <= 0.5
+                        && check_stmts_loop_invariants(fn_name, else_body, env, diagnostics)
+                    {
                         return true;
                     }
                 } else {
@@ -3416,8 +3510,7 @@ fn check_stmts_precond_bounds(
                     ctx,
                     diagnostics,
                 );
-                let is_flt =
-                    float_vars.contains(target) || is_float_expr(value, float_vars);
+                let is_flt = float_vars.contains(target) || is_float_expr(value, float_vars);
                 let rhs_iv = eval_expr_interval_ctx(value, env, ctx);
                 if *op == AssignOp::DivAssign && !is_flt {
                     if let Some(iv) = rhs_iv {
@@ -3629,10 +3722,7 @@ fn check_stmts_precond_bounds(
                         let mut tenv = cur_env.clone();
                         refine_interval_env(cur_cond, true, &mut tenv);
                         if cond_pred == Some(false) {
-                            tenv.insert(
-                                "__unreachable".to_string(),
-                                Interval { lo: 1.0, hi: 0.0 },
-                            );
+                            tenv.insert("__unreachable".to_string(), Interval { lo: 1.0, hi: 0.0 });
                         }
                         let mut tarr = array_lens.clone();
                         let mut tflt = float_vars.clone();
@@ -3653,10 +3743,7 @@ fn check_stmts_precond_bounds(
                     }
                     refine_interval_env(cur_cond, false, &mut cur_env);
                     if cond_pred == Some(true) {
-                        cur_env.insert(
-                            "__unreachable".to_string(),
-                            Interval { lo: 1.0, hi: 0.0 },
-                        );
+                        cur_env.insert("__unreachable".to_string(), Interval { lo: 1.0, hi: 0.0 });
                     }
                     if cur_else.len() == 1 {
                         if let Stmt::If {
@@ -3891,9 +3978,9 @@ fn widen_expr_inout_mutations(
             widen_expr_inout_mutations(lhs, env, ctx);
             widen_expr_inout_mutations(rhs, env, ctx);
         }
-        Expr::UnaryNeg { inner, .. }
-        | Expr::UnaryNot { inner, .. }
-        | Expr::Try { inner, .. } => widen_expr_inout_mutations(inner, env, ctx),
+        Expr::UnaryNeg { inner, .. } | Expr::UnaryNot { inner, .. } | Expr::Try { inner, .. } => {
+            widen_expr_inout_mutations(inner, env, ctx)
+        }
         Expr::IfExpr {
             cond,
             then_expr,
@@ -3956,9 +4043,7 @@ fn widen_loop_mutated(stmts: &[Stmt], env: &mut BTreeMap<String, Interval>) {
                 widen_loop_mutated(then_body, env);
                 widen_loop_mutated(else_body, env);
             }
-            Stmt::While { body, .. }
-            | Stmt::ForRange { body, .. }
-            | Stmt::ForIn { body, .. } => {
+            Stmt::While { body, .. } | Stmt::ForRange { body, .. } | Stmt::ForIn { body, .. } => {
                 widen_loop_mutated(body, env);
             }
             Stmt::Match { arms, .. } => {
@@ -4094,13 +4179,19 @@ fn check_expr_precond_bounds(
             );
             if let Expr::Path { segments, .. } = receiver.as_ref() {
                 if segments.len() == 1 {
-                    check_array_bounds(&segments[0], index, *span, env, array_lens, ctx, diagnostics);
+                    check_array_bounds(
+                        &segments[0],
+                        index,
+                        *span,
+                        env,
+                        array_lens,
+                        ctx,
+                        diagnostics,
+                    );
                 }
             }
         }
-        Expr::Binary {
-            op, lhs, rhs, span,
-        } => {
+        Expr::Binary { op, lhs, rhs, span } => {
             check_expr_precond_bounds(
                 lhs,
                 env,
@@ -4160,9 +4251,7 @@ fn check_expr_precond_bounds(
                         }
                     }
                     BinOp::Shl | BinOp::Shr => {
-                        let bits = infer_int_type(lhs, int_types)
-                            .map(|i| i.bits)
-                            .unwrap_or(64);
+                        let bits = infer_int_type(lhs, int_types).map(|i| i.bits).unwrap_or(64);
                         if let Some(iv) = eval_expr_interval_ctx(rhs, env, ctx) {
                             if iv.hi < 0.0 || iv.lo >= (bits as f64) {
                                 diagnostics.push(Diagnostic::error(
@@ -4180,8 +4269,7 @@ fn check_expr_precond_bounds(
                         if let Some(info) = infer_int_type(lhs, int_types)
                             .or_else(|| infer_int_type(rhs, int_types))
                             .or_else(|| {
-                                if eval_const_i128(lhs).is_some()
-                                    && eval_const_i128(rhs).is_some()
+                                if eval_const_i128(lhs).is_some() && eval_const_i128(rhs).is_some()
                                 {
                                     int_type_info("i64")
                                 } else {
@@ -4206,22 +4294,15 @@ fn check_expr_precond_bounds(
             }
         }
         Expr::UnaryNeg { inner: e, span } => {
-            check_expr_precond_bounds(
-                e,
-                env,
-                array_lens,
-                float_vars,
-                int_types,
-                ctx,
-                diagnostics,
-            );
+            check_expr_precond_bounds(e, env, array_lens, float_vars, int_types, ctx, diagnostics);
             if !is_float_expr(e, float_vars) {
                 if let Some(info) = infer_int_type(e, int_types) {
                     if info.min < 0 {
                         let is_min_exact = eval_const_i128(e) == Some(info.min);
                         let is_min_iv = info.bits < 64
-                            && eval_expr_interval_ctx(e, env, ctx)
-                                .is_some_and(|l| l.lo == info.min as f64 && l.hi == info.min as f64);
+                            && eval_expr_interval_ctx(e, env, ctx).is_some_and(|l| {
+                                l.lo == info.min as f64 && l.hi == info.min as f64
+                            });
                         if is_min_exact || is_min_iv {
                             diagnostics.push(Diagnostic::error(
                                 "E0511",
@@ -4248,15 +4329,7 @@ fn check_expr_precond_bounds(
             }
         }
         Expr::UnaryNot { inner: e, .. } => {
-            check_expr_precond_bounds(
-                e,
-                env,
-                array_lens,
-                float_vars,
-                int_types,
-                ctx,
-                diagnostics,
-            );
+            check_expr_precond_bounds(e, env, array_lens, float_vars, int_types, ctx, diagnostics);
         }
         Expr::IfExpr {
             cond,
@@ -4426,7 +4499,9 @@ fn collect_expr_flow(
                 }
             }
         }
-        Expr::Index { receiver, index, .. } => {
+        Expr::Index {
+            receiver, index, ..
+        } => {
             collect_expr_flow(receiver, var_deps, out);
             collect_expr_flow(index, var_deps, out);
         }
@@ -4455,8 +4530,7 @@ fn collect_stmt_flow(
                 collect_expr_flow(init, var_deps, &mut d);
                 var_deps.insert(name.clone(), d);
             }
-            Stmt::TupleLet { names, init, .. }
-            | Stmt::ArrayLet { names, init, .. } => {
+            Stmt::TupleLet { names, init, .. } | Stmt::ArrayLet { names, init, .. } => {
                 let mut d = pc_deps.clone();
                 collect_expr_flow(init, var_deps, &mut d);
                 for n in names {

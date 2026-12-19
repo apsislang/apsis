@@ -10,7 +10,9 @@ use std::collections::BTreeMap;
 
 use crate::ast::*;
 use crate::lockfile::hash_source;
-use crate::sha256::{hex_encode, merkle_leaf, merkle_proof, merkle_root, verify_merkle_proof, MerkleStep};
+use crate::sha256::{
+    hex_encode, merkle_leaf, merkle_proof, merkle_root, verify_merkle_proof, MerkleStep,
+};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ItemFingerprint {
@@ -69,7 +71,10 @@ fn snapshot_leaves(items: &BTreeMap<String, ItemFingerprint>) -> Vec<[u8; 32]> {
 }
 
 /// Generates an O(log N) Merkle inclusion proof that `key` (e.g. `"fn:control"`) belongs to `snap`.
-pub fn prove_item_inclusion(snap: &ModuleSnapshot, key: &str) -> Option<([u8; 32], Vec<MerkleStep>)> {
+pub fn prove_item_inclusion(
+    snap: &ModuleSnapshot,
+    key: &str,
+) -> Option<([u8; 32], Vec<MerkleStep>)> {
     let leaves = snapshot_leaves(&snap.items);
     let idx = snap.items.keys().position(|k| k == key)?;
     let proof = merkle_proof(&leaves, idx)?;
@@ -321,7 +326,9 @@ fn fingerprint_item(item: &Item) -> Option<ItemFingerprint> {
                 summary: sig,
             })
         }
-        Item::ConstDecl { name, ty, value, .. } => {
+        Item::ConstDecl {
+            name, ty, value, ..
+        } => {
             let mut s = format!("const {name}: ");
             fmt_type(ty, &mut s);
             s.push_str(" = ");

@@ -6,8 +6,8 @@
 //! (Linux `write` syscall) and `f64_to_i64`. Unsupported IR (records, effects other than
 //! printing) is rejected with an error instead of being silently miscompiled.
 
-use std::collections::BTreeMap;
 use apsis_ir::{BlockId, IrFunction, IrModule, IrType, OpCode, ValueId};
+use std::collections::BTreeMap;
 
 struct Rel32Patch {
     disp32_off: usize,
@@ -54,7 +54,11 @@ pub fn emit_windows_x86_64_pe(module: &IrModule) -> Result<Vec<u8>, String> {
     text.extend_from_slice(&[0x48, 0x83, 0xC4, 0x28]); // add rsp, 40
     text.push(0xC3); // ret (returns EAX exit code)
 
-    if module.functions.iter().any(|f| f.calls.iter().any(|c| c.callee == "print_i64")) {
+    if module
+        .functions
+        .iter()
+        .any(|f| f.calls.iter().any(|c| c.callee == "print_i64"))
+    {
         fn_offsets.insert(PRINT_I64.to_string(), text.len());
         emit_print_i64_helper(&mut text);
     }
@@ -152,13 +156,21 @@ pub fn emit_linux_x86_64_elf(module: &IrModule) -> Result<Vec<u8>, String> {
     text.push(0xE8);
     let d = text.len();
     text.extend_from_slice(&0i32.to_le_bytes());
-    patches.push(Rel32Patch { disp32_off: d, next_rip: text.len(), target: PatchTarget::Func("main".into()) });
+    patches.push(Rel32Patch {
+        disp32_off: d,
+        next_rip: text.len(),
+        target: PatchTarget::Func("main".into()),
+    });
     text.extend_from_slice(&[0x48, 0x89, 0xC7]);
     text.push(0xB8);
     text.extend_from_slice(&60u32.to_le_bytes());
     text.extend_from_slice(&[0x0F, 0x05]);
 
-    if module.functions.iter().any(|f| f.calls.iter().any(|c| c.callee == "print_i64")) {
+    if module
+        .functions
+        .iter()
+        .any(|f| f.calls.iter().any(|c| c.callee == "print_i64"))
+    {
         fn_offsets.insert(PRINT_I64.to_string(), text.len());
         emit_print_i64_helper(&mut text);
     }
@@ -233,7 +245,7 @@ fn emit_print_i64_helper(c: &mut Vec<u8>) {
     c.extend_from_slice(&[0x48, 0xF7, 0xD8]); // neg rax
     c.extend_from_slice(&[0x41, 0xB8, 0x01, 0, 0, 0]); // mov r8d,1
     c.extend_from_slice(&[0x48, 0xC7, 0xC1, 0x0A, 0, 0, 0]); // mov rcx,10
-    // loop (18 bytes)
+                                                             // loop (18 bytes)
     c.extend_from_slice(&[0x31, 0xD2]); // xor edx,edx
     c.extend_from_slice(&[0x48, 0xF7, 0xF1]); // div rcx
     c.extend_from_slice(&[0x80, 0xC2, 0x30]); // add dl,'0'
@@ -327,9 +339,12 @@ fn compile_fn_x86_64(
     for &vid in &f.blocks[0].insts {
         let op = f.ops[vid as usize];
         if op.opcode == OpCode::Param {
-            let (rr, rb) = *arg_regs
-                .get(op.a as usize)
-                .ok_or_else(|| format!("`{}` has more than 6 parameters (x86_64 backend limit)", f.name))?;
+            let (rr, rb) = *arg_regs.get(op.a as usize).ok_or_else(|| {
+                format!(
+                    "`{}` has more than 6 parameters (x86_64 backend limit)",
+                    f.name
+                )
+            })?;
             store_val_reg(code, (rr << 3) | rb, vid);
         }
     }
@@ -419,7 +434,12 @@ fn compile_fn_x86_64(
                 && use_counts[cv as usize] == 1
                 && matches!(
                     cop.opcode,
-                    OpCode::Eq | OpCode::NotEq | OpCode::Lt | OpCode::LtEq | OpCode::Gt | OpCode::GtEq
+                    OpCode::Eq
+                        | OpCode::NotEq
+                        | OpCode::Lt
+                        | OpCode::LtEq
+                        | OpCode::Gt
+                        | OpCode::GtEq
                 )
                 && !is_f64(cop.a)
                 && !is_f64(cop.b)
@@ -583,7 +603,9 @@ fn compile_fn_x86_64(
                 }
                 OpCode::Not => {
                     load_val_rax(code, op.a);
-                    code.extend_from_slice(&[0x48, 0x85, 0xC0, 0x0F, 0x94, 0xC0, 0x48, 0x0F, 0xB6, 0xC0]);
+                    code.extend_from_slice(&[
+                        0x48, 0x85, 0xC0, 0x0F, 0x94, 0xC0, 0x48, 0x0F, 0xB6, 0xC0,
+                    ]);
                     store_val_rax(code, vid);
                 }
                 OpCode::Add | OpCode::Sub | OpCode::Mul | OpCode::Div | OpCode::Rem => {
@@ -595,12 +617,18 @@ fn compile_fn_x86_64(
                             OpCode::Sub => 0x5C,
                             OpCode::Mul => 0x59,
                             OpCode::Div => 0x5E,
-                            _ => return Err(format!("`%` on f64 is not supported on x86_64 (in `{}`)", f.name)),
+                            _ => {
+                                return Err(format!(
+                                    "`%` on f64 is not supported on x86_64 (in `{}`)",
+                                    f.name
+                                ))
+                            }
                         };
                         movq_xmm0_rax(code);
                         code.extend_from_slice(&[0x66, 0x48, 0x0F, 0x6E, 0xC9]); // movq xmm1, rcx
                         code.extend_from_slice(&[0xF2, 0x0F, sse, 0xC1]); // op xmm0, xmm1
-                        code.extend_from_slice(&[0x66, 0x48, 0x0F, 0x7E, 0xC0]); // movq rax, xmm0
+                        code.extend_from_slice(&[0x66, 0x48, 0x0F, 0x7E, 0xC0]);
+                    // movq rax, xmm0
                     } else if matches!(op.opcode, OpCode::Add | OpCode::Sub)
                         && const_i64(op.b).is_some_and(|v| i32::try_from(v).is_ok())
                     {
@@ -621,7 +649,9 @@ fn compile_fn_x86_64(
                             OpCode::Sub => code.extend_from_slice(&[0x48, 0x29, 0xC8]),
                             OpCode::Mul => code.extend_from_slice(&[0x48, 0x0F, 0xAF, 0xC1]),
                             OpCode::Div => code.extend_from_slice(&[0x48, 0x99, 0x48, 0xF7, 0xF9]),
-                            _ => code.extend_from_slice(&[0x48, 0x99, 0x48, 0xF7, 0xF9, 0x48, 0x89, 0xD0]),
+                            _ => code.extend_from_slice(&[
+                                0x48, 0x99, 0x48, 0xF7, 0xF9, 0x48, 0x89, 0xD0,
+                            ]),
                         }
                     }
                     store_val_rax(code, vid);
@@ -644,13 +674,18 @@ fn compile_fn_x86_64(
                     }
                     store_val_rax(code, vid);
                 }
-                OpCode::Eq | OpCode::NotEq | OpCode::Lt | OpCode::LtEq | OpCode::Gt | OpCode::GtEq => {
+                OpCode::Eq
+                | OpCode::NotEq
+                | OpCode::Lt
+                | OpCode::LtEq
+                | OpCode::Gt
+                | OpCode::GtEq => {
                     load_val_rax(code, op.a);
                     load_val_rcx(code, op.b);
                     if is_f64(op.a) || is_f64(op.b) {
                         movq_xmm0_rax(code);
                         code.extend_from_slice(&[0x66, 0x48, 0x0F, 0x6E, 0xC9]); // movq xmm1, rcx
-                        // Ordered compares are false for NaN; `!=` is true for NaN.
+                                                                                 // Ordered compares are false for NaN; `!=` is true for NaN.
                         match op.opcode {
                             OpCode::Gt | OpCode::GtEq => {
                                 code.extend_from_slice(&[0x66, 0x0F, 0x2E, 0xC1]); // ucomisd xmm0, xmm1
@@ -664,11 +699,15 @@ fn compile_fn_x86_64(
                             }
                             OpCode::Eq => {
                                 code.extend_from_slice(&[0x66, 0x0F, 0x2E, 0xC1]);
-                                code.extend_from_slice(&[0x0F, 0x94, 0xC0, 0x0F, 0x9B, 0xC1, 0x20, 0xC8]); // sete al; setnp cl; and al,cl
+                                code.extend_from_slice(&[
+                                    0x0F, 0x94, 0xC0, 0x0F, 0x9B, 0xC1, 0x20, 0xC8,
+                                ]); // sete al; setnp cl; and al,cl
                             }
                             _ => {
                                 code.extend_from_slice(&[0x66, 0x0F, 0x2E, 0xC1]);
-                                code.extend_from_slice(&[0x0F, 0x95, 0xC0, 0x0F, 0x9A, 0xC1, 0x08, 0xC8]); // setne al; setp cl; or al,cl
+                                code.extend_from_slice(&[
+                                    0x0F, 0x95, 0xC0, 0x0F, 0x9A, 0xC1, 0x08, 0xC8,
+                                ]); // setne al; setp cl; or al,cl
                             }
                         }
                     } else {
@@ -766,7 +805,8 @@ fn compile_fn_x86_64(
                             load_val_rax(code, c.args[0]);
                             load_val_rcx(code, c.args[1]);
                             load_val_reg(code, 2, c.args[2]); // mov rdx, val
-                            code.extend_from_slice(&[0x48, 0x89, 0x54, 0xC8, 0x10]); // mov [rax+rcx*8+16], rdx
+                            code.extend_from_slice(&[0x48, 0x89, 0x54, 0xC8, 0x10]);
+                            // mov [rax+rcx*8+16], rdx
                         }
                         "arena_len" | "place_len" if c.args.len() == 1 => {
                             load_val_rax(code, c.args[0]);
@@ -780,7 +820,8 @@ fn compile_fn_x86_64(
                         }
                         "arena_reset" | "place_reset" if c.args.len() == 1 => {
                             load_val_rax(code, c.args[0]);
-                            code.extend_from_slice(&[0x48, 0xC7, 0x00, 0, 0, 0, 0]); // mov qword [rax], 0
+                            code.extend_from_slice(&[0x48, 0xC7, 0x00, 0, 0, 0, 0]);
+                            // mov qword [rax], 0
                         }
                         "place_dma_copy" if c.args.len() == 2 => {
                             load_val_reg(code, 8, c.args[0]); // mov r8, dst
@@ -844,23 +885,27 @@ fn compile_fn_x86_64(
                         }
                         "print_str" if c.args.len() == 1 => {
                             let (off, len) = *str_vals.get(&c.args[0]).ok_or_else(|| {
-                                format!("`print_str` in `{}` needs a string literal argument", f.name)
+                                format!(
+                                    "`print_str` in `{}` needs a string literal argument",
+                                    f.name
+                                )
                             })?;
                             code.extend_from_slice(&[0xBF, 1, 0, 0, 0]); // mov edi, 1
                             code.extend_from_slice(&[0x48, 0x8D, 0x35]); // lea rsi, [rip+disp32]
                             let d = code.len();
                             code.extend_from_slice(&0i32.to_le_bytes());
-                            patches.push(Rel32Patch { disp32_off: d, next_rip: code.len(), target: PatchTarget::Rodata(off) });
+                            patches.push(Rel32Patch {
+                                disp32_off: d,
+                                next_rip: code.len(),
+                                target: PatchTarget::Rodata(off),
+                            });
                             code.push(0xBA); // mov edx, len
                             code.extend_from_slice(&(len as u32).to_le_bytes());
-                            code.extend_from_slice(&[0xB8, 1, 0, 0, 0, 0x0F, 0x05]); // mov eax,1; syscall
+                            code.extend_from_slice(&[0xB8, 1, 0, 0, 0, 0x0F, 0x05]);
+                            // mov eax,1; syscall
                         }
-                        "fs_exists"
-                        | "fs_write_str"
-                        | "fs_read_len"
-                        | "fs_read_byte"
-                        | "fs_read_arena_u8"
-                        | "fs_write_arena_u32" => {
+                        "fs_exists" | "fs_write_str" | "fs_read_len" | "fs_read_byte"
+                        | "fs_read_arena_u8" | "fs_write_arena_u32" => {
                             // Native Linux x86_64 POSIX `!FS` syscalls (`0x0F 0x05`, zero libc!)
                             let resolve_str = |v: ValueId| -> Option<String> {
                                 if let Some(s) = raw_str_vals.get(&v) {
@@ -888,30 +933,43 @@ fn compile_fn_x86_64(
                                         code.extend_from_slice(&[0x48, 0x8D, 0x3D]); // lea rdi, [rip+disp32]
                                         let d = code.len();
                                         code.extend_from_slice(&0i32.to_le_bytes());
-                                        patches.push(Rel32Patch { disp32_off: d, next_rip: code.len(), target: PatchTarget::Rodata(poff) });
+                                        patches.push(Rel32Patch {
+                                            disp32_off: d,
+                                            next_rip: code.len(),
+                                            target: PatchTarget::Rodata(poff),
+                                        });
                                         code.extend_from_slice(&[0xBE, 0, 0, 0, 0]); // mov esi, 0 (F_OK)
                                         code.extend_from_slice(&[0xB8, 21, 0, 0, 0, 0x0F, 0x05]); // SYS_access
-                                        code.extend_from_slice(&[0x48, 0x85, 0xC0, 0x0F, 0x94, 0xC0, 0x48, 0x0F, 0xB6, 0xC0]); // rax = (rax == 0)
+                                        code.extend_from_slice(&[
+                                            0x48, 0x85, 0xC0, 0x0F, 0x94, 0xC0, 0x48, 0x0F, 0xB6,
+                                            0xC0,
+                                        ]); // rax = (rax == 0)
                                     } else {
                                         movabs_rax(code, 0);
                                     }
                                     store_val_rax(code, vid);
                                 }
                                 "fs_write_str" if c.args.len() == 2 => {
-                                    if let (Some(path), Some(content)) = (resolve_str(c.args[0]), resolve_str(c.args[1])) {
+                                    if let (Some(path), Some(content)) =
+                                        (resolve_str(c.args[0]), resolve_str(c.args[1]))
+                                    {
                                         let (poff, _) = intern_cstr(rodata, &path);
                                         let (coff, clen) = intern_cstr(rodata, &content);
                                         code.extend_from_slice(&[0x48, 0x8D, 0x3D]); // lea rdi, [rip+disp32]
                                         let dp = code.len();
                                         code.extend_from_slice(&0i32.to_le_bytes());
-                                        patches.push(Rel32Patch { disp32_off: dp, next_rip: code.len(), target: PatchTarget::Rodata(poff) });
+                                        patches.push(Rel32Patch {
+                                            disp32_off: dp,
+                                            next_rip: code.len(),
+                                            target: PatchTarget::Rodata(poff),
+                                        });
                                         // Linux O_WRONLY|O_CREAT|O_TRUNC = 1 | 64 | 512 = 577 (0x241)
                                         code.push(0xBE);
                                         code.extend_from_slice(&577u32.to_le_bytes());
                                         code.push(0xBA);
                                         code.extend_from_slice(&0o644u32.to_le_bytes());
                                         code.extend_from_slice(&[0xB8, 2, 0, 0, 0, 0x0F, 0x05]); // SYS_open
-                                        // test rax, rax; js err
+                                                                                                 // test rax, rax; js err
                                         code.extend_from_slice(&[0x48, 0x85, 0xC0, 0x0F, 0x88]);
                                         let js_err = code.len();
                                         code.extend_from_slice(&0i32.to_le_bytes());
@@ -920,7 +978,11 @@ fn compile_fn_x86_64(
                                         code.extend_from_slice(&[0x48, 0x8D, 0x35]); // lea rsi, [rip+disp32]
                                         let dc = code.len();
                                         code.extend_from_slice(&0i32.to_le_bytes());
-                                        patches.push(Rel32Patch { disp32_off: dc, next_rip: code.len(), target: PatchTarget::Rodata(coff) });
+                                        patches.push(Rel32Patch {
+                                            disp32_off: dc,
+                                            next_rip: code.len(),
+                                            target: PatchTarget::Rodata(coff),
+                                        });
                                         code.push(0xBA);
                                         code.extend_from_slice(&(clen as u32).to_le_bytes());
                                         code.extend_from_slice(&[0xB8, 1, 0, 0, 0, 0x0F, 0x05]); // SYS_write
@@ -933,11 +995,13 @@ fn compile_fn_x86_64(
                                         code.extend_from_slice(&0i32.to_le_bytes());
                                         let err_rip = code.len();
                                         let disp_e = (err_rip as i64 - (js_err as i64 + 4)) as i32;
-                                        code[js_err..js_err + 4].copy_from_slice(&disp_e.to_le_bytes());
+                                        code[js_err..js_err + 4]
+                                            .copy_from_slice(&disp_e.to_le_bytes());
                                         movabs_rax(code, (-1i64) as u64);
                                         let done_rip = code.len();
                                         let disp_d = (done_rip as i64 - (j_done as i64 + 4)) as i32;
-                                        code[j_done..j_done + 4].copy_from_slice(&disp_d.to_le_bytes());
+                                        code[j_done..j_done + 4]
+                                            .copy_from_slice(&disp_d.to_le_bytes());
                                     } else {
                                         movabs_rax(code, (-1i64) as u64);
                                     }
@@ -948,13 +1012,18 @@ fn compile_fn_x86_64(
                                     if let Some(path) = resolve_str(c.args[0]) {
                                         if want_byte && c.args.len() >= 2 {
                                             load_val_rax(code, c.args[1]);
-                                            code.extend_from_slice(&[0x49, 0x89, 0xC3]); // mov r11, rax (idx)
+                                            code.extend_from_slice(&[0x49, 0x89, 0xC3]);
+                                            // mov r11, rax (idx)
                                         }
                                         let (poff, _) = intern_cstr(rodata, &path);
                                         code.extend_from_slice(&[0x48, 0x8D, 0x3D]); // lea rdi, [rip+disp32]
                                         let dp = code.len();
                                         code.extend_from_slice(&0i32.to_le_bytes());
-                                        patches.push(Rel32Patch { disp32_off: dp, next_rip: code.len(), target: PatchTarget::Rodata(poff) });
+                                        patches.push(Rel32Patch {
+                                            disp32_off: dp,
+                                            next_rip: code.len(),
+                                            target: PatchTarget::Rodata(poff),
+                                        });
                                         code.extend_from_slice(&[0xBE, 0, 0, 0, 0]); // O_RDONLY
                                         code.extend_from_slice(&[0xBA, 0, 0, 0, 0]);
                                         code.extend_from_slice(&[0xB8, 2, 0, 0, 0, 0x0F, 0x05]); // SYS_open
@@ -962,7 +1031,7 @@ fn compile_fn_x86_64(
                                         let js_err = code.len();
                                         code.extend_from_slice(&0i32.to_le_bytes());
                                         code.extend_from_slice(&[0x49, 0x89, 0xC0]); // mov r8, rax (fd)
-                                        // Reserve 4112-byte stack buffer
+                                                                                     // Reserve 4112-byte stack buffer
                                         code.extend_from_slice(&[0x48, 0x81, 0xEC]);
                                         code.extend_from_slice(&4112u32.to_le_bytes());
                                         code.extend_from_slice(&[0x4C, 0x89, 0xC7]); // mov rdi, r8
@@ -985,11 +1054,16 @@ fn compile_fn_x86_64(
                                             code.extend_from_slice(&[0x4D, 0x01, 0xDA]); // add r10, r11
                                             code.extend_from_slice(&[0x49, 0x0F, 0xB6, 0x02]); // movzx rax, byte ptr [r10]
                                             let skip_rip = code.len();
-                                            let d1 = (skip_rip as i64 - (jl_skip as i64 + 4)) as i32;
-                                            let d2 = (skip_rip as i64 - (jge_skip as i64 + 4)) as i32;
-                                            code[jl_skip..jl_skip + 4].copy_from_slice(&d1.to_le_bytes());
-                                            code[jge_skip..jge_skip + 4].copy_from_slice(&d2.to_le_bytes());
-                                            code.extend_from_slice(&[0x49, 0x89, 0xC1]); // mov r9, rax
+                                            let d1 =
+                                                (skip_rip as i64 - (jl_skip as i64 + 4)) as i32;
+                                            let d2 =
+                                                (skip_rip as i64 - (jge_skip as i64 + 4)) as i32;
+                                            code[jl_skip..jl_skip + 4]
+                                                .copy_from_slice(&d1.to_le_bytes());
+                                            code[jge_skip..jge_skip + 4]
+                                                .copy_from_slice(&d2.to_le_bytes());
+                                            code.extend_from_slice(&[0x49, 0x89, 0xC1]);
+                                            // mov r9, rax
                                         }
                                         code.extend_from_slice(&[0x48, 0x81, 0xC4]);
                                         code.extend_from_slice(&4112u32.to_le_bytes());
@@ -1001,11 +1075,13 @@ fn compile_fn_x86_64(
                                         code.extend_from_slice(&0i32.to_le_bytes());
                                         let err_rip = code.len();
                                         let disp_e = (err_rip as i64 - (js_err as i64 + 4)) as i32;
-                                        code[js_err..js_err + 4].copy_from_slice(&disp_e.to_le_bytes());
+                                        code[js_err..js_err + 4]
+                                            .copy_from_slice(&disp_e.to_le_bytes());
                                         movabs_rax(code, (-1i64) as u64);
                                         let done_rip = code.len();
                                         let disp_d = (done_rip as i64 - (j_done as i64 + 4)) as i32;
-                                        code[j_done..j_done + 4].copy_from_slice(&disp_d.to_le_bytes());
+                                        code[j_done..j_done + 4]
+                                            .copy_from_slice(&disp_d.to_le_bytes());
                                     } else {
                                         movabs_rax(code, (-1i64) as u64);
                                     }
@@ -1019,7 +1095,11 @@ fn compile_fn_x86_64(
                                         code.extend_from_slice(&[0x48, 0x8D, 0x3D]); // lea rdi, [rip+disp32]
                                         let dp = code.len();
                                         code.extend_from_slice(&0i32.to_le_bytes());
-                                        patches.push(Rel32Patch { disp32_off: dp, next_rip: code.len(), target: PatchTarget::Rodata(poff) });
+                                        patches.push(Rel32Patch {
+                                            disp32_off: dp,
+                                            next_rip: code.len(),
+                                            target: PatchTarget::Rodata(poff),
+                                        });
                                         code.extend_from_slice(&[0xBE, 0, 0, 0, 0]); // O_RDONLY
                                         code.extend_from_slice(&[0xBA, 0, 0, 0, 0]);
                                         code.extend_from_slice(&[0xB8, 2, 0, 0, 0, 0x0F, 0x05]); // SYS_open
@@ -1035,11 +1115,11 @@ fn compile_fn_x86_64(
                                         code.extend_from_slice(&4096u32.to_le_bytes());
                                         code.extend_from_slice(&[0xB8, 0, 0, 0, 0, 0x0F, 0x05]); // SYS_read
                                         code.extend_from_slice(&[0x49, 0x89, 0xC1]); // mov r9, rax (nread)
-                                        // Clamp r9 = min(r9, cap=[r11+8])
+                                                                                     // Clamp r9 = min(r9, cap=[r11+8])
                                         code.extend_from_slice(&[0x49, 0x8B, 0x4B, 0x08]); // mov rcx, [r11+8]
                                         code.extend_from_slice(&[0x49, 0x39, 0xC9]); // cmp r9, rcx
                                         code.extend_from_slice(&[0x4C, 0x0F, 0x4F, 0xC9]); // cmovg r9, rcx
-                                        // Store new len: mov [r11], r9
+                                                                                           // Store new len: mov [r11], r9
                                         code.extend_from_slice(&[0x4D, 0x89, 0x0B]);
                                         // Loop rcx = 0..r9: byte from [rsp+rcx] -> [r11+rcx*8+16]
                                         code.extend_from_slice(&[0x48, 0x31, 0xC9]); // xor rcx, rcx
@@ -1055,11 +1135,14 @@ fn compile_fn_x86_64(
                                         code.extend_from_slice(&[0x48, 0x83, 0xC1, 0x01]); // add rcx, 1
                                         code.push(0xE9);
                                         let back_off = code.len();
-                                        let disp_b = (loop_hdr as i64 - (back_off as i64 + 4)) as i32;
+                                        let disp_b =
+                                            (loop_hdr as i64 - (back_off as i64 + 4)) as i32;
                                         code.extend_from_slice(&disp_b.to_le_bytes());
                                         let loop_end = code.len();
-                                        let disp_l = (loop_end as i64 - (jge_end as i64 + 4)) as i32;
-                                        code[jge_end..jge_end + 4].copy_from_slice(&disp_l.to_le_bytes());
+                                        let disp_l =
+                                            (loop_end as i64 - (jge_end as i64 + 4)) as i32;
+                                        code[jge_end..jge_end + 4]
+                                            .copy_from_slice(&disp_l.to_le_bytes());
                                         code.extend_from_slice(&[0x48, 0x81, 0xC4]);
                                         code.extend_from_slice(&4112u32.to_le_bytes());
                                         code.extend_from_slice(&[0x4C, 0x89, 0xC7]); // mov rdi, r8
@@ -1070,11 +1153,13 @@ fn compile_fn_x86_64(
                                         code.extend_from_slice(&0i32.to_le_bytes());
                                         let err_rip = code.len();
                                         let disp_e = (err_rip as i64 - (js_err as i64 + 4)) as i32;
-                                        code[js_err..js_err + 4].copy_from_slice(&disp_e.to_le_bytes());
+                                        code[js_err..js_err + 4]
+                                            .copy_from_slice(&disp_e.to_le_bytes());
                                         movabs_rax(code, (-1i64) as u64);
                                         let done_rip = code.len();
                                         let disp_d = (done_rip as i64 - (j_done as i64 + 4)) as i32;
-                                        code[j_done..j_done + 4].copy_from_slice(&disp_d.to_le_bytes());
+                                        code[j_done..j_done + 4]
+                                            .copy_from_slice(&disp_d.to_le_bytes());
                                     } else {
                                         movabs_rax(code, (-1i64) as u64);
                                     }
@@ -1088,7 +1173,11 @@ fn compile_fn_x86_64(
                                         code.extend_from_slice(&[0x48, 0x8D, 0x3D]); // lea rdi, [rip+disp32]
                                         let dp = code.len();
                                         code.extend_from_slice(&0i32.to_le_bytes());
-                                        patches.push(Rel32Patch { disp32_off: dp, next_rip: code.len(), target: PatchTarget::Rodata(poff) });
+                                        patches.push(Rel32Patch {
+                                            disp32_off: dp,
+                                            next_rip: code.len(),
+                                            target: PatchTarget::Rodata(poff),
+                                        });
                                         code.push(0xBE);
                                         code.extend_from_slice(&577u32.to_le_bytes());
                                         code.push(0xBA);
@@ -1098,7 +1187,7 @@ fn compile_fn_x86_64(
                                         let js_err = code.len();
                                         code.extend_from_slice(&0i32.to_le_bytes());
                                         code.extend_from_slice(&[0x49, 0x89, 0xC0]); // mov r8, rax (fd)
-                                        // Load len=[r11], clamp to <= 1024
+                                                                                     // Load len=[r11], clamp to <= 1024
                                         code.extend_from_slice(&[0x4D, 0x8B, 0x0B]); // mov r9, [r11]
                                         movabs_rax(code, 1024);
                                         code.extend_from_slice(&[0x49, 0x39, 0xC1]); // cmp r9, rax
@@ -1119,11 +1208,14 @@ fn compile_fn_x86_64(
                                         code.extend_from_slice(&[0x48, 0x83, 0xC1, 0x01]); // add rcx, 1
                                         code.push(0xE9);
                                         let back_off = code.len();
-                                        let disp_b = (loop_hdr as i64 - (back_off as i64 + 4)) as i32;
+                                        let disp_b =
+                                            (loop_hdr as i64 - (back_off as i64 + 4)) as i32;
                                         code.extend_from_slice(&disp_b.to_le_bytes());
                                         let loop_end = code.len();
-                                        let disp_l = (loop_end as i64 - (jge_end as i64 + 4)) as i32;
-                                        code[jge_end..jge_end + 4].copy_from_slice(&disp_l.to_le_bytes());
+                                        let disp_l =
+                                            (loop_end as i64 - (jge_end as i64 + 4)) as i32;
+                                        code[jge_end..jge_end + 4]
+                                            .copy_from_slice(&disp_l.to_le_bytes());
                                         // SYS_write(r8, rsp, r9 * 4)
                                         code.extend_from_slice(&[0x4C, 0x89, 0xC7]); // mov rdi, r8
                                         code.extend_from_slice(&[0x48, 0x89, 0xE6]); // mov rsi, rsp
@@ -1141,11 +1233,13 @@ fn compile_fn_x86_64(
                                         code.extend_from_slice(&0i32.to_le_bytes());
                                         let err_rip = code.len();
                                         let disp_e = (err_rip as i64 - (js_err as i64 + 4)) as i32;
-                                        code[js_err..js_err + 4].copy_from_slice(&disp_e.to_le_bytes());
+                                        code[js_err..js_err + 4]
+                                            .copy_from_slice(&disp_e.to_le_bytes());
                                         movabs_rax(code, (-1i64) as u64);
                                         let done_rip = code.len();
                                         let disp_d = (done_rip as i64 - (j_done as i64 + 4)) as i32;
-                                        code[j_done..j_done + 4].copy_from_slice(&disp_d.to_le_bytes());
+                                        code[j_done..j_done + 4]
+                                            .copy_from_slice(&disp_d.to_le_bytes());
                                     } else {
                                         movabs_rax(code, (-1i64) as u64);
                                     }
@@ -1172,7 +1266,11 @@ fn compile_fn_x86_64(
                         code.push(0xE9);
                         let d = code.len();
                         code.extend_from_slice(&0i32.to_le_bytes());
-                        br_patches.push(BranchPatch { disp32_off: d, next_rip: code.len(), target_bb: op.a });
+                        br_patches.push(BranchPatch {
+                            disp32_off: d,
+                            next_rip: code.len(),
+                            target_bb: op.a,
+                        });
                     }
                 }
                 OpCode::BranchIf => {
@@ -1234,11 +1332,7 @@ fn compile_fn_x86_64(
                         code.extend_from_slice(&[0x4C, 0x89, 0xC0]);
                         code.extend_from_slice(&[0x49, 0x0F, inv_cmov, 0xC1]);
                         if let Some(sreg) = regalloc.slot_reg_of(*dst_slot) {
-                            code.extend_from_slice(&[
-                                0x48 | (sreg >> 3),
-                                0x89,
-                                0xC0 | (sreg & 7),
-                            ]);
+                            code.extend_from_slice(&[0x48 | (sreg >> 3), 0x89, 0xC0 | (sreg & 7)]);
                         } else {
                             store_rax(code, slot_disp(*dst_slot));
                         }
@@ -1260,7 +1354,8 @@ fn compile_fn_x86_64(
                         load_val_rax(code, cop.a);
                         if let Some(imm) = const_i64(cop.b).filter(|v| i32::try_from(*v).is_ok()) {
                             if let Ok(imm8) = i8::try_from(imm) {
-                                code.extend_from_slice(&[0x48, 0x83, 0xF8, imm8 as u8]); // cmp rax, imm8
+                                code.extend_from_slice(&[0x48, 0x83, 0xF8, imm8 as u8]);
+                            // cmp rax, imm8
                             } else {
                                 code.extend_from_slice(&[0x48, 0x81, 0xF8]); // cmp rax, imm32
                                 code.extend_from_slice(&(imm as i32).to_le_bytes());
@@ -1280,19 +1375,31 @@ fn compile_fn_x86_64(
                         code.extend_from_slice(&[0x0F, inv_jcc]);
                         let d = code.len();
                         code.extend_from_slice(&0i32.to_le_bytes());
-                        br_patches.push(BranchPatch { disp32_off: d, next_rip: code.len(), target_bb: br.else_bb });
+                        br_patches.push(BranchPatch {
+                            disp32_off: d,
+                            next_rip: code.len(),
+                            target_bb: br.else_bb,
+                        });
                     } else {
                         load_val_rax(code, br.cond);
                         code.extend_from_slice(&[0x48, 0x85, 0xC0, 0x0F, 0x84]); // test rax,rax; je rel32
                         let d = code.len();
                         code.extend_from_slice(&0i32.to_le_bytes());
-                        br_patches.push(BranchPatch { disp32_off: d, next_rip: code.len(), target_bb: br.else_bb });
+                        br_patches.push(BranchPatch {
+                            disp32_off: d,
+                            next_rip: code.len(),
+                            target_bb: br.else_bb,
+                        });
                     }
                     if next_bb_id != Some(br.then_bb) {
                         code.push(0xE9);
                         let d2 = code.len();
                         code.extend_from_slice(&0i32.to_le_bytes());
-                        br_patches.push(BranchPatch { disp32_off: d2, next_rip: code.len(), target_bb: br.then_bb });
+                        br_patches.push(BranchPatch {
+                            disp32_off: d2,
+                            next_rip: code.len(),
+                            target_bb: br.then_bb,
+                        });
                     }
                 }
                 OpCode::Ret => {
@@ -1329,7 +1436,11 @@ fn call_rel32(code: &mut Vec<u8>, patches: &mut Vec<Rel32Patch>, target: PatchTa
     code.push(0xE8);
     let d = code.len();
     code.extend_from_slice(&0i32.to_le_bytes());
-    patches.push(Rel32Patch { disp32_off: d, next_rip: code.len(), target });
+    patches.push(Rel32Patch {
+        disp32_off: d,
+        next_rip: code.len(),
+        target,
+    });
 }
 
 fn movabs_rax(code: &mut Vec<u8>, imm: u64) {

@@ -7,8 +7,8 @@
 //! inlining, constant-angle evaluation, and zero external LLVM dependency.
 //! Targets Azure Quantum, Quantinuum, IonQ, and Rigetti QIR-compatible QPUs.
 
-use std::collections::{BTreeMap, BTreeSet};
 use apsis_ir::{IrFunction, IrModule, OpCode, ValueId};
+use std::collections::{BTreeMap, BTreeSet};
 
 const MAX_INLINE_DEPTH: usize = 16;
 
@@ -123,9 +123,19 @@ pub fn emit_qir(module: &IrModule) -> String {
 fn sanitize_qir_ident(name: &str) -> String {
     let s: String = name
         .chars()
-        .map(|c| if c.is_ascii_alphanumeric() || c == '_' { c } else { '_' })
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '_' {
+                c
+            } else {
+                '_'
+            }
+        })
         .collect();
-    if s.is_empty() { "main".to_string() } else { s }
+    if s.is_empty() {
+        "main".to_string()
+    } else {
+        s
+    }
 }
 
 #[derive(Default)]
@@ -263,7 +273,11 @@ fn emit_fn_qir(
                             if let (Some(&cw), Some(&tw)) =
                                 (wire_of_val.get(&c.args[0]), wire_of_val.get(&c.args[1]))
                             {
-                                let g = if c.callee == "cnot_gate" { "cnot" } else { "cz" };
+                                let g = if c.callee == "cnot_gate" {
+                                    "cnot"
+                                } else {
+                                    "cz"
+                                };
                                 ctx.used_decls.insert(g);
                                 ctx.body_lines.push(format!(
                                     "call void @__quantum__qis__{g}__body({}, {})",
@@ -297,8 +311,7 @@ fn emit_fn_qir(
                                     c.args.iter().map(|a| wire_of_val.get(a).copied()).collect();
                                 let sub_floats: Vec<Option<f64>> =
                                     c.args.iter().map(|a| const_f64.get(a).copied()).collect();
-                                ctx.body_lines
-                                    .push(format!("; begin subcircuit @{other}"));
+                                ctx.body_lines.push(format!("; begin subcircuit @{other}"));
                                 emit_fn_qir(ctx, sub, module, &sub_wires, &sub_floats, depth + 1);
                                 ctx.body_lines.push(format!("; end subcircuit @{other}"));
                             }

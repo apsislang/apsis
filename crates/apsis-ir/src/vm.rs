@@ -1,11 +1,11 @@
 //! Zero-GC `ApsisIR` Virtual Machine, 2D Tensor Engine, `@crystallize` Runtime & `Timeline` Replay.
 
-use std::collections::{BTreeMap, VecDeque};
-use std::sync::{mpsc, Arc, Condvar, Mutex};
-use std::thread;
 use crate::crystallize::CrystallizeTable;
 use crate::ir::*;
 use crate::quantum::QuantumSimulator;
+use std::collections::{BTreeMap, VecDeque};
+use std::sync::{mpsc, Arc, Condvar, Mutex};
+use std::thread;
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum Val {
@@ -114,8 +114,7 @@ impl Timeline {
             if bytes.len() < 12 + 32 {
                 return Err("truncated hash-chained .apsislog".to_string());
             }
-            let count =
-                u32::from_le_bytes([bytes[8], bytes[9], bytes[10], bytes[11]]) as usize;
+            let count = u32::from_le_bytes([bytes[8], bytes[9], bytes[10], bytes[11]]) as usize;
             let mut pos = 12;
             let mut events = Vec::with_capacity(count);
             let mut prev_hash = [0u8; 32];
@@ -440,12 +439,13 @@ impl<'a> Vm<'a> {
                         |a, b| a - b,
                     ),
                     OpCode::Mul => match (&regs[op.a as usize], &regs[op.b as usize]) {
-                        (
-                            Val::Pose { rot: r1, trans: t1 },
-                            Val::Pose { rot: r2, trans: t2 },
-                        ) => compose_se3(r1, t1, r2, t2),
+                        (Val::Pose { rot: r1, trans: t1 }, Val::Pose { rot: r2, trans: t2 }) => {
+                            compose_se3(r1, t1, r2, t2)
+                        }
                         (Val::Pose { rot, trans }, Val::Vec3(p)) => transform_se3(rot, trans, p),
-                        (lhs, rhs) => eval_num_bin(op.ty, lhs, rhs, i64::wrapping_mul, |a, b| a * b),
+                        (lhs, rhs) => {
+                            eval_num_bin(op.ty, lhs, rhs, i64::wrapping_mul, |a, b| a * b)
+                        }
                     },
                     OpCode::Div => eval_num_bin(
                         op.ty,
@@ -513,11 +513,13 @@ impl<'a> Vm<'a> {
                     ),
                     OpCode::Shl => Val::Int(
                         ((regs[op.a as usize].as_i64() as u64)
-                            << ((regs[op.b as usize].as_i64() as u64) & 63)) as i64,
+                            << ((regs[op.b as usize].as_i64() as u64) & 63))
+                            as i64,
                     ),
                     OpCode::Shr => Val::Int(
                         ((regs[op.a as usize].as_i64() as u64)
-                            >> ((regs[op.b as usize].as_i64() as u64) & 63)) as i64,
+                            >> ((regs[op.b as usize].as_i64() as u64) & 63))
+                            as i64,
                     ),
                     OpCode::ClaimWrap => Val::Claim(Box::new(regs[op.a as usize].clone())),
                     OpCode::VerifyOr => {
@@ -570,10 +572,9 @@ impl<'a> Vm<'a> {
                         // Check dynamic algebraic effect handler stack (innermost first).
                         let matched = self.handler_stack.iter().enumerate().rev().find_map(
                             |(layer_idx, layer)| {
-                                layer
-                                    .iter()
-                                    .find(|arm| arm.op_name == c.callee)
-                                    .map(|arm| (layer_idx, arm.handler_fn.clone(), arm.captures.clone()))
+                                layer.iter().find(|arm| arm.op_name == c.callee).map(|arm| {
+                                    (layer_idx, arm.handler_fn.clone(), arm.captures.clone())
+                                })
                             },
                         );
                         if let Some((layer_idx, handler_fn, captures)) = matched {
@@ -674,13 +675,25 @@ impl<'a> Vm<'a> {
                 Ok(Some(Val::Tensor { rows, cols, data }))
             }
             "matmul" if args.len() == 2 => {
-                let (Val::Tensor { rows: m, cols: k1, data: a }, Val::Tensor { rows: k2, cols: n, data: b }) =
-                    (&args[0], &args[1])
+                let (
+                    Val::Tensor {
+                        rows: m,
+                        cols: k1,
+                        data: a,
+                    },
+                    Val::Tensor {
+                        rows: k2,
+                        cols: n,
+                        data: b,
+                    },
+                ) = (&args[0], &args[1])
                 else {
                     return Err("`matmul` expects two 2D Tensor values".to_string());
                 };
                 if k1 != k2 {
-                    return Err(format!("runtime `matmul` shape mismatch: {m}x{k1} vs {k2}x{n}"));
+                    return Err(format!(
+                        "runtime `matmul` shape mismatch: {m}x{k1} vs {k2}x{n}"
+                    ));
                 }
                 let mut out = vec![0.0; m * n];
                 for r in 0..*m {
@@ -700,7 +713,11 @@ impl<'a> Vm<'a> {
             }
             "elem_mul" if args.len() == 2 => {
                 if let (
-                    Val::Tensor { rows, cols, data: a },
+                    Val::Tensor {
+                        rows,
+                        cols,
+                        data: a,
+                    },
                     Val::Tensor { data: b, .. },
                 ) = (&args[0], &args[1])
                 {
@@ -734,7 +751,11 @@ impl<'a> Vm<'a> {
             }
             "tensor_add" | "tensor_sub" if args.len() == 2 => {
                 if let (
-                    Val::Tensor { rows, cols, data: a },
+                    Val::Tensor {
+                        rows,
+                        cols,
+                        data: a,
+                    },
                     Val::Tensor { data: b, .. },
                 ) = (&args[0], &args[1])
                 {
@@ -744,7 +765,11 @@ impl<'a> Vm<'a> {
                         .enumerate()
                         .map(|(i, &av)| {
                             let bv = b[i % b.len().max(1)];
-                            if is_sub { av - bv } else { av + bv }
+                            if is_sub {
+                                av - bv
+                            } else {
+                                av + bv
+                            }
                         })
                         .collect();
                     return Ok(Some(Val::Tensor {
@@ -831,12 +856,26 @@ impl<'a> Vm<'a> {
             "flash_attention" if args.len() == 3 => {
                 // Scaled dot-product attention: softmax((Q @ K^T) / sqrt(d_k)) @ V
                 let (
-                    Val::Tensor { rows: sq, cols: dk, data: q },
-                    Val::Tensor { rows: sk, cols: dk2, data: k },
-                    Val::Tensor { rows: sv, cols: dv, data: v },
+                    Val::Tensor {
+                        rows: sq,
+                        cols: dk,
+                        data: q,
+                    },
+                    Val::Tensor {
+                        rows: sk,
+                        cols: dk2,
+                        data: k,
+                    },
+                    Val::Tensor {
+                        rows: sv,
+                        cols: dv,
+                        data: v,
+                    },
                 ) = (&args[0], &args[1], &args[2])
                 else {
-                    return Err("`flash_attention` expects three 2D Tensor arguments (Q, K, V)".to_string());
+                    return Err(
+                        "`flash_attention` expects three 2D Tensor arguments (Q, K, V)".to_string(),
+                    );
                 };
                 if dk != dk2 || sk != sv {
                     return Err(format!(
@@ -943,10 +982,15 @@ impl<'a> Vm<'a> {
                 let pred = self
                     .exec_builtin("matmul", &mut [args[1].clone(), args[0].clone()])?
                     .ok_or("matmul failed")?;
-                if let (Val::Tensor { data: p, .. }, Val::Tensor { data: y, .. }) = (&pred, &args[2])
+                if let (Val::Tensor { data: p, .. }, Val::Tensor { data: y, .. }) =
+                    (&pred, &args[2])
                 {
                     let n = p.len().max(1) as f64;
-                    let sum_sq: f64 = p.iter().zip(y.iter()).map(|(pv, yv)| (pv - yv).powi(2)).sum();
+                    let sum_sq: f64 = p
+                        .iter()
+                        .zip(y.iter())
+                        .map(|(pv, yv)| (pv - yv).powi(2))
+                        .sum();
                     return Ok(Some(Val::Float(sum_sq / n)));
                 }
                 Ok(None)
@@ -957,8 +1001,16 @@ impl<'a> Vm<'a> {
                     .exec_builtin("matmul", &mut [args[1].clone(), args[0].clone()])?
                     .ok_or("matmul failed")?;
                 if let (
-                    Val::Tensor { rows: d, cols: out_c, .. },
-                    Val::Tensor { rows: bsz, cols: d2, data: x },
+                    Val::Tensor {
+                        rows: d,
+                        cols: out_c,
+                        ..
+                    },
+                    Val::Tensor {
+                        rows: bsz,
+                        cols: d2,
+                        data: x,
+                    },
                     Val::Tensor { data: p, .. },
                     Val::Tensor { data: y, .. },
                 ) = (&args[0], &args[1], &pred, &args[2])
@@ -1110,10 +1162,9 @@ impl<'a> Vm<'a> {
                             -1
                         } else {
                             match std::fs::read(path) {
-                                Ok(bytes) => bytes
-                                    .get(idx as usize)
-                                    .map(|&b| b as i64)
-                                    .unwrap_or(-1),
+                                Ok(bytes) => {
+                                    bytes.get(idx as usize).map(|&b| b as i64).unwrap_or(-1)
+                                }
                                 Err(_) => -1,
                             }
                         }
@@ -1135,41 +1186,39 @@ impl<'a> Vm<'a> {
                     _ => None,
                 };
                 let id = args[1].as_i64() as usize;
-                let res = if let (Some(path), Some(Some(arena))) =
-                    (path_opt, self.arenas.get_mut(id))
-                {
-                    match std::fs::read(&path) {
-                        Ok(bytes) => {
-                            let take_n = bytes.len().min(arena.cap);
-                            for (i, &b) in bytes[..take_n].iter().enumerate() {
-                                arena.data[i] = b as i64;
+                let res =
+                    if let (Some(path), Some(Some(arena))) = (path_opt, self.arenas.get_mut(id)) {
+                        match std::fs::read(&path) {
+                            Ok(bytes) => {
+                                let take_n = bytes.len().min(arena.cap);
+                                for (i, &b) in bytes[..take_n].iter().enumerate() {
+                                    arena.data[i] = b as i64;
+                                }
+                                arena.len = take_n;
+                                take_n as i64
                             }
-                            arena.len = take_n;
-                            take_n as i64
+                            Err(_) => -1,
                         }
-                        Err(_) => -1,
-                    }
-                } else {
-                    -1
-                };
+                    } else {
+                        -1
+                    };
                 Ok(Some(Val::Int(res)))
             }
             "fs_write_arena_u32" if args.len() >= 2 => {
                 let id = args[1].as_i64() as usize;
-                let res = if let (Val::Str(path), Some(Some(arena))) =
-                    (&args[0], self.arenas.get(id))
-                {
-                    let mut bytes = Vec::with_capacity(arena.len * 4);
-                    for &w in &arena.data[..arena.len] {
-                        bytes.extend_from_slice(&(w as u32).to_le_bytes());
-                    }
-                    match std::fs::write(path, &bytes) {
-                        Ok(()) => bytes.len() as i64,
-                        Err(_) => -1,
-                    }
-                } else {
-                    -1
-                };
+                let res =
+                    if let (Val::Str(path), Some(Some(arena))) = (&args[0], self.arenas.get(id)) {
+                        let mut bytes = Vec::with_capacity(arena.len * 4);
+                        for &w in &arena.data[..arena.len] {
+                            bytes.extend_from_slice(&(w as u32).to_le_bytes());
+                        }
+                        match std::fs::write(path, &bytes) {
+                            Ok(()) => bytes.len() as i64,
+                            Err(_) => -1,
+                        }
+                    } else {
+                        -1
+                    };
                 Ok(Some(Val::Int(res)))
             }
             "clock_now_us" => {
@@ -1190,9 +1239,7 @@ impl<'a> Vm<'a> {
             }
             "infer_f64" => {
                 let hint = args.first().map(Val::as_f64).unwrap_or(0.0);
-                let proposal = self
-                    .timeline
-                    .record_or_replay_f64("Infer", || hint * 0.85);
+                let proposal = self.timeline.record_or_replay_f64("Infer", || hint * 0.85);
                 Ok(Some(Val::Claim(Box::new(Val::Float(proposal)))))
             }
             "actuate_f64" if !args.is_empty() => {
@@ -1486,9 +1533,7 @@ impl<'a> Vm<'a> {
             "task_spawn" if !args.is_empty() => {
                 let callee = match &args[0] {
                     Val::Str(s) => s.clone(),
-                    _ => {
-                        return Err("`task_spawn` first argument must be a function name".into())
-                    }
+                    _ => return Err("`task_spawn` first argument must be a function name".into()),
                 };
                 let task_args: Vec<Val> = args[1..].to_vec();
                 let mod_clone = self.module.clone();
@@ -1737,11 +1782,21 @@ impl<'a> Vm<'a> {
                         .ok_or_else(|| format!("select2 on closed or invalid Chan {id2}"))?;
                     (a, b)
                 };
-                let ready1 = !e1.0.lock().map_err(|_| "channel lock poisoned")?.buf.is_empty();
+                let ready1 = !e1
+                    .0
+                    .lock()
+                    .map_err(|_| "channel lock poisoned")?
+                    .buf
+                    .is_empty();
                 if ready1 {
                     return Ok(Some(Val::Int(1)));
                 }
-                let ready2 = !e2.0.lock().map_err(|_| "channel lock poisoned")?.buf.is_empty();
+                let ready2 = !e2
+                    .0
+                    .lock()
+                    .map_err(|_| "channel lock poisoned")?
+                    .buf
+                    .is_empty();
                 if ready2 {
                     return Ok(Some(Val::Int(2)));
                 }
@@ -1867,7 +1922,8 @@ fn compose_se3(r1: &[f64; 9], t1: &[f64; 3], r2: &[f64; 9], t2: &[f64; 3]) -> Va
     let mut rot = [0.0; 9];
     for i in 0..3 {
         for j in 0..3 {
-            rot[i * 3 + j] = r1[i * 3] * r2[j] + r1[i * 3 + 1] * r2[3 + j] + r1[i * 3 + 2] * r2[6 + j];
+            rot[i * 3 + j] =
+                r1[i * 3] * r2[j] + r1[i * 3 + 1] * r2[3 + j] + r1[i * 3 + 2] * r2[6 + j];
         }
     }
     let trans = [

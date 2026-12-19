@@ -4,8 +4,8 @@
 //! R1CS constraint matrices `(A · w) * (B · w) = (C · w)` over the BN254 scalar field,
 //! plus a built-in witness evaluator & verifier for sound circuit testing.
 
-use std::collections::BTreeMap;
 use apsis_ir::{IrFunction, IrModule, OpCode, ValueId};
+use std::collections::BTreeMap;
 
 pub const BN254_FR_PRIME: &str =
     "21888242871839275222246405745257275088548364400416034343698204186575808495617";
@@ -177,12 +177,19 @@ impl R1csCircuit {
         out.push_str(&format!("  \"function\": \"{}\",\n", self.fn_name));
         out.push_str(&format!("  \"num_wires\": {},\n", self.num_wires));
         out.push_str(&format!("  \"num_inputs\": {},\n", self.num_inputs));
-        out.push_str(&format!("  \"num_constraints\": {},\n", self.constraints.len()));
+        out.push_str(&format!(
+            "  \"num_constraints\": {},\n",
+            self.constraints.len()
+        ));
         let wnames: Vec<String> = self.wire_names.iter().map(|n| format!("\"{n}\"")).collect();
         out.push_str(&format!("  \"wires\": [{}],\n", wnames.join(", ")));
         out.push_str("  \"constraints\": [\n");
         for (i, c) in self.constraints.iter().enumerate() {
-            let comma = if i + 1 < self.constraints.len() { "," } else { "" };
+            let comma = if i + 1 < self.constraints.len() {
+                ","
+            } else {
+                ""
+            };
             out.push_str(&format!(
                 "    {{\"label\": \"{}\", \"a\": {}, \"b\": {}, \"c\": {}}}{comma}\n",
                 c.label,
@@ -221,7 +228,10 @@ pub fn compile_fn_to_r1cs(f: &IrFunction) -> Result<R1csCircuit, String> {
                 vals.insert(vid, LinearComb::wire(2 + op.a as usize));
             }
             OpCode::ConstInt => {
-                vals.insert(vid, LinearComb::constant(i128::from(f.int_pool[op.a as usize])));
+                vals.insert(
+                    vid,
+                    LinearComb::constant(i128::from(f.int_pool[op.a as usize])),
+                );
             }
             OpCode::ConstBool => {
                 vals.insert(vid, LinearComb::constant(i128::from(op.a != 0)));

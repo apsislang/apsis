@@ -28,7 +28,10 @@ pub fn render_module_docs(title: &str, module: &Module) -> String {
     let mut fns = Vec::new();
 
     if !module.attrs.is_empty() {
-        out.push_str(&format!("**Module Attributes:** {}\n\n", fmt_attrs(&module.attrs)));
+        out.push_str(&format!(
+            "**Module Attributes:** {}\n\n",
+            fmt_attrs(&module.attrs)
+        ));
     }
 
     for item in &module.items {
@@ -114,7 +117,11 @@ pub fn render_module_docs(title: &str, module: &Module) -> String {
                             .bit_range
                             .map(|(lo, hi)| format!("`@{lo}..{hi}`"))
                             .unwrap_or_else(|| "—".to_string());
-                        out.push_str(&format!("| `{}` | `{}` | {bits} |\n", f.name, fmt_type(&f.ty)));
+                        out.push_str(&format!(
+                            "| `{}` | `{}` | {bits} |\n",
+                            f.name,
+                            fmt_type(&f.ty)
+                        ));
                     }
                     out.push('\n');
                 }
@@ -282,7 +289,13 @@ fn fmt_type(t: &TypeExpr) -> String {
                 TypeArg::Unit(m) => {
                     let u = m
                         .iter()
-                        .map(|(k, v)| if *v == 1 { k.clone() } else { format!("{k}^{v}") })
+                        .map(|(k, v)| {
+                            if *v == 1 {
+                                k.clone()
+                            } else {
+                                format!("{k}^{v}")
+                            }
+                        })
                         .collect::<Vec<_>>()
                         .join("*");
                     s.push_str(&u);
@@ -319,7 +332,10 @@ fn json_esc(s: &str) -> String {
 }
 
 fn json_str_arr(items: &[String]) -> String {
-    let inner: Vec<String> = items.iter().map(|s| format!("\"{}\"", json_esc(s))).collect();
+    let inner: Vec<String> = items
+        .iter()
+        .map(|s| format!("\"{}\"", json_esc(s)))
+        .collect();
     format!("[{}]", inner.join(","))
 }
 
@@ -475,7 +491,11 @@ pub fn render_std_reference_json() -> String {
                         }
                         TypeDefBody::Alias(t) => fmt_type(t),
                     };
-                    let kind = if *is_distinct { "distinct type" } else { "type" };
+                    let kind = if *is_distinct {
+                        "distinct type"
+                    } else {
+                        "type"
+                    };
                     types.push(format!(
                         "{{\"name\":\"{}\",\"kind\":\"{}\",\"detail\":\"{}\"}}",
                         json_esc(name),
@@ -498,7 +518,8 @@ pub fn render_std_reference_json() -> String {
                     let doc = extract_doc_comment(src, f.span.line);
                     let reqs: Vec<String> = f.requires.iter().map(fmt_expr_brief).collect();
                     let enss: Vec<String> = f.ensures.iter().map(fmt_expr_brief).collect();
-                    let attrs: Vec<String> = f.attrs.iter().map(|a| format!("@{}", a.name)).collect();
+                    let attrs: Vec<String> =
+                        f.attrs.iter().map(|a| format!("@{}", a.name)).collect();
                     fns.push(format!(
                         "{{\"name\":\"{}\",\"sig\":\"{}\",\"doc\":\"{}\",\"effects\":{},\"requires\":{},\"ensures\":{},\"attrs\":{}}}",
                         json_esc(&f.name),

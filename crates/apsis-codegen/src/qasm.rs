@@ -6,8 +6,8 @@
 //! directly to OpenQASM 3.0 with real recursive subcircuit inlining and constant-angle
 //! evaluation for IBM, IonQ, and Quantinuum QPUs.
 
-use std::collections::BTreeMap;
 use apsis_ir::{IrFunction, IrModule, OpCode, ValueId};
+use std::collections::BTreeMap;
 
 const MAX_INLINE_DEPTH: usize = 16;
 
@@ -77,8 +77,10 @@ fn emit_fn_qasm(
     depth: usize,
 ) {
     if depth > MAX_INLINE_DEPTH {
-        ctx.body_lines
-            .push(format!("// skipped recursive subcircuit @{} (depth limit)", f.name));
+        ctx.body_lines.push(format!(
+            "// skipped recursive subcircuit @{} (depth limit)",
+            f.name
+        ));
         return;
     }
 
@@ -233,8 +235,7 @@ fn emit_fn_qasm(
                                     c.args.iter().map(|a| wire_of_val.get(a).copied()).collect();
                                 let sub_floats: Vec<Option<f64>> =
                                     c.args.iter().map(|a| const_f64.get(a).copied()).collect();
-                                ctx.body_lines
-                                    .push(format!("// begin subcircuit @{other}"));
+                                ctx.body_lines.push(format!("// begin subcircuit @{other}"));
                                 emit_fn_qasm(ctx, sub, module, &sub_wires, &sub_floats, depth + 1);
                                 ctx.body_lines.push(format!("// end subcircuit @{other}"));
                             }

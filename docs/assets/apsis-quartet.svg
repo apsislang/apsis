@@ -1,0 +1,67 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 248" width="960" height="248" role="img" aria-label="The Apsis Quartet — Four Core Static Guarantees">
+  <defs>
+    <linearGradient id="q-bg" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#070b18" />
+      <stop offset="100%" stop-color="#0d152c" />
+    </linearGradient>
+  </defs>
+  <rect x="2" y="2" width="956" height="244" rx="20" fill="url(#q-bg)" stroke="#1e293b" stroke-width="1.5" />
+
+  <g font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, sans-serif">
+    <!-- Card 1 -->
+    <g transform="translate(20, 20)">
+      <rect x="0" y="0" width="219" height="208" rx="14" fill="#0f172a" stroke="#38bdf8" stroke-opacity="0.45" stroke-width="1.3" />
+      <rect x="14" y="14" width="34" height="24" rx="7" fill="#0284c7" fill-opacity="0.22" stroke="#38bdf8" stroke-opacity="0.5" />
+      <text x="31" y="30" text-anchor="middle" fill="#7dd3fc" font-family="ui-monospace, Menlo, monospace" font-size="12" font-weight="700">01</text>
+      <text x="14" y="62" fill="#f8fafc" font-size="15.5" font-weight="700">Value Exclusivity</text>
+      <text x="14" y="85" fill="#38bdf8" font-family="ui-monospace, Menlo, monospace" font-size="11.5">let · inout · take · ~Arena</text>
+      <line x1="14" y1="100" x2="205" y2="100" stroke="#1e293b" />
+      <text x="14" y="122" fill="#94a3b8" font-size="12">Mutable Value Semantics</text>
+      <text x="14" y="140" fill="#94a3b8" font-size="12">with Hylo projections and</text>
+      <text x="14" y="158" fill="#94a3b8" font-size="12">zero-heap stack/DMA regions.</text>
+      <text x="14" y="188" fill="#7dd3fc" font-size="11.5" font-weight="600">✓ No GC · No 'a virality</text>
+    </g>
+
+    <!-- Card 2 -->
+    <g transform="translate(253, 20)">
+      <rect x="0" y="0" width="219" height="208" rx="14" fill="#0f172a" stroke="#f59e0b" stroke-opacity="0.45" stroke-width="1.3" />
+      <rect x="14" y="14" width="34" height="24" rx="7" fill="#d97706" fill-opacity="0.22" stroke="#f59e0b" stroke-opacity="0.5" />
+      <text x="31" y="30" text-anchor="middle" fill="#fcd34d" font-family="ui-monospace, Menlo, monospace" font-size="12" font-weight="700">02</text>
+      <text x="14" y="62" fill="#f8fafc" font-size="15.5" font-weight="700">Static Physics &amp; Shapes</text>
+      <text x="14" y="85" fill="#fbbf24" font-family="ui-monospace, Menlo, monospace" font-size="11.5">f64[m/s] · Pose · Tensor</text>
+      <line x1="14" y1="100" x2="205" y2="100" stroke="#1e293b" />
+      <text x="14" y="122" fill="#94a3b8" font-size="12">Sub-millisecond solver for</text>
+      <text x="14" y="140" fill="#94a3b8" font-size="12">SI unit algebra, SE(3) frame</text>
+      <text x="14" y="158" fill="#94a3b8" font-size="12">chains, and tensor dims.</text>
+      <text x="14" y="188" fill="#fcd34d" font-size="11.5" font-weight="600">✓ Zero unit/shape panics</text>
+    </g>
+
+    <!-- Card 3 -->
+    <g transform="translate(486, 20)">
+      <rect x="0" y="0" width="219" height="208" rx="14" fill="#0f172a" stroke="#34d399" stroke-opacity="0.45" stroke-width="1.3" />
+      <rect x="14" y="14" width="34" height="24" rx="7" fill="#059669" fill-opacity="0.22" stroke="#34d399" stroke-opacity="0.5" />
+      <text x="31" y="30" text-anchor="middle" fill="#6ee7b7" font-family="ui-monospace, Menlo, monospace" font-size="12" font-weight="700">03</text>
+      <text x="14" y="62" fill="#f8fafc" font-size="15.5" font-weight="700">Epistemic Provenance</text>
+      <text x="14" y="85" fill="#34d399" font-family="ui-monospace, Menlo, monospace" font-size="11.5">Claim[T] · verify_or · !Eff</text>
+      <line x1="14" y1="100" x2="205" y2="100" stroke="#1e293b" />
+      <text x="14" y="122" fill="#94a3b8" font-size="12">Blocks unverified AI or</text>
+      <text x="14" y="140" fill="#94a3b8" font-size="12">sensor outputs from reaching</text>
+      <text x="14" y="158" fill="#94a3b8" font-size="12">!Actuator, !DB, or !MMIO.</text>
+      <text x="14" y="188" fill="#6ee7b7" font-size="11.5" font-weight="600">✓ Hardware safety gates</text>
+    </g>
+
+    <!-- Card 4 -->
+    <g transform="translate(719, 20)">
+      <rect x="0" y="0" width="221" height="208" rx="14" fill="#0f172a" stroke="#a78bfa" stroke-opacity="0.45" stroke-width="1.3" />
+      <rect x="14" y="14" width="34" height="24" rx="7" fill="#7c3aed" fill-opacity="0.22" stroke="#a78bfa" stroke-opacity="0.5" />
+      <text x="31" y="30" text-anchor="middle" fill="#c4b5fd" font-family="ui-monospace, Menlo, monospace" font-size="12" font-weight="700">04</text>
+      <text x="14" y="62" fill="#f8fafc" font-size="15.5" font-weight="700">Linear Conservation</text>
+      <text x="14" y="85" fill="#c4b5fd" font-family="ui-monospace, Menlo, monospace" font-size="11.5">~Qubit · ~Budget · @envelope</text>
+      <line x1="14" y1="100" x2="207" y2="100" stroke="#1e293b" />
+      <text x="14" y="122" fill="#94a3b8" font-size="12">Substructural types enforce</text>
+      <text x="14" y="140" fill="#94a3b8" font-size="12">quantum No-Cloning, token</text>
+      <text x="14" y="158" fill="#94a3b8" font-size="12">budgets, and WCET/watt caps.</text>
+      <text x="14" y="188" fill="#c4b5fd" font-size="11.5" font-weight="600">✓ Zero leaks · Deterministic</text>
+    </g>
+  </g>
+</svg>

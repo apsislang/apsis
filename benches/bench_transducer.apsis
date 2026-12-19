@@ -1,0 +1,15 @@
+// Benchmark 7: Zero-Allocation Clojure-Style Fused Transducer Pipeline (200M elements)
+// Compares Apsis `(0..iters) |> drop_while |> filter |> map |> fold` vs C++20 `std::views` & Rust iterators.
+
+fn run_transducer(iters: i64, seed: i64) -> i64 {
+    total := (0..iters)
+        |> drop_while(|x| x < 16)
+        |> filter(|x| ((((x * 2654435761) >> 16) ^ seed) & 1) == 0)
+        |> map(|x| ((x * 2246822519) ^ (x >> 7)) & 65535)
+        |> fold(0, |acc, y| acc + y)
+    return total & 127
+}
+
+fn main() -> i64 {
+    return run_transducer(200000000, 42)
+}

@@ -76,7 +76,10 @@ impl Cpu {
         if addr >= STACK_BASE && addr < STACK_BASE + self.stack.len() as u64 {
             return Ok(self.stack[(addr - STACK_BASE) as usize]);
         }
-        Err(format!("x86_64 emulator: out-of-bounds read at 0x{addr:016x} (rip=0x{:016x})", self.rip))
+        Err(format!(
+            "x86_64 emulator: out-of-bounds read at 0x{addr:016x} (rip=0x{:016x})",
+            self.rip
+        ))
     }
 
     fn write_u8(&mut self, addr: u64, v: u8) -> Result<(), String> {
@@ -84,7 +87,10 @@ impl Cpu {
             self.stack[(addr - STACK_BASE) as usize] = v;
             return Ok(());
         }
-        Err(format!("x86_64 emulator: out-of-bounds write at 0x{addr:016x} (rip=0x{:016x})", self.rip))
+        Err(format!(
+            "x86_64 emulator: out-of-bounds write at 0x{addr:016x} (rip=0x{:016x})",
+            self.rip
+        ))
     }
 
     fn read_u64(&self, addr: u64) -> Result<u64, String> {
@@ -193,20 +199,20 @@ impl Cpu {
 
     fn eval_cc(&self, cc: u8) -> bool {
         match cc & 0x0F {
-            0x2 => self.cf,                                // b / c
-            0x3 => !self.cf,                               // ae / nc
-            0x4 => self.zf,                                // e / z
-            0x5 => !self.zf,                               // ne / nz
-            0x6 => self.cf || self.zf,                     // be
-            0x7 => !self.cf && !self.zf,                   // a
-            0x8 => self.sf,                                // s
-            0x9 => !self.sf,                               // ns
-            0xA => self.pf,                                // p
-            0xB => !self.pf,                               // np
-            0xC => self.sf != self.of,                     // l
-            0xD => self.sf == self.of,                     // ge
-            0xE => self.zf || (self.sf != self.of),        // le
-            0xF => !self.zf && (self.sf == self.of),       // g
+            0x2 => self.cf,                          // b / c
+            0x3 => !self.cf,                         // ae / nc
+            0x4 => self.zf,                          // e / z
+            0x5 => !self.zf,                         // ne / nz
+            0x6 => self.cf || self.zf,               // be
+            0x7 => !self.cf && !self.zf,             // a
+            0x8 => self.sf,                          // s
+            0x9 => !self.sf,                         // ns
+            0xA => self.pf,                          // p
+            0xB => !self.pf,                         // np
+            0xC => self.sf != self.of,               // l
+            0xD => self.sf == self.of,               // ge
+            0xE => self.zf || (self.sf != self.of),  // le
+            0xF => !self.zf && (self.sf == self.of), // g
             _ => false,
         }
     }
@@ -403,7 +409,9 @@ impl Cpu {
                 if let Rm::Mem(a) = rm {
                     self.regs[reg] = a;
                 } else {
-                    return Err(format!("x86_64 emulator: lea with register operand at 0x{start_rip:x}"));
+                    return Err(format!(
+                        "x86_64 emulator: lea with register operand at 0x{start_rip:x}"
+                    ));
                 }
             }
             0x01 => {
@@ -475,7 +483,9 @@ impl Cpu {
                         self.regs[r] = (self.regs[r] & !0xFF) | v;
                     }
                 } else {
-                    return Err(format!("x86_64 emulator: unsupported 0x80/{sub} at 0x{start_rip:x}"));
+                    return Err(format!(
+                        "x86_64 emulator: unsupported 0x80/{sub} at 0x{start_rip:x}"
+                    ));
                 }
             }
             0x81 | 0x83 => {
@@ -493,7 +503,11 @@ impl Cpu {
                         self.write_rm64(rm, lhs.wrapping_sub(imm))?;
                     }
                     7 => self.set_flags_sub64(lhs, imm),
-                    _ => return Err(format!("x86_64 emulator: unsupported 0x{b:02x}/{sub} at 0x{start_rip:x}")),
+                    _ => {
+                        return Err(format!(
+                            "x86_64 emulator: unsupported 0x{b:02x}/{sub} at 0x{start_rip:x}"
+                        ))
+                    }
                 }
             }
             0x85 => {
@@ -509,7 +523,11 @@ impl Cpu {
             }
             0x99 => {
                 // cqo: sign-extend rax into rdx:rax
-                self.regs[2] = if (self.regs[0] as i64) < 0 { u64::MAX } else { 0 };
+                self.regs[2] = if (self.regs[0] as i64) < 0 {
+                    u64::MAX
+                } else {
+                    0
+                };
             }
             0xC1 => {
                 // shl/shr/sar r/m64, imm8
@@ -520,7 +538,11 @@ impl Cpu {
                     4 => v.wrapping_shl(shift),
                     5 => v.wrapping_shr(shift),
                     7 => ((v as i64).wrapping_shr(shift)) as u64,
-                    _ => return Err(format!("x86_64 emulator: unsupported 0xC1/{sub} at 0x{start_rip:x}")),
+                    _ => {
+                        return Err(format!(
+                            "x86_64 emulator: unsupported 0xC1/{sub} at 0x{start_rip:x}"
+                        ))
+                    }
                 };
                 self.write_rm64(rm, out)?;
             }
@@ -532,7 +554,11 @@ impl Cpu {
                 let out = match sub {
                     4 => v.wrapping_shl(shift),
                     5 => v.wrapping_shr(shift),
-                    _ => return Err(format!("x86_64 emulator: unsupported 0xD3/{sub} at 0x{start_rip:x}")),
+                    _ => {
+                        return Err(format!(
+                            "x86_64 emulator: unsupported 0xD3/{sub} at 0x{start_rip:x}"
+                        ))
+                    }
                 };
                 self.write_rm64(rm, out)?;
             }
@@ -563,7 +589,11 @@ impl Cpu {
                         self.regs[0] = (num / (d as i128)) as i64 as u64;
                         self.regs[2] = (num % (d as i128)) as i64 as u64;
                     }
-                    _ => return Err(format!("x86_64 emulator: unsupported 0xF7/{sub} at 0x{start_rip:x}")),
+                    _ => {
+                        return Err(format!(
+                            "x86_64 emulator: unsupported 0xF7/{sub} at 0x{start_rip:x}"
+                        ))
+                    }
                 }
             }
             0xFF => {
@@ -573,7 +603,9 @@ impl Cpu {
                     let v = self.read_rm64(rm)?.wrapping_sub(1);
                     self.write_rm64(rm, v)?;
                 } else {
-                    return Err(format!("x86_64 emulator: unsupported 0xFF/{sub} at 0x{start_rip:x}"));
+                    return Err(format!(
+                        "x86_64 emulator: unsupported 0xFF/{sub} at 0x{start_rip:x}"
+                    ));
                 }
             }
             0x0F => {

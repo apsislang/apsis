@@ -1,7 +1,7 @@
-use std::collections::BTreeMap;
 use crate::ast::*;
 use crate::diag::{Diagnostic, Span};
 use crate::lexer::{Token, TokenKind};
+use std::collections::BTreeMap;
 
 pub struct Parser {
     tokens: Vec<Token>,
@@ -573,7 +573,10 @@ impl Parser {
             } else {
                 None
             };
-            let end_pos = default.as_ref().map(|d| d.span().end).unwrap_or(ty.span.end);
+            let end_pos = default
+                .as_ref()
+                .map(|d| d.span().end)
+                .unwrap_or(ty.span.end);
             params.push(Param {
                 mode,
                 name: pname,
@@ -1365,10 +1368,7 @@ impl Parser {
         // Let binding: `ghost x := ...`, `mut x := ...`, `x := ...`, `mut x: T = ...`, `x: T = ...`
         let is_let = matches!(self.peek().kind, TokenKind::Mut | TokenKind::Ghost)
             || (matches!(self.peek().kind, TokenKind::Ident(_))
-                && matches!(
-                    self.peek_n(1).kind,
-                    TokenKind::ColonEq | TokenKind::Colon
-                ));
+                && matches!(self.peek_n(1).kind, TokenKind::ColonEq | TokenKind::Colon));
 
         if is_let {
             let is_ghost = self.eat(&TokenKind::Ghost);
@@ -1576,7 +1576,10 @@ impl Parser {
                 let mut segments = Vec::new();
                 while !matches!(self.peek().kind, TokenKind::Shr | TokenKind::Eof) {
                     let sspan = self.peek().span;
-                    let kind = if matches!(self.peek().kind, TokenKind::IntLit { .. } | TokenKind::Minus) {
+                    let kind = if matches!(
+                        self.peek().kind,
+                        TokenKind::IntLit { .. } | TokenKind::Minus
+                    ) {
                         let (v, _) = self.parse_signed_pattern_int()?;
                         BitPatKind::Int(v)
                     } else if let TokenKind::Ident(id) = self.peek().kind.clone() {
@@ -1593,7 +1596,10 @@ impl Parser {
                             sspan,
                         ));
                     };
-                    self.expect(&TokenKind::Colon, "`:` before bit width in `<<...>>` pattern")?;
+                    self.expect(
+                        &TokenKind::Colon,
+                        "`:` before bit width in `<<...>>` pattern",
+                    )?;
                     let width = match self.bump().kind {
                         TokenKind::IntLit { value, .. } if value >= 0 => value as u32,
                         _ => {
@@ -1824,7 +1830,12 @@ impl Parser {
         let mut lhs = self.parse_bitxor_expr()?;
         while self.eat(&TokenKind::Pipe) {
             let rhs = self.parse_bitxor_expr()?;
-            let span = Span::new(lhs.span().start, rhs.span().end, lhs.span().line, lhs.span().col);
+            let span = Span::new(
+                lhs.span().start,
+                rhs.span().end,
+                lhs.span().line,
+                lhs.span().col,
+            );
             lhs = Expr::Binary {
                 op: BinOp::BitOr,
                 lhs: Box::new(lhs),
@@ -1839,7 +1850,12 @@ impl Parser {
         let mut lhs = self.parse_bitand_expr()?;
         while self.eat(&TokenKind::Caret) {
             let rhs = self.parse_bitand_expr()?;
-            let span = Span::new(lhs.span().start, rhs.span().end, lhs.span().line, lhs.span().col);
+            let span = Span::new(
+                lhs.span().start,
+                rhs.span().end,
+                lhs.span().line,
+                lhs.span().col,
+            );
             lhs = Expr::Binary {
                 op: BinOp::BitXor,
                 lhs: Box::new(lhs),
@@ -1854,7 +1870,12 @@ impl Parser {
         let mut lhs = self.parse_shift_expr()?;
         while self.eat(&TokenKind::Amp) {
             let rhs = self.parse_shift_expr()?;
-            let span = Span::new(lhs.span().start, rhs.span().end, lhs.span().line, lhs.span().col);
+            let span = Span::new(
+                lhs.span().start,
+                rhs.span().end,
+                lhs.span().line,
+                lhs.span().col,
+            );
             lhs = Expr::Binary {
                 op: BinOp::BitAnd,
                 lhs: Box::new(lhs),
@@ -1883,7 +1904,12 @@ impl Parser {
             };
             self.bump();
             let rhs = self.parse_add_expr()?;
-            let span = Span::new(lhs.span().start, rhs.span().end, lhs.span().line, lhs.span().col);
+            let span = Span::new(
+                lhs.span().start,
+                rhs.span().end,
+                lhs.span().line,
+                lhs.span().col,
+            );
             lhs = Expr::Binary {
                 op,
                 lhs: Box::new(lhs),
@@ -2253,7 +2279,10 @@ impl Parser {
                 while !matches!(self.peek().kind, TokenKind::Shr | TokenKind::Eof) {
                     let val_expr = self.parse_bitor_expr()?;
                     let sspan = val_expr.span();
-                    self.expect(&TokenKind::Colon, "`:` before bit width in `<<...>>` expression")?;
+                    self.expect(
+                        &TokenKind::Colon,
+                        "`:` before bit width in `<<...>>` expression",
+                    )?;
                     let width = match self.bump().kind {
                         TokenKind::IntLit { value, .. } if value >= 0 => value as u32,
                         _ => {
@@ -2297,14 +2326,18 @@ impl Parser {
                             let (v, _) = self.expect_ident("enum variant in enum-indexed array")?;
                             vec![en, v]
                         };
-                        self.expect(&TokenKind::Colon, "`:` after variant key in enum-indexed array")?;
+                        self.expect(
+                            &TokenKind::Colon,
+                            "`:` after variant key in enum-indexed array",
+                        )?;
                         let val = self.parse_expr()?;
                         entries.push((key_path, val, espan));
                         if !self.eat(&TokenKind::Comma) {
                             break;
                         }
                     }
-                    let end = self.expect(&TokenKind::RBracket, "`]` closing enum-indexed array")?;
+                    let end =
+                        self.expect(&TokenKind::RBracket, "`]` closing enum-indexed array")?;
                     return Ok(Expr::EnumArrayLit {
                         entries,
                         span: Span::new(start.start, end.end, start.line, start.col),
@@ -2419,7 +2452,12 @@ impl Parser {
                             op,
                             params,
                             body,
-                            span: Span::new(arm_start.start, arm_end.end, arm_start.line, arm_start.col),
+                            span: Span::new(
+                                arm_start.start,
+                                arm_end.end,
+                                arm_start.line,
+                                arm_start.col,
+                            ),
                         });
                         if matches!(self.peek().kind, TokenKind::Comma) {
                             self.bump();
@@ -2443,7 +2481,9 @@ impl Parser {
                     })
                 }
             }
-            TokenKind::Ident(s) if s == "comptime" && matches!(self.peek_n(1).kind, TokenKind::LBrace) => {
+            TokenKind::Ident(s)
+                if s == "comptime" && matches!(self.peek_n(1).kind, TokenKind::LBrace) =>
+            {
                 self.bump(); // `comptime`
                 self.bump(); // `{`
                 let inner = self.parse_expr()?;
@@ -2709,7 +2749,12 @@ impl Parser {
                     return Ok(Expr::InferredVariant {
                         variant,
                         payload: Some(Box::new(arg)),
-                        span: Span::new(dot_tok.span.start, end.end, dot_tok.span.line, dot_tok.span.col),
+                        span: Span::new(
+                            dot_tok.span.start,
+                            end.end,
+                            dot_tok.span.line,
+                            dot_tok.span.col,
+                        ),
                     });
                 } else {
                     None
@@ -2717,7 +2762,12 @@ impl Parser {
                 Ok(Expr::InferredVariant {
                     variant,
                     payload,
-                    span: Span::new(dot_tok.span.start, vspan.end, dot_tok.span.line, dot_tok.span.col),
+                    span: Span::new(
+                        dot_tok.span.start,
+                        vspan.end,
+                        dot_tok.span.line,
+                        dot_tok.span.col,
+                    ),
                 })
             }
             other => Err(Diagnostic::error(
@@ -2758,7 +2808,12 @@ impl Parser {
             };
             self.bump();
             let rhs = self.parse_bitor_expr()?;
-            let full_span = Span::new(step_span.start, rhs.span().end, step_span.line, step_span.col);
+            let full_span = Span::new(
+                step_span.start,
+                rhs.span().end,
+                step_span.line,
+                step_span.col,
+            );
             steps.push((rel, rhs, full_span));
             self.eat_semi();
         }
