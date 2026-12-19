@@ -3811,4 +3811,51 @@ mod tests {
         let rv_ret = rv_cpu.run(1_000_000).expect("rv64 emu");
         assert_eq!(rv_ret, 42);
     }
+
+    #[test]
+    fn proves_example65_clojure_and_polyglot_ten_across_all_five_isas() {
+        let src = std::fs::read_to_string(
+            workspace_root().join("examples/65_clojure_and_polyglot_ten.apsis"),
+        )
+        .expect("read example 65");
+        let (ast, _) = apsis_core::check_source(&src).expect("check example 65");
+        let ir = lower_module(&ast);
+
+        // 1. ApsisVM (including all @test functions + main)
+        for test_fn in [
+            "test_transducers_and_pipe_placeholders",
+            "test_struct_spread_freeze_destructuring_and_cond",
+            "test_enum_arrays_bitstrings_ufcs_broadcast_calc_and_simd",
+        ] {
+            let mut vm = apsis_ir::vm::Vm::new(&ir, apsis_ir::vm::Timeline::new_live());
+            vm.call_fn(test_fn, vec![])
+                .unwrap_or_else(|e| panic!("VM @test {test_fn} failed: {e}"));
+        }
+        let mut vm = apsis_ir::vm::Vm::new(&ir, apsis_ir::vm::Timeline::new_live());
+        let (vm_ret, _) = vm.call_fn("main", vec![]).expect("vm run example 65");
+        assert_eq!(vm_ret.as_i64(), 42);
+
+        // 2. Linux x86_64 ELF64
+        let elf_x86 = emit_target_binary(&ir, Target::LinuxX86_64).expect("x86_64 emit");
+        let x86_res = x86_64_emu::run_linux_x86_64_elf(&elf_x86, 2_000_000).expect("x86_64 emu");
+        assert_eq!(x86_res.exit_code, 42, "x86_64 Example 65 mismatch");
+
+        // 3. Freestanding ARM64
+        let arm_bin = emit_target_binary(&ir, Target::FreestandingArm64).expect("arm64 emit");
+        let arm_ret =
+            arm64_emu::execute_freestanding_arm64(&arm_bin, 2_000_000).expect("arm64 emu");
+        assert_eq!(arm_ret, 42, "ARM64 Example 65 mismatch");
+
+        // 4. Freestanding RISC-V 64
+        let rv_bin = emit_target_binary(&ir, Target::FreestandingRiscv64).expect("rv64 emit");
+        let mut rv_cpu = rv64_emu::Rv64Emu::new(&rv_bin, 256 * 1024);
+        let rv_ret = rv_cpu.run(2_000_000).expect("rv64 emu");
+        assert_eq!(rv_ret, 42, "RISC-V Example 65 mismatch");
+
+        // 5. WebAssembly (Wasm32 in V8 / Node)
+        let wasm_bin = emit_target_binary(&ir, Target::Wasm32).expect("wasm32 emit");
+        if let Some(out) = run_wasm_in_node(&wasm_bin, "console.log(e.main().toString());") {
+            assert_eq!(out.trim(), "42", "Wasm32 Example 65 mismatch");
+        }
+    }
 }

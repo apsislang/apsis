@@ -1801,8 +1801,21 @@ fn expand_embed_files(items: &mut [Item], base_dir: Option<&Path>) -> Result<(),
                     visit_expr(e, base_dir, diags);
                 }
             }
-            Expr::StructInit { fields, .. } => {
+            Expr::StructInit { fields, base, .. } => {
+                if let Some(b) = base {
+                    visit_expr(b, base_dir, diags);
+                }
                 for (_, e) in fields {
+                    visit_expr(e, base_dir, diags);
+                }
+            }
+            Expr::EnumArrayLit { entries, .. } => {
+                for (_, e, _) in entries {
+                    visit_expr(e, base_dir, diags);
+                }
+            }
+            Expr::BitPack { segments, .. } => {
+                for (e, _, _) in segments {
                     visit_expr(e, base_dir, diags);
                 }
             }
@@ -1885,6 +1898,9 @@ fn expand_embed_files(items: &mut [Item], base_dir: Option<&Path>) -> Result<(),
         for s in stmts {
             match s {
                 Stmt::Let { init, .. }
+                | Stmt::TupleLet { init, .. }
+                | Stmt::ArrayLet { init, .. }
+                | Stmt::BitLet { init, .. }
                 | Stmt::Assign { value: init, .. }
                 | Stmt::IndexAssign { value: init, .. }
                 | Stmt::Expr { expr: init, .. }

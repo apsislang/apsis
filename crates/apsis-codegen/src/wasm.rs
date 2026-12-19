@@ -901,6 +901,59 @@ fn emit_wasm_fn_body(
                     push_leb_u32(&mut body, reg_local(op.a));
                     body.push(0x0F); // return
                 }
+                OpCode::ArrayLit => {
+                    let elems = &f.arrays[op.a as usize];
+                    let is_flt = op.flags == 1;
+                    body.push(0x23);
+                    push_leb_u32(&mut body, 0); // global.get 0
+                    body.push(0x22);
+                    push_leb_u32(&mut body, arena_ptr_local); // local.tee ptr
+                    body.push(0x41);
+                    push_leb_i32(&mut body, ((elems.len() * 8 + 15) & !15) as i32);
+                    body.push(0x6A); // i32.add
+                    body.push(0x24);
+                    push_leb_u32(&mut body, 0); // global.set 0
+                    for (idx, &ev) in elems.iter().enumerate() {
+                        body.push(0x20);
+                        push_leb_u32(&mut body, arena_ptr_local);
+                        body.push(0x20);
+                        push_leb_u32(&mut body, reg_local(ev));
+                        let ev_ty = f.ops[ev as usize].ty;
+                        if is_flt {
+                            if ev_ty != IrType::F64 {
+                                body.push(0xB9); // f64.convert_i64_s
+                            }
+                            body.extend_from_slice(&[0x39, 0x03]); // f64.store align=8
+                        } else {
+                            body.extend_from_slice(&[0x37, 0x03]); // i64.store align=8
+                        }
+                        push_leb_u32(&mut body, (idx * 8) as u32);
+                    }
+                    body.push(0x20);
+                    push_leb_u32(&mut body, arena_ptr_local);
+                    body.push(0xAD); // i64.extend_i32_u
+                    body.push(0x21);
+                    push_leb_u32(&mut body, dst);
+                }
+                OpCode::ArrayGet => {
+                    body.push(0x20);
+                    push_leb_u32(&mut body, reg_local(op.a));
+                    body.push(0xA7); // i32.wrap_i64
+                    body.push(0x20);
+                    push_leb_u32(&mut body, reg_local(op.b));
+                    body.push(0xA7); // i32.wrap_i64
+                    body.push(0x41);
+                    push_leb_i32(&mut body, 3);
+                    body.push(0x74); // i32.shl (*8)
+                    body.push(0x6A); // i32.add
+                    if op.ty == IrType::F64 {
+                        body.extend_from_slice(&[0x2B, 0x03, 0x00]); // f64.load align=8 offset=0
+                    } else {
+                        body.extend_from_slice(&[0x29, 0x03, 0x00]); // i64.load align=8 offset=0
+                    }
+                    body.push(0x21);
+                    push_leb_u32(&mut body, dst);
+                }
                 OpCode::RetVoid => {
                     body.push(0x0F);
                 }

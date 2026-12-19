@@ -46,6 +46,14 @@ pub enum Ty {
     Named {
         name: String,
     },
+    Array {
+        elem: Box<Ty>,
+        len: Option<usize>,
+    },
+    EnumArray {
+        enum_name: String,
+        elem: Box<Ty>,
+    },
     Tuple(Vec<Ty>),
     UnitVoid,
     Unknown,
@@ -951,6 +959,29 @@ impl Checker {
                 };
                 Ty::Option(Box::new(inner))
             }
+            "EnumArray" => {
+                let enum_name = match te.args.first() {
+                    Some(TypeArg::Type(t)) => t.name.clone(),
+                    _ => String::new(),
+                };
+                let elem = match te.args.get(1) {
+                    Some(TypeArg::Type(t)) => self.lower_type(t),
+                    _ => Ty::Unknown,
+                };
+                if !enum_name.is_empty() && !self.enums.contains_key(&enum_name) {
+                    self.diagnostics.push(Diagnostic::error(
+                        "E0319",
+                        format!(
+                            "enum-indexed array `[{enum_name}]...` requires a declared unit `enum`, found `{enum_name}`"
+                        ),
+                        te.span,
+                    ));
+                }
+                Ty::EnumArray {
+                    enum_name,
+                    elem: Box::new(elem),
+                }
+            }
             _ => {
                 if let Some(aliased) = self.type_aliases.get(&te.name) {
                     aliased.clone()
@@ -1141,7 +1172,32 @@ impl Checker {
                     let inferred = self.check_expr(init, scope, &init_ctx);
                     let final_ty = if let Some(ann) = ty {
                         let declared = self.lower_type(ann);
-                        self.verify_assignable(&declared, &inferred, *span);
+                        if let (
+                            Ty::EnumArray {
+                                enum_name,
+                                elem: exp_elem,
+                            },
+                            Ty::Array {
+                                elem: act_elem,
+                                len: Some(alen),
+                            },
+                        ) = (&declared, &inferred)
+                        {
+                            let expected_len =
+                                self.enums.get(enum_name).map(|v| v.len()).unwrap_or(0);
+                            if expected_len > 0 && *alen != expected_len {
+                                self.diagnostics.push(Diagnostic::error(
+                                    "E0319",
+                                    format!(
+                                        "enum-indexed array `[{enum_name}]` requires {expected_len} element(s) (one per variant), found {alen}"
+                                    ),
+                                    *span,
+                                ));
+                            }
+                            self.verify_assignable(exp_elem, act_elem, *span);
+                        } else {
+                            self.verify_assignable(&declared, &inferred, *span);
+                        }
                         declared
                     } else {
                         inferred
@@ -1198,6 +1254,112 @@ impl Checker {
                         );
                     }
                 }
+                Stmt::ArrayLet {
+                    is_mut,
+                    names,
+                    has_rest,
+                    init,
+                    span,
+                } => {
+                    let init_ty = self.check_expr(init, scope, ctx);
+                    let (elem_ty, known_len) = match init_ty {
+                        Ty::Array { elem, len } => (*elem, len),
+                        Ty::EnumArray { enum_name, elem } => {
+                            let elen = self.enums.get(&enum_name).map(|v| v.len());
+                            (*elem, elen)
+                        }
+                        _ => (Ty::Unknown, None),
+                    };
+                    if let Some(alen) = known_len {
+                        let bad = if *has_rest {
+                            alen < names.len()
+                        } else {
+                            alen != names.len()
+                        };
+                        if bad {
+                            self.diagnostics.push(Diagnostic::error(
+                                "E0212",
+                                format!(
+                                    "array destructuring length mismatch: pattern expects {}{} element(s), found {alen}",
+                                    if *has_rest { "at least " } else { "" },
+                                    names.len()
+                                ),
+                                *span,
+                            ));
+                        }
+                    }
+                    for n in names {
+                        if n == "_" {
+                            continue;
+                        }
+                        scope.insert(
+                            n.clone(),
+                            VarBinding {
+                                ty: elem_ty.clone(),
+                                is_mutable: *is_mut,
+                                is_ghost: ctx.in_ghost,
+                                owned_linear: elem_ty.is_linear() && !ctx.in_ghost,
+                                consumed_at: None,
+                                decl_span: *span,
+                            },
+                        );
+                    }
+                }
+                Stmt::BitLet {
+                    is_mut,
+                    segments,
+                    init,
+                    span,
+                } => {
+                    let _ = self.check_expr(init, scope, ctx);
+                    let mut total_bits: u32 = 0;
+                    for (bname, w, sspan) in segments {
+                        if *w == 0 || *w > 64 {
+                            self.diagnostics.push(Diagnostic::error(
+                                "E0430",
+                                format!("bitstring segment `{bname}:{w}` width must be in `1..=64`"),
+                                *sspan,
+                            ));
+                        }
+                        total_bits = total_bits.saturating_add(*w);
+                    }
+                    if total_bits == 0 || total_bits > 64 {
+                        self.diagnostics.push(Diagnostic::error(
+                            "E0430",
+                            format!("bitstring total width must be in `1..=64` bits (found {total_bits})"),
+                            *span,
+                        ));
+                    }
+                    for (bname, _, _) in segments {
+                        if bname == "_" {
+                            continue;
+                        }
+                        scope.insert(
+                            bname.clone(),
+                            VarBinding {
+                                ty: Ty::Scalar {
+                                    base: "i64".to_string(),
+                                    unit: UnitMap::new(),
+                                },
+                                is_mutable: *is_mut,
+                                is_ghost: ctx.in_ghost,
+                                owned_linear: false,
+                                consumed_at: None,
+                                decl_span: *span,
+                            },
+                        );
+                    }
+                }
+                Stmt::Calc {
+                    start_expr, steps, ..
+                } => {
+                    let mut gctx = ctx.clone();
+                    gctx.in_ghost = true;
+                    let _ = self.check_expr(start_expr, scope, &gctx);
+                    for (_, rhs, _) in steps {
+                        let _ = self.check_expr(rhs, scope, &gctx);
+                    }
+                }
                 Stmt::Assign {
                     target,
                     value,
@@ -1243,6 +1405,15 @@ impl Checker {
                             ));
                         }
                     } else if let Some(b) = scope.get(target).cloned() {
+                        if b.consumed_at.is_some() {
+                            self.diagnostics.push(Diagnostic::error(
+                                "E0301",
+                                format!(
+                                    "cannot mutate `{target}` after ownership was transferred via `take`"
+                                ),
+                                *span,
+                            ));
+                        }
                         if ctx.in_ghost && !b.is_ghost {
                             self.diagnostics.push(Diagnostic::error(
                                 "E0505",
@@ -1285,8 +1456,17 @@ impl Checker {
                             *span,
                         ));
                     }
-                    let _ = self.check_expr(value, scope, ctx);
-                    if let Some(b) = scope.get(target) {
+                    let val_ty = self.check_expr(value, scope, ctx);
+                    if let Some(b) = scope.get(target).cloned() {
+                        if b.consumed_at.is_some() {
+                            self.diagnostics.push(Diagnostic::error(
+                                "E0301",
+                                format!(
+                                    "cannot mutate element of `{target}` after ownership was transferred via `take`"
+                                ),
+                                *span,
+                            ));
+                        }
                         if !b.is_mutable {
                             self.diagnostics.push(Diagnostic::error(
                                 "E0305",
@@ -1295,6 +1475,26 @@ impl Checker {
                                 ),
                                 *span,
                             ));
+                        }
+                        match &b.ty {
+                            Ty::EnumArray { enum_name, elem } => {
+                                let ok_idx = matches!(&idx_ty, Ty::Named { name } if name == enum_name)
+                                    || matches!(idx_ty, Ty::Unknown);
+                                if !ok_idx {
+                                    self.diagnostics.push(Diagnostic::error(
+                                        "E0319",
+                                        format!(
+                                            "enum-indexed array `[{enum_name}]` must be indexed by `{enum_name}`, found `{idx_ty:?}`"
+                                        ),
+                                        index.span(),
+                                    ));
+                                }
+                                self.verify_assignable(elem, &val_ty, *span);
+                            }
+                            Ty::Array { elem, .. } => {
+                                self.verify_assignable(elem, &val_ty, *span);
+                            }
+                            _ => {}
                         }
                     } else {
                         self.diagnostics.push(Diagnostic::error(
@@ -1305,14 +1505,26 @@ impl Checker {
                     }
                 }
                 Stmt::ForRange {
+                    attrs,
                     label,
                     var,
                     start,
                     end,
+                    inclusive,
                     body,
                     span,
-                    ..
                 } => {
+                    let static_trips = match (
+                        eval_static_const_i64(start, &BTreeMap::new()),
+                        eval_static_const_i64(end, &BTreeMap::new()),
+                    ) {
+                        (Some(lo), Some(hi)) => {
+                            let d = if *inclusive { hi - lo + 1 } else { hi - lo };
+                            Some(d.max(0) as usize)
+                        }
+                        _ => None,
+                    };
+                    self.verify_loop_contracts(attrs, Some(var.as_str()), static_trips, body);
                     let st_ty = self.check_expr(start, scope, ctx);
                     let en_ty = self.check_expr(end, scope, ctx);
                     if st_ty.is_secret() || en_ty.is_secret() {
@@ -1343,6 +1555,7 @@ impl Checker {
                     self.check_stmts(body, &mut loop_scope, &loop_ctx);
                 }
                 Stmt::ForIn {
+                    attrs,
                     label,
                     var,
                     iter,
@@ -1350,6 +1563,14 @@ impl Checker {
                     span,
                 } => {
                     let it_ty = self.check_expr(iter, scope, ctx);
+                    let static_trips = match &it_ty {
+                        Ty::Array { len, .. } => *len,
+                        Ty::EnumArray { enum_name, .. } => {
+                            self.enums.get(enum_name).map(|v| v.len())
+                        }
+                        _ => None,
+                    };
+                    self.verify_loop_contracts(attrs, Some(var.as_str()), static_trips, body);
                     if it_ty.is_secret() {
                         self.diagnostics.push(Diagnostic::error(
                             "E0406",
@@ -1362,6 +1583,7 @@ impl Checker {
                             base: dtype.clone(),
                             unit: UnitMap::new(),
                         },
+                        Ty::Array { elem, .. } | Ty::EnumArray { elem, .. } => (**elem).clone(),
                         _ => Ty::Unknown,
                     };
                     let mut loop_scope = scope.clone();
@@ -1387,27 +1609,59 @@ impl Checker {
                     else_body,
                     span,
                 } => {
-                    let cond_ty = self.check_expr(cond, scope, ctx);
-                    if cond_ty.is_secret() {
-                        self.diagnostics.push(Diagnostic::error(
-                            "E0406",
-                            "Constant-Time violation: cannot branch on `Secret` condition (control-flow timing leak); use branchless `ct_select_secret`",
-                            *span,
-                        ));
+                    let mut arms: Vec<(&Expr, &[Stmt], Span)> = vec![(cond, then_body, *span)];
+                    let mut tail_else: &[Stmt] = else_body;
+                    while tail_else.len() == 1 {
+                        if let Stmt::If {
+                            cond: ec,
+                            then_body: et,
+                            else_body: ee,
+                            span: es,
+                        } = &tail_else[0]
+                        {
+                            arms.push((ec, et, *es));
+                            tail_else = ee;
+                        } else {
+                            break;
+                        }
                     }
-                    let mut then_scope = scope.clone();
-                    let mut else_scope = scope.clone();
-                    self.check_stmts(then_body, &mut then_scope, ctx);
-                    self.check_stmts(else_body, &mut else_scope, ctx);
 
-                    // Enforce linear consumption consistency across branches
+                    let mut branch_scopes: Vec<BTreeMap<String, VarBinding>> =
+                        Vec::with_capacity(arms.len() + 1);
+                    for &(acond, athen, aspan) in &arms {
+                        let cond_ty = self.check_expr(acond, scope, ctx);
+                        if cond_ty.is_secret() {
+                            self.diagnostics.push(Diagnostic::error(
+                                "E0406",
+                                "Constant-Time violation: cannot branch on `Secret` condition (control-flow timing leak); use branchless `ct_select_secret`",
+                                aspan,
+                            ));
+                        }
+                        let mut arm_scope = scope.clone();
+                        self.check_stmts(athen, &mut arm_scope, ctx);
+                        branch_scopes.push(arm_scope);
+                    }
+                    let mut else_scope = scope.clone();
+                    self.check_stmts(tail_else, &mut else_scope, ctx);
+                    branch_scopes.push(else_scope);
+
+                    // Enforce linear consumption consistency across all branches
                     for (name, orig) in scope.iter_mut() {
                         if orig.owned_linear && orig.consumed_at.is_none() {
-                            let c_then = then_scope.get(name).and_then(|b| b.consumed_at);
-                            let c_else = else_scope.get(name).and_then(|b| b.consumed_at);
-                            match (c_then, c_else) {
-                                (Some(s), Some(_)) => orig.consumed_at = Some(s),
-                                (Some(_), None) | (None, Some(_)) => {
+                            let mut first_some = None;
+                            let mut any_none = false;
+                            for bs in &branch_scopes {
+                                match bs.get(name).and_then(|b| b.consumed_at) {
+                                    Some(s) => {
+                                        if first_some.is_none() {
+                                            first_some = Some(s);
+                                        }
+                                    }
+                                    None => any_none = true,
+                                }
+                            }
+                            if let Some(s) = first_some {
+                                if any_none {
                                     self.diagnostics.push(Diagnostic::error(
                                         "E0307",
                                         format!(
@@ -1415,9 +1669,8 @@ impl Checker {
                                         ),
                                         *span,
                                     ));
-                                    orig.consumed_at = c_then.or(c_else);
                                 }
-                                (None, None) => {}
+                                orig.consumed_at = Some(s);
                             }
                         }
                     }
@@ -1455,6 +1708,7 @@ impl Checker {
                     self.check_stmts(else_body, &mut else_scope, ctx);
                 }
                 Stmt::While {
+                    attrs,
                     label,
                     cond,
                     invariant,
@@ -1462,6 +1716,7 @@ impl Checker {
                     body,
                     span,
                 } => {
+                    self.verify_loop_contracts(attrs, None, None, body);
                     if ctx.has_wcet && decreases.is_none() {
                         self.diagnostics.push(Diagnostic::error(
                             "E0412",
@@ -1540,7 +1795,7 @@ impl Checker {
                                         stack.push(a);
                                     }
                                 }
-                                Pattern::IntLit(_, _) | Pattern::Range { .. } => {}
+                                Pattern::IntLit(_, _) | Pattern::Range { .. } | Pattern::BitString { .. } => {}
                             }
                         }
                     }
@@ -1636,7 +1891,9 @@ impl Checker {
                                     },
                                 );
                             }
-                        } else if let Pattern::Ident(b, pspan) = &arm.pattern {
+                        } else if let Pattern::BitString { segments, span: pspan } = &arm.pattern {
+            self.verify_bitpat_segments(segments, *pspan, &mut arm_scope, ctx.in_ghost);
+        } else if let Pattern::Ident(b, pspan) = &arm.pattern {
                             arm_scope.insert(
                                 b.clone(),
                                 VarBinding {
@@ -1828,6 +2085,28 @@ impl Checker {
             (Ty::Secret(e_in), Ty::Secret(a_in)) => {
                 self.verify_assignable(e_in, a_in, span);
             }
+            (
+                Ty::EnumArray {
+                    enum_name: e1,
+                    elem: el1,
+                },
+                Ty::EnumArray {
+                    enum_name: e2,
+                    elem: el2,
+                },
+            ) => {
+                if e1 != e2 {
+                    self.diagnostics.push(Diagnostic::error(
+                        "E0319",
+                        format!("enum-indexed array type mismatch: expected `[{e1}]`, found `[{e2}]`"),
+                        span,
+                    ));
+                }
+                self.verify_assignable(el1, el2, span);
+            }
+            (Ty::Array { elem: e1, .. }, Ty::Array { elem: e2, .. }) => {
+                self.verify_assignable(e1, e2, span);
+            }
             (Ty::Result(e_ok, e_err), Ty::Result(a_ok, a_err)) => {
                 self.verify_assignable(e_ok, a_ok, span);
                 self.verify_assignable(e_err, a_err, span);
@@ -1924,10 +2203,127 @@ impl Checker {
                 name: "bool".to_string(),
             },
             Expr::ArrayLit { elements, .. } => {
+                let mut elem_ty = Ty::Unknown;
                 for e in elements {
-                    self.check_expr(e, scope, ctx);
+                    let t = self.check_expr(e, scope, ctx);
+                    if matches!(elem_ty, Ty::Unknown) {
+                        elem_ty = t;
+                    } else {
+                        self.verify_assignable(&elem_ty, &t, e.span());
+                    }
                 }
-                Ty::Unknown
+                Ty::Array {
+                    elem: Box::new(elem_ty),
+                    len: Some(elements.len()),
+                }
+            }
+            Expr::EnumArrayLit { entries, span } => {
+                let mut inferred_enum: Option<String> = None;
+                for (kpath, _, _) in entries {
+                    if kpath.len() == 2 && self.enums.contains_key(&kpath[0]) {
+                        inferred_enum = Some(kpath[0].clone());
+                        break;
+                    }
+                }
+                if inferred_enum.is_none() {
+                    if let Some((first_k, _, _)) = entries.first() {
+                        if let Some(vname) = first_k.last() {
+                            let matches_en: Vec<&String> = self
+                                .enums
+                                .iter()
+                                .filter(|(_, vs)| vs.contains(vname))
+                                .map(|(en, _)| en)
+                                .collect();
+                            if matches_en.len() == 1 {
+                                inferred_enum = Some(matches_en[0].clone());
+                            }
+                        }
+                    }
+                }
+                let mut elem_ty = Ty::Unknown;
+                let mut seen_variants: BTreeSet<String> = BTreeSet::new();
+                for (kpath, vexpr, kspan) in entries {
+                    let vt = self.check_expr(vexpr, scope, ctx);
+                    if matches!(elem_ty, Ty::Unknown) {
+                        elem_ty = vt;
+                    } else {
+                        self.verify_assignable(&elem_ty, &vt, vexpr.span());
+                    }
+                    let vname = kpath.last().cloned().unwrap_or_default();
+                    if !seen_variants.insert(vname.clone()) {
+                        self.diagnostics.push(Diagnostic::error(
+                            "E0319",
+                            format!("duplicate enum variant `{vname}` in enum-indexed array literal"),
+                            *kspan,
+                        ));
+                    }
+                    if let Some(en) = &inferred_enum {
+                        if let Some(vs) = self.enums.get(en) {
+                            if !vs.contains(&vname) {
+                                self.diagnostics.push(Diagnostic::error(
+                                    "E0319",
+                                    format!("`{vname}` is not a variant of enum `{en}`"),
+                                    *kspan,
+                                ));
+                            }
+                        }
+                    }
+                }
+                if let Some(en) = inferred_enum {
+                    if let Some(vs) = self.enums.get(&en) {
+                        let missing: Vec<&str> = vs
+                            .iter()
+                            .filter(|v| !seen_variants.contains(v.as_str()))
+                            .map(String::as_str)
+                            .collect();
+                        if !missing.is_empty() {
+                            self.diagnostics.push(Diagnostic::error(
+                                "E0319",
+                                format!(
+                                    "non-exhaustive enum-indexed array for `{en}`: missing variant(s) {}",
+                                    missing.join(", ")
+                                ),
+                                *span,
+                            ));
+                        }
+                    }
+                    Ty::EnumArray {
+                        enum_name: en,
+                        elem: Box::new(elem_ty),
+                    }
+                } else {
+                    self.diagnostics.push(Diagnostic::error(
+                        "E0319",
+                        "cannot infer enum type for enum-keyed array literal; add type `[EnumName]T` or qualify `[EnumName.Variant: ...]`",
+                        *span,
+                    ));
+                    Ty::Unknown
+                }
+            }
+            Expr::BitPack { segments, span } => {
+                let mut total_bits: u32 = 0;
+                for (vexpr, w, sspan) in segments {
+                    let _ = self.check_expr(vexpr, scope, ctx);
+                    if *w == 0 || *w > 64 {
+                        self.diagnostics.push(Diagnostic::error(
+                            "E0430",
+                            format!("bitstring pack segment width `{w}` must be in `1..=64`"),
+                            *sspan,
+                        ));
+                    }
+                    total_bits = total_bits.saturating_add(*w);
+                }
+                if total_bits == 0 || total_bits > 64 {
+                    self.diagnostics.push(Diagnostic::error(
+                        "E0430",
+                        format!("bitstring pack total width must be in `1..=64` bits (found {total_bits})"),
+                        *span,
+                    ));
+                }
+                Ty::Scalar {
+                    base: "i64".to_string(),
+                    unit: UnitMap::new(),
+                }
             }
             Expr::Tuple { elements, .. } => {
                 let elem_tys = elements
@@ -1995,9 +2391,24 @@ impl Checker {
                 Ty::Unknown
             }
             Expr::StructInit {
-                path, fields, span, ..
+                path,
+                fields,
+                base,
+                span,
+                ..
             } => {
-                if path.is_empty() {
+                let base_ty = base
+                    .as_deref()
+                    .map(|b| self.check_expr(b, scope, ctx));
+                let mut resolved_sname = path.first().cloned().unwrap_or_default();
+                if resolved_sname.is_empty() {
+                    if let Some(Ty::Named { name }) = &base_ty {
+                        if self.struct_fields.contains_key(name) {
+                            resolved_sname = name.clone();
+                        }
+                    }
+                }
+                if resolved_sname.is_empty() {
                     self.diagnostics.push(Diagnostic::error(
                         "E0209",
                         "cannot infer struct type for `.{ ... }` literal; add an explicit type annotation or struct name",
@@ -2008,19 +2419,41 @@ impl Checker {
                     }
                     return Ty::Unknown;
                 }
-                let sname = path.first().cloned().unwrap_or_default();
-                let expected_fields = if path.len() == 1 {
-                    self.struct_fields.get(&sname).cloned()
+                if let Some(bty) = &base_ty {
+                    if !matches!(bty, Ty::Unknown)
+                        && !matches!(bty, Ty::Named { name } if name == &resolved_sname)
+                    {
+                        self.diagnostics.push(Diagnostic::error(
+                            "E0214",
+                            format!(
+                                "struct update base `..` must have type `{resolved_sname}`, found `{bty:?}`"
+                            ),
+                            *span,
+                        ));
+                    }
+                }
+                let expected_fields = if path.len() <= 1 {
+                    self.struct_fields.get(&resolved_sname).cloned()
                 } else {
                     None
                 };
                 for (fname, fe) in fields {
                     let fty = self.check_expr(fe, scope, ctx);
-                    if let Some(ef) = expected_fields.as_ref().and_then(|m| m.get(fname)) {
-                        self.verify_assignable(ef, &fty, fe.span());
+                    if let Some(ef_map) = expected_fields.as_ref() {
+                        if let Some(ef) = ef_map.get(fname) {
+                            self.verify_assignable(ef, &fty, fe.span());
+                        } else if base.is_some() {
+                            self.diagnostics.push(Diagnostic::error(
+                                "E0214",
+                                format!("unknown field `{fname}` in struct update of `{resolved_sname}`"),
+                                fe.span(),
+                            ));
+                        }
                     }
                 }
-                Ty::Named { name: sname }
+                Ty::Named {
+                    name: resolved_sname,
+                }
             }
             Expr::FieldAccess {
                 receiver,
@@ -2056,7 +2489,7 @@ impl Checker {
                 index,
                 span,
             } => {
-                self.check_expr(receiver, scope, ctx);
+                let recv_ty = self.check_expr(receiver, scope, ctx);
                 let idx_ty = self.check_expr(index, scope, ctx);
                 if idx_ty.is_secret() {
                     self.diagnostics.push(Diagnostic::error(
@@ -2065,7 +2498,24 @@ impl Checker {
                         *span,
                     ));
                 }
-                Ty::Unknown
+                match recv_ty {
+                    Ty::EnumArray { enum_name, elem } => {
+                        let ok_idx = matches!(&idx_ty, Ty::Named { name } if name == &enum_name)
+                            || matches!(idx_ty, Ty::Unknown);
+                        if !ok_idx {
+                            self.diagnostics.push(Diagnostic::error(
+                                "E0319",
+                                format!(
+                                    "enum-indexed array `[{enum_name}]` must be indexed by `{enum_name}`, found `{idx_ty:?}`"
+                                ),
+                                index.span(),
+                            ));
+                        }
+                        *elem
+                    }
+                    Ty::Array { elem, .. } => *elem,
+                    _ => Ty::Unknown,
+                }
             }
             Expr::EmbedFile { .. } => Ty::Named {
                 name: "Str".to_string(),
@@ -2234,7 +2684,7 @@ impl Checker {
                                     stack.push(a);
                                 }
                             }
-                            Pattern::IntLit(_, _) | Pattern::Range { .. } => {}
+                            Pattern::IntLit(_, _) | Pattern::Range { .. } | Pattern::BitString { .. } => {}
                         }
                     }
                 }
@@ -2309,7 +2759,9 @@ impl Checker {
                                 },
                             );
                         }
-                    } else if let Pattern::Ident(b, pspan) = &arm.pattern {
+                    } else if let Pattern::BitString { segments, span: pspan } = &arm.pattern {
+            self.verify_bitpat_segments(segments, *pspan, &mut arm_scope, ctx.in_ghost);
+        } else if let Pattern::Ident(b, pspan) = &arm.pattern {
                         arm_scope.insert(
                             b.clone(),
                             VarBinding {
@@ -2562,6 +3014,77 @@ impl Checker {
                         return sig.ret;
                     }
                 }
+                // D / Nim Uniform Function Call Syntax (UFCS): `x.fn_name(a, b)` -> `fn_name(x, a, b)`
+                if self.fns.contains_key(method)
+                    || matches!(
+                        method.as_str(),
+                        "freeze"
+                            | "println"
+                            | "print"
+                            | "bswap16"
+                            | "bswap32"
+                            | "bswap64"
+                            | "arena_push"
+                            | "arena_get"
+                            | "arena_set"
+                            | "arena_len"
+                            | "arena_reset"
+                    )
+                {
+                    let first_mode = self
+                        .fns
+                        .get(method)
+                        .and_then(|s| s.params.first().map(|(m, _)| *m))
+                        .map(|m| match m {
+                            ParamMode::Inout => ArgMode::Inout,
+                            ParamMode::Take => ArgMode::Take,
+                            ParamMode::Let | ParamMode::Mut => ArgMode::Let,
+                        })
+                        .unwrap_or_else(|| {
+                            if matches!(method.as_str(), "arena_push" | "arena_set" | "arena_reset")
+                            {
+                                ArgMode::Inout
+                            } else {
+                                ArgMode::Let
+                            }
+                        });
+                    if first_mode == ArgMode::Inout {
+                        if let Expr::Path { segments, .. } = receiver.as_ref() {
+                            if segments.len() == 1 {
+                                if let Some(b) = scope.get(&segments[0]) {
+                                    if !b.is_mutable {
+                                        self.diagnostics.push(Diagnostic::error(
+                                            "E0305",
+                                            format!(
+                                                "cannot call `inout` UFCS function `{method}` on immutable binding `{}`",
+                                                segments[0]
+                                            ),
+                                            *span,
+                                        ));
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    let mut ufcs_args = Vec::with_capacity(args.len() + 1);
+                    ufcs_args.push(CallArg {
+                        label: None,
+                        mode: first_mode,
+                        expr: (**receiver).clone(),
+                        span: receiver.span(),
+                    });
+                    ufcs_args.extend(args.clone());
+                    let ufcs_call = Expr::Call {
+                        callee: Box::new(Expr::Path {
+                            segments: vec![method.clone()],
+                            span: *span,
+                        }),
+                        type_args: Vec::new(),
+                        args: ufcs_args,
+                        span: *span,
+                    };
+                    return self.check_expr(&ufcs_call, scope, ctx);
+                }
                 Ty::Unknown
             }
             Expr::Call {
@@ -2612,6 +3135,22 @@ impl Checker {
 
                 if callee_name == "proof_hole" && args.is_empty() {
                     return Ty::UnitVoid;
+                }
+
+                if callee_name == "freeze" && args.len() == 1 {
+                    return self.check_call_arg(&args[0], scope, ctx);
+                }
+
+                if matches!(callee_name.as_str(), "__range_excl" | "__range_incl") && args.len() == 2 {
+                    let _ = self.check_call_arg(&args[0], scope, ctx);
+                    let _ = self.check_call_arg(&args[1], scope, ctx);
+                    return Ty::Array {
+                        elem: Box::new(Ty::Scalar {
+                            base: "i64".to_string(),
+                            unit: UnitMap::new(),
+                        }),
+                        len: None,
+                    };
                 }
 
                 if matches!(callee_name.as_str(), "bswap16" | "bswap32" | "bswap64") && args.len() == 1 {
@@ -3423,54 +3962,10 @@ impl Checker {
             }
             Expr::Binary { op, lhs, rhs, span } => {
                 if *op == BinOp::Pipe {
-                    // Desugar Elixir/Gleam pipe `x |> f`, `x |> f(a)`, `x |> f()?`
-                    let (rhs_core, try_span) = match rhs.as_ref() {
-                        Expr::Try { inner, span: tspan } => (inner.as_ref(), Some(*tspan)),
-                        other => (other, None),
-                    };
-                    let desugared = match rhs_core {
-                        Expr::Call {
-                            callee,
-                            type_args,
-                            args,
-                            span: cspan,
-                        } => {
-                            let mut piped = vec![CallArg {
-                                label: None,
-                                mode: ArgMode::Let,
-                                expr: (**lhs).clone(),
-                                span: *span,
-                            }];
-                            piped.extend(args.clone());
-                            Some(Expr::Call {
-                                callee: callee.clone(),
-                                type_args: type_args.clone(),
-                                args: piped,
-                                span: *cspan,
-                            })
-                        }
-                        Expr::Path { .. } => Some(Expr::Call {
-                            callee: Box::new(rhs_core.clone()),
-                            type_args: Vec::new(),
-                            args: vec![CallArg {
-                                label: None,
-                                mode: ArgMode::Let,
-                                expr: (**lhs).clone(),
-                                span: *span,
-                            }],
-                            span: *span,
-                        }),
-                        _ => None,
-                    };
-                    if let Some(call_expr) = desugared {
-                        let final_expr = if let Some(tspan) = try_span {
-                            Expr::Try {
-                                inner: Box::new(call_expr),
-                                span: tspan,
-                            }
-                        } else {
-                            call_expr
-                        };
+                    if let Some(tp) = extract_transducer_pipeline(expr) {
+                        return self.check_transducer_pipeline(&tp, scope, ctx);
+                    }
+                    if let Some(final_expr) = desugar_pipe_expr(lhs, rhs, *span) {
                         return self.check_expr(&final_expr, scope, ctx);
                     }
                 }
@@ -3709,6 +4204,70 @@ impl Checker {
                 }
                 Ty::Unknown
             }
+            BinOp::DotAdd | BinOp::DotSub | BinOp::DotMul | BinOp::DotDiv => {
+                let scalar_op = match op {
+                    BinOp::DotAdd => BinOp::Add,
+                    BinOp::DotSub => BinOp::Sub,
+                    BinOp::DotMul => BinOp::Mul,
+                    _ => BinOp::Div,
+                };
+                match (&lt, &rt) {
+                    (
+                        Ty::Array { elem: e1, len: l1 },
+                        Ty::Array { elem: e2, len: l2 },
+                    ) => {
+                        if let (Some(n1), Some(n2)) = (l1, l2) {
+                            if n1 != n2 {
+                                self.diagnostics.push(Diagnostic::error(
+                                    "E0213",
+                                    format!(
+                                        "broadcast operator `{op:?}` array length mismatch: `{n1}` vs `{n2}`"
+                                    ),
+                                    span,
+                                ));
+                            }
+                        }
+                        let res_elem = self.check_binary_inner(scalar_op, (**e1).clone(), (**e2).clone(), span);
+                        Ty::Array {
+                            elem: Box::new(res_elem),
+                            len: l1.or(*l2),
+                        }
+                    }
+                    (Ty::Array { elem, len }, other) => {
+                        let res_elem = self.check_binary_inner(scalar_op, (**elem).clone(), other.clone(), span);
+                        Ty::Array {
+                            elem: Box::new(res_elem),
+                            len: *len,
+                        }
+                    }
+                    (other, Ty::Array { elem, len }) => {
+                        let res_elem = self.check_binary_inner(scalar_op, other.clone(), (**elem).clone(), span);
+                        Ty::Array {
+                            elem: Box::new(res_elem),
+                            len: *len,
+                        }
+                    }
+                    (Ty::Named { name: n1 }, Ty::Named { name: n2 })
+                        if self.struct_fields.contains_key(n1) =>
+                    {
+                        if n1 != n2 {
+                            self.diagnostics.push(Diagnostic::error(
+                                "E0213",
+                                format!("broadcast struct mismatch: `{n1}` vs `{n2}`"),
+                                span,
+                            ));
+                        }
+                        Ty::Named { name: n1.clone() }
+                    }
+                    (Ty::Named { name }, Ty::Scalar { .. })
+                    | (Ty::Scalar { .. }, Ty::Named { name })
+                        if self.struct_fields.contains_key(name) =>
+                    {
+                        Ty::Named { name: name.clone() }
+                    }
+                    _ => self.check_binary_inner(scalar_op, lt, rt, span),
+                }
+            }
             BinOp::Rem | BinOp::BitAnd | BinOp::BitOr | BinOp::BitXor | BinOp::Shl | BinOp::Shr => {
                 lt
             }
@@ -3725,6 +4284,318 @@ impl Checker {
             BinOp::Pipe => rt,
         }
     }
+    fn verify_bitpat_segments(
+        &mut self,
+        segments: &[BitPatSeg],
+        span: Span,
+        arm_scope: &mut BTreeMap<String, VarBinding>,
+        in_ghost: bool,
+    ) {
+        let mut total_bits: u32 = 0;
+        for seg in segments {
+            if seg.width == 0 || seg.width > 64 {
+                self.diagnostics.push(Diagnostic::error(
+                    "E0430",
+                    format!("bitstring pattern segment width `{}` must be in `1..=64`", seg.width),
+                    seg.span,
+                ));
+            }
+            total_bits = total_bits.saturating_add(seg.width);
+            if let BitPatKind::Bind(bname) = &seg.kind {
+                arm_scope.insert(
+                    bname.clone(),
+                    VarBinding {
+                        ty: Ty::Scalar {
+                            base: "i64".to_string(),
+                            unit: UnitMap::new(),
+                        },
+                        is_mutable: false,
+                        is_ghost: in_ghost,
+                        owned_linear: false,
+                        consumed_at: None,
+                        decl_span: seg.span,
+                    },
+                );
+            }
+        }
+        if total_bits == 0 || total_bits > 64 {
+            self.diagnostics.push(Diagnostic::error(
+                "E0430",
+                format!("bitstring pattern total width must be in `1..=64` bits (found {total_bits})"),
+                span,
+            ));
+        }
+    }
+
+    fn verify_loop_contracts(
+        &mut self,
+        attrs: &[Attribute],
+        iv: Option<&str>,
+        static_trips: Option<usize>,
+        body: &[Stmt],
+    ) {
+        for attr in attrs {
+            match attr.name.as_str() {
+                "unroll" => {
+                    let factor = attr.args.first().and_then(|(_, e)| match e {
+                        Expr::IntLit { value, .. } => Some(*value),
+                        _ => None,
+                    });
+                    match factor {
+                        Some(n) if (1..=32).contains(&n) => {
+                            if let Some(trips) = static_trips {
+                                if trips > 0 && trips % (n as usize) != 0 {
+                                    self.diagnostics.push(Diagnostic::error(
+                                        "E0520",
+                                        format!(
+                                            "`@unroll({n})` factor `{n}` does not evenly divide static trip count `{trips}`"
+                                        ),
+                                        attr.span,
+                                    ));
+                                }
+                            }
+                        }
+                        _ => {
+                            self.diagnostics.push(Diagnostic::error(
+                                "E0520",
+                                "`@unroll(N)` requires an integer unroll factor `N` in `1..=32`",
+                                attr.span,
+                            ));
+                        }
+                    }
+                }
+                "simd" => {
+                    fn expr_reads_shifted_index(
+                        e: &Expr,
+                        target_arr: &str,
+                        iv_name: Option<&str>,
+                    ) -> bool {
+                        match e {
+                            Expr::Index {
+                                receiver, index, ..
+                            } => {
+                                let same_arr = matches!(
+                                    receiver.as_ref(),
+                                    Expr::Path { segments, .. } if segments.len() == 1 && segments[0] == target_arr
+                                );
+                                let same_iv = matches!(
+                                    (iv_name, index.as_ref()),
+                                    (Some(v), Expr::Path { segments, .. }) if segments.len() == 1 && segments[0] == v
+                                );
+                                if same_arr && !same_iv {
+                                    return true;
+                                }
+                                expr_reads_shifted_index(receiver, target_arr, iv_name)
+                                    || expr_reads_shifted_index(index, target_arr, iv_name)
+                            }
+                            Expr::Binary { lhs, rhs, .. } => {
+                                expr_reads_shifted_index(lhs, target_arr, iv_name)
+                                    || expr_reads_shifted_index(rhs, target_arr, iv_name)
+                            }
+                            Expr::UnaryNeg { inner, .. }
+                            | Expr::UnaryNot { inner, .. }
+                            | Expr::Try { inner, .. } => {
+                                expr_reads_shifted_index(inner, target_arr, iv_name)
+                            }
+                            Expr::Call { callee, args, .. } => {
+                                expr_reads_shifted_index(callee, target_arr, iv_name)
+                                    || args.iter().any(|a| {
+                                        expr_reads_shifted_index(&a.expr, target_arr, iv_name)
+                                    })
+                            }
+                            Expr::MethodCall { receiver, args, .. } => {
+                                expr_reads_shifted_index(receiver, target_arr, iv_name)
+                                    || args.iter().any(|a| {
+                                        expr_reads_shifted_index(&a.expr, target_arr, iv_name)
+                                    })
+                            }
+                            _ => false,
+                        }
+                    }
+
+                    for st in body {
+                        match st {
+                            Stmt::Break { span, .. }
+                            | Stmt::Continue { span, .. }
+                            | Stmt::Return { span, .. } => {
+                                self.diagnostics.push(Diagnostic::error(
+                                    "E0520",
+                                    "`@simd` loop cannot contain early control-flow exits (`break`, `continue`, `return`)",
+                                    *span,
+                                ));
+                            }
+                            Stmt::IndexAssign {
+                                target,
+                                index,
+                                value,
+                                span,
+                                ..
+                            } => {
+                                let direct_iv = matches!(
+                                    (iv, index.as_ref()),
+                                    (Some(v), Expr::Path { segments, .. }) if segments.len() == 1 && segments[0] == v
+                                );
+                                if !direct_iv || expr_reads_shifted_index(value, target, iv) {
+                                    self.diagnostics.push(Diagnostic::error(
+                                        "E0520",
+                                        format!(
+                                            "`@simd` loop has loop-carried dependency on array `{target}`"
+                                        ),
+                                        *span,
+                                    ));
+                                }
+                            }
+                            Stmt::Assign { op, span, .. } if *op == AssignOp::Assign => {
+                                self.diagnostics.push(Diagnostic::error(
+                                    "E0520",
+                                    "`@simd` loop cannot overwrite outer scalar binding with `=`; use an associative reduction (`+=`, `|=`, `^=`, `&=`) or lane-indexed write",
+                                    *span,
+                                ));
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+                other => {
+                    self.diagnostics.push(Diagnostic::error(
+                        "E0520",
+                        format!("unknown loop attribute `@{other}` (expected `@simd` or `@unroll(N)`)"),
+                        attr.span,
+                    ));
+                }
+            }
+        }
+    }
+
+    fn check_transducer_pipeline(
+        &mut self,
+        tp: &TransducerPipeline,
+        scope: &mut BTreeMap<String, VarBinding>,
+        ctx: &FnCheckCtx,
+    ) -> Ty {
+        let mut cur_elem = match &tp.source {
+            TransducerSource::Range { start, end, .. } => {
+                let _ = self.check_expr(start, scope, ctx);
+                let _ = self.check_expr(end, scope, ctx);
+                Ty::Scalar {
+                    base: "i64".to_string(),
+                    unit: UnitMap::new(),
+                }
+            }
+            TransducerSource::Array(arr) => match self.check_expr(arr, scope, ctx) {
+                Ty::Array { elem, .. } | Ty::EnumArray { elem, .. } => *elem,
+                Ty::Tensor { dtype, .. } => Ty::Scalar {
+                    base: dtype,
+                    unit: UnitMap::new(),
+                },
+                _ => Ty::Scalar {
+                    base: "i64".to_string(),
+                    unit: UnitMap::new(),
+                },
+            },
+        };
+        let bool_ty = Ty::Named {
+            name: "bool".to_string(),
+        };
+        for st in &tp.stages {
+            match st {
+                TransducerStage::Filter { param, pred, span }
+                | TransducerStage::TakeWhile { param, pred, span }
+                | TransducerStage::DropWhile { param, pred, span } => {
+                    let mut cscope = scope.clone();
+                    cscope.insert(
+                        param.clone(),
+                        VarBinding {
+                            ty: cur_elem.clone(),
+                            is_mutable: false,
+                            is_ghost: ctx.in_ghost,
+                            owned_linear: false,
+                            consumed_at: None,
+                            decl_span: *span,
+                        },
+                    );
+                    let pty = self.check_expr(pred, &mut cscope, ctx);
+                    self.verify_assignable(&bool_ty, &pty, pred.span());
+                }
+                TransducerStage::Map { param, body, span } => {
+                    let mut cscope = scope.clone();
+                    cscope.insert(
+                        param.clone(),
+                        VarBinding {
+                            ty: cur_elem.clone(),
+                            is_mutable: false,
+                            is_ghost: ctx.in_ghost,
+                            owned_linear: false,
+                            consumed_at: None,
+                            decl_span: *span,
+                        },
+                    );
+                    cur_elem = self.check_expr(body, &mut cscope, ctx);
+                }
+            }
+        }
+        match &tp.term {
+            TransducerTerm::Fold {
+                init,
+                acc_param,
+                elem_param,
+                body,
+                span,
+            } => {
+                let init_ty = self.check_expr(init, scope, ctx);
+                let mut cscope = scope.clone();
+                cscope.insert(
+                    acc_param.clone(),
+                    VarBinding {
+                        ty: init_ty.clone(),
+                        is_mutable: false,
+                        is_ghost: ctx.in_ghost,
+                        owned_linear: false,
+                        consumed_at: None,
+                        decl_span: *span,
+                    },
+                );
+                cscope.insert(
+                    elem_param.clone(),
+                    VarBinding {
+                        ty: cur_elem,
+                        is_mutable: false,
+                        is_ghost: ctx.in_ghost,
+                        owned_linear: false,
+                        consumed_at: None,
+                        decl_span: *span,
+                    },
+                );
+                let bty = self.check_expr(body, &mut cscope, ctx);
+                self.verify_assignable(&init_ty, &bty, body.span());
+                init_ty
+            }
+            TransducerTerm::Sum(_) => cur_elem,
+            TransducerTerm::Count(_) => Ty::Scalar {
+                base: "i64".to_string(),
+                unit: UnitMap::new(),
+            },
+            TransducerTerm::Any { param, pred, span }
+            | TransducerTerm::All { param, pred, span } => {
+                let mut cscope = scope.clone();
+                cscope.insert(
+                    param.clone(),
+                    VarBinding {
+                        ty: cur_elem,
+                        is_mutable: false,
+                        is_ghost: ctx.in_ghost,
+                        owned_linear: false,
+                        consumed_at: None,
+                        decl_span: *span,
+                    },
+                );
+                let pty = self.check_expr(pred, &mut cscope, ctx);
+                self.verify_assignable(&bool_ty, &pty, pred.span());
+                bool_ty
+            }
+        }
+    }
+
     fn check_envelope_call(
         &mut self,
         caller_name: &str,
@@ -4127,8 +4998,21 @@ fn collect_declared_and_used_locals(
                     visit_expr(el, declared, used);
                 }
             }
-            Expr::StructInit { fields, .. } => {
+            Expr::StructInit { fields, base, .. } => {
+                if let Some(b) = base {
+                    visit_expr(b, declared, used);
+                }
                 for (_, fe) in fields {
+                    visit_expr(fe, declared, used);
+                }
+            }
+            Expr::EnumArrayLit { entries, .. } => {
+                for (_, fe, _) in entries {
+                    visit_expr(fe, declared, used);
+                }
+            }
+            Expr::BitPack { segments, .. } => {
+                for (fe, _, _) in segments {
                     visit_expr(fe, declared, used);
                 }
             }
@@ -4214,6 +5098,34 @@ fn collect_declared_and_used_locals(
                 visit_expr(init, declared, used);
                 if !*is_ghost {
                     declared.push((name.clone(), *span));
+                }
+            }
+            Stmt::ArrayLet {
+                names, init, span, ..
+            } => {
+                visit_expr(init, declared, used);
+                for n in names {
+                    if n != "_" {
+                        declared.push((n.clone(), *span));
+                    }
+                }
+            }
+            Stmt::BitLet {
+                segments, init, ..
+            } => {
+                visit_expr(init, declared, used);
+                for (n, _, sp) in segments {
+                    if n != "_" {
+                        declared.push((n.clone(), *sp));
+                    }
+                }
+            }
+            Stmt::Calc {
+                start_expr, steps, ..
+            } => {
+                visit_expr(start_expr, declared, used);
+                for (_, e, _) in steps {
+                    visit_expr(e, declared, used);
                 }
             }
             Stmt::Assign { target, value, .. } => {
@@ -4303,8 +5215,11 @@ pub fn estimate_stmts_wcet_cycles(stmts: &[Stmt]) -> u64 {
 
 fn estimate_stmt_cycles(st: &Stmt) -> u64 {
     match st {
-        Stmt::GhostBlock { .. } => 0,
-        Stmt::Let { init, .. } | Stmt::TupleLet { init, .. } => 1 + estimate_expr_cycles(init),
+        Stmt::GhostBlock { .. } | Stmt::Calc { .. } => 0,
+        Stmt::Let { init, .. }
+        | Stmt::TupleLet { init, .. }
+        | Stmt::ArrayLet { init, .. }
+        | Stmt::BitLet { init, .. } => 1 + estimate_expr_cycles(init),
         Stmt::Assign { value, .. } => 1 + estimate_expr_cycles(value),
         Stmt::IndexAssign { index, value, .. } => {
             2 + estimate_expr_cycles(index) + estimate_expr_cycles(value)
@@ -4354,6 +5269,7 @@ fn estimate_stmt_cycles(st: &Stmt) -> u64 {
         Stmt::ForIn { iter, body, .. } => {
             let trips: u64 = match iter.as_ref() {
                 Expr::ArrayLit { elements, .. } => elements.len() as u64,
+                Expr::EnumArrayLit { entries, .. } => entries.len() as u64,
                 _ => 16,
             };
             trips.saturating_mul(2 + estimate_stmts_wcet_cycles(body))
@@ -4434,8 +5350,18 @@ fn estimate_expr_cycles(expr: &Expr) -> u64 {
         Expr::ArrayLit { elements, .. } | Expr::Tuple { elements, .. } => {
             elements.iter().map(estimate_expr_cycles).sum()
         }
-        Expr::StructInit { fields, .. } => {
-            fields.iter().map(|(_, e)| estimate_expr_cycles(e)).sum()
+        Expr::StructInit { fields, base, .. } => {
+            base.as_ref().map_or(0, |b| estimate_expr_cycles(b))
+                + fields.iter().map(|(_, e)| estimate_expr_cycles(e)).sum::<u64>()
+        }
+        Expr::EnumArrayLit { entries, .. } => {
+            entries.iter().map(|(_, e, _)| estimate_expr_cycles(e)).sum()
+        }
+        Expr::BitPack { segments, .. } => {
+            segments
+                .iter()
+                .map(|(e, _, _)| 2 + estimate_expr_cycles(e))
+                .sum()
         }
         Expr::InferredVariant { payload, .. } => {
             1 + payload.as_ref().map_or(0, |p| estimate_expr_cycles(p))
@@ -4541,7 +5467,17 @@ impl InferCtx {
             Expr::Path { segments, .. } if segments.len() == 2 && self.enum_names.contains(&segments[0]) => {
                 Some(segments[0].as_str())
             }
-            Expr::StructInit { path, .. } => path.first().map(String::as_str),
+            Expr::StructInit {
+                path, base, ..
+            } => {
+                if let Some(first) = path.first() {
+                    Some(first.as_str())
+                } else if let Some(b) = base.as_deref() {
+                    self.infer_expr_type(b, locals)
+                } else {
+                    None
+                }
+            }
             Expr::Call { callee, .. } => match callee.as_ref() {
                 Expr::Path { segments, .. } if segments.len() == 1 => {
                     self.fn_rets.get(&segments[0]).map(String::as_str)
@@ -4598,6 +5534,22 @@ fn resolve_stmts_inferred(
     for st in stmts {
         match st {
             Stmt::Let { name, ty, init, .. } => {
+                if let Some(ann) = ty.as_deref() {
+                    if ann.name == "EnumArray" {
+                        if let Some(TypeArg::Type(k)) = ann.args.first() {
+                            if ctx.enum_names.contains(&k.name) {
+                                resolve_expr_inferred(
+                                    init,
+                                    Some(&format!("[{}]", k.name)),
+                                    locals,
+                                    ctx,
+                                );
+                                locals.insert(name.clone(), format!("[{}]", k.name));
+                                continue;
+                            }
+                        }
+                    }
+                }
                 let expected = ty
                     .as_ref()
                     .map(|t| t.name.as_str())
@@ -4605,21 +5557,38 @@ fn resolve_stmts_inferred(
                 resolve_expr_inferred(init, expected, locals, ctx);
                 if let Some(sn) = expected {
                     locals.insert(name.clone(), sn.to_string());
+                } else if let Expr::EnumArrayLit { entries, .. } = init.as_ref() {
+                    if let Some((k0, _, _)) = entries.first() {
+                        if k0.len() == 2 && ctx.enum_names.contains(&k0[0]) {
+                            locals.insert(name.clone(), format!("[{}]", k0[0]));
+                        }
+                    }
                 } else if let Some(inferred) = ctx.infer_expr_type(init, locals) {
                     if ctx.is_composite(inferred) {
                         locals.insert(name.clone(), inferred.to_string());
                     }
                 }
             }
-            Stmt::TupleLet { init, .. } => {
+            Stmt::TupleLet { init, .. }
+            | Stmt::ArrayLet { init, .. }
+            | Stmt::BitLet { init, .. } => {
                 resolve_expr_inferred(init, None, locals, ctx);
             }
             Stmt::Assign { target, value, .. } => {
                 let expected = locals.get(target).cloned();
                 resolve_expr_inferred(value, expected.as_deref(), locals, ctx);
             }
-            Stmt::IndexAssign { index, value, .. } => {
-                resolve_expr_inferred(index, None, locals, ctx);
+            Stmt::IndexAssign {
+                target,
+                index,
+                value,
+                ..
+            } => {
+                let idx_enum = locals
+                    .get(target)
+                    .and_then(|s| s.strip_prefix('[').and_then(|r| r.strip_suffix(']')))
+                    .map(str::to_string);
+                resolve_expr_inferred(index, idx_enum.as_deref(), locals, ctx);
                 resolve_expr_inferred(value, None, locals, ctx);
             }
             Stmt::Return { expr: Some(e), .. } => {
@@ -4638,7 +5607,19 @@ fn resolve_stmts_inferred(
             } => {
                 resolve_expr_inferred(cond, None, locals, ctx);
                 resolve_stmts_inferred(then_body, ret_ty, locals, ctx);
-                resolve_stmts_inferred(else_body, ret_ty, locals, ctx);
+                let mut cur_else: &mut [Stmt] = else_body.as_mut_slice();
+                while let [Stmt::If {
+                    cond: ec,
+                    then_body: et,
+                    else_body: ee,
+                    ..
+                }] = cur_else
+                {
+                    resolve_expr_inferred(ec, None, locals, ctx);
+                    resolve_stmts_inferred(et, ret_ty, locals, ctx);
+                    cur_else = ee.as_mut_slice();
+                }
+                resolve_stmts_inferred(cur_else, ret_ty, locals, ctx);
             }
             Stmt::Guard {
                 cond, else_body, ..
@@ -4730,10 +5711,22 @@ fn resolve_expr_inferred(
     }
 
     match expr {
-        Expr::StructInit { path, fields, .. } => {
+        Expr::StructInit {
+            path, fields, base, ..
+        } => {
+            if let Some(b) = base.as_mut() {
+                resolve_expr_inferred(b, expected, locals, ctx);
+            }
             if path.is_empty() {
                 if let Some(sname) = expected.filter(|n| ctx.struct_fields.contains_key(*n)) {
                     path.push(sname.to_string());
+                } else if let Some(b) = base.as_deref() {
+                    if let Some(sname) = ctx
+                        .infer_expr_type(b, locals)
+                        .filter(|n| ctx.struct_fields.contains_key(*n))
+                    {
+                        path.push(sname.to_string());
+                    }
                 }
             }
             let cur_struct = path.first().map(String::as_str);
@@ -4744,6 +5737,25 @@ fn resolve_expr_inferred(
                     .map(String::as_str)
                     .filter(|n| ctx.is_composite(n));
                 resolve_expr_inferred(fexpr, f_expected, locals, ctx);
+            }
+        }
+        Expr::EnumArrayLit { entries, .. } => {
+            let enum_hint = expected
+                .and_then(|s| s.strip_prefix('[').and_then(|r| r.strip_suffix(']')))
+                .filter(|en| ctx.enum_names.contains(*en))
+                .map(str::to_string);
+            for (kpath, vexpr, _) in entries {
+                if kpath.len() == 1 {
+                    if let Some(en) = &enum_hint {
+                        kpath.insert(0, en.clone());
+                    }
+                }
+                resolve_expr_inferred(vexpr, None, locals, ctx);
+            }
+        }
+        Expr::BitPack { segments, .. } => {
+            for (vexpr, _, _) in segments {
+                resolve_expr_inferred(vexpr, None, locals, ctx);
             }
         }
         Expr::Call { callee, args, .. } => {
@@ -4836,7 +5848,14 @@ fn resolve_expr_inferred(
             receiver, index, ..
         } => {
             resolve_expr_inferred(receiver, None, locals, ctx);
-            resolve_expr_inferred(index, None, locals, ctx);
+            let idx_enum = match receiver.as_ref() {
+                Expr::Path { segments, .. } if segments.len() == 1 => locals
+                    .get(&segments[0])
+                    .and_then(|s| s.strip_prefix('[').and_then(|r| r.strip_suffix(']')))
+                    .map(str::to_string),
+                _ => None,
+            };
+            resolve_expr_inferred(index, idx_enum.as_deref(), locals, ctx);
         }
         Expr::ArrayLit { elements, .. } | Expr::Tuple { elements, .. } => {
             for e in elements {

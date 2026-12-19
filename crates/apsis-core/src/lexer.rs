@@ -94,6 +94,10 @@ pub enum TokenKind {
     PlusPipe,    // +|
     MinusPipe,   // -|
     StarPipe,    // *|
+    DotPlus,     // .+
+    DotMinus,    // .-
+    DotStar,     // .*
+    DotSlash,    // ./
     Slash,       // /
     Percent,   // %
     Caret,     // ^
@@ -510,6 +514,10 @@ pub fn tokenize(src: &str) -> Result<Vec<Token>, Diagnostic> {
         let (kind, len) = match (ch, next, next2) {
             ('.', Some('.'), Some('=')) => (TokenKind::DotDotEq, 3),
             ('.', Some('.'), _) => (TokenKind::DotDot, 2),
+            ('.', Some('+'), _) => (TokenKind::DotPlus, 2),
+            ('.', Some('-'), _) => (TokenKind::DotMinus, 2),
+            ('.', Some('*'), _) => (TokenKind::DotStar, 2),
+            ('.', Some('/'), _) => (TokenKind::DotSlash, 2),
             (':', Some('='), _) => (TokenKind::ColonEq, 2),
             ('-', Some('>'), _) => (TokenKind::Arrow, 2),
             ('=', Some('>'), _) => (TokenKind::FatArrow, 2),

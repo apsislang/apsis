@@ -293,8 +293,18 @@ impl Monomorphizer {
                 }
                 self.rewrite_expr(init);
             }
-            Stmt::TupleLet { init, .. } => {
+            Stmt::TupleLet { init, .. }
+            | Stmt::ArrayLet { init, .. }
+            | Stmt::BitLet { init, .. } => {
                 self.rewrite_expr(init);
+            }
+            Stmt::Calc {
+                start_expr, steps, ..
+            } => {
+                self.rewrite_expr(start_expr);
+                for (_, e, _) in steps {
+                    self.rewrite_expr(e);
+                }
             }
             Stmt::Assign { value, .. } => self.rewrite_expr(value),
             Stmt::IndexAssign { index, value, .. } => {
@@ -418,6 +428,7 @@ impl Monomorphizer {
                 path,
                 type_args,
                 fields,
+                base,
                 ..
             } => {
                 for a in type_args.iter_mut() {
@@ -427,6 +438,9 @@ impl Monomorphizer {
                 }
                 for (_, fe) in fields.iter_mut() {
                     self.rewrite_expr(fe);
+                }
+                if let Some(b) = base.as_mut() {
+                    self.rewrite_expr(b);
                 }
                 if !type_args.is_empty()
                     && path.len() == 1
@@ -492,6 +506,16 @@ impl Monomorphizer {
                     self.rewrite_expr(el);
                 }
             }
+            Expr::EnumArrayLit { entries, .. } => {
+                for (_, el, _) in entries {
+                    self.rewrite_expr(el);
+                }
+            }
+            Expr::BitPack { segments, .. } => {
+                for (el, _, _) in segments {
+                    self.rewrite_expr(el);
+                }
+            }
             Expr::Closure { body, .. } => self.rewrite_expr(body),
             Expr::Handle {
                 expr,
@@ -536,8 +560,18 @@ fn subst_stmt(stmt: &mut Stmt, subst: &BTreeMap<String, TypeExpr>) {
             }
             subst_expr(init, subst);
         }
-        Stmt::TupleLet { init, .. } => {
+        Stmt::TupleLet { init, .. }
+        | Stmt::ArrayLet { init, .. }
+        | Stmt::BitLet { init, .. } => {
             subst_expr(init, subst);
+        }
+        Stmt::Calc {
+            start_expr, steps, ..
+        } => {
+            subst_expr(start_expr, subst);
+            for (_, e, _) in steps {
+                subst_expr(e, subst);
+            }
         }
         Stmt::Assign { value, .. } => subst_expr(value, subst),
         Stmt::IndexAssign { index, value, .. } => {
@@ -643,7 +677,10 @@ fn subst_expr(expr: &mut Expr, subst: &BTreeMap<String, TypeExpr>) {
             }
         }
         Expr::StructInit {
-            type_args, fields, ..
+            type_args,
+            fields,
+            base,
+            ..
         } => {
             for a in type_args {
                 if let TypeArg::Type(t) = a {
@@ -651,6 +688,19 @@ fn subst_expr(expr: &mut Expr, subst: &BTreeMap<String, TypeExpr>) {
                 }
             }
             for (_, fe) in fields {
+                subst_expr(fe, subst);
+            }
+            if let Some(b) = base {
+                subst_expr(b, subst);
+            }
+        }
+        Expr::EnumArrayLit { entries, .. } => {
+            for (_, fe, _) in entries {
+                subst_expr(fe, subst);
+            }
+        }
+        Expr::BitPack { segments, .. } => {
+            for (fe, _, _) in segments {
                 subst_expr(fe, subst);
             }
         }

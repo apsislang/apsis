@@ -21,6 +21,7 @@ pub struct RefinementCtx {
     pub type_invariants: BTreeMap<String, Vec<Expr>>,
     pub fn_requires: BTreeMap<String, (Vec<String>, Vec<Expr>)>,
     pub fn_lemmas: BTreeMap<String, (Vec<String>, Vec<Expr>)>,
+    pub inout_first_methods: std::collections::BTreeSet<String>,
 }
 
 impl RefinementCtx {
@@ -75,6 +76,12 @@ impl RefinementCtx {
     }
 
     fn register_fn(&mut self, f: &FnDecl) {
+        if f.params
+            .first()
+            .is_some_and(|p| p.mode == ParamMode::Inout)
+        {
+            self.inout_first_methods.insert(f.name.clone());
+        }
         let pranges: Vec<Option<(f64, f64)>> = f
             .params
             .iter()
@@ -169,8 +176,9 @@ pub fn verify_fn_contracts_with_ctx(
     // Verify SPARK `@depends(...)` information-flow contracts (`E0510`)
     verify_depends_contracts(f, diagnostics);
 
-    // Inspect any AnTT-style `proof_hole()` sites (`E0518`) before postcondition discharge
+    // Inspect any AnTT-style `proof_hole()` sites (`E0518`) and Dafny/Lean-4 `calc` proof chains (`E0519`)
     inspect_proof_holes(f, ctx, diagnostics);
+    verify_calc_proof_chains(f, ctx, diagnostics);
 
     if f.ensures.is_empty() {
         return;
@@ -401,11 +409,14 @@ fn eval_stmts(stmts: &[Stmt], env: &mut BTreeMap<String, f64>) -> Option<f64> {
             | Stmt::ErrDefer { .. }
             | Stmt::Break { .. }
             | Stmt::Continue { .. }
-            | Stmt::GhostBlock { .. } => {}
+            | Stmt::GhostBlock { .. }
+            | Stmt::Calc { .. } => {}
             Stmt::While { .. }
             | Stmt::ForRange { .. }
             | Stmt::ForIn { .. }
             | Stmt::TupleLet { .. }
+            | Stmt::ArrayLet { .. }
+            | Stmt::BitLet { .. }
             | Stmt::IndexAssign { .. }
             | Stmt::Match { .. } => return None,
         }
@@ -464,7 +475,7 @@ fn eval_expr(expr: &Expr, env: &BTreeMap<String, f64>) -> Option<f64> {
                             }
                         }
                         Pattern::Or(alts, _) => alts.iter().any(|a| pat_matches(a, sv)),
-                        Pattern::Variant { .. } => false,
+                        Pattern::Variant { .. } | Pattern::BitString { .. } => false,
                     }
                 }
                 let matched = pat_matches(&arm.pattern, sv);
@@ -525,16 +536,16 @@ fn eval_expr(expr: &Expr, env: &BTreeMap<String, f64>) -> Option<f64> {
             let l = eval_expr(lhs, env)?;
             let r = eval_expr(rhs, env)?;
             let res = match op {
-                BinOp::Add => l + r,
-                BinOp::Sub => l - r,
-                BinOp::Mul => l * r,
+                BinOp::Add | BinOp::DotAdd => l + r,
+                BinOp::Sub | BinOp::DotSub => l - r,
+                BinOp::Mul | BinOp::DotMul => l * r,
                 BinOp::WrapAdd => (l as i64).wrapping_add(r as i64) as f64,
                 BinOp::WrapSub => (l as i64).wrapping_sub(r as i64) as f64,
                 BinOp::WrapMul => (l as i64).wrapping_mul(r as i64) as f64,
                 BinOp::SatAdd => (l as i64).saturating_add(r as i64) as f64,
                 BinOp::SatSub => (l as i64).saturating_sub(r as i64) as f64,
                 BinOp::SatMul => (l as i64).saturating_mul(r as i64) as f64,
-                BinOp::Div => {
+                BinOp::Div | BinOp::DotDiv => {
                     if r.abs() < 1e-15 {
                         return None;
                     }
@@ -903,10 +914,27 @@ fn grind_verify_stmts(
             Stmt::Expr { expr, .. } => {
                 import_lemma_facts_from_expr(expr, ctx, vars, edges, call_terms);
             }
+            Stmt::Calc {
+                start_expr,
+                steps,
+                span,
+            } => {
+                export_calc_theorem(start_expr, steps, *span, vars, edges, call_terms);
+            }
             Stmt::GhostBlock { body, .. } => {
                 for gs in body {
-                    if let Stmt::Expr { expr, .. } | Stmt::Let { init: expr, .. } = gs {
-                        import_lemma_facts_from_expr(expr, ctx, vars, edges, call_terms);
+                    match gs {
+                        Stmt::Expr { expr, .. } | Stmt::Let { init: expr, .. } => {
+                            import_lemma_facts_from_expr(expr, ctx, vars, edges, call_terms);
+                        }
+                        Stmt::Calc {
+                            start_expr,
+                            steps,
+                            span,
+                        } => {
+                            export_calc_theorem(start_expr, steps, *span, vars, edges, call_terms);
+                        }
+                        _ => {}
                     }
                 }
             }
@@ -1021,13 +1049,30 @@ fn check_omega_cc_entails_ensures(
         }
     }
 
-    // Compute Floyd-Warshall + Congruence Closure fixed point
-    let n = vars.len();
+    let (reach, infeasible) = build_omega_cc_closure(vars.len(), &edges, &call_terms);
+    if infeasible {
+        return true;
+    }
+
+    // Now check each goal conjunct
+    for gc in &goal_clauses {
+        if !omega_goal_holds(gc, ret_diff, res_idx, &mut vars, &mut call_terms, &reach) {
+            return false;
+        }
+    }
+    true
+}
+
+fn build_omega_cc_closure(
+    n: usize,
+    edges: &[(usize, usize, i64)],
+    call_terms: &[(String, Vec<usize>, usize)],
+) -> (Vec<Vec<Option<i64>>>, bool) {
     let mut reach = vec![vec![None::<i64>; n]; n];
     for (i, row) in reach.iter_mut().enumerate() {
         row[i] = Some(0);
     }
-    for &(u, v, c) in &edges {
+    for &(u, v, c) in edges {
         if u < n && v < n {
             reach[u][v] = Some(reach[u][v].map_or(c, |old| old.max(c)));
         }
@@ -1044,13 +1089,11 @@ fn check_omega_cc_entails_ensures(
                 }
             }
         }
-        // Infeasible branch (`u - u >= 1`) => vacuously proved!
         for (i, row) in reach.iter().enumerate() {
             if row[i].is_some_and(|c| c > 0) {
-                return true;
+                return (reach, true);
             }
         }
-        // Congruence Closure (`cc`): if `f == g` and all argument pairs `a_m == b_m`, then `f(a) == g(b)`!
         let mut added_cc = false;
         for idx1 in 0..call_terms.len() {
             for idx2 in (idx1 + 1)..call_terms.len() {
@@ -1072,14 +1115,395 @@ fn check_omega_cc_entails_ensures(
             break;
         }
     }
+    (reach, false)
+}
 
-    // Now check each goal conjunct
-    for gc in &goal_clauses {
-        if !omega_goal_holds(gc, ret_diff, res_idx, &mut vars, &mut call_terms, &reach) {
-            return false;
+fn calc_combined_rel(steps: &[(BinOp, Expr, Span)]) -> Result<Option<BinOp>, &'static str> {
+    if steps.is_empty() {
+        return Ok(None);
+    }
+    let mut saw_ge = false;
+    let mut saw_gt = false;
+    let mut saw_le = false;
+    let mut saw_lt = false;
+    for (rel, _, _) in steps {
+        match rel {
+            BinOp::Eq => {}
+            BinOp::GtEq => saw_ge = true,
+            BinOp::Gt => saw_gt = true,
+            BinOp::LtEq => saw_le = true,
+            BinOp::Lt => saw_lt = true,
+            _ => return Err("unsupported relational operator in `calc` proof chain"),
         }
     }
-    true
+    if (saw_ge || saw_gt) && (saw_le || saw_lt) {
+        return Err("incompatible relation directions in `calc` proof chain (cannot mix `>=`/`>` with `<=`/`<`)");
+    }
+    if saw_gt {
+        Ok(Some(BinOp::Gt))
+    } else if saw_ge {
+        Ok(Some(BinOp::GtEq))
+    } else if saw_lt {
+        Ok(Some(BinOp::Lt))
+    } else if saw_le {
+        Ok(Some(BinOp::LtEq))
+    } else {
+        Ok(Some(BinOp::Eq))
+    }
+}
+
+fn export_calc_theorem(
+    start_expr: &Expr,
+    steps: &[(BinOp, Expr, Span)],
+    span: Span,
+    vars: &mut Vec<String>,
+    edges: &mut Vec<(usize, usize, i64)>,
+    call_terms: &mut Vec<(String, Vec<usize>, usize)>,
+) {
+    if let Ok(Some(rel)) = calc_combined_rel(steps) {
+        if let Some((_, last_e, _)) = steps.last() {
+            let thm = Expr::Binary {
+                op: rel,
+                lhs: Box::new(start_expr.clone()),
+                rhs: Box::new(last_e.clone()),
+                span,
+            };
+            collect_omega_fact(&thm, true, vars, edges, call_terms);
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default)]
+struct CalcLinearForm {
+    const_c: i128,
+    coeffs: BTreeMap<usize, i128>,
+}
+
+impl CalcLinearForm {
+    fn add_scaled(&mut self, other: &Self, scale: i128) {
+        self.const_c = self.const_c.saturating_add(other.const_c.saturating_mul(scale));
+        for (&v, &c) in &other.coeffs {
+            let entry = self.coeffs.entry(v).or_insert(0);
+            *entry = entry.saturating_add(c.saturating_mul(scale));
+            if *entry == 0 {
+                self.coeffs.remove(&v);
+            }
+        }
+    }
+
+    fn from_expr(
+        e: &Expr,
+        vars: &mut Vec<String>,
+        call_terms: &mut Vec<(String, Vec<usize>, usize)>,
+    ) -> Option<Self> {
+        match e {
+            Expr::IntLit { value, .. } => Some(Self {
+                const_c: *value as i128,
+                coeffs: BTreeMap::new(),
+            }),
+            Expr::Path { segments, .. } if segments.len() == 1 => {
+                let idx = omega_var_idx(&segments[0], vars);
+                let mut coeffs = BTreeMap::new();
+                coeffs.insert(idx, 1);
+                Some(Self { const_c: 0, coeffs })
+            }
+            Expr::UnaryNeg { inner, .. } => {
+                let sub = Self::from_expr(inner, vars, call_terms)?;
+                let mut out = Self::default();
+                out.add_scaled(&sub, -1);
+                Some(out)
+            }
+            Expr::Binary { op, lhs, rhs, .. } => match op {
+                BinOp::Add => {
+                    let mut l = Self::from_expr(lhs, vars, call_terms)?;
+                    let r = Self::from_expr(rhs, vars, call_terms)?;
+                    l.add_scaled(&r, 1);
+                    Some(l)
+                }
+                BinOp::Sub => {
+                    let mut l = Self::from_expr(lhs, vars, call_terms)?;
+                    let r = Self::from_expr(rhs, vars, call_terms)?;
+                    l.add_scaled(&r, -1);
+                    Some(l)
+                }
+                BinOp::Mul => {
+                    let l = Self::from_expr(lhs, vars, call_terms)?;
+                    let r = Self::from_expr(rhs, vars, call_terms)?;
+                    if l.coeffs.is_empty() {
+                        let mut out = Self::default();
+                        out.add_scaled(&r, l.const_c);
+                        Some(out)
+                    } else if r.coeffs.is_empty() {
+                        let mut out = Self::default();
+                        out.add_scaled(&l, r.const_c);
+                        Some(out)
+                    } else {
+                        None
+                    }
+                }
+                _ => None,
+            },
+            Expr::Call { .. } => {
+                let (idx, off) = omega_term_offset(e, vars, call_terms)?;
+                let mut coeffs = BTreeMap::new();
+                if idx != 0 {
+                    coeffs.insert(idx, 1);
+                }
+                Some(Self {
+                    const_c: off as i128,
+                    coeffs,
+                })
+            }
+            _ => None,
+        }
+    }
+
+    fn min_lower_bound(&self, reach: &[Vec<Option<i64>>]) -> Option<i128> {
+        let mut rem = self.coeffs.clone();
+        let mut lb = self.const_c;
+        let n = reach.len();
+
+        loop {
+            let pos_var = rem.iter().find(|(_, &c)| c > 0).map(|(&v, &c)| (v, c));
+            let neg_var = rem.iter().find(|(_, &c)| c < 0).map(|(&v, &c)| (v, -c));
+            match (pos_var, neg_var) {
+                (None, None) => return Some(lb),
+                (Some((u, cp)), Some((v, cn))) => {
+                    if u < n && v < n {
+                        if let Some(d) = reach[u][v] {
+                            let pair_k = cp.min(cn);
+                            lb = lb.saturating_add((d as i128).saturating_mul(pair_k));
+                            let nu = cp - pair_k;
+                            let nv = cn - pair_k;
+                            if nu == 0 {
+                                rem.remove(&u);
+                            } else {
+                                rem.insert(u, nu);
+                            }
+                            if nv == 0 {
+                                rem.remove(&v);
+                            } else {
+                                rem.insert(v, -nv);
+                            }
+                            continue;
+                        }
+                    }
+                    if u < n && v < n {
+                        if let (Some(du0), Some(d0v)) = (reach[u][0], reach[0][v]) {
+                            lb = lb
+                                .saturating_add((du0 as i128).saturating_mul(cp))
+                                .saturating_add((d0v as i128).saturating_mul(cn));
+                            rem.remove(&u);
+                            rem.remove(&v);
+                            continue;
+                        }
+                    }
+                    return None;
+                }
+                (Some((u, cp)), None) => {
+                    let du0 = (u < n).then(|| reach[u][0]).flatten()?;
+                    lb = lb.saturating_add((du0 as i128).saturating_mul(cp));
+                    rem.remove(&u);
+                }
+                (None, Some((v, cn))) => {
+                    let d0v = (v < n).then(|| reach[0][v]).flatten()?;
+                    lb = lb.saturating_add((d0v as i128).saturating_mul(cn));
+                    rem.remove(&v);
+                }
+            }
+        }
+    }
+}
+
+fn verify_calc_step_holds(
+    lhs: &Expr,
+    rel: BinOp,
+    rhs: &Expr,
+    vars: &mut Vec<String>,
+    edges: &[(usize, usize, i64)],
+    call_terms: &mut Vec<(String, Vec<usize>, usize)>,
+) -> bool {
+    let Some(l_form) = CalcLinearForm::from_expr(lhs, vars, call_terms) else {
+        return false;
+    };
+    let Some(r_form) = CalcLinearForm::from_expr(rhs, vars, call_terms) else {
+        return false;
+    };
+    let (reach, infeasible) = build_omega_cc_closure(vars.len(), edges, call_terms);
+    if infeasible {
+        return true;
+    }
+
+    let mut diff_lr = l_form.clone();
+    diff_lr.add_scaled(&r_form, -1);
+    let mut diff_rl = r_form;
+    diff_rl.add_scaled(&l_form, -1);
+
+    match rel {
+        BinOp::Eq => {
+            diff_lr.min_lower_bound(&reach).is_some_and(|b| b >= 0)
+                && diff_rl.min_lower_bound(&reach).is_some_and(|b| b >= 0)
+        }
+        BinOp::GtEq => diff_lr.min_lower_bound(&reach).is_some_and(|b| b >= 0),
+        BinOp::Gt => diff_lr.min_lower_bound(&reach).is_some_and(|b| b >= 1),
+        BinOp::LtEq => diff_rl.min_lower_bound(&reach).is_some_and(|b| b >= 0),
+        BinOp::Lt => diff_rl.min_lower_bound(&reach).is_some_and(|b| b >= 1),
+        _ => false,
+    }
+}
+
+fn verify_calc_proof_chains(f: &FnDecl, ctx: &RefinementCtx, diagnostics: &mut Vec<Diagnostic>) {
+    let mut vars: Vec<String> = vec!["0".to_string()];
+    let mut edges: Vec<(usize, usize, i64)> = Vec::new();
+    let mut call_terms: Vec<(String, Vec<usize>, usize)> = Vec::new();
+
+    for p in &f.params {
+        let pi = omega_var_idx(&p.name, &mut vars);
+        if let Some((lo, hi)) = ctx.resolve_type_range(&p.ty) {
+            if lo.is_finite() && (lo.fract()).abs() < 1e-9 {
+                edges.push((pi, 0, lo as i64));
+            }
+            if hi.is_finite() && (hi.fract()).abs() < 1e-9 {
+                edges.push((0, pi, -(hi as i64)));
+            }
+        }
+    }
+    for req in &f.requires {
+        collect_omega_fact(req, true, &mut vars, &mut edges, &mut call_terms);
+    }
+
+    fn walk_calc_stmts(
+        stmts: &[Stmt],
+        ctx: &RefinementCtx,
+        vars: &mut Vec<String>,
+        edges: &mut Vec<(usize, usize, i64)>,
+        call_terms: &mut Vec<(String, Vec<usize>, usize)>,
+        diagnostics: &mut Vec<Diagnostic>,
+    ) {
+        for st in stmts {
+            match st {
+                Stmt::Let {
+                    is_mut, name, init, ..
+                } => {
+                    import_lemma_facts_from_expr(init, ctx, vars, edges, call_terms);
+                    if !*is_mut {
+                        if let Some((u, v, off)) = omega_diff_vs_const(init, vars, call_terms) {
+                            if v == 0 {
+                                if let Some(neg_off) = off.checked_neg() {
+                                    let lhs_i = omega_var_idx(name, vars);
+                                    edges.push((lhs_i, u, off));
+                                    edges.push((u, lhs_i, neg_off));
+                                }
+                            }
+                        }
+                    }
+                }
+                Stmt::Expr { expr, .. } => {
+                    import_lemma_facts_from_expr(expr, ctx, vars, edges, call_terms);
+                }
+                Stmt::GhostBlock { body, .. } => {
+                    walk_calc_stmts(body, ctx, vars, edges, call_terms, diagnostics);
+                }
+                Stmt::Guard {
+                    cond, else_body, ..
+                } => {
+                    let mut ev = vars.clone();
+                    let mut ee = edges.clone();
+                    let mut ec = call_terms.clone();
+                    collect_omega_fact(cond, false, &mut ev, &mut ee, &mut ec);
+                    walk_calc_stmts(else_body, ctx, &mut ev, &mut ee, &mut ec, diagnostics);
+                    collect_omega_fact(cond, true, vars, edges, call_terms);
+                }
+                Stmt::If {
+                    cond,
+                    then_body,
+                    else_body,
+                    ..
+                } => {
+                    let mut ev = vars.clone();
+                    let mut ee = edges.clone();
+                    let mut ec = call_terms.clone();
+                    let mut cur_cond: &Expr = cond;
+                    let mut cur_then: &[Stmt] = then_body;
+                    let mut cur_else: &[Stmt] = else_body;
+                    loop {
+                        {
+                            let mut tv = ev.clone();
+                            let mut te = ee.clone();
+                            let mut tc = ec.clone();
+                            collect_omega_fact(cur_cond, true, &mut tv, &mut te, &mut tc);
+                            walk_calc_stmts(cur_then, ctx, &mut tv, &mut te, &mut tc, diagnostics);
+                        }
+                        collect_omega_fact(cur_cond, false, &mut ev, &mut ee, &mut ec);
+                        if cur_else.len() == 1 {
+                            if let Stmt::If {
+                                cond: nc,
+                                then_body: nt,
+                                else_body: ne,
+                                ..
+                            } = &cur_else[0]
+                            {
+                                cur_cond = nc;
+                                cur_then = nt;
+                                cur_else = ne;
+                                continue;
+                            }
+                        }
+                        walk_calc_stmts(cur_else, ctx, &mut ev, &mut ee, &mut ec, diagnostics);
+                        break;
+                    }
+                }
+                Stmt::Calc {
+                    start_expr,
+                    steps,
+                    span,
+                } => {
+                    if let Err(msg) = calc_combined_rel(steps) {
+                        diagnostics.push(Diagnostic::error("E0519", msg, *span));
+                        continue;
+                    }
+                    let mut prev = start_expr.as_ref();
+                    let mut all_ok = true;
+                    for (rel, rhs, step_span) in steps {
+                        if !verify_calc_step_holds(prev, *rel, rhs, vars, edges, call_terms) {
+                            let sym = match rel {
+                                BinOp::Eq => "==",
+                                BinOp::GtEq => ">=",
+                                BinOp::Gt => ">",
+                                BinOp::LtEq => "<=",
+                                BinOp::Lt => "<",
+                                _ => "?",
+                            };
+                            diagnostics.push(Diagnostic::error(
+                                "E0519",
+                                format!(
+                                    "`calc` proof step could not be proved: `{} {sym} {}`",
+                                    fmt_hole_expr(prev),
+                                    fmt_hole_expr(rhs)
+                                ),
+                                *step_span,
+                            ));
+                            all_ok = false;
+                        }
+                        prev = rhs;
+                    }
+                    if all_ok {
+                        export_calc_theorem(start_expr, steps, *span, vars, edges, call_terms);
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    walk_calc_stmts(
+        &f.body,
+        ctx,
+        &mut vars,
+        &mut edges,
+        &mut call_terms,
+        diagnostics,
+    );
 }
 
 fn flatten_conjuncts(e: &Expr, out: &mut Vec<Expr>) {
@@ -1682,8 +2106,11 @@ fn eval_stmts_interval(
             | Stmt::ForRange { .. }
             | Stmt::ForIn { .. }
             | Stmt::TupleLet { .. }
+            | Stmt::ArrayLet { .. }
+            | Stmt::BitLet { .. }
             | Stmt::IndexAssign { .. }
             | Stmt::Match { .. } => return None,
+            Stmt::Calc { .. } => {}
         }
     }
     joined_ret
@@ -2327,10 +2754,15 @@ fn verify_refinement_stmts(
             Stmt::Defer { expr, .. } | Stmt::Expr { expr, .. } => {
                 check_expr_call_refinements(expr, env, ctx, diagnostics);
             }
-            Stmt::TupleLet { init, .. } => {
+            Stmt::TupleLet { init, .. }
+            | Stmt::ArrayLet { init, .. }
+            | Stmt::BitLet { init, .. } => {
                 check_expr_call_refinements(init, env, ctx, diagnostics);
             }
-            Stmt::Break { .. } | Stmt::Continue { .. } | Stmt::GhostBlock { .. } => {}
+            Stmt::Break { .. }
+            | Stmt::Continue { .. }
+            | Stmt::GhostBlock { .. }
+            | Stmt::Calc { .. } => {}
             Stmt::Match { scrutinee, arms, .. } => {
                 check_expr_call_refinements(scrutinee, env, ctx, diagnostics);
                 for arm in arms {
@@ -2599,6 +3031,15 @@ fn check_stmts_loop_invariants(
             Stmt::Return { .. } | Stmt::Break { .. } | Stmt::Continue { .. } => return false,
             Stmt::Expr { expr, span } => {
                 if let Expr::Call { callee, args, .. } = expr.as_ref() {
+                    for a in args {
+                        if a.mode == ArgMode::Inout {
+                            if let Expr::Path { segments, .. } = &a.expr {
+                                if !segments.is_empty() {
+                                    env.remove(&segments[0]);
+                                }
+                            }
+                        }
+                    }
                     if let Expr::Path { segments, .. } = callee.as_ref() {
                         if segments.len() == 1
                             && matches!(segments[0].as_str(), "assert" | "ghost_assert")
@@ -2618,12 +3059,29 @@ fn check_stmts_loop_invariants(
                             }
                         }
                     }
+                } else if let Expr::MethodCall { receiver, args, .. } = expr.as_ref() {
+                    if let Expr::Path { segments, .. } = receiver.as_ref() {
+                        if !segments.is_empty() {
+                            env.remove(&segments[0]);
+                        }
+                    }
+                    for a in args {
+                        if a.mode == ArgMode::Inout {
+                            if let Expr::Path { segments, .. } = &a.expr {
+                                if !segments.is_empty() {
+                                    env.remove(&segments[0]);
+                                }
+                            }
+                        }
+                    }
                 }
             }
-            Stmt::Defer { .. } | Stmt::GhostBlock { .. } => {}
+            Stmt::Defer { .. } | Stmt::GhostBlock { .. } | Stmt::Calc { .. } => {}
             Stmt::ForRange { .. }
             | Stmt::ForIn { .. }
             | Stmt::TupleLet { .. }
+            | Stmt::ArrayLet { .. }
+            | Stmt::BitLet { .. }
             | Stmt::IndexAssign { .. }
             | Stmt::Match { .. } => return false,
         }
@@ -2935,9 +3393,12 @@ fn check_stmts_precond_bounds(
                 }
                 if let Expr::ArrayLit { elements, .. } = init.as_ref() {
                     array_lens.insert(name.clone(), elements.len());
+                } else if let Expr::EnumArrayLit { entries, .. } = init.as_ref() {
+                    array_lens.insert(name.clone(), entries.len());
                 } else if let Some(iv) = eval_expr_interval_ctx(init, env, ctx) {
                     env.insert(name.clone(), iv);
                 }
+                widen_expr_inout_mutations(init, env, ctx);
             }
             Stmt::Assign {
                 target,
@@ -3051,6 +3512,7 @@ fn check_stmts_precond_bounds(
                     ctx,
                     diagnostics,
                 );
+                widen_expr_inout_mutations(v, env, ctx);
                 if let Expr::Call { callee, args, .. } = v.as_ref() {
                     if let Expr::Path { segments, .. } = callee.as_ref() {
                         if segments.len() == 1
@@ -3128,65 +3590,95 @@ fn check_stmts_precond_bounds(
                 span,
                 ..
             } => {
-                check_expr_precond_bounds(
-                    cond,
-                    env,
-                    array_lens,
-                    float_vars,
-                    int_types,
-                    ctx,
-                    diagnostics,
-                );
-                let cond_pred = check_interval_predicate(cond, env);
-                if strict_profile {
-                    match cond_pred {
-                        Some(true) if !else_body.is_empty() => {
-                            diagnostics.push(Diagnostic::error(
-                                "E0514",
-                                "SPARK certification dead-code violation: `else` branch is statically unreachable (condition is provably always true)",
-                                *span,
-                            ));
+                let mut cur_env = env.clone();
+                let mut cur_cond: &Expr = cond;
+                let mut cur_then: &[Stmt] = then_body;
+                let mut cur_else: &[Stmt] = else_body;
+                let mut cur_span: Span = *span;
+                loop {
+                    check_expr_precond_bounds(
+                        cur_cond,
+                        &cur_env,
+                        array_lens,
+                        float_vars,
+                        int_types,
+                        ctx,
+                        diagnostics,
+                    );
+                    let cond_pred = check_interval_predicate(cur_cond, &cur_env);
+                    if strict_profile {
+                        match cond_pred {
+                            Some(true) if !cur_else.is_empty() => {
+                                diagnostics.push(Diagnostic::error(
+                                    "E0514",
+                                    "SPARK certification dead-code violation: `else` branch is statically unreachable (condition is provably always true)",
+                                    cur_span,
+                                ));
+                            }
+                            Some(false) if !cur_then.is_empty() => {
+                                diagnostics.push(Diagnostic::error(
+                                    "E0514",
+                                    "SPARK certification dead-code violation: `then` branch is statically unreachable (condition is provably always false)",
+                                    cur_span,
+                                ));
+                            }
+                            _ => {}
                         }
-                        Some(false) if !then_body.is_empty() => {
-                            diagnostics.push(Diagnostic::error(
-                                "E0514",
-                                "SPARK certification dead-code violation: `then` branch is statically unreachable (condition is provably always false)",
-                                *span,
-                            ));
-                        }
-                        _ => {}
                     }
-                }
-                let mut tenv = env.clone();
-                refine_interval_env(cond, true, &mut tenv);
-                if cond_pred == Some(false) {
-                    tenv.insert("__unreachable".to_string(), Interval { lo: 1.0, hi: 0.0 });
-                }
-                let mut tarr = array_lens.clone();
-                let mut tflt = float_vars.clone();
-                let mut tint = int_types.clone();
-                check_stmts_precond_bounds(
-                    then_body,
-                    &mut tenv,
-                    &mut tarr,
-                    &mut tflt,
-                    &mut tint,
-                    strict_profile,
-                    ctx,
-                    diagnostics,
-                );
-                if !else_body.is_empty() {
-                    let mut eenv = env.clone();
-                    refine_interval_env(cond, false, &mut eenv);
+                    {
+                        let mut tenv = cur_env.clone();
+                        refine_interval_env(cur_cond, true, &mut tenv);
+                        if cond_pred == Some(false) {
+                            tenv.insert(
+                                "__unreachable".to_string(),
+                                Interval { lo: 1.0, hi: 0.0 },
+                            );
+                        }
+                        let mut tarr = array_lens.clone();
+                        let mut tflt = float_vars.clone();
+                        let mut tint = int_types.clone();
+                        check_stmts_precond_bounds(
+                            cur_then,
+                            &mut tenv,
+                            &mut tarr,
+                            &mut tflt,
+                            &mut tint,
+                            strict_profile,
+                            ctx,
+                            diagnostics,
+                        );
+                    }
+                    if cur_else.is_empty() {
+                        break;
+                    }
+                    refine_interval_env(cur_cond, false, &mut cur_env);
                     if cond_pred == Some(true) {
-                        eenv.insert("__unreachable".to_string(), Interval { lo: 1.0, hi: 0.0 });
+                        cur_env.insert(
+                            "__unreachable".to_string(),
+                            Interval { lo: 1.0, hi: 0.0 },
+                        );
+                    }
+                    if cur_else.len() == 1 {
+                        if let Stmt::If {
+                            cond: ec,
+                            then_body: et,
+                            else_body: ee,
+                            span: es,
+                        } = &cur_else[0]
+                        {
+                            cur_cond = ec;
+                            cur_then = et;
+                            cur_else = ee;
+                            cur_span = *es;
+                            continue;
+                        }
                     }
                     let mut earr = array_lens.clone();
                     let mut eflt = float_vars.clone();
                     let mut eint = int_types.clone();
                     check_stmts_precond_bounds(
-                        else_body,
-                        &mut eenv,
+                        cur_else,
+                        &mut cur_env,
                         &mut earr,
                         &mut eflt,
                         &mut eint,
@@ -3194,6 +3686,7 @@ fn check_stmts_precond_bounds(
                         ctx,
                         diagnostics,
                     );
+                    break;
                 }
             }
             Stmt::While {
@@ -3349,6 +3842,72 @@ fn check_stmts_precond_bounds(
     }
 }
 
+fn widen_expr_inout_mutations(
+    expr: &Expr,
+    env: &mut BTreeMap<String, Interval>,
+    ctx: &RefinementCtx,
+) {
+    match expr {
+        Expr::Call { args, .. } => {
+            for a in args {
+                widen_expr_inout_mutations(&a.expr, env, ctx);
+                if a.mode == ArgMode::Inout {
+                    if let Expr::Path { segments, .. } = &a.expr {
+                        if !segments.is_empty() {
+                            env.insert(segments[0].clone(), Interval::top());
+                        }
+                    }
+                }
+            }
+        }
+        Expr::MethodCall {
+            receiver,
+            method,
+            args,
+            ..
+        } => {
+            widen_expr_inout_mutations(receiver, env, ctx);
+            if ctx.inout_first_methods.contains(method)
+                || matches!(method.as_str(), "arena_push" | "arena_set" | "arena_reset")
+            {
+                if let Expr::Path { segments, .. } = receiver.as_ref() {
+                    if !segments.is_empty() {
+                        env.insert(segments[0].clone(), Interval::top());
+                    }
+                }
+            }
+            for a in args {
+                widen_expr_inout_mutations(&a.expr, env, ctx);
+                if a.mode == ArgMode::Inout {
+                    if let Expr::Path { segments, .. } = &a.expr {
+                        if !segments.is_empty() {
+                            env.insert(segments[0].clone(), Interval::top());
+                        }
+                    }
+                }
+            }
+        }
+        Expr::Binary { lhs, rhs, .. } => {
+            widen_expr_inout_mutations(lhs, env, ctx);
+            widen_expr_inout_mutations(rhs, env, ctx);
+        }
+        Expr::UnaryNeg { inner, .. }
+        | Expr::UnaryNot { inner, .. }
+        | Expr::Try { inner, .. } => widen_expr_inout_mutations(inner, env, ctx),
+        Expr::IfExpr {
+            cond,
+            then_expr,
+            else_expr,
+            ..
+        } => {
+            widen_expr_inout_mutations(cond, env, ctx);
+            widen_expr_inout_mutations(then_expr, env, ctx);
+            widen_expr_inout_mutations(else_expr, env, ctx);
+        }
+        _ => {}
+    }
+}
+
 fn widen_loop_mutated(stmts: &[Stmt], env: &mut BTreeMap<String, Interval>) {
     let top = Interval {
         lo: f64::NEG_INFINITY,
@@ -3359,6 +3918,36 @@ fn widen_loop_mutated(stmts: &[Stmt], env: &mut BTreeMap<String, Interval>) {
             Stmt::Assign { target, .. } => {
                 env.insert(target.clone(), top);
             }
+            Stmt::Expr { expr, .. } => match expr.as_ref() {
+                Expr::Call { args, .. } => {
+                    for a in args {
+                        if a.mode == ArgMode::Inout {
+                            if let Expr::Path { segments, .. } = &a.expr {
+                                if !segments.is_empty() {
+                                    env.insert(segments[0].clone(), top);
+                                }
+                            }
+                        }
+                    }
+                }
+                Expr::MethodCall { receiver, args, .. } => {
+                    if let Expr::Path { segments, .. } = receiver.as_ref() {
+                        if !segments.is_empty() {
+                            env.insert(segments[0].clone(), top);
+                        }
+                    }
+                    for a in args {
+                        if a.mode == ArgMode::Inout {
+                            if let Expr::Path { segments, .. } = &a.expr {
+                                if !segments.is_empty() {
+                                    env.insert(segments[0].clone(), top);
+                                }
+                            }
+                        }
+                    }
+                }
+                _ => {}
+            },
             Stmt::If {
                 then_body,
                 else_body,
@@ -3866,13 +4455,22 @@ fn collect_stmt_flow(
                 collect_expr_flow(init, var_deps, &mut d);
                 var_deps.insert(name.clone(), d);
             }
-            Stmt::TupleLet { names, init, .. } => {
+            Stmt::TupleLet { names, init, .. }
+            | Stmt::ArrayLet { names, init, .. } => {
                 let mut d = pc_deps.clone();
                 collect_expr_flow(init, var_deps, &mut d);
                 for n in names {
                     var_deps.insert(n.clone(), d.clone());
                 }
             }
+            Stmt::BitLet { segments, init, .. } => {
+                let mut d = pc_deps.clone();
+                collect_expr_flow(init, var_deps, &mut d);
+                for (n, _, _) in segments {
+                    var_deps.insert(n.clone(), d.clone());
+                }
+            }
+            Stmt::Calc { .. } => {}
             Stmt::Assign { target, value, .. } => {
                 let mut d = pc_deps.clone();
                 collect_expr_flow(value, var_deps, &mut d);

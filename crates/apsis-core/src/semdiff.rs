@@ -617,6 +617,53 @@ fn fmt_stmt(st: &Stmt, out: &mut String) {
             fmt_expr(init, out);
             out.push(';');
         }
+        Stmt::ArrayLet {
+            is_mut,
+            names,
+            has_rest,
+            init,
+            ..
+        } => {
+            if *is_mut {
+                out.push_str("mut ");
+            }
+            out.push('[');
+            out.push_str(&names.join(","));
+            if *has_rest {
+                out.push_str(",..");
+            }
+            out.push_str("]:=");
+            fmt_expr(init, out);
+            out.push(';');
+        }
+        Stmt::BitLet {
+            is_mut,
+            segments,
+            init,
+            ..
+        } => {
+            if *is_mut {
+                out.push_str("mut ");
+            }
+            out.push_str("<<");
+            for (n, w, _) in segments {
+                out.push_str(&format!("{n}:{w},"));
+            }
+            out.push_str(">>:=");
+            fmt_expr(init, out);
+            out.push(';');
+        }
+        Stmt::Calc {
+            start_expr, steps, ..
+        } => {
+            out.push_str("calc{");
+            fmt_expr(start_expr, out);
+            for (op, rhs, _) in steps {
+                out.push_str(&format!("{op:?}"));
+                fmt_expr(rhs, out);
+            }
+            out.push('}');
+        }
     }
 }
 
@@ -680,9 +727,16 @@ fn fmt_expr(e: &Expr, out: &mut String) {
             }
             out.push('}');
         }
-        Expr::StructInit { path, fields, .. } => {
+        Expr::StructInit {
+            path, fields, base, ..
+        } => {
             out.push_str(&path.join("."));
             out.push('{');
+            if let Some(b) = base {
+                out.push_str("..");
+                fmt_expr(b, out);
+                out.push(',');
+            }
             for (k, v) in fields {
                 out.push_str(k);
                 out.push(':');
@@ -690,6 +744,24 @@ fn fmt_expr(e: &Expr, out: &mut String) {
                 out.push(',');
             }
             out.push('}');
+        }
+        Expr::EnumArrayLit { entries, .. } => {
+            out.push('[');
+            for (k, v, _) in entries {
+                out.push_str(&k.join("."));
+                out.push(':');
+                fmt_expr(v, out);
+                out.push(',');
+            }
+            out.push(']');
+        }
+        Expr::BitPack { segments, .. } => {
+            out.push_str("<<");
+            for (v, w, _) in segments {
+                fmt_expr(v, out);
+                out.push_str(&format!(":{w},"));
+            }
+            out.push_str(">>");
         }
         Expr::FieldAccess {
             receiver, field, ..
@@ -823,6 +895,13 @@ fn fmt_expr(e: &Expr, out: &mut String) {
                                 out.push_str(&bindings.join(","));
                                 out.push('}');
                             }
+                        }
+                        Pattern::BitString { segments, .. } => {
+                            out.push_str("<<");
+                            for seg in segments {
+                                out.push_str(&format!("{:?}:{},", seg.kind, seg.width));
+                            }
+                            out.push_str(">>");
                         }
                     }
                 }

@@ -217,6 +217,20 @@ pub fn handle_lsp_message(
                 ("std.simd", "4-lane SROA `Vec4` SIMD primitives"),
                 ("std.tx", "Linear scoped `~Tx` transaction primitives"),
                 ("handle", "Algebraic effect handler `handle ... with { ... }`"),
+                ("cond", "Clojure-style flat multi-branch expression `cond { c1 => e1, _ => e2 }` (`E0318`)"),
+                ("calc", "Dafny/Lean-4 equational & inequality proof chain `ghost calc { ... }` (`E0519`)"),
+                ("freeze", "Seals a mutable value `freeze(take draft)` into an immutable value (`E0301`)"),
+                ("map", "Zero-allocation fused transducer `|> map(|x| ...)`"),
+                ("filter", "Zero-allocation fused transducer `|> filter(|x| ...)`"),
+                ("take_while", "Zero-allocation fused transducer `|> take_while(|x| ...)`"),
+                ("drop_while", "Zero-allocation fused transducer `|> drop_while(|x| ...)`"),
+                ("fold", "Zero-allocation fused transducer terminal `|> fold(init, |acc, x| ...)`"),
+                ("sum", "Zero-allocation fused transducer terminal `|> sum()`"),
+                ("count", "Zero-allocation fused transducer terminal `|> count()`"),
+                ("any", "Zero-allocation short-circuiting transducer terminal `|> any(|x| ...)`"),
+                ("all", "Zero-allocation short-circuiting transducer terminal `|> all(|x| ...)`"),
+                ("@simd", "Verified loop-independence & SIMD vectorization contract (`E0520`)"),
+                ("@unroll", "Verified static loop unrolling contract `@unroll(N)` (`E0520`)"),
             ] {
                 entries.push((kw.to_string(), 14, detail.to_string()));
             }

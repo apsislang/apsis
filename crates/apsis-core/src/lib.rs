@@ -1390,6 +1390,7 @@ mod tests {
             "../../examples/38_baremetal_arm64_sync_arena_io.apsis",
             "../../examples/39_dsp_net_and_ir_opt.apsis",
             "../../examples/64_omega_grind_cc_lemmas.apsis",
+            "../../examples/65_clojure_and_polyglot_ten.apsis",
         ] {
             let src = std::fs::read_to_string(
                 std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(file),
@@ -2686,5 +2687,71 @@ mod tests {
             "char literal braces corrupted indentation:\n{formatted}"
         );
         check_source(&formatted).expect("formatted char-brace code must typecheck");
+    }
+
+    #[test]
+    fn enforces_all_ten_clojure_and_polyglot_diagnostics() {
+        // 1. E0212: array destructuring length mismatch
+        let bad_arr_let = "fn f() -> i64 { [a, b, c] := [1, 2]; return a + b + c }\n";
+        let e1 = check_source(bad_arr_let).unwrap_err();
+        assert!(e1.iter().any(|e| e.kind == "E0212"), "expected E0212, got: {e1:?}");
+
+        // 2. E0213: broadcast dot-operator length mismatch
+        let bad_bcast = "fn f() -> i64 { _c := [1, 2, 3] .+ [4, 5]; return 0 }\n";
+        let e2 = check_source(bad_bcast).unwrap_err();
+        assert!(e2.iter().any(|e| e.kind == "E0213"), "expected E0213, got: {e2:?}");
+
+        // 3. E0214: struct spread `..base` with unknown field or non-struct base
+        let bad_spread = "type Cfg = { a: i64, b: i64 }\nfn f() -> i64 { c := Cfg { a: 1, b: 2 }; _d := Cfg { ..c, bogus: 3 }; return 0 }\n";
+        let e3 = check_source(bad_spread).unwrap_err();
+        assert!(e3.iter().any(|e| e.kind == "E0214"), "expected E0214, got: {e3:?}");
+
+        // 4. E0301: reading or mutating a `draft` binding after `freeze(take draft)`
+        let bad_freeze = "fn f() -> i64 { mut draft := [1, 2]; _s := freeze(take draft); draft[0] = 9; return 0 }\n";
+        let e4 = check_source(bad_freeze).unwrap_err();
+        assert!(e4.iter().any(|e| e.kind == "E0301"), "expected E0301, got: {e4:?}");
+
+        // 5. E0318: `cond { ... }` missing `_` or `else` fallback arm
+        let bad_cond = "fn f(x: i64) -> i64 { return cond { x > 0 => 1, x < 0 => -1 } }\n";
+        let e5 = check_source(bad_cond).unwrap_err();
+        assert!(e5.iter().any(|e| e.kind == "E0318"), "expected E0318, got: {e5:?}");
+
+        // 6. E0319: non-exhaustive enum-indexed array literal OR integer indexing into `[Enum]T`
+        let bad_enum_arr = "enum Phase { Idle, Active, Fault }\nfn f() -> i64 { _g: [Phase]i64 = [.Idle: 1, .Active: 2]; return 0 }\n";
+        let e6 = check_source(bad_enum_arr).unwrap_err();
+        assert!(e6.iter().any(|e| e.kind == "E0319"), "expected E0319, got: {e6:?}");
+
+        let bad_enum_idx = "enum Phase { Idle, Active }\nfn f() -> i64 { g: [Phase]i64 = [.Idle: 1, .Active: 2]; return g[0] }\n";
+        let e6b = check_source(bad_enum_idx).unwrap_err();
+        assert!(e6b.iter().any(|e| e.kind == "E0319"), "expected E0319 on int index, got: {e6b:?}");
+
+        // 7. E0430: bitstring pack exceeding 64-bit word limit
+        let bad_bits = "fn f() -> i64 { return <<1:32, 2:32, 3:8>> }\n";
+        let e7 = check_source(bad_bits).unwrap_err();
+        assert!(e7.iter().any(|e| e.kind == "E0430"), "expected E0430, got: {e7:?}");
+
+        // 8. E0519: unsound `calc` proof step or conflicting relational directions
+        let bad_calc = r#"
+            fn f(a: i64, b: i64) -> i64
+                requires a >= b
+            {
+                ghost calc {
+                    a - b
+                    >= 5
+                }
+                return a - b
+            }
+        "#;
+        let e8 = check_source(bad_calc).unwrap_err();
+        assert!(e8.iter().any(|e| e.kind == "E0519"), "expected E0519, got: {e8:?}");
+
+        // 9. E0520: `@unroll(N)` not dividing static trip count, or `@simd` loop-carried hazard
+        let bad_unroll = "fn f() -> i64 { mut s := 0; @unroll(4) for i in 0..10 { s += i }; return s }\n";
+        let e9 = check_source(bad_unroll).unwrap_err();
+        assert!(e9.iter().any(|e| e.kind == "E0520"), "expected E0520 on @unroll, got: {e9:?}");
+
+        let bad_simd = "fn f() -> i64 { mut arr := [1, 2, 3, 4]; @simd for i in 1..4 { arr[i] = arr[i - 1] + 1 }; return arr[3] }\n";
+        let e9b = check_source(bad_simd).unwrap_err();
+        assert!(e9b.iter().any(|e| e.kind == "E0520"), "expected E0520 on @simd loop-carried read, got: {e9b:?}");
     }
 }

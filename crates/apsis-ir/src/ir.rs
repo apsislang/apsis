@@ -1000,9 +1000,22 @@ fn collect_free_vars(
                 rec(el, out);
             }
         }
-        Expr::StructInit { fields, .. } => {
+        Expr::StructInit { fields, base, .. } => {
+            if let Some(be) = base {
+                rec(be, out);
+            }
             for (_, fe) in fields {
                 rec(fe, out);
+            }
+        }
+        Expr::EnumArrayLit { entries, .. } => {
+            for (_, ve, _) in entries {
+                rec(ve, out);
+            }
+        }
+        Expr::BitPack { segments, .. } => {
+            for (se, _, _) in segments {
+                rec(se, out);
             }
         }
         Expr::Closure { params, body, .. } => {
@@ -1254,7 +1267,7 @@ pub fn lower_ast_type(te: &TypeExpr) -> IrType {
         "bool" => IrType::Bool,
         "Str" => IrType::Str,
         "Claim" => IrType::Claim,
-        "Tensor" => IrType::Tensor,
+        "Tensor" | "Array" | "EnumArray" => IrType::Tensor,
         "i8" | "i16" | "i32" | "i64" | "u1" | "u2" | "u8" | "u13" | "u16" | "u32" | "u64"
         | "usize" => IrType::I64,
         _ => IrType::Record,
@@ -1577,44 +1590,69 @@ fn lower_stmts(b: &mut FnBuilder<'_>, stmts: &[Stmt]) {
                 if *is_ghost {
                     continue;
                 }
-                // Mutable integer array literal `mut arr := [e0, e1, ...]` lowers to zero-heap
-                // `arena_new(N)` + `arena_push` so `arr[i]` and `arr[i] = v` work natively on all 6 targets!
-                if *is_mut {
-                    if let Expr::StringLit { value, .. } = init.as_ref() {
-                    b.str_lits.insert(name.clone(), value.clone());
-                    if !value.is_empty() && b.str_indexed_vars.contains(name) {
-                        let bytes = value.as_bytes();
-                        let cap_v = b.const_int(bytes.len() as i64);
-                        let cidx = b.func.calls.len() as u32;
-                        b.func.calls.push(CallExtra {
-                            callee: "arena_new".to_string(),
-                            args: vec![cap_v],
-                            inout_slots: Vec::new(),
-                        });
-                        let av = b.emit(OpCode::Call, IrType::I64, 0, cidx, 0);
-                        let buf_name = format!("__str_bytes_{name}");
-                        b.alloc_slot(&buf_name, IrType::I64, av);
-                        let &(slot, _) = b.locals.get(&buf_name).unwrap();
-                        for &byte in bytes {
-                            let bv = b.const_int(byte as i64);
-                            let (cur_a, _) = b.read_var(&buf_name);
-                            let pidx = b.func.calls.len() as u32;
-                            b.func.calls.push(CallExtra {
-                                callee: "arena_push".to_string(),
-                                args: vec![cur_a, bv],
-                                inout_slots: vec![(0, slot)],
-                            });
-                            let _ = b.emit(OpCode::Call, IrType::I64, 0, pidx, 0);
-                            let reloaded = b.emit(OpCode::Move, IrType::I64, 1, slot, 0);
-                            b.slot_values.insert(slot, reloaded);
+                let init_core = unwrap_freeze(init);
+                if let Expr::Path { segments, .. } = init_core {
+                    if segments.len() == 1 && !std::ptr::eq(init_core, init.as_ref()) {
+                        let src = &segments[0];
+                        if b.array_arenas.contains(src) {
+                            b.array_arenas.insert(name.clone());
+                        }
+                        if let Some(&len_info) = b.array_lens.get(src) {
+                            b.array_lens.insert(name.clone(), len_info);
+                        }
+                        if let Some(lname) = b.local_layouts.get(src).cloned() {
+                            b.local_layouts.insert(name.clone(), lname);
+                        }
+                        if let Some(tname) = b.local_type_names.get(src).cloned() {
+                            b.local_type_names.insert(name.clone(), tname);
                         }
                     }
                 }
-                if let Expr::ArrayLit { elements, .. } = init.as_ref() {
+                let ordered_array_elems: Option<Vec<Expr>> = match init_core {
+                    Expr::ArrayLit { elements, .. } => Some(elements.clone()),
+                    Expr::EnumArrayLit { entries, .. } => {
+                        Some(order_enum_array_entries(b, entries))
+                    }
+                    _ => None,
+                };
+                // Mutable integer array literal `mut arr := [e0, e1, ...]` (or enum-indexed array) lowers to zero-heap
+                // `arena_new(N)` + `arena_push` so `arr[i]` and `arr[i] = v` work natively on all targets!
+                if *is_mut {
+                    if let Expr::StringLit { value, .. } = init_core {
+                        b.str_lits.insert(name.clone(), value.clone());
+                        if !value.is_empty() && b.str_indexed_vars.contains(name) {
+                            let bytes = value.as_bytes();
+                            let cap_v = b.const_int(bytes.len() as i64);
+                            let cidx = b.func.calls.len() as u32;
+                            b.func.calls.push(CallExtra {
+                                callee: "arena_new".to_string(),
+                                args: vec![cap_v],
+                                inout_slots: Vec::new(),
+                            });
+                            let av = b.emit(OpCode::Call, IrType::I64, 0, cidx, 0);
+                            let buf_name = format!("__str_bytes_{name}");
+                            b.alloc_slot(&buf_name, IrType::I64, av);
+                            let &(slot, _) = b.locals.get(&buf_name).unwrap();
+                            for &byte in bytes {
+                                let bv = b.const_int(byte as i64);
+                                let (cur_a, _) = b.read_var(&buf_name);
+                                let pidx = b.func.calls.len() as u32;
+                                b.func.calls.push(CallExtra {
+                                    callee: "arena_push".to_string(),
+                                    args: vec![cur_a, bv],
+                                    inout_slots: vec![(0, slot)],
+                                });
+                                let _ = b.emit(OpCode::Call, IrType::I64, 0, pidx, 0);
+                                let reloaded = b.emit(OpCode::Move, IrType::I64, 1, slot, 0);
+                                b.slot_values.insert(slot, reloaded);
+                            }
+                        }
+                    }
+                    if let Some(elements) = &ordered_array_elems {
                         if !elements.is_empty()
                             && elements
                                 .iter()
-                                .all(|e| !matches!(e, Expr::FloatLit { .. }))
+                                .all(|e| !is_float_expr(b, e))
                         {
                             let cap_v = b.const_int(elements.len() as i64);
                             let cidx = b.func.calls.len() as u32;
@@ -1644,8 +1682,44 @@ fn lower_stmts(b: &mut FnBuilder<'_>, stmts: &[Stmt]) {
                             continue;
                         }
                     }
+                    if matches!(
+                        init_core,
+                        Expr::Binary {
+                            op: BinOp::DotAdd | BinOp::DotSub | BinOp::DotMul | BinOp::DotDiv,
+                            ..
+                        }
+                    ) {
+                        if let Some((n, IrType::I64)) = try_extract_array_broadcast_len(b, init_core) {
+                            let (vals, _) = eval_array_broadcast_lanes(b, init_core, n);
+                            let cap_v = b.const_int(n as i64);
+                            let cidx = b.func.calls.len() as u32;
+                            b.func.calls.push(CallExtra {
+                                callee: "arena_new".to_string(),
+                                args: vec![cap_v],
+                                inout_slots: Vec::new(),
+                            });
+                            let av = b.emit(OpCode::Call, IrType::I64, 0, cidx, 0);
+                            b.alloc_slot(name, IrType::I64, av);
+                            let &(slot, _) = b.locals.get(name).unwrap();
+                            b.array_arenas.insert(name.clone());
+                            b.array_lens.insert(name.clone(), (n, IrType::I64));
+                            for ev in vals {
+                                let (cur_a, _) = b.read_var(name);
+                                let pidx = b.func.calls.len() as u32;
+                                b.func.calls.push(CallExtra {
+                                    callee: "arena_push".to_string(),
+                                    args: vec![cur_a, ev],
+                                    inout_slots: vec![(0, slot)],
+                                });
+                                let _ = b.emit(OpCode::Call, IrType::I64, 0, pidx, 0);
+                                let reloaded = b.emit(OpCode::Move, IrType::I64, 1, slot, 0);
+                                b.slot_values.insert(slot, reloaded);
+                            }
+                            continue;
+                        }
+                    }
                 }
-                if let Expr::StringLit { value, .. } = init.as_ref() {
+                if let Expr::StringLit { value, .. } = init_core {
                     b.str_lits.insert(name.clone(), value.clone());
                     if !value.is_empty() && b.str_indexed_vars.contains(name) {
                         let bytes = value.as_bytes();
@@ -1675,15 +1749,25 @@ fn lower_stmts(b: &mut FnBuilder<'_>, stmts: &[Stmt]) {
                         }
                     }
                 }
-                if let Expr::ArrayLit { elements, .. } = init.as_ref() {
-                    let elem_ty = if elements.iter().any(|e| matches!(e, Expr::FloatLit { .. })) {
+                if let Some(elements) = &ordered_array_elems {
+                    let elem_ty = if elements.iter().any(|e| is_float_expr(b, e)) {
                         IrType::F64
                     } else {
                         IrType::I64
                     };
                     b.array_lens.insert(name.clone(), (elements.len(), elem_ty));
+                } else if matches!(
+                    init_core,
+                    Expr::Binary {
+                        op: BinOp::DotAdd | BinOp::DotSub | BinOp::DotMul | BinOp::DotDiv,
+                        ..
+                    }
+                ) {
+                    if let Some((n, elem_ty)) = try_extract_array_broadcast_len(b, init_core) {
+                        b.array_lens.insert(name.clone(), (n, elem_ty));
+                    }
                 }
-                if let Expr::Tuple { elements, .. } = init.as_ref() {
+                if let Expr::Tuple { elements, .. } = init_core {
                     let mut elem_tys = Vec::with_capacity(elements.len());
                     for (idx, el) in elements.iter().enumerate() {
                         let (ev, ety) = lower_expr(b, el);
@@ -1693,7 +1777,7 @@ fn lower_stmts(b: &mut FnBuilder<'_>, stmts: &[Stmt]) {
                     b.tuple_locals.insert(name.clone(), elem_tys);
                     continue;
                 }
-                if let Expr::Path { segments, .. } = init.as_ref() {
+                if let Expr::Path { segments, .. } = init_core {
                     if segments.len() == 1 {
                         if let Some(elem_tys) = b.tuple_locals.get(&segments[0]).cloned() {
                             for (idx, &ety) in elem_tys.iter().enumerate() {
@@ -1705,7 +1789,7 @@ fn lower_stmts(b: &mut FnBuilder<'_>, stmts: &[Stmt]) {
                         }
                     }
                 }
-                if let Some(elem_tys) = infer_tuple_return_types(b, init) {
+                if let Some(elem_tys) = infer_tuple_return_types(b, init_core) {
                     let mut dest_slots = Vec::with_capacity(elem_tys.len());
                     for (idx, &ety) in elem_tys.iter().enumerate() {
                         let init_v = if ety == IrType::F64 {
@@ -1718,48 +1802,91 @@ fn lower_stmts(b: &mut FnBuilder<'_>, stmts: &[Stmt]) {
                         let &(slot, _) = b.locals.get(&slot_name).unwrap();
                         dest_slots.push((idx.to_string(), slot, ety));
                     }
-                    if try_lower_expr_into_struct_slots(b, init, &dest_slots) {
+                    if try_lower_expr_into_struct_slots(b, init_core, &dest_slots) {
                         b.tuple_locals.insert(name.clone(), elem_tys);
                         continue;
                     }
                 }
-                // Zero-overhead struct scalarization (SROA) for flat scalar structs!
-                if let Expr::StructInit { path, fields, .. } = init.as_ref() {
-                    if path.len() == 1 {
-                        if let Some(sfields) = b.scalar_structs.get(&path[0]).cloned() {
-                            b.struct_locals.insert(name.clone(), path[0].clone());
+                // Zero-overhead struct scalarization (SROA) for flat scalar structs (including `..base` spread)!
+                if let Expr::StructInit {
+                    path,
+                    fields,
+                    base,
+                    span,
+                    ..
+                } = init_core
+                {
+                    let inferred_sname = if path.len() == 1 && !path[0].is_empty() {
+                        Some(path[0].clone())
+                    } else {
+                        base.as_deref()
+                            .and_then(|be| infer_struct_return_type(b, be))
+                    };
+                    if let Some(sname) = inferred_sname {
+                        if let Some(sfields) = b.scalar_structs.get(&sname).cloned() {
+                            let base_tmp = base.as_deref().and_then(|be| {
+                                if let Expr::Path { segments, .. } = be {
+                                    if segments.len() == 1
+                                        && b.struct_locals.contains_key(&segments[0])
+                                    {
+                                        return Some(segments[0].clone());
+                                    }
+                                }
+                                lower_expr_to_temp_struct(b, be)
+                            });
+                            let mut fvals = Vec::with_capacity(sfields.len());
                             for (fname, fty) in &sfields {
                                 let fval = if let Some((_, fexpr)) =
                                     fields.iter().find(|(n, _)| n == fname)
                                 {
                                     lower_expr(b, fexpr).0
+                                } else if let Some(bvar) = &base_tmp {
+                                    b.read_var(&format!("{bvar}__f_{fname}")).0
+                                } else if let Some(be) = base.as_deref() {
+                                    lower_expr(
+                                        b,
+                                        &Expr::FieldAccess {
+                                            receiver: Box::new(be.clone()),
+                                            field: fname.clone(),
+                                            span: *span,
+                                        },
+                                    )
+                                    .0
                                 } else if *fty == IrType::F64 {
                                     b.const_float(0.0)
                                 } else {
                                     b.const_int(0)
                                 };
-                                b.alloc_slot(&format!("{name}__f_{fname}"), *fty, fval);
+                                fvals.push((fname.clone(), *fty, fval));
+                            }
+                            b.struct_locals.insert(name.clone(), sname);
+                            for (fname, fty, fval) in fvals {
+                                b.alloc_slot(&format!("{name}__f_{fname}"), fty, fval);
                             }
                             continue;
                         }
                     }
                 }
-                if let Expr::Path { segments, .. } = init.as_ref() {
+                if let Expr::Path { segments, .. } = init_core {
                     if segments.len() == 1 {
                         if let Some(sname) = b.struct_locals.get(&segments[0]).cloned() {
                             if let Some(sfields) = b.scalar_structs.get(&sname).cloned() {
-                                b.struct_locals.insert(name.clone(), sname);
+                                let mut fvals = Vec::with_capacity(sfields.len());
                                 for (fname, fty) in &sfields {
                                     let (fval, _) =
                                         b.read_var(&format!("{}__f_{fname}", segments[0]));
-                                    b.alloc_slot(&format!("{name}__f_{fname}"), *fty, fval);
+                                    fvals.push((fname.clone(), *fty, fval));
+                                }
+                                b.struct_locals.insert(name.clone(), sname);
+                                for (fname, fty, fval) in fvals {
+                                    b.alloc_slot(&format!("{name}__f_{fname}"), fty, fval);
                                 }
                                 continue;
                             }
                         }
                     }
                 }
-                if let Some(sname) = infer_struct_return_type(b, init) {
+                if let Some(sname) = infer_struct_return_type(b, init_core) {
                     if let Some(sfields) = b.scalar_structs.get(&sname).cloned() {
                         b.struct_locals.insert(name.clone(), sname);
                         let mut dest_slots = Vec::with_capacity(sfields.len());
@@ -1774,12 +1901,12 @@ fn lower_stmts(b: &mut FnBuilder<'_>, stmts: &[Stmt]) {
                             let &(slot, _) = b.locals.get(&sname_slot).unwrap();
                             dest_slots.push((fname.clone(), slot, *fty));
                         }
-                        if try_lower_expr_into_struct_slots(b, init, &dest_slots) {
+                        if try_lower_expr_into_struct_slots(b, init_core, &dest_slots) {
                             continue;
                         }
                     }
                 }
-                let (val, inferred_ty) = lower_expr(b, init);
+                let (val, inferred_ty) = lower_expr(b, init_core);
                 let final_ty = ty
                     .as_ref()
                     .map(|t| lower_ast_type_with_layouts(t, b.layout_types))
@@ -1797,6 +1924,112 @@ fn lower_stmts(b: &mut FnBuilder<'_>, stmts: &[Stmt]) {
                     }
                 }
                 b.alloc_slot(name, final_ty, val);
+            }
+            Stmt::ArrayLet {
+                names, init, ..
+            } => {
+                let init_core = unwrap_freeze(init);
+                match init_core {
+                    Expr::ArrayLit { elements, .. } => {
+                        for (idx, el) in elements.iter().enumerate() {
+                            let (ev, ety) = lower_expr(b, el);
+                            if let Some(name) = names.get(idx) {
+                                if name != "_" {
+                                    b.alloc_slot(name, ety, ev);
+                                }
+                            }
+                        }
+                    }
+                    Expr::EnumArrayLit { entries, .. } => {
+                        let elements = order_enum_array_entries(b, entries);
+                        for (idx, el) in elements.iter().enumerate() {
+                            let (ev, ety) = lower_expr(b, el);
+                            if let Some(name) = names.get(idx) {
+                                if name != "_" {
+                                    b.alloc_slot(name, ety, ev);
+                                }
+                            }
+                        }
+                    }
+                    Expr::Binary {
+                        op: BinOp::DotAdd | BinOp::DotSub | BinOp::DotMul | BinOp::DotDiv,
+                        ..
+                    } if try_extract_array_broadcast_len(b, init_core).is_some() => {
+                        let (n, _) = try_extract_array_broadcast_len(b, init_core).unwrap();
+                        let (vals, ety) = eval_array_broadcast_lanes(b, init_core, n);
+                        for (idx, name) in names.iter().enumerate() {
+                            if name != "_" {
+                                if let Some(&ev) = vals.get(idx) {
+                                    b.alloc_slot(name, ety, ev);
+                                }
+                            }
+                        }
+                    }
+                    Expr::Path { segments, .. } if segments.len() == 1 => {
+                        let arr_name = &segments[0];
+                        let is_arena = b.array_arenas.contains(arr_name);
+                        let (_, ety) = b
+                            .array_lens
+                            .get(arr_name)
+                            .copied()
+                            .unwrap_or((names.len(), IrType::I64));
+                        let (av, _) = b.read_var(arr_name);
+                        for (idx, name) in names.iter().enumerate() {
+                            if name == "_" {
+                                continue;
+                            }
+                            let iv = b.const_int(idx as i64);
+                            let ev = if is_arena {
+                                let gidx = b.func.calls.len() as u32;
+                                b.func.calls.push(CallExtra {
+                                    callee: "arena_get".to_string(),
+                                    args: vec![av, iv],
+                                    inout_slots: Vec::new(),
+                                });
+                                b.emit(OpCode::Call, IrType::I64, 0, gidx, 0)
+                            } else {
+                                b.emit(OpCode::ArrayGet, ety, 0, av, iv)
+                            };
+                            b.alloc_slot(name, ety, ev);
+                        }
+                    }
+                    _ => {
+                        let (av, rty) = lower_expr(b, init_core);
+                        let ety = if rty == IrType::Record
+                            || (b.func.ops[av as usize].opcode == OpCode::ArrayLit
+                                && b.func.ops[av as usize].flags == 1)
+                        {
+                            IrType::F64
+                        } else {
+                            IrType::I64
+                        };
+                        for (idx, name) in names.iter().enumerate() {
+                            if name == "_" {
+                                continue;
+                            }
+                            let iv = b.const_int(idx as i64);
+                            let ev = b.emit(OpCode::ArrayGet, ety, 0, av, iv);
+                            b.alloc_slot(name, ety, ev);
+                        }
+                    }
+                }
+            }
+            Stmt::BitLet {
+                segments, init, ..
+            } => {
+                let (word_v, _) = lower_expr(b, init);
+                let mut rem_shift: u32 = segments.iter().map(|(_, w, _)| *w).sum();
+                for (bname, width, _) in segments {
+                    rem_shift -= *width;
+                    if bname == "_" {
+                        continue;
+                    }
+                    let extracted = extract_bit_seg(b, word_v, rem_shift, *width);
+                    b.alloc_slot(bname, IrType::I64, extracted);
+                }
+            }
+            Stmt::Calc { .. } => {
+                // 100% zero-op ghost equational/inequality proof chain erased after SMT verification!
             }
             Stmt::TupleLet { names, init, .. } => {
                 match init.as_ref() {
@@ -1964,6 +2197,7 @@ fn lower_stmts(b: &mut FnBuilder<'_>, stmts: &[Stmt]) {
                 }
             }
             Stmt::ForRange {
+                attrs,
                 label,
                 var,
                 start,
@@ -1972,6 +2206,109 @@ fn lower_stmts(b: &mut FnBuilder<'_>, stmts: &[Stmt]) {
                 body,
                 ..
             } => {
+                let (has_simd, unroll_n) = parse_loop_unroll_attrs(attrs);
+                let can_unroll = !stmts_have_loop_jump(body);
+                if can_unroll {
+                    if let (Some(lo), Some(hi)) = (
+                        eval_const_i64_ir(b, start),
+                        eval_const_i64_ir(b, end),
+                    ) {
+                        let trips = (if *inclusive { hi - lo + 1 } else { hi - lo }).max(0) as usize;
+                        if trips <= 32
+                            && (unroll_n == Some(trips) || (unroll_n.is_none() && has_simd))
+                        {
+                            let saved_var = b.locals.get(var).copied();
+                            let init_v = b.const_int(lo);
+                            let vslot = b.alloc_slot(var, IrType::I64, init_v);
+                            for k in 0..trips {
+                                let kv = b.const_int(lo + (k as i64));
+                                b.emit(OpCode::Move, IrType::I64, 0, vslot, kv);
+                                b.slot_values.insert(vslot, kv);
+                                lower_stmts(b, body);
+                                if b.is_terminated(b.cur_bb) {
+                                    break;
+                                }
+                            }
+                            if let Some(prev) = saved_var {
+                                b.locals.insert(var.clone(), prev);
+                            } else {
+                                b.locals.remove(var);
+                            }
+                            continue;
+                        }
+                        if let Some(uf) = unroll_n {
+                            if uf > 1 && uf <= 32 && trips.is_multiple_of(uf) {
+                                let (sv, _) = lower_expr(b, start);
+                                let (ev, _) = lower_expr(b, end);
+                                let saved_var = b.locals.get(var).copied();
+                                let vslot = b.alloc_slot(var, IrType::I64, sv);
+                                let end_slot_name = format!("__for_end_{}", b.func.num_locals);
+                                b.alloc_slot(&end_slot_name, IrType::I64, ev);
+
+                                let header_bb = b.new_block("for_unroll_hdr");
+                                let body_bb = b.new_block("for_unroll_body");
+                                let step_bb = b.new_block("for_unroll_step");
+                                let exit_bb = b.new_block("for_unroll_exit");
+                                b.emit(OpCode::Jump, IrType::Void, 0, header_bb, 0);
+
+                                b.cur_bb = header_bb;
+                                reload_slots(b);
+                                let (cur_i, _) = b.read_var(var);
+                                let (cur_end, _) = b.read_var(&end_slot_name);
+                                let cmp_op = if *inclusive { OpCode::LtEq } else { OpCode::Lt };
+                                let cond = b.emit(cmp_op, IrType::Bool, 0, cur_i, cur_end);
+                                let br_idx = b.func.branches.len() as u32;
+                                b.func.branches.push(BranchExtra {
+                                    cond,
+                                    then_bb: body_bb,
+                                    else_bb: exit_bb,
+                                });
+                                b.emit(OpCode::BranchIf, IrType::Void, 0, br_idx, 0);
+
+                                b.cur_bb = body_bb;
+                                let (base_i, _) = b.read_var(var);
+                                for k in 0..uf {
+                                    let lane_i = if k == 0 {
+                                        base_i
+                                    } else {
+                                        let off = b.const_int(k as i64);
+                                        b.emit(OpCode::Add, IrType::I64, 0, base_i, off)
+                                    };
+                                    b.emit(OpCode::Move, IrType::I64, 0, vslot, lane_i);
+                                    b.slot_values.insert(vslot, lane_i);
+                                    lower_stmts(b, body);
+                                    if b.is_terminated(b.cur_bb) {
+                                        break;
+                                    }
+                                }
+                                if !b.is_terminated(b.cur_bb) {
+                                    b.emit(OpCode::Move, IrType::I64, 0, vslot, base_i);
+                                    b.slot_values.insert(vslot, base_i);
+                                    b.emit(OpCode::Jump, IrType::Void, 0, step_bb, 0);
+                                }
+
+                                b.cur_bb = step_bb;
+                                reload_slots(b);
+                                let (ci, _) = b.read_var(var);
+                                let step_v = b.const_int(uf as i64);
+                                let next_i = b.emit(OpCode::Add, IrType::I64, 0, ci, step_v);
+                                b.emit(OpCode::Move, IrType::I64, 0, vslot, next_i);
+                                b.slot_values.insert(vslot, next_i);
+                                b.emit(OpCode::Jump, IrType::Void, 0, header_bb, 0);
+
+                                b.cur_bb = exit_bb;
+                                if let Some(prev) = saved_var {
+                                    b.locals.insert(var.clone(), prev);
+                                } else {
+                                    b.locals.remove(var);
+                                }
+                                b.locals.remove(&end_slot_name);
+                                reload_slots(b);
+                                continue;
+                            }
+                        }
+                    }
+                }
                 let (sv, _) = lower_expr(b, start);
                 let (ev, _) = lower_expr(b, end);
                 let saved_var = b.locals.get(var).copied();
@@ -2035,7 +2372,8 @@ fn lower_stmts(b: &mut FnBuilder<'_>, stmts: &[Stmt]) {
                 body,
                 ..
             } => {
-                let (is_arena, arr_v, len_v, elem_ty) = if let Expr::Path { segments, .. } = iter.as_ref() {
+                let iter_core = unwrap_freeze(iter);
+                let (is_arena, arr_v, len_v, elem_ty) = if let Expr::Path { segments, .. } = iter_core {
                     if segments.len() == 1 && b.array_arenas.contains(&segments[0]) {
                         let (av, _) = b.read_var(&segments[0]);
                         let lidx = b.func.calls.len() as u32;
@@ -2047,7 +2385,7 @@ fn lower_stmts(b: &mut FnBuilder<'_>, stmts: &[Stmt]) {
                         let lv = b.emit(OpCode::Call, IrType::I64, 0, lidx, 0);
                         (true, av, lv, IrType::I64)
                     } else if segments.len() == 1 {
-                        let (av, _) = lower_expr(b, iter);
+                        let (av, _) = lower_expr(b, iter_core);
                         let (n, ety) = b
                             .array_lens
                             .get(&segments[0])
@@ -2055,20 +2393,32 @@ fn lower_stmts(b: &mut FnBuilder<'_>, stmts: &[Stmt]) {
                             .unwrap_or((0, IrType::I64));
                         (false, av, b.const_int(n as i64), ety)
                     } else {
-                        let (av, _) = lower_expr(b, iter);
+                        let (av, _) = lower_expr(b, iter_core);
                         (false, av, b.const_int(0), IrType::I64)
                     }
-                } else if let Expr::ArrayLit { elements, .. } = iter.as_ref() {
-                    let ety = if elements.iter().any(|e| matches!(e, Expr::FloatLit { .. })) {
+                } else if let Expr::ArrayLit { elements, .. } = iter_core {
+                    let ety = if elements.iter().any(|e| is_float_expr(b, e)) {
                         IrType::F64
                     } else {
                         IrType::I64
                     };
                     let n = elements.len();
-                    let (av, _) = lower_expr(b, iter);
+                    let (av, _) = lower_expr(b, iter_core);
+                    (false, av, b.const_int(n as i64), ety)
+                } else if let Expr::EnumArrayLit { entries, .. } = iter_core {
+                    let ety = if entries.iter().any(|(_, e, _)| is_float_expr(b, e)) {
+                        IrType::F64
+                    } else {
+                        IrType::I64
+                    };
+                    let n = entries.len();
+                    let (av, _) = lower_expr(b, iter_core);
+                    (false, av, b.const_int(n as i64), ety)
+                } else if let Some((n, ety)) = try_extract_array_broadcast_len(b, iter_core) {
+                    let (av, _) = lower_expr(b, iter_core);
                     (false, av, b.const_int(n as i64), ety)
                 } else {
-                    let (av, _) = lower_expr(b, iter);
+                    let (av, _) = lower_expr(b, iter_core);
                     (false, av, b.const_int(0), IrType::I64)
                 };
 
@@ -2162,31 +2512,51 @@ fn lower_stmts(b: &mut FnBuilder<'_>, stmts: &[Stmt]) {
                 else_body,
                 ..
             } => {
-                let (cval, _) = lower_expr(b, cond);
-                let then_bb = b.new_block("then");
-                let else_bb = b.new_block("else");
                 let merge_bb = b.new_block("merge");
-                let br_idx = b.func.branches.len() as u32;
-                b.func.branches.push(BranchExtra {
-                    cond: cval,
-                    then_bb,
-                    else_bb,
-                });
-                b.emit(OpCode::BranchIf, IrType::Void, 0, br_idx, 0);
+                let mut cur_cond: &Expr = cond;
+                let mut cur_then: &[Stmt] = then_body;
+                let mut cur_else: &[Stmt] = else_body;
+                loop {
+                    let (cval, _) = lower_expr(b, cur_cond);
+                    let then_bb = b.new_block("then");
+                    let else_bb = b.new_block("else");
+                    let br_idx = b.func.branches.len() as u32;
+                    b.func.branches.push(BranchExtra {
+                        cond: cval,
+                        then_bb,
+                        else_bb,
+                    });
+                    b.emit(OpCode::BranchIf, IrType::Void, 0, br_idx, 0);
 
-                let pre_slots = b.slot_values.clone();
+                    let pre_slots = b.slot_values.clone();
 
-                b.cur_bb = then_bb;
-                lower_stmts(b, then_body);
-                if !b.is_terminated(b.cur_bb) {
-                    b.emit(OpCode::Jump, IrType::Void, 0, merge_bb, 0);
-                }
+                    b.cur_bb = then_bb;
+                    lower_stmts(b, cur_then);
+                    if !b.is_terminated(b.cur_bb) {
+                        b.emit(OpCode::Jump, IrType::Void, 0, merge_bb, 0);
+                    }
 
-                b.slot_values = pre_slots;
-                b.cur_bb = else_bb;
-                lower_stmts(b, else_body);
-                if !b.is_terminated(b.cur_bb) {
-                    b.emit(OpCode::Jump, IrType::Void, 0, merge_bb, 0);
+                    b.slot_values = pre_slots;
+                    b.cur_bb = else_bb;
+                    if cur_else.len() == 1 {
+                        if let Stmt::If {
+                            cond: ec,
+                            then_body: et,
+                            else_body: ee,
+                            ..
+                        } = &cur_else[0]
+                        {
+                            cur_cond = ec;
+                            cur_then = et;
+                            cur_else = ee;
+                            continue;
+                        }
+                    }
+                    lower_stmts(b, cur_else);
+                    if !b.is_terminated(b.cur_bb) {
+                        b.emit(OpCode::Jump, IrType::Void, 0, merge_bb, 0);
+                    }
+                    break;
                 }
 
                 b.cur_bb = merge_bb;
@@ -2298,6 +2668,17 @@ fn lower_stmts(b: &mut FnBuilder<'_>, stmts: &[Stmt]) {
                                     let fidx = b.intern_str(field_name);
                                     let fv = b.emit(OpCode::FieldGet, IrType::F64, 0, scrut_v, fidx);
                                     b.alloc_slot(field_name, IrType::F64, fv);
+                                }
+                            }
+                        }
+                        Pattern::BitString { segments, .. } => {
+                            let mut rem_shift: u32 = segments.iter().map(|s| s.width).sum();
+                            for seg in segments {
+                                rem_shift -= seg.width;
+                                if let apsis_core::ast::BitPatKind::Bind(bind_name) = &seg.kind {
+                                    let extracted =
+                                        extract_bit_seg(b, scrut_v, rem_shift, seg.width);
+                                    b.alloc_slot(bind_name, IrType::I64, extracted);
                                 }
                             }
                         }
@@ -2626,9 +3007,14 @@ fn infer_tuple_return_types(b: &FnBuilder<'_>, expr: &Expr) -> Option<Vec<IrType
 }
 
 fn infer_struct_return_type(b: &FnBuilder<'_>, expr: &Expr) -> Option<String> {
-    match expr {
-        Expr::StructInit { path, .. } if path.len() == 1 && b.scalar_structs.contains_key(&path[0]) => {
-            Some(path[0].clone())
+    match unwrap_freeze(expr) {
+        Expr::StructInit { path, base, .. } => {
+            if path.len() == 1 && b.scalar_structs.contains_key(&path[0]) {
+                Some(path[0].clone())
+            } else {
+                base.as_deref()
+                    .and_then(|be| infer_struct_return_type(b, be))
+            }
         }
         Expr::Path { segments, .. } if segments.len() == 1 => {
             b.struct_locals.get(&segments[0]).cloned()
@@ -2644,10 +3030,19 @@ fn infer_struct_return_type(b: &FnBuilder<'_>, expr: &Expr) -> Option<String> {
         Expr::MethodCall {
             receiver, method, ..
         } => {
-            let rty = infer_struct_return_type(b, receiver)?;
-            let (mangled, _) = b.impl_methods.get(&(rty, method.clone()))?;
-            b.fn_ret_structs.get(mangled).cloned()
+            if let Some(rty) = infer_struct_return_type(b, receiver) {
+                if let Some((mangled, _)) = b.impl_methods.get(&(rty, method.clone())) {
+                    return b.fn_ret_structs.get(mangled).cloned();
+                }
+            }
+            b.fn_ret_structs.get(method).cloned()
         }
+        Expr::Binary {
+            op: BinOp::DotAdd | BinOp::DotSub | BinOp::DotMul | BinOp::DotDiv,
+            lhs,
+            rhs,
+            ..
+        } => infer_struct_return_type(b, lhs).or_else(|| infer_struct_return_type(b, rhs)),
         _ => None,
     }
 }
@@ -2682,20 +3077,126 @@ fn try_lower_expr_into_struct_slots(
     expr: &Expr,
     dest_slots: &[(String, u32, IrType)],
 ) -> bool {
+    let expr = unwrap_freeze(expr);
     match expr {
-        Expr::StructInit { path, fields, .. }
-            if path.len() == 1 && b.scalar_structs.contains_key(&path[0]) =>
+        Expr::StructInit {
+            path,
+            fields,
+            base,
+            span,
+            ..
+        } if (path.len() == 1 && b.scalar_structs.contains_key(&path[0]))
+            || base
+                .as_deref()
+                .and_then(|be| infer_struct_return_type(b, be))
+                .is_some() =>
         {
+            let base_tmp = base.as_deref().and_then(|be| {
+                if let Expr::Path { segments, .. } = be {
+                    if segments.len() == 1 && b.struct_locals.contains_key(&segments[0]) {
+                        return Some(segments[0].clone());
+                    }
+                }
+                lower_expr_to_temp_struct(b, be)
+            });
+            let mut staged = Vec::with_capacity(dest_slots.len());
             for (fname, slot, fty) in dest_slots {
                 let fv = if let Some((_, fexpr)) = fields.iter().find(|(n, _)| n == fname) {
                     lower_expr(b, fexpr).0
+                } else if let Some(bvar) = &base_tmp {
+                    b.read_var(&format!("{bvar}__f_{fname}")).0
+                } else if let Some(be) = base.as_deref() {
+                    lower_expr(
+                        b,
+                        &Expr::FieldAccess {
+                            receiver: Box::new(be.clone()),
+                            field: fname.clone(),
+                            span: *span,
+                        },
+                    )
+                    .0
                 } else if *fty == IrType::F64 {
                     b.const_float(0.0)
                 } else {
                     b.const_int(0)
                 };
-                b.emit(OpCode::Move, *fty, 0, *slot, fv);
-                b.slot_values.insert(*slot, fv);
+                staged.push((*slot, *fty, fv));
+            }
+            for (slot, fty, fv) in staged {
+                b.emit(OpCode::Move, fty, 0, slot, fv);
+                b.slot_values.insert(slot, fv);
+            }
+            true
+        }
+        Expr::Binary {
+            op: op @ (BinOp::DotAdd | BinOp::DotSub | BinOp::DotMul | BinOp::DotDiv),
+            lhs,
+            rhs,
+            ..
+        } if infer_struct_return_type(b, lhs).is_some()
+            || infer_struct_return_type(b, rhs).is_some() =>
+        {
+            let l_struct = if infer_struct_return_type(b, lhs).is_some() {
+                if let Expr::Path { segments, .. } = unwrap_freeze(lhs) {
+                    if segments.len() == 1 && b.struct_locals.contains_key(&segments[0]) {
+                        Some(segments[0].clone())
+                    } else {
+                        lower_expr_to_temp_struct(b, lhs)
+                    }
+                } else {
+                    lower_expr_to_temp_struct(b, lhs)
+                }
+            } else {
+                None
+            };
+            let l_scalar = if l_struct.is_none() {
+                lower_expr(b, lhs).0
+            } else {
+                0
+            };
+            let r_struct = if infer_struct_return_type(b, rhs).is_some() {
+                if let Expr::Path { segments, .. } = unwrap_freeze(rhs) {
+                    if segments.len() == 1 && b.struct_locals.contains_key(&segments[0]) {
+                        Some(segments[0].clone())
+                    } else {
+                        lower_expr_to_temp_struct(b, rhs)
+                    }
+                } else {
+                    lower_expr_to_temp_struct(b, rhs)
+                }
+            } else {
+                None
+            };
+            let r_scalar = if r_struct.is_none() {
+                lower_expr(b, rhs).0
+            } else {
+                0
+            };
+            let ir_op = match op {
+                BinOp::DotAdd => OpCode::Add,
+                BinOp::DotSub => OpCode::Sub,
+                BinOp::DotMul => OpCode::Mul,
+                BinOp::DotDiv => OpCode::Div,
+                _ => unreachable!(),
+            };
+            let mut staged = Vec::with_capacity(dest_slots.len());
+            for (fname, slot, fty) in dest_slots {
+                let lv = if let Some(lvar) = &l_struct {
+                    b.read_var(&format!("{lvar}__f_{fname}")).0
+                } else {
+                    l_scalar
+                };
+                let rv = if let Some(rvar) = &r_struct {
+                    b.read_var(&format!("{rvar}__f_{fname}")).0
+                } else {
+                    r_scalar
+                };
+                let fv = b.emit(ir_op, *fty, 0, lv, rv);
+                staged.push((*slot, *fty, fv));
+            }
+            for (slot, fty, fv) in staged {
+                b.emit(OpCode::Move, fty, 0, slot, fv);
+                b.slot_values.insert(slot, fv);
             }
             true
         }
@@ -2735,15 +3236,30 @@ fn try_lower_expr_into_struct_slots(
             args,
             span,
         } => {
-            let Some(rty) = infer_struct_return_type(b, receiver) else {
+            let resolved = infer_struct_return_type(b, receiver)
+                .and_then(|rty| b.impl_methods.get(&(rty, method.clone())).cloned())
+                .or_else(|| {
+                    b.user_fns.get(method).map(|f| {
+                        let is_io = f
+                            .params
+                            .first()
+                            .is_some_and(|p| p.mode == ParamMode::Inout);
+                        (method.clone(), is_io)
+                    })
+                });
+            let Some((mangled, self_is_inout)) = resolved else {
                 return false;
             };
-            let Some((mangled, self_is_inout)) =
-                b.impl_methods.get(&(rty, method.clone())).cloned()
-            else {
-                return false;
-            };
-            let recv_expr = if matches!(receiver.as_ref(), Expr::Call { .. } | Expr::MethodCall { .. }) {
+            let recv_expr = if matches!(
+                receiver.as_ref(),
+                Expr::Call { .. }
+                    | Expr::MethodCall { .. }
+                    | Expr::Binary {
+                        op: BinOp::DotAdd | BinOp::DotSub | BinOp::DotMul | BinOp::DotDiv,
+                        ..
+                    }
+            ) && infer_struct_return_type(b, receiver).is_some()
+            {
                 if let Some(tmp_var) = lower_expr_to_temp_struct(b, receiver) {
                     Expr::Path {
                         segments: vec![tmp_var],
@@ -3464,6 +3980,76 @@ fn lower_expr(b: &mut FnBuilder<'_>, expr: &Expr) -> (ValueId, IrType) {
                 IrType::Tensor,
             )
         }
+        Expr::EnumArrayLit { entries, .. } => {
+            let elements = order_enum_array_entries(b, entries);
+            let mut vals = Vec::with_capacity(elements.len());
+            let mut elem_ty = IrType::I64;
+            for el in &elements {
+                let (v, ety) = lower_expr(b, el);
+                if ety == IrType::F64 {
+                    elem_ty = IrType::F64;
+                }
+                vals.push(v);
+            }
+            let aidx = b.func.arrays.len() as u32;
+            b.func.arrays.push(vals);
+            let flags = u32::from(elem_ty == IrType::F64);
+            (
+                b.emit(OpCode::ArrayLit, IrType::Tensor, flags, aidx, 0),
+                IrType::Tensor,
+            )
+        }
+        Expr::BitPack { segments, .. } => {
+            let mut rem_shift: u32 = segments.iter().map(|(_, w, _)| *w).sum();
+            let mut acc = b.const_int(0);
+            for (seg_expr, width, _) in segments {
+                rem_shift -= *width;
+                let (v, _) = lower_expr(b, seg_expr);
+                let masked = if *width >= 64 {
+                    v
+                } else {
+                    let mv = b.const_int(bit_mask_i64(*width));
+                    b.emit(OpCode::BitAnd, IrType::I64, 0, v, mv)
+                };
+                let positioned = if rem_shift == 0 {
+                    masked
+                } else {
+                    let sh = b.const_int(i64::from(rem_shift));
+                    b.emit(OpCode::Shl, IrType::I64, 0, masked, sh)
+                };
+                acc = b.emit(OpCode::BitOr, IrType::I64, 0, acc, positioned);
+            }
+            (acc, IrType::I64)
+        }
+        Expr::InferredVariant {
+            variant, payload, ..
+        } => {
+            if payload.is_none() {
+                if let Some((_, &tag_id)) = b
+                    .unit_enum_tags
+                    .iter()
+                    .find(|(k, _)| k.rsplit_once('.').is_some_and(|(_, v)| v == variant))
+                {
+                    return (b.const_int(tag_id), IrType::I64);
+                }
+            }
+            if let Some((k, &(tag_id, has_payload))) = b
+                .tagged_enum_variants
+                .iter()
+                .find(|(k, _)| k.rsplit_once('.').is_some_and(|(_, v)| v == variant))
+            {
+                let _ = k;
+                if has_payload {
+                    let pv = payload
+                        .as_deref()
+                        .map(|p| lower_expr(b, p).0)
+                        .unwrap_or_else(|| b.const_int(0));
+                    return (pack_enum_payload(b, pv, tag_id), IrType::I64);
+                }
+                return (b.const_int(tag_id & 0xFF), IrType::I64);
+            }
+            (b.const_int(0), IrType::I64)
+        }
         Expr::Tuple { elements, .. } => {
             let mut last = (b.const_int(0), IrType::I64);
             for el in elements {
@@ -3522,8 +4108,17 @@ fn lower_expr(b: &mut FnBuilder<'_>, expr: &Expr) -> (ValueId, IrType) {
                 elem_ty,
             )
         }
-        Expr::StructInit { path, fields, .. } => {
-            let tag = path.join(".");
+        Expr::StructInit {
+            path, fields, base, ..
+        } => {
+            let mut tag = path.join(".");
+            if tag.is_empty() {
+                if let Some(be) = base.as_deref() {
+                    if let Some(lname) = infer_expr_layout(b, None, be) {
+                        tag = lname;
+                    }
+                }
+            }
             if let Some(&(tag_id, has_payload)) = b.tagged_enum_variants.get(&tag) {
                 if has_payload {
                     let payload = if let Some((_, fexpr)) = fields.first() {
@@ -3537,10 +4132,14 @@ fn lower_expr(b: &mut FnBuilder<'_>, expr: &Expr) -> (ValueId, IrType) {
                 }
             }
             if let Some(layout) = b.layout_types.get(&tag).cloned() {
+                let base_word = base.as_deref().map(|be| lower_expr(b, be).0);
                 let mut acc = b.const_int(0);
                 for lf in &layout.fields {
                     let fval = if let Some((_, fexpr)) = fields.iter().find(|(n, _)| n == &lf.name) {
                         lower_expr(b, fexpr).0
+                    } else if let Some(bw) = base_word {
+                        lower_layout_field_get(b, bw, &tag, &lf.name)
+                            .unwrap_or_else(|| b.const_int(lf.default_val))
                     } else {
                         b.const_int(lf.default_val)
                     };
@@ -3614,10 +4213,27 @@ fn lower_expr(b: &mut FnBuilder<'_>, expr: &Expr) -> (ValueId, IrType) {
                     }
                 }
             }
-            if let Expr::StructInit { path, fields, .. } = receiver.as_ref() {
-                if path.len() == 1 && b.scalar_structs.contains_key(&path[0]) {
+            if let Expr::StructInit {
+                path,
+                fields,
+                base,
+                span,
+                ..
+            } = receiver.as_ref()
+            {
+                if (path.len() == 1 && b.scalar_structs.contains_key(&path[0])) || base.is_some() {
                     if let Some((_, fexpr)) = fields.iter().find(|(n, _)| n == field) {
                         return lower_expr(b, fexpr);
+                    }
+                    if let Some(be) = base.as_deref() {
+                        return lower_expr(
+                            b,
+                            &Expr::FieldAccess {
+                                receiver: Box::new(be.clone()),
+                                field: field.clone(),
+                                span: *span,
+                            },
+                        );
                     }
                 }
             }
@@ -3863,6 +4479,16 @@ fn lower_expr(b: &mut FnBuilder<'_>, expr: &Expr) -> (ValueId, IrType) {
                             }
                         }
                     }
+                    Pattern::BitString { segments, .. } => {
+                        let mut rem_shift: u32 = segments.iter().map(|s| s.width).sum();
+                        for seg in segments {
+                            rem_shift -= seg.width;
+                            if let apsis_core::ast::BitPatKind::Bind(bind_name) = &seg.kind {
+                                let extracted = extract_bit_seg(b, scrut_v, rem_shift, seg.width);
+                                b.alloc_slot(bind_name, IrType::I64, extracted);
+                            }
+                        }
+                    }
                     _ => {}
                 }
 
@@ -3982,6 +4608,104 @@ fn lower_expr(b: &mut FnBuilder<'_>, expr: &Expr) -> (ValueId, IrType) {
                         },
                     );
                 }
+            }
+            // Uniform Function Call Syntax (UFCS): `x.free_fn(a, b)` -> `free_fn(x, a, b)`
+            // when `method` is not a built-in trust/result method and matches a free function or builtin!
+            if !matches!(
+                method.as_str(),
+                "verify_or"
+                    | "sanitize"
+                    | "sanitize_with"
+                    | "declassify"
+                    | "raw"
+                    | "is_ok"
+                    | "is_some"
+                    | "is_err"
+                    | "is_none"
+                    | "unwrap_or"
+                    | "unwrap_err_or"
+            ) && (b.user_fns.contains_key(method)
+                || b.fn_ret_types.contains_key(method)
+                || matches!(
+                    method.as_str(),
+                    "freeze"
+                        | "len"
+                        | "println"
+                        | "print"
+                        | "bswap16"
+                        | "bswap32"
+                        | "bswap64"
+                        | "str_len"
+                        | "str_eq"
+                        | "str_starts_with"
+                        | "str_contains"
+                        | "str_parse_i64"
+                        | "str_byte_at"
+                        | "arena_push"
+                        | "arena_get"
+                        | "arena_set"
+                        | "arena_len"
+                        | "arena_cap"
+                        | "arena_reset"
+                ))
+            {
+                let first_mode = b
+                    .user_fns
+                    .get(method)
+                    .and_then(|f| f.params.first())
+                    .map(|p| match p.mode {
+                        ParamMode::Inout => ArgMode::Inout,
+                        ParamMode::Take => ArgMode::Take,
+                        ParamMode::Let | ParamMode::Mut => ArgMode::Let,
+                    })
+                    .unwrap_or_else(|| {
+                        if matches!(method.as_str(), "arena_push" | "arena_set" | "arena_reset") {
+                            ArgMode::Inout
+                        } else {
+                            ArgMode::Let
+                        }
+                    });
+                let recv_expr = if matches!(
+                    receiver.as_ref(),
+                    Expr::Call { .. }
+                        | Expr::MethodCall { .. }
+                        | Expr::Binary {
+                            op: BinOp::DotAdd | BinOp::DotSub | BinOp::DotMul | BinOp::DotDiv,
+                            ..
+                        }
+                ) && infer_struct_return_type(b, receiver).is_some()
+                {
+                    if let Some(tmp_var) = lower_expr_to_temp_struct(b, receiver) {
+                        Expr::Path {
+                            segments: vec![tmp_var],
+                            span: *span,
+                        }
+                    } else {
+                        (**receiver).clone()
+                    }
+                } else {
+                    (**receiver).clone()
+                };
+                let mut call_args = Vec::with_capacity(1 + args.len());
+                call_args.push(CallArg {
+                    label: None,
+                    mode: first_mode,
+                    expr: recv_expr,
+                    span: *span,
+                });
+                call_args.extend(args.iter().cloned());
+                return lower_expr(
+                    b,
+                    &Expr::Call {
+                        callee: Box::new(Expr::Path {
+                            segments: vec![method.clone()],
+                            span: *span,
+                        }),
+                        type_args: Vec::new(),
+                        args: call_args,
+                        span: *span,
+                    },
+                );
             }
             let (recv_v, recv_ty) = lower_expr(b, receiver);
             if matches!(method.as_str(), "verify_or" | "sanitize") && args.len() == 2 {
@@ -4189,6 +4913,9 @@ fn lower_expr(b: &mut FnBuilder<'_>, expr: &Expr) -> (ValueId, IrType) {
             if matches!(callee_name.as_str(), "unreachable" | "proof_hole") && args.is_empty() {
                 return (b.const_int(0), IrType::Void);
             }
+            if callee_name == "freeze" && args.len() == 1 {
+                return lower_expr(b, &args[0].expr);
+            }
 
             if matches!(callee_name.as_str(), "bswap16" | "bswap32" | "bswap64") && args.len() == 1 {
                 let (v, _) = lower_expr(b, &args[0].expr);
@@ -4284,6 +5011,10 @@ fn lower_expr(b: &mut FnBuilder<'_>, expr: &Expr) -> (ValueId, IrType) {
                     }
                 } else if let Expr::ArrayLit { elements, .. } = &args[0].expr {
                     return (b.const_int(elements.len() as i64), IrType::I64);
+                } else if let Expr::EnumArrayLit { entries, .. } = &args[0].expr {
+                    return (b.const_int(entries.len() as i64), IrType::I64);
+                } else if let Some((n, _)) = try_extract_array_broadcast_len(b, &args[0].expr) {
+                    return (b.const_int(n as i64), IrType::I64);
                 } else if let Expr::StringLit { value, .. } = &args[0].expr {
                     return (b.const_int(value.len() as i64), IrType::I64);
                 } else if let Expr::Path { segments, .. } = &args[0].expr {
@@ -4521,14 +5252,49 @@ fn lower_expr(b: &mut FnBuilder<'_>, expr: &Expr) -> (ValueId, IrType) {
                         }
                     }
                 }
-                if let Expr::StructInit { path, fields, .. } = &a.expr {
-                    if path.len() == 1 {
-                        if let Some(sfields) = b.scalar_structs.get(&path[0]).cloned() {
+                if let Expr::StructInit {
+                    path,
+                    fields,
+                    base,
+                    span: sspan,
+                    ..
+                } = &a.expr
+                {
+                    let sname_opt = if path.len() == 1 && !path[0].is_empty() {
+                        Some(path[0].clone())
+                    } else {
+                        base.as_deref()
+                            .and_then(|be| infer_struct_return_type(b, be))
+                    };
+                    if let Some(sname) = sname_opt {
+                        if let Some(sfields) = b.scalar_structs.get(&sname).cloned() {
+                            let base_tmp = base.as_deref().and_then(|be| {
+                                if let Expr::Path { segments, .. } = be {
+                                    if segments.len() == 1
+                                        && b.struct_locals.contains_key(&segments[0])
+                                    {
+                                        return Some(segments[0].clone());
+                                    }
+                                }
+                                lower_expr_to_temp_struct(b, be)
+                            });
                             for (fname, fty) in &sfields {
                                 let fv = if let Some((_, fexpr)) =
                                     fields.iter().find(|(n, _)| n == fname)
                                 {
                                     lower_expr(b, fexpr).0
+                                } else if let Some(bvar) = &base_tmp {
+                                    b.read_var(&format!("{bvar}__f_{fname}")).0
+                                } else if let Some(be) = base.as_deref() {
+                                    lower_expr(
+                                        b,
+                                        &Expr::FieldAccess {
+                                            receiver: Box::new(be.clone()),
+                                            field: fname.clone(),
+                                            span: *sspan,
+                                        },
+                                    )
+                                    .0
                                 } else if *fty == IrType::F64 {
                                     b.const_float(0.0)
                                 } else {
@@ -4540,7 +5306,15 @@ fn lower_expr(b: &mut FnBuilder<'_>, expr: &Expr) -> (ValueId, IrType) {
                         }
                     }
                 }
-                if matches!(&a.expr, Expr::Call { .. } | Expr::MethodCall { .. }) {
+                if matches!(
+                    &a.expr,
+                    Expr::Call { .. }
+                        | Expr::MethodCall { .. }
+                        | Expr::Binary {
+                            op: BinOp::DotAdd | BinOp::DotSub | BinOp::DotMul | BinOp::DotDiv,
+                            ..
+                        }
+                ) {
                     if let Some(tmp_var) = lower_expr_to_temp_struct(b, &a.expr) {
                         if let Some(sname) = b.struct_locals.get(&tmp_var).cloned() {
                             if let Some(sfields) = b.scalar_structs.get(&sname).cloned() {
@@ -4726,54 +5500,28 @@ fn lower_expr(b: &mut FnBuilder<'_>, expr: &Expr) -> (ValueId, IrType) {
         }
         Expr::Binary { op, lhs, rhs, span } => {
             if *op == BinOp::Pipe {
-                let (rhs_core, try_span) = match rhs.as_ref() {
-                    Expr::Try { inner, span: tspan } => (inner.as_ref(), Some(*tspan)),
-                    other => (other, None),
-                };
-                let desugared = match rhs_core {
-                    Expr::Call {
-                        callee,
-                        type_args,
-                        args,
-                        span: cspan,
-                    } => {
-                        let mut piped_args = vec![CallArg {
-                            label: None,
-                            mode: ArgMode::Let,
-                            expr: (**lhs).clone(),
-                            span: *span,
-                        }];
-                        piped_args.extend(args.clone());
-                        Some(Expr::Call {
-                            callee: callee.clone(),
-                            type_args: type_args.clone(),
-                            args: piped_args,
-                            span: *cspan,
-                        })
-                    }
-                    Expr::Path { .. } => Some(Expr::Call {
-                        callee: Box::new(rhs_core.clone()),
-                        type_args: Vec::new(),
-                        args: vec![CallArg {
-                            label: None,
-                            mode: ArgMode::Let,
-                            expr: (**lhs).clone(),
-                            span: *span,
-                        }],
-                        span: *span,
-                    }),
-                    _ => None,
-                };
-                if let Some(call_expr) = desugared {
-                    let final_expr = if let Some(tspan) = try_span {
-                        Expr::Try {
-                            inner: Box::new(call_expr),
-                            span: tspan,
-                        }
-                    } else {
-                        call_expr
-                    };
+                if let Some(tp) = apsis_core::ast::extract_transducer_pipeline(expr) {
+                    let sum_is_float = infer_transducer_sum_is_float(b, &tp);
+                    let fused = tp.desugar_to_fused_block(sum_is_float);
+                    return lower_expr(b, &fused);
+                }
+                if let Some(final_expr) = apsis_core::ast::desugar_pipe_expr(lhs, rhs, *span) {
                     return lower_expr(b, &final_expr);
+                }
+            }
+            if matches!(
+                op,
+                BinOp::DotAdd | BinOp::DotSub | BinOp::DotMul | BinOp::DotDiv
+            ) {
+                if let Some((n, _)) = try_extract_array_broadcast_len(b, expr) {
+                    let (vals, elem_ty) = eval_array_broadcast_lanes(b, expr, n);
+                    let aidx = b.func.arrays.len() as u32;
+                    b.func.arrays.push(vals);
+                    let flags = u32::from(elem_ty == IrType::F64);
+                    return (
+                        b.emit(OpCode::ArrayLit, IrType::Tensor, flags, aidx, 0),
+                        IrType::Tensor,
+                    );
                 }
             }
             let (lv, lty) = lower_expr(b, lhs);
@@ -4787,11 +5535,11 @@ fn lower_expr(b: &mut FnBuilder<'_>, expr: &Expr) -> (ValueId, IrType) {
                 return (emit_sat_i64(b, *op, lv, rv), IrType::I64);
             }
             let (ir_op, out_ty) = match op {
-                BinOp::Add | BinOp::WrapAdd => (OpCode::Add, num_ty),
-                BinOp::Sub | BinOp::WrapSub => (OpCode::Sub, num_ty),
-                BinOp::Mul | BinOp::WrapMul => (OpCode::Mul, num_ty),
+                BinOp::Add | BinOp::WrapAdd | BinOp::DotAdd => (OpCode::Add, num_ty),
+                BinOp::Sub | BinOp::WrapSub | BinOp::DotSub => (OpCode::Sub, num_ty),
+                BinOp::Mul | BinOp::WrapMul | BinOp::DotMul => (OpCode::Mul, num_ty),
                 BinOp::SatAdd | BinOp::SatSub | BinOp::SatMul => (OpCode::Add, IrType::I64),
-                BinOp::Div => (OpCode::Div, num_ty),
+                BinOp::Div | BinOp::DotDiv => (OpCode::Div, num_ty),
                 BinOp::Rem => (OpCode::Rem, num_ty),
                 BinOp::Eq => (OpCode::Eq, IrType::Bool),
                 BinOp::NotEq => (OpCode::NotEq, IrType::Bool),
@@ -4931,8 +5679,22 @@ fn lower_expr(b: &mut FnBuilder<'_>, expr: &Expr) -> (ValueId, IrType) {
             res
         }
         Expr::Block { stmts, .. } => {
-            lower_stmts(b, stmts);
-            (b.const_int(0), IrType::Void)
+            if let Some((Stmt::Expr { expr: tail_expr, .. }, prefix)) = stmts.split_last() {
+                let saved_locals = b.locals.clone();
+                if !prefix.is_empty() {
+                    lower_stmts(b, prefix);
+                }
+                let res = if !b.is_terminated(b.cur_bb) {
+                    lower_expr(b, tail_expr)
+                } else {
+                    (b.const_int(0), IrType::Void)
+                };
+                b.locals = saved_locals;
+                res
+            } else {
+                lower_stmts(b, stmts);
+                (b.const_int(0), IrType::Void)
+            }
         }
         _ => (b.const_int(0), IrType::I64),
     }
@@ -4992,7 +5754,426 @@ fn emit_pattern_cond(b: &mut FnBuilder<'_>, pat: &Pattern, scrut_v: u32) -> Opti
             };
             Some(cond)
         }
+        Pattern::BitString { segments, .. } => {
+            let mut rem_shift: u32 = segments.iter().map(|s| s.width).sum();
+            let mut acc: Option<u32> = None;
+            for seg in segments {
+                rem_shift -= seg.width;
+                if let apsis_core::ast::BitPatKind::Int(expected) = seg.kind {
+                    let got = extract_bit_seg(b, scrut_v, rem_shift, seg.width);
+                    let exp_masked = expected & bit_mask_i64(seg.width);
+                    let cv = b.const_int(exp_masked);
+                    let eq = b.emit(OpCode::Eq, IrType::Bool, 0, got, cv);
+                    acc = Some(match acc {
+                        Some(prev) => b.emit(OpCode::And, IrType::Bool, 0, prev, eq),
+                        None => eq,
+                    });
+                }
+            }
+            acc
+        }
     }
+}
+
+fn unwrap_freeze(mut expr: &Expr) -> &Expr {
+    while let Expr::Call { callee, args, .. } = expr {
+        if args.len() == 1
+            && matches!(callee.as_ref(), Expr::Path { segments, .. } if segments.len() == 1 && segments[0] == "freeze")
+        {
+            expr = &args[0].expr;
+        } else {
+            break;
+        }
+    }
+    expr
+}
+
+fn bit_mask_i64(width: u32) -> i64 {
+    if width >= 64 {
+        -1i64
+    } else {
+        ((1u64 << width) - 1) as i64
+    }
+}
+
+fn extract_bit_seg(b: &mut FnBuilder<'_>, word_v: ValueId, rem_shift: u32, width: u32) -> ValueId {
+    let shifted = if rem_shift == 0 {
+        word_v
+    } else {
+        let sh = b.const_int(i64::from(rem_shift));
+        b.emit(OpCode::Shr, IrType::I64, 0, word_v, sh)
+    };
+    if width >= 64 {
+        shifted
+    } else {
+        let mv = b.const_int(bit_mask_i64(width));
+        b.emit(OpCode::BitAnd, IrType::I64, 0, shifted, mv)
+    }
+}
+
+fn order_enum_array_entries(
+    b: &FnBuilder<'_>,
+    entries: &[(Vec<String>, Expr, apsis_core::diag::Span)],
+) -> Vec<Expr> {
+    let mut tagged: Vec<(i64, Expr)> = entries
+        .iter()
+        .enumerate()
+        .map(|(idx, (kpath, vexpr, _))| {
+            let tag = if kpath.len() >= 2 {
+                b.unit_enum_tags
+                    .get(&kpath.join("."))
+                    .copied()
+                    .unwrap_or(idx as i64)
+            } else if kpath.len() == 1 {
+                b.unit_enum_tags
+                    .iter()
+                    .find(|(k, _)| k.rsplit_once('.').is_some_and(|(_, v)| v == kpath[0]))
+                    .map(|(_, &t)| t)
+                    .unwrap_or(idx as i64)
+            } else {
+                idx as i64
+            };
+            (tag, vexpr.clone())
+        })
+        .collect();
+    tagged.sort_by_key(|(t, _)| *t);
+    tagged.into_iter().map(|(_, e)| e).collect()
+}
+
+fn is_float_expr(b: &FnBuilder<'_>, expr: &Expr) -> bool {
+    match unwrap_freeze(expr) {
+        Expr::FloatLit { .. } => true,
+        Expr::Path { segments, .. } if segments.len() == 1 => b
+            .locals
+            .get(&segments[0])
+            .is_some_and(|&(_, ty)| ty == IrType::F64),
+        Expr::UnaryNeg { inner, .. } => is_float_expr(b, inner),
+        Expr::Binary {
+            op:
+                BinOp::Add
+                | BinOp::Sub
+                | BinOp::Mul
+                | BinOp::Div
+                | BinOp::Rem
+                | BinOp::DotAdd
+                | BinOp::DotSub
+                | BinOp::DotMul
+                | BinOp::DotDiv,
+            lhs,
+            rhs,
+            ..
+        } => is_float_expr(b, lhs) || is_float_expr(b, rhs),
+        Expr::Call { callee, .. } => match callee.as_ref() {
+            Expr::Path { segments, .. } if segments.len() == 1 => {
+                let c = segments[0].as_str();
+                c == "i64_to_f64"
+                    || c.ends_with("_f64")
+                    || b.fn_ret_types.get(c) == Some(&IrType::F64)
+            }
+            _ => false,
+        },
+        _ => false,
+    }
+}
+
+fn try_extract_array_broadcast_len(b: &FnBuilder<'_>, expr: &Expr) -> Option<(usize, IrType)> {
+    match unwrap_freeze(expr) {
+        Expr::ArrayLit { elements, .. } => {
+            let ety = if elements.iter().any(|e| is_float_expr(b, e)) {
+                IrType::F64
+            } else {
+                IrType::I64
+            };
+            Some((elements.len(), ety))
+        }
+        Expr::EnumArrayLit { entries, .. } => {
+            let ety = if entries.iter().any(|(_, e, _)| is_float_expr(b, e)) {
+                IrType::F64
+            } else {
+                IrType::I64
+            };
+            Some((entries.len(), ety))
+        }
+        Expr::Path { segments, .. } if segments.len() == 1 => {
+            b.array_lens.get(&segments[0]).copied()
+        }
+        Expr::Binary {
+            op: BinOp::DotAdd | BinOp::DotSub | BinOp::DotMul | BinOp::DotDiv,
+            lhs,
+            rhs,
+            ..
+        } => match (
+            try_extract_array_broadcast_len(b, lhs),
+            try_extract_array_broadcast_len(b, rhs),
+        ) {
+            (Some((ln, lty)), Some((_, rty))) => Some((
+                ln,
+                if lty == IrType::F64 || rty == IrType::F64 {
+                    IrType::F64
+                } else {
+                    IrType::I64
+                },
+            )),
+            (Some((ln, lty)), None) => Some((
+                ln,
+                if lty == IrType::F64 || is_float_expr(b, rhs) {
+                    IrType::F64
+                } else {
+                    IrType::I64
+                },
+            )),
+            (None, Some((rn, rty))) => Some((
+                rn,
+                if rty == IrType::F64 || is_float_expr(b, lhs) {
+                    IrType::F64
+                } else {
+                    IrType::I64
+                },
+            )),
+            (None, None) => None,
+        },
+        _ => None,
+    }
+}
+
+fn eval_array_broadcast_lanes(
+    b: &mut FnBuilder<'_>,
+    expr: &Expr,
+    n: usize,
+) -> (Vec<ValueId>, IrType) {
+    let expr = unwrap_freeze(expr);
+    match expr {
+        Expr::Binary {
+            op: op @ (BinOp::DotAdd | BinOp::DotSub | BinOp::DotMul | BinOp::DotDiv),
+            lhs,
+            rhs,
+            ..
+        } => {
+            let (lvals, lty) = if try_extract_array_broadcast_len(b, lhs).is_some() {
+                eval_array_broadcast_lanes(b, lhs, n)
+            } else {
+                let (lv, t) = lower_expr(b, lhs);
+                (vec![lv; n], t)
+            };
+            let (rvals, rty) = if try_extract_array_broadcast_len(b, rhs).is_some() {
+                eval_array_broadcast_lanes(b, rhs, n)
+            } else {
+                let (rv, t) = lower_expr(b, rhs);
+                (vec![rv; n], t)
+            };
+            let out_ty = if lty == IrType::F64 || rty == IrType::F64 {
+                IrType::F64
+            } else {
+                IrType::I64
+            };
+            let ir_op = match op {
+                BinOp::DotAdd => OpCode::Add,
+                BinOp::DotSub => OpCode::Sub,
+                BinOp::DotMul => OpCode::Mul,
+                BinOp::DotDiv => OpCode::Div,
+                _ => unreachable!(),
+            };
+            let mut out = Vec::with_capacity(n);
+            for i in 0..n {
+                out.push(b.emit(ir_op, out_ty, 0, lvals[i], rvals[i]));
+            }
+            (out, out_ty)
+        }
+        Expr::ArrayLit { elements, .. } => {
+            let mut vals = Vec::with_capacity(n);
+            let mut ety = IrType::I64;
+            for el in elements.iter().take(n) {
+                let (v, t) = lower_expr(b, el);
+                if t == IrType::F64 {
+                    ety = IrType::F64;
+                }
+                vals.push(v);
+            }
+            (vals, ety)
+        }
+        Expr::EnumArrayLit { entries, .. } => {
+            let elems = order_enum_array_entries(b, entries);
+            let mut vals = Vec::with_capacity(n);
+            let mut ety = IrType::I64;
+            for el in elems.iter().take(n) {
+                let (v, t) = lower_expr(b, el);
+                if t == IrType::F64 {
+                    ety = IrType::F64;
+                }
+                vals.push(v);
+            }
+            (vals, ety)
+        }
+        Expr::Path { segments, .. } if segments.len() == 1 => {
+            let vname = &segments[0];
+            let is_arena = b.array_arenas.contains(vname);
+            let (_, ety) = b.array_lens.get(vname).copied().unwrap_or((n, IrType::I64));
+            let (av, _) = b.read_var(vname);
+            let mut vals = Vec::with_capacity(n);
+            for i in 0..n {
+                let iv = b.const_int(i as i64);
+                let ev = if is_arena {
+                    let gidx = b.func.calls.len() as u32;
+                    b.func.calls.push(CallExtra {
+                        callee: "arena_get".to_string(),
+                        args: vec![av, iv],
+                        inout_slots: Vec::new(),
+                    });
+                    b.emit(OpCode::Call, IrType::I64, 0, gidx, 0)
+                } else {
+                    b.emit(OpCode::ArrayGet, ety, 0, av, iv)
+                };
+                vals.push(ev);
+            }
+            (vals, ety)
+        }
+        _ => {
+            let (av, _) = lower_expr(b, expr);
+            let mut vals = Vec::with_capacity(n);
+            for i in 0..n {
+                let iv = b.const_int(i as i64);
+                vals.push(b.emit(OpCode::ArrayGet, IrType::I64, 0, av, iv));
+            }
+            (vals, IrType::I64)
+        }
+    }
+}
+
+fn infer_transducer_sum_is_float(
+    b: &FnBuilder<'_>,
+    tp: &apsis_core::ast::TransducerPipeline,
+) -> bool {
+    fn expr_is_flt_with_param(
+        b: &FnBuilder<'_>,
+        expr: &Expr,
+        param: &str,
+        param_is_flt: bool,
+    ) -> bool {
+        match unwrap_freeze(expr) {
+            Expr::FloatLit { .. } => true,
+            Expr::Path { segments, .. } if segments.len() == 1 => {
+                if segments[0] == param {
+                    param_is_flt
+                } else {
+                    b.locals
+                        .get(&segments[0])
+                        .is_some_and(|&(_, ty)| ty == IrType::F64)
+                }
+            }
+            Expr::UnaryNeg { inner, .. } => expr_is_flt_with_param(b, inner, param, param_is_flt),
+            Expr::IfExpr {
+                then_expr,
+                else_expr,
+                ..
+            } => {
+                expr_is_flt_with_param(b, then_expr, param, param_is_flt)
+                    || expr_is_flt_with_param(b, else_expr, param, param_is_flt)
+            }
+            Expr::Binary {
+                op:
+                    BinOp::Add
+                    | BinOp::Sub
+                    | BinOp::Mul
+                    | BinOp::Div
+                    | BinOp::Rem
+                    | BinOp::DotAdd
+                    | BinOp::DotSub
+                    | BinOp::DotMul
+                    | BinOp::DotDiv,
+                lhs,
+                rhs,
+                ..
+            } => {
+                expr_is_flt_with_param(b, lhs, param, param_is_flt)
+                    || expr_is_flt_with_param(b, rhs, param, param_is_flt)
+            }
+            Expr::Call { callee, .. } => match callee.as_ref() {
+                Expr::Path { segments, .. } if segments.len() == 1 => {
+                    let c = segments[0].as_str();
+                    c == "i64_to_f64"
+                        || c.ends_with("_f64")
+                        || b.fn_ret_types.get(c) == Some(&IrType::F64)
+                }
+                _ => false,
+            },
+            _ => false,
+        }
+    }
+
+    let mut cur_is_flt = match &tp.source {
+        apsis_core::ast::TransducerSource::Range { .. } => false,
+        apsis_core::ast::TransducerSource::Array(src) => {
+            try_extract_array_broadcast_len(b, src).is_some_and(|(_, ty)| ty == IrType::F64)
+        }
+    };
+    for st in &tp.stages {
+        if let apsis_core::ast::TransducerStage::Map { param, body, .. } = st {
+            cur_is_flt = expr_is_flt_with_param(b, body, param, cur_is_flt);
+        }
+    }
+    cur_is_flt
+}
+
+fn parse_loop_unroll_attrs(attrs: &[Attribute]) -> (bool, Option<usize>) {
+    let has_simd = attrs.iter().any(|a| a.name == "simd");
+    let unroll_n = attrs
+        .iter()
+        .find(|a| a.name == "unroll")
+        .and_then(|a| a.args.first())
+        .and_then(|(_, e)| match e {
+            Expr::IntLit { value, .. } if *value >= 1 => Some(*value as usize),
+            _ => None,
+        });
+    (has_simd, unroll_n)
+}
+
+fn eval_const_i64_ir(b: &FnBuilder<'_>, expr: &Expr) -> Option<i64> {
+    match expr {
+        Expr::IntLit { value, .. } => Some(*value),
+        Expr::UnaryNeg { inner, .. } => eval_const_i64_ir(b, inner)?.checked_neg(),
+        Expr::Path { segments, .. } if segments.len() == 1 => b
+            .consts
+            .get(&segments[0])
+            .and_then(|ce| eval_const_i64_ir(b, ce)),
+        Expr::Binary { op, lhs, rhs, .. } => {
+            let l = eval_const_i64_ir(b, lhs)?;
+            let r = eval_const_i64_ir(b, rhs)?;
+            match op {
+                BinOp::Add => l.checked_add(r),
+                BinOp::Sub => l.checked_sub(r),
+                BinOp::Mul => l.checked_mul(r),
+                _ => None,
+            }
+        }
+        _ => None,
+    }
+}
+
+fn stmts_have_loop_jump(stmts: &[Stmt]) -> bool {
+    for s in stmts {
+        match s {
+            Stmt::Break { .. } | Stmt::Continue { .. } => return true,
+            Stmt::If {
+                then_body,
+                else_body,
+                ..
+            } => {
+                if stmts_have_loop_jump(then_body) || stmts_have_loop_jump(else_body) {
+                    return true;
+                }
+            }
+            Stmt::Guard { else_body, .. } => {
+                if stmts_have_loop_jump(else_body) {
+                    return true;
+                }
+            }
+            Stmt::Match { arms, .. } if arms.iter().any(|a| stmts_have_loop_jump(&a.body)) => {
+                return true;
+            }
+            _ => {}
+        }
+    }
+    false
 }
 
 fn resolve_known_str(b: &FnBuilder<'_>, expr: &Expr) -> Option<String> {
@@ -5067,9 +6248,22 @@ fn collect_str_indexed_vars(stmts: &[Stmt], out: &mut BTreeSet<String>) {
                     visit_expr(el, out);
                 }
             }
-            Expr::StructInit { fields, .. } => {
+            Expr::StructInit { fields, base, .. } => {
+                if let Some(be) = base {
+                    visit_expr(be, out);
+                }
                 for (_, fe) in fields {
                     visit_expr(fe, out);
+                }
+            }
+            Expr::EnumArrayLit { entries, .. } => {
+                for (_, ve, _) in entries {
+                    visit_expr(ve, out);
+                }
+            }
+            Expr::BitPack { segments, .. } => {
+                for (se, _, _) in segments {
+                    visit_expr(se, out);
                 }
             }
             Expr::OrElse { expr, fallback, .. } => {
@@ -5084,6 +6278,8 @@ fn collect_str_indexed_vars(stmts: &[Stmt], out: &mut BTreeSet<String>) {
     for s in stmts {
         match s {
             Stmt::Let { init, .. }
+            | Stmt::ArrayLet { init, .. }
+            | Stmt::BitLet { init, .. }
             | Stmt::Assign { value: init, .. }
             | Stmt::IndexAssign { value: init, .. }
             | Stmt::Expr { expr: init, .. }

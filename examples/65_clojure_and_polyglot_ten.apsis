@@ -1,0 +1,253 @@
+// Golden Example 65: Clojure Data-Oriented Ergonomics & Polyglot Systems Features
+//
+// Exercises all 10 language features across ApsisVM, x86_64, ARM64, RISC-V, and Wasm32:
+//  1. Zero-allocation transducers (`drop_while` -> `filter` -> `map` -> `take_while` -> `fold`/`sum`/`count`/`any`/`all`)
+//  2. Pipe placeholder `as->` (`val |> clamp_slot(0, _, 100) |> sub_from(120, _)`)
+//  3. Immutable struct spread (`.{ ..base, baud: 115200 }`) & `freeze(take draft)` (`transient` -> `persistent!`)
+//  4. Array destructuring (`[a, b, ..] := arr`) & flat `cond { ... }` expressions
+//  5. Enum-indexed arrays (`[FlightPhase]i64` & `[.Orbit: 30, .PreLaunch: 10, ...]`)
+//  6. Erlang-style bitstring binary packing, destructuring & pattern matching (`<<4:4, ihl:4, _:8, len:16>>`)
+//  7. Uniform Function Call Syntax (UFCS: `x.scale_add(4, 2).clamp_val(0, 35)`, `v.bump_in_place(3)`)
+//  8. Julia-style broadcast dot-operators (`.+`, `.-`, `.*`, `./`) over fixed arrays and SROA SIMD structs
+//  9. Dafny/Lean-4 `ghost calc { ... }` equational & inequality proof chains
+// 10. Verified `@simd` & `@unroll(4)` loop contracts
+
+enum FlightPhase {
+    PreLaunch,
+    Ascent,
+    Orbit,
+    Reentry,
+}
+
+type LinkCfg = {
+    channel: i64,
+    baud: i64,
+    retries: i64,
+}
+
+type Vec2i = {
+    x: i64,
+    y: i64,
+}
+
+fn clamp_slot(lo: i64, x: i64, hi: i64) -> i64 {
+    return cond {
+        x < lo => lo,
+        x > hi => hi,
+        _ => x,
+    }
+}
+
+fn clamp_val(x: i64, lo: i64, hi: i64) -> i64 {
+    return clamp_slot(lo, x, hi)
+}
+
+fn sub_from(top: i64, x: i64) -> i64 {
+    return top - x
+}
+
+fn bump_in_place(inout v: i64, delta: i64) {
+    v += delta
+}
+
+fn scale_add(x: i64, factor: i64, bias: i64) -> i64 {
+    return x * factor + bias
+}
+
+fn classify_altitude(alt_km: i64) -> i64 {
+    return cond {
+        alt_km < 100 => 1,
+        alt_km < 400 => 2,
+        alt_km < 2000 => 3,
+        _ => 4,
+    }
+}
+
+fn decode_ipv4_payload_bytes(pkt: i64) -> i64 {
+    return match pkt {
+        <<6:4, _tc:8, plen:20>> => plen,
+        <<4:4, hdr_words:4, _:8, total_len:16>> if hdr_words >= 5 => total_len - hdr_words * 4,
+        _ => -1,
+    }
+}
+
+fn verified_margin(hi: i64, mid: i64, lo: i64) -> i64
+    requires hi - mid >= 3
+    requires mid - lo >= 5
+    ensures |r| r >= 8
+{
+    ghost calc {
+        hi - lo
+        == (hi - mid) + (mid - lo);
+        >= 3 + 5;
+        == 8
+    }
+    return hi - lo
+}
+
+fn unrolled_dot4() -> i64 {
+    lhs := [2, 3, 4, 5]
+    rhs := [1, 2, 3, 4]
+    mut acc := 0
+    @simd
+    @unroll(4)
+    for i in 0..4 {
+        acc += lhs[i] * rhs[i]
+    }
+    return acc
+}
+
+@test
+fn test_transducers_and_pipe_placeholders() {
+    samples := [1, 2, 5, 8, 11, 14, 20]
+    folded := samples
+        |> drop_while(|x| x < 5)
+        |> filter(|x| x % 2 == 0)
+        |> map(|x| x * 3)
+        |> take_while(|x| x < 50)
+        |> fold(0, |acc, y| acc + y)
+    assert(folded == 66)
+
+    odd_sq := (1..=6) |> filter(|x| x % 2 == 1) |> map(|x| x * x) |> sum()
+    assert(odd_sq == 35)
+
+    hi_cnt := (1..=10) |> filter(|x| x > 6) |> count()
+    assert(hi_cnt == 4)
+    assert(samples |> any(|x| x >= 20))
+    assert(samples |> all(|x| x > 0))
+
+    piped := 135 |> clamp_slot(0, _, 100) |> sub_from(120, _)
+    assert(piped == 20)
+}
+
+@test
+fn test_struct_spread_freeze_destructuring_and_cond() {
+    base_cfg := LinkCfg { channel: 3, baud: 9600, retries: 4 }
+    fast_cfg: LinkCfg = .{ ..base_cfg, baud: 115200 }
+    assert(base_cfg.baud == 9600)
+    assert(fast_cfg.channel == 3 && fast_cfg.baud == 115200 && fast_cfg.retries == 4)
+
+    mut draft := [10, 20, 30]
+    draft[1] = 25
+    sealed := freeze(take draft)
+    [d0, d1, d2] := sealed
+    assert(d0 + d1 + d2 == 65)
+
+    [head, second, ..] := [12, 18, 99, 100]
+    assert(head + second == 30)
+    assert(classify_altitude(350) == 2 && classify_altitude(2500) == 4)
+}
+
+@test
+fn test_enum_arrays_bitstrings_ufcs_broadcast_calc_and_simd() {
+    gains: [FlightPhase]i64 = [
+        .Orbit: 30,
+        .PreLaunch: 10,
+        .Reentry: 70,
+        .Ascent: 90,
+    ]
+    assert(gains[.PreLaunch] == 10 && gains[.Ascent] == 90 && gains[.Orbit] == 30 && gains[.Reentry] == 70)
+
+    mut trim: [FlightPhase]i64 = [.PreLaunch: 1, .Ascent: 2, .Orbit: 3, .Reentry: 4]
+    trim[.Orbit] = 15
+    assert(trim[FlightPhase.Orbit] == 15)
+
+    pkt := <<4:4, 5:4, 0:8, 60:16>>
+    <<ver:4, ihl:4, _:8, total_len:16>> := pkt
+    assert(ver == 4 && ihl == 5 && total_len == 60)
+    assert(decode_ipv4_payload_bytes(pkt) == 40)
+
+    mut v := 7
+    v.bump_in_place(3)
+    assert(v == 10)
+    assert(v.scale_add(4, 2).clamp_val(0, 35) == 35)
+
+    a := [1, 2, 3, 4]
+    b := [2, 4, 6, 8]
+    [c0, c1, c2, c3] := a .* 3 .+ b
+    assert(c0 == 5 && c1 == 10 && c2 == 15 && c3 == 20)
+
+    p1 := Vec2i { x: 3, y: 5 }
+    p2 := Vec2i { x: 4, y: 2 }
+    p3 := p1 .* 2 .+ p2
+    assert(p3.x == 10 && p3.y == 12)
+
+    assert(verified_margin(20, 14, 8) == 12)
+    assert(unrolled_dot4() == 40)
+}
+
+fn main() -> i64 {
+    // 1. Transducers & range fusion
+    samples := [1, 2, 5, 8, 11, 14, 20]
+    folded := samples
+        |> drop_while(|x| x < 5)
+        |> filter(|x| x % 2 == 0)
+        |> map(|x| x * 3)
+        |> take_while(|x| x < 50)
+        |> fold(0, |acc, y| acc + y)
+    odd_sq := (1..=6) |> filter(|x| x % 2 == 1) |> map(|x| x * x) |> sum()
+
+    // 2. Pipe placeholder `as->`
+    piped := 135 |> clamp_slot(0, _, 100) |> sub_from(120, _)
+
+    // 3. Immutable struct spread & `freeze(take draft)`
+    base_cfg := LinkCfg { channel: 3, baud: 9600, retries: 4 }
+    fast_cfg: LinkCfg = .{ ..base_cfg, baud: 115200 }
+    mut draft := [10, 20, 30]
+    draft[1] = 25
+    sealed := freeze(take draft)
+
+    // 4. Array destructuring & `cond`
+    [d0, d1, ..] := sealed
+    leo_band := classify_altitude(350)
+
+    // 5. Enum-indexed array (written out-of-order, sorted statically by variant tag)
+    gains: [FlightPhase]i64 = [
+        .Orbit: 30,
+        .PreLaunch: 10,
+        .Reentry: 70,
+        .Ascent: 90,
+    ]
+
+    // 6. Erlang bitstring pack, destructure & pattern match
+    pkt := <<4:4, 5:4, 0:8, 60:16>>
+    <<ver:4, ihl:4, _:8, total_len:16>> := pkt
+    payload := decode_ipv4_payload_bytes(pkt)
+
+    // 7. UFCS (inout & chained pure free functions)
+    mut u := 7
+    u.bump_in_place(3)
+    ufcs_res := u.scale_add(4, 2).clamp_val(0, 35)
+
+    // 8. Broadcast dot-operators over arrays and SROA structs
+    [c0, c1, c2, c3] := [1, 2, 3, 4] .* 3 .+ [2, 4, 6, 8]
+    p3 := Vec2i { x: 3, y: 5 } .* 2 .+ Vec2i { x: 4, y: 2 }
+
+    // 9. `ghost calc` proof chain + 10. `@simd @unroll(4)` loop
+    margin := verified_margin(20, 14, 8)
+    dot4 := unrolled_dot4()
+
+    ok := folded == 66
+        && odd_sq == 35
+        && piped == 20
+        && fast_cfg.channel == 3
+        && fast_cfg.baud == 115200
+        && d0 + d1 == 35
+        && leo_band == 2
+        && gains[.Ascent] == 90
+        && gains[.Reentry] == 70
+        && ver == 4
+        && ihl == 5
+        && total_len == 60
+        && payload == 40
+        && ufcs_res == 35
+        && c0 + c1 + c2 + c3 == 50
+        && p3.x + p3.y == 22
+        && margin == 12
+        && dot4 == 40
+
+    return cond {
+        ok => 42,
+        _ => 0,
+    }
+}
