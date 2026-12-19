@@ -1,0 +1,201 @@
+// 67_dlang_and_delphi_seven.apsis — Seven D (`dlang`) & Delphi / Object Pascal ergonomics:
+// 1. First-class enum bitsets (`BitSet[Enum]` / `set of Enum`) with `.Flag in set`, `|`, `&`, `-`, `^`, `<=`, `len`
+// 2. Ordinal & subrange bounds intrinsics (`low(T)`, `high(T)`, `ord(x)`, `succ(x)`, `pred(x)`) with AoRTE proofs
+// 3. `okdefer` (`scope(success)`) completing the `defer` / `errdefer` / `okdefer` scope-guard triad
+// 4. D Design-by-Introspection: `typeof(expr)` (preserving SI units), `static if`, and `static for`
+// 5. D `$` collection-length indexing (`arr[$ - 1]`) feeding exact bounds into `apsis-smt`
+// 6. Delphi / D zero-cost `@property` getters & contract-checked setters in `impl`
+// 7. D struct `type invariant { ... }` verification across `inout` mutations (`E0504`)
+
+import std.units.{kg, m}
+
+const ENABLE_FINE_TRIM: bool = true
+
+enum NavFlag {
+    Armed,
+    ImuLocked,
+    GpsFix,
+    StarTracker,
+    DockReady,
+}
+
+enum FlightStage {
+    Prelaunch,
+    Boost,
+    Coast,
+    Orbit,
+}
+
+type ThrottlePermil = i64 in 100..=900
+
+type AltitudeWindow = {
+    floor_m: i64,
+    ceil_m:  i64,
+}
+invariant {
+    self.floor_m <= self.ceil_m
+}
+
+impl AltitudeWindow {
+    @property
+    fn span(self) -> i64 {
+        return self.ceil_m - self.floor_m
+    }
+
+    @property
+    fn ceiling(self) -> i64 {
+        return self.ceil_m
+    }
+
+    @property
+    fn set_span(inout self, width: i64)
+    requires width >= 0
+    {
+        self.ceil_m = self.floor_m + width
+    }
+
+    // Statically proved by `apsis-smt` to preserve `self.floor_m <= self.ceil_m` for all `delta: i64`.
+    fn shift(inout self, delta: i64) {
+        self.floor_m += delta
+        self.ceil_m += delta
+    }
+
+    // Guarded floor raise proved via multi-variable linear form cancellation.
+    fn raise_floor_clamped(inout self, step: i64) {
+        if self.floor_m + step <= self.ceil_m {
+            self.floor_m += step
+        }
+    }
+}
+
+fn eval_nav_bitset() -> i64 {
+    mut flags: BitSet[NavFlag] = [.Armed, .ImuLocked]
+    flags |= [.GpsFix, .StarTracker]
+    flags -= [.GpsFix]
+
+    required: typeof(flags) = [.Armed, .ImuLocked]
+    toggled := flags ^ [.ImuLocked, .DockReady]
+
+    if (.StarTracker in flags) && !(.GpsFix in flags) && (required <= flags) && len(toggled) == 3 {
+        return len(flags)
+    }
+    return 0
+}
+
+fn advance_stage(s: FlightStage) -> FlightStage {
+    if s < high(FlightStage) {
+        return succ(s)
+    }
+    return s
+}
+
+fn eval_ordinals() -> i64 {
+    first := low(FlightStage)
+    second := succ(first)
+    last := high(FlightStage)
+    penult := pred(last)
+    bumped := advance_stage(second)
+    span_permil := high(ThrottlePermil) - low(ThrottlePermil)
+    if bumped == penult {
+        return ord(second) + ord(penult) + (span_permil / 100)
+    }
+    return 0
+}
+
+fn commit_burn(delta_v: i64, inout audit_log: i64) -> Result[i64, i64] {
+    defer { audit_log += 1 }
+    errdefer { audit_log += 100 }
+    okdefer { audit_log += 10 }
+    if delta_v <= 0 {
+        return Err(-1)
+    }
+    return Ok(delta_v)
+}
+
+fn eval_okdefer_triad() -> i64 {
+    mut ok_log := 0
+    r_ok := commit_burn(5, inout ok_log)
+
+    mut err_log := 0
+    r_err := commit_burn(-3, inout err_log)
+
+    if r_ok.unwrap_or(0) == 5 && r_err.is_err() && err_log == 101 {
+        return ok_log - 4
+    }
+    return 0
+}
+
+fn impulse_ratio() -> i64 {
+    mass: i64[kg] = 6_kg
+    disp: i64[m] = 3_m
+    prod: typeof(mass * disp) = mass * disp
+    unit_ref: typeof(1_kg * 1_m) = 1_kg * 1_m
+    return prod / unit_ref
+}
+
+fn eval_introspection() -> i64 {
+    weights: [FlightStage]i64 = [
+    .Prelaunch: 1,
+    .Boost:     2,
+    .Coast:     3,
+    .Orbit:     4,
+]
+mut acc := 0
+static for st in FlightStage {
+    static if ENABLE_FINE_TRIM {
+        acc += weights[st]
+    } else {
+        // Untaken `static if` branch is pruned at compile time before symbol resolution.
+        acc += UntakenCompileTimeBranchSymbol
+    }
+}
+static for k in 1..=3 {
+    acc += k
+}
+return (impulse_ratio() + acc) - 26
+}
+
+fn eval_dollar_indexing() -> i64 {
+    samples := [4, 7, 11, 19, 25]
+    tail_gap := samples[$ - 1] - samples[$ - 2]
+    mut ring := [1, 2, 3, 0]
+    ring[$ - 1] = tail_gap
+    return ring[$ - 1]
+}
+
+fn eval_properties_and_invariants() -> i64 {
+    mut win := AltitudeWindow { floor_m: 10, ceil_m: 20 }
+    win.span = 5
+    win.shift(100)
+    win.span += 2
+    win.raise_floor_clamped(3)
+    if win.ceiling == 117 && win.span == 4 {
+        return win.span + 3
+    }
+    return 0
+}
+
+@test
+fn test_bitset_and_ordinals() -> bool {
+    return eval_nav_bitset() == 3 && eval_ordinals() == 11
+}
+
+@test
+fn test_okdefer_and_introspection() -> bool {
+    return eval_okdefer_triad() == 7 && eval_introspection() == 8
+}
+
+@test
+fn test_dollar_properties_and_invariants() -> bool {
+    return eval_dollar_indexing() == 6 && eval_properties_and_invariants() == 7
+}
+
+fn main() -> i64 {
+    c1 := eval_nav_bitset()
+    c2 := eval_ordinals()
+    c3 := eval_okdefer_triad()
+    c4 := eval_introspection()
+    c5 := eval_dollar_indexing()
+    c6 := eval_properties_and_invariants()
+    return c1 + c2 + c3 + c4 + c5 + c6
+}

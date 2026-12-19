@@ -23,6 +23,7 @@ pub enum TokenKind {
     Return,
     Defer,
     ErrDefer,
+    OkDefer,
     Guard,
     With,
     Where,
@@ -110,6 +111,7 @@ pub enum TokenKind {
     Slash,        // /
     Percent,      // %
     Caret,        // ^
+    Dollar,       // $
 
     // Delimiters
     LParen,
@@ -239,6 +241,7 @@ pub fn tokenize(src: &str) -> Result<Vec<Token>, Diagnostic> {
                 "return" => TokenKind::Return,
                 "defer" => TokenKind::Defer,
                 "errdefer" => TokenKind::ErrDefer,
+                "okdefer" => TokenKind::OkDefer,
                 "guard" => TokenKind::Guard,
                 "with" => TokenKind::With,
                 "where" => TokenKind::Where,
@@ -574,6 +577,7 @@ pub fn tokenize(src: &str) -> Result<Vec<Token>, Diagnostic> {
             ('/', _, _) => (TokenKind::Slash, 1),
             ('%', _, _) => (TokenKind::Percent, 1),
             ('^', _, _) => (TokenKind::Caret, 1),
+            ('$', _, _) => (TokenKind::Dollar, 1),
             ('(', _, _) => (TokenKind::LParen, 1),
             (')', _, _) => (TokenKind::RParen, 1),
             ('[', _, _) => (TokenKind::LBracket, 1),

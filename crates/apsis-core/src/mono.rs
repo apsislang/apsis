@@ -269,8 +269,10 @@ impl Monomorphizer {
 
     fn rewrite_type(&mut self, te: &mut TypeExpr) {
         for a in &mut te.args {
-            if let TypeArg::Type(inner) = a {
-                self.rewrite_type(inner);
+            match a {
+                TypeArg::Type(inner) => self.rewrite_type(inner),
+                TypeArg::Expr(e) => self.rewrite_expr(e),
+                _ => {}
             }
         }
         if !te.args.is_empty() && self.generic_types.contains_key(&te.name) {
@@ -329,8 +331,31 @@ impl Monomorphizer {
                     self.rewrite_stmt(s);
                 }
             }
-            Stmt::ErrDefer { expr, .. } => {
+            Stmt::ErrDefer { expr, .. } | Stmt::OkDefer { expr, .. } => {
                 self.rewrite_expr(expr);
+            }
+            Stmt::StaticIf {
+                cond,
+                then_body,
+                else_body,
+                ..
+            } => {
+                self.rewrite_expr(cond);
+                for s in then_body {
+                    self.rewrite_stmt(s);
+                }
+                for s in else_body {
+                    self.rewrite_stmt(s);
+                }
+            }
+            Stmt::StaticFor {
+                start, end, body, ..
+            } => {
+                self.rewrite_expr(start);
+                self.rewrite_expr(end);
+                for s in body {
+                    self.rewrite_stmt(s);
+                }
             }
             Stmt::While {
                 cond,
@@ -542,8 +567,10 @@ fn subst_type_expr(te: &mut TypeExpr, subst: &BTreeMap<String, TypeExpr>) {
         }
     }
     for a in &mut te.args {
-        if let TypeArg::Type(inner) = a {
-            subst_type_expr(inner, subst);
+        match a {
+            TypeArg::Type(inner) => subst_type_expr(inner, subst),
+            TypeArg::Expr(e) => subst_expr(e, subst),
+            _ => {}
         }
     }
 }
@@ -594,7 +621,30 @@ fn subst_stmt(stmt: &mut Stmt, subst: &BTreeMap<String, TypeExpr>) {
                 subst_stmt(s, subst);
             }
         }
-        Stmt::ErrDefer { expr, .. } => subst_expr(expr, subst),
+        Stmt::ErrDefer { expr, .. } | Stmt::OkDefer { expr, .. } => subst_expr(expr, subst),
+        Stmt::StaticIf {
+            cond,
+            then_body,
+            else_body,
+            ..
+        } => {
+            subst_expr(cond, subst);
+            for s in then_body {
+                subst_stmt(s, subst);
+            }
+            for s in else_body {
+                subst_stmt(s, subst);
+            }
+        }
+        Stmt::StaticFor {
+            start, end, body, ..
+        } => {
+            subst_expr(start, subst);
+            subst_expr(end, subst);
+            for s in body {
+                subst_stmt(s, subst);
+            }
+        }
         Stmt::While {
             cond,
             invariant,

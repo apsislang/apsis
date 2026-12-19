@@ -421,6 +421,7 @@ fn fmt_type_arg(a: &TypeArg, out: &mut String) {
             fmt_type_arg(value, out);
         }
         TypeArg::ConstInt(n) => out.push_str(&n.to_string()),
+        TypeArg::Expr(e) => fmt_expr(e, out),
     }
 }
 
@@ -469,6 +470,55 @@ fn fmt_stmt(st: &Stmt, out: &mut String) {
             out.push_str("errdefer ");
             fmt_expr(expr, out);
             out.push(';');
+        }
+        Stmt::OkDefer { expr, .. } => {
+            out.push_str("okdefer ");
+            fmt_expr(expr, out);
+            out.push(';');
+        }
+        Stmt::StaticIf {
+            cond,
+            then_body,
+            else_body,
+            ..
+        } => {
+            out.push_str("static if ");
+            fmt_expr(cond, out);
+            out.push('{');
+            for s in then_body {
+                fmt_stmt(s, out);
+            }
+            out.push('}');
+            if !else_body.is_empty() {
+                out.push_str("else{");
+                for s in else_body {
+                    fmt_stmt(s, out);
+                }
+                out.push('}');
+            }
+        }
+        Stmt::StaticFor {
+            var,
+            start,
+            end,
+            inclusive,
+            enum_iter,
+            body,
+            ..
+        } => {
+            out.push_str(&format!("static for {var} in "));
+            if let Some(en) = enum_iter {
+                out.push_str(en);
+            } else {
+                fmt_expr(start, out);
+                out.push_str(if *inclusive { "..=" } else { ".." });
+                fmt_expr(end, out);
+            }
+            out.push('{');
+            for s in body {
+                fmt_stmt(s, out);
+            }
+            out.push('}');
         }
         Stmt::Guard {
             cond, else_body, ..
@@ -810,6 +860,9 @@ fn fmt_expr(e: &Expr, out: &mut String) {
         }
         Expr::EmbedFile { path, .. } => {
             out.push_str(&format!("@embed_file({path:?})"));
+        }
+        Expr::IndexDollar { .. } => {
+            out.push('$');
         }
         Expr::Binary { op, lhs, rhs, .. } => {
             out.push('(');

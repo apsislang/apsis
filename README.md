@@ -132,11 +132,11 @@ apsis run src/main.apsis --native
 ### 3. Build, Prove, and Cross-Compile Across Silicon
 
 ```bash
-# Verify all 66 golden examples in parallel across all CPU cores (~3 ms)
+# Verify all 67 golden examples in parallel across all CPU cores (~3 ms)
 apsis check examples --lock && apsis test examples
 
 # Execute bit-identically across 5 CPU ISAs in-process (VM, Linux x86_64, Windows PE32+, ARM64, RV64IMFD)
-apsis run examples/65_clojure_and_polyglot_ten.apsis --target all
+apsis run examples/67_dlang_and_delphi_seven.apsis --target all
 
 # Prove O3 SHA-256 determinism + multi-ISA machine-code semantic equivalence
 apsis verify-codegen examples/66_orbital_safety_sim.apsis
@@ -180,11 +180,11 @@ In CI (`executes_stage1_selfhost_compiler`), Stage-0 compiles `selfhost/compiler
 
 ---
 
-## Mission-Critical Domains & Golden Examples (`01`–`66`)
+## Mission-Critical Domains & Golden Examples (`01`–`67`)
 
 | Domain | Static Guarantees & Embedded `std.*` Modules | Canonical Runnable Examples |
 | :--- | :--- | :--- |
-| **Aerospace & Spaceflight** | `@profile(nasa_class_a \| ecss_cat_b \| do178c_a)`, `std.orbit` (vis-viva, Hohmann, B-dot, CCSDS 133.0-B-2, CRC-16), TMR voting, zero-heap WCET | [`33_satellite_orbit_ccsds.apsis`](examples/33_satellite_orbit_ccsds.apsis), [`66_orbital_safety_sim.apsis`](examples/66_orbital_safety_sim.apsis) |
+| **Aerospace & Spaceflight** | `@profile(nasa_class_a \| ecss_cat_b \| do178c_a)`, `std.orbit` (vis-viva, Hohmann, B-dot, CCSDS 133.0-B-2, CRC-16), TMR voting, `BitSet[Enum]`, zero-heap WCET | [`33_satellite_orbit_ccsds.apsis`](examples/33_satellite_orbit_ccsds.apsis), [`66_orbital_safety_sim.apsis`](examples/66_orbital_safety_sim.apsis), [`67_dlang_and_delphi_seven.apsis`](examples/67_dlang_and_delphi_seven.apsis) |
 | **Robotics & Autonomous GNC** | Chain-canceling `Pose[Camera -> Body -> World]`, counterfactual MPC rollouts, `std.world` contact physics, `std.control` PID, `@profile(iso26262_d)` | [`04_drone_mpc.apsis`](examples/04_drone_mpc.apsis), [`35_os_optim_world.apsis`](examples/35_os_optim_world.apsis) |
 | **Frontier AI & GPU Compute** | Static `Tensor` shapes, 1st/2nd-order `value_and_grad`, FlashAttention, OCP MXFP4, `@shard(tp, dp)`, `@crystallize`, direct PTX/Metal/SPIR-V/WGSL | [`02_epistemic_triage.apsis`](examples/02_epistemic_triage.apsis), [`08_gpu_shader_kernel.apsis`](examples/08_gpu_shader_kernel.apsis), [`61_stage0_complete_flash_attn_smt_wcet.apsis`](examples/61_stage0_complete_flash_attn_smt_wcet.apsis) |
 | **Medical, Rail & Industrial SIL-4** | `@profile(iec62304_c \| en50128_sil4 \| iec61508_sil4)`, thermal `@envelope(watts, max_temp)`, Hamming(7,4) ECC, real-time `std.dsp` FIR/biquad IIR | [`31_safety_medical_rail_space.apsis`](examples/31_safety_medical_rail_space.apsis), [`39_dsp_net_and_ir_opt.apsis`](examples/39_dsp_net_and_ir_opt.apsis) |
@@ -215,9 +215,9 @@ All subsystems in [`docs/SPECIFICATION.md`](docs/SPECIFICATION.md) (§1–§13) 
 <details>
 <summary><strong>1. Surface Language, Ergonomics &amp; Domain Literals (<code>apsis-core</code>)</strong></summary>
 
-- **Data & Control Flow:** Monomorphized generics (`type Pair[T]`, `fn f[T]`), `trait`/`impl`/`where` static dispatch (`E0601`), algebraic `enum`s (unit & payload) with shorthand `.Variant` (`E0210`), nominal `distinct` types (`E0207`), zero-cost SROA tuples & `@soa` SIMD structs (`E0423`), inferred composite literals `.{ field: val }` (`E0209`), immutable update spread `.{ ..base, field: val }` (`E0214`), `freeze(take draft)` transient-to-immutable sealing, struct & array destructuring (`{ x, y } := pt`, `[a, b, ..] := arr`), Ada/Odin enum-indexed arrays (`[Phase]i64`), exhaustive `match` expressions (`if` guards, Or-patterns, range patterns `lo..=hi`), flat `cond { ... }`, Swift-style `guard ... else`, labeled `'outer:` loops, Zig-style linear-aware `defer` & `errdefer`, `Result[T, E]`/`Option[T]` with `?` and inline `or { ... }` blocks (`E0208`).
+- **Data & Control Flow:** Monomorphized generics (`type Pair[T]`, `fn f[T]`), `trait`/`impl`/`where` static dispatch (`E0601`), zero-cost `@property` getters & `inout` setters (`E0324`), algebraic `enum`s (unit & payload) with shorthand `.Variant` (`E0210`), Delphi-inspired 1-word enum bitsets `BitSet[Enum]` (`in`, `|`, `&`, `-`, `^`, `<=`, `len`, `E0320`), ordinal & subrange bounds intrinsics `low(T)` / `high(T)` / `ord(x)` / `succ(x)` / `pred(x)` (`E0321`, `E0521`), nominal `distinct` types (`E0207`), zero-cost SROA tuples & `@soa` SIMD structs (`E0423`), inferred composite literals `.{ field: val }` (`E0209`), immutable update spread `.{ ..base, field: val }` (`E0214`), `freeze(take draft)` transient-to-immutable sealing, struct & array destructuring (`{ x, y } := pt`, `[a, b, ..] := arr`), Ada/Odin enum-indexed arrays (`[Phase]i64`), D-style `$` collection-length indexing (`arr[$ - 1]`, `E0323`), exhaustive `match` expressions (`if` guards, Or-patterns, range patterns `lo..=hi`), flat `cond { ... }`, Swift-style `guard ... else`, labeled `'outer:` loops, Zig/D-style linear-aware `defer` / `errdefer` / `okdefer` triad (`E0316`), `Result[T, E]`/`Option[T]` with `?` and inline `or { ... }` blocks (`E0208`).
 - **Pipelines, Bitstrings & Broadcast Math:** Clojure-style zero-allocation fused transducers (`drop_while` / `filter` / `map` / `take_while` -> `fold` / `sum` / `count` / `any` / `all`), Elixir `|>` pipes with `as->` `_` placeholder, D/Nim UFCS (`x.fn(...)`), Julia broadcast dot-operators (`.+`, `.-`, `.*`, `./`), wrapping (`+%`/`-%`/`*%`) & saturating (`+|`/`-|`/`*|`) arithmetic, and Erlang MSB-first bitstring packing & pattern matching (`<<4:4, ihl:4, len:16>>`, `@endian(big | little)`).
-- **Comptime & 10 `@literal` Validators:** VM-backed `const fn` (`E0314`) & `comptime { ... }`, `@embed_file("...")`, `@static_assert(...)`, and compile-time validated `dna"..."` / `rna"..."` (2-bit packed), `sql"..."`, `ip"..."` / `ipv6"..."`, `hex"..."`, `uuid"..."`, `json"..."`, `semver"..."`, `regex"..."`, and `smiles"..."` literals.
+- **Comptime, Design by Introspection & 10 `@literal` Validators:** VM-backed `const fn` (`E0314`) & `comptime { ... }`, D-inspired `typeof(expr)` type queries, dead-branch-pruning `static if` and compile-time unrolled `static for` over ranges & unit enums (`E0322`), `@embed_file("...")`, `@static_assert(...)`, and compile-time validated `dna"..."` / `rna"..."` (2-bit packed), `sql"..."`, `ip"..."` / `ipv6"..."`, `hex"..."`, `uuid"..."`, `json"..."`, `semver"..."`, `regex"..."`, and `smiles"..."` literals.
 
 </details>
 
@@ -225,7 +225,7 @@ All subsystems in [`docs/SPECIFICATION.md`](docs/SPECIFICATION.md) (§1–§13) 
 <summary><strong>2. Formal Verification, SMT Prover &amp; Safety Profiles (<code>apsis-core::smt</code>)</strong></summary>
 
 - **Automated Theorem Proving:** Built-in `omega` (weighted difference logic `u - v >= c`), `grind` (path-sensitive branch splitting), `cc` (congruence closure `a == b => f(a) == f(b)`), Dafny/Lean-4 `ghost calc { ... }` equational/inequality chains (`E0519`), modular `@lemma` imports, interactive `proof_hole()` goal inspection (`E0518`), sound nonlinear/bitvector interval abstract interpretation, SMT-LIB2 (`QF_NRA`) export (`apsis smt`), optional `APSIS_Z3=1` bridge, and `apsis repair [--apply]` contract synthesis.
-- **SPARK-Grade AoRTE & Information Flow:** Inter-procedural `requires`/`ensures` with pre-state `old(x)`, `type invariant`, Hoare `while ... invariant ... decreases`, static array bounds (`E0508`), divide-by-zero (`E0509`), overflow (`E0511`), termination (`E0512`), dead-branch detection (`E0514`), proven `unreachable()` (`E0517`), verified `@simd`/`@unroll(N)` loop contracts (`E0520`), and `@depends(...)` non-interference (`E0510`).
+- **SPARK-Grade AoRTE & Information Flow:** Inter-procedural `requires`/`ensures` with pre-state `old(x)`, `type invariant` verified at construction and across `inout` mutations (`E0504`), Hoare `while ... invariant ... decreases`, static array bounds (`E0508`), divide-by-zero (`E0509`), overflow (`E0511`), ordinal `succ`/`pred` subrange overflow (`E0521`), termination (`E0512`), dead-branch detection (`E0514`), proven `unreachable()` (`E0517`), verified `@simd`/`@unroll(N)` loop contracts (`E0520`), and `@depends(...)` non-interference (`E0510`).
 - **Safety & Security Envelopes:** `@envelope(wcet, max_heap, max_stack, watts, joules, max_temp, max_tokens, determinism: strict)`, `@rate(hz)`, `@isr(irq)`, `@perceive`, `@enclave`, AURA `@authorize(Role)` + `~Grant`, Austral `import ... allow !Eff` capability firewalls, and 8 certification profiles (`freestanding`, `do178c_a`, `ecss_cat_b`, `nasa_class_a`, `iso26262_d`, `iec62304_c`, `en50128_sil4`, `iec61508_sil4`).
 
 </details>

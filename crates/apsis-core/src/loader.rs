@@ -1908,7 +1908,26 @@ fn expand_embed_files(items: &mut [Item], base_dir: Option<&Path>) -> Result<(),
                 | Stmt::Assign { value: init, .. }
                 | Stmt::IndexAssign { value: init, .. }
                 | Stmt::Expr { expr: init, .. }
-                | Stmt::Defer { expr: init, .. } => visit_expr(init, base_dir, diags),
+                | Stmt::Defer { expr: init, .. }
+                | Stmt::ErrDefer { expr: init, .. }
+                | Stmt::OkDefer { expr: init, .. } => visit_expr(init, base_dir, diags),
+                Stmt::StaticIf {
+                    cond,
+                    then_body,
+                    else_body,
+                    ..
+                } => {
+                    visit_expr(cond, base_dir, diags);
+                    visit_stmts(then_body, base_dir, diags);
+                    visit_stmts(else_body, base_dir, diags);
+                }
+                Stmt::StaticFor {
+                    start, end, body, ..
+                } => {
+                    visit_expr(start, base_dir, diags);
+                    visit_expr(end, base_dir, diags);
+                    visit_stmts(body, base_dir, diags);
+                }
                 Stmt::Return { expr: Some(e), .. } => visit_expr(e, base_dir, diags),
                 Stmt::If {
                     cond,

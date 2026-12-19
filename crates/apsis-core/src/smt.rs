@@ -15,10 +15,13 @@ use std::collections::BTreeMap;
 #[derive(Debug, Clone, Default)]
 pub struct RefinementCtx {
     pub alias_ranges: BTreeMap<String, (f64, f64)>,
+    pub alias_base_types: BTreeMap<String, String>,
     pub fn_param_ranges: BTreeMap<String, Vec<Option<(f64, f64)>>>,
     pub fn_ret_ranges: BTreeMap<String, (f64, f64)>,
     pub const_vals: BTreeMap<String, f64>,
     pub type_invariants: BTreeMap<String, Vec<Expr>>,
+    pub struct_field_names: BTreeMap<String, Vec<String>>,
+    pub unit_enums: BTreeMap<String, Vec<String>>,
     pub fn_requires: BTreeMap<String, (Vec<String>, Vec<Expr>)>,
     pub fn_lemmas: BTreeMap<String, (Vec<String>, Vec<Expr>)>,
     pub inout_first_methods: std::collections::BTreeSet<String>,
@@ -28,23 +31,45 @@ impl RefinementCtx {
     pub fn from_module(module: &Module) -> Self {
         let mut ctx = Self::default();
         for item in &module.items {
-            if let Item::TypeDecl {
-                name,
-                body,
-                invariants,
-                ..
-            } = item
-            {
-                if let TypeDefBody::Alias(inner) = body {
-                    if let Some((lo_e, hi_e)) = inner.refinement.as_deref() {
-                        if let (Some(lo), Some(hi)) = (eval_const_f64(lo_e), eval_const_f64(hi_e)) {
-                            ctx.alias_ranges.insert(name.clone(), (lo, hi));
-                        }
+            match item {
+                Item::EnumDecl { name, variants, .. } => {
+                    if variants.iter().all(|v| v.fields.is_empty()) {
+                        ctx.unit_enums.insert(
+                            name.clone(),
+                            variants.iter().map(|v| v.name.clone()).collect(),
+                        );
                     }
                 }
-                if !invariants.is_empty() {
-                    ctx.type_invariants.insert(name.clone(), invariants.clone());
+                Item::TypeDecl {
+                    name,
+                    body,
+                    invariants,
+                    ..
+                } => {
+                    match body {
+                        TypeDefBody::Alias(inner) => {
+                            ctx.alias_base_types
+                                .insert(name.clone(), inner.name.clone());
+                            if let Some((lo_e, hi_e)) = inner.refinement.as_deref() {
+                                if let (Some(lo), Some(hi)) =
+                                    (eval_const_f64(lo_e), eval_const_f64(hi_e))
+                                {
+                                    ctx.alias_ranges.insert(name.clone(), (lo, hi));
+                                }
+                            }
+                        }
+                        TypeDefBody::Struct(fields) => {
+                            ctx.struct_field_names.insert(
+                                name.clone(),
+                                fields.iter().map(|f| f.name.clone()).collect(),
+                            );
+                        }
+                    }
+                    if !invariants.is_empty() {
+                        ctx.type_invariants.insert(name.clone(), invariants.clone());
+                    }
                 }
+                _ => {}
             }
         }
         for item in &module.items {
@@ -140,7 +165,29 @@ impl RefinementCtx {
                 return Some((lo, hi));
             }
         }
+        if let Some(vs) = self.unit_enums.get(&ty.name) {
+            if !vs.is_empty() {
+                return Some((0.0, (vs.len() - 1) as f64));
+            }
+        }
         self.alias_ranges.get(&ty.name).copied()
+    }
+
+    fn resolve_int_type_info(&self, ty_name: &str) -> Option<IntTypeInfo> {
+        if let Some(info) = int_type_info(ty_name) {
+            return Some(info);
+        }
+        let mut cur = ty_name;
+        for _ in 0..8 {
+            let Some(next) = self.alias_base_types.get(cur) else {
+                break;
+            };
+            if let Some(info) = int_type_info(next) {
+                return Some(info);
+            }
+            cur = next;
+        }
+        None
     }
 }
 
@@ -183,6 +230,9 @@ pub fn verify_fn_contracts_with_ctx(
     // Inspect any AnTT-style `proof_hole()` sites (`E0518`) and Dafny/Lean-4 `calc` proof chains (`E0519`)
     inspect_proof_holes(f, ctx, diagnostics);
     verify_calc_proof_chains(f, ctx, diagnostics);
+
+    // Verify D-style struct `type invariant { ... }` preservation across `inout` mutations (`E0504`)
+    verify_inout_type_invariants(f, ctx, diagnostics);
 
     if f.ensures.is_empty() {
         return;
@@ -412,6 +462,9 @@ fn eval_stmts(stmts: &[Stmt], env: &mut BTreeMap<String, f64>) -> Option<f64> {
             }
             Stmt::Defer { .. }
             | Stmt::ErrDefer { .. }
+            | Stmt::OkDefer { .. }
+            | Stmt::StaticIf { .. }
+            | Stmt::StaticFor { .. }
             | Stmt::Break { .. }
             | Stmt::Continue { .. }
             | Stmt::GhostBlock { .. }
@@ -439,6 +492,19 @@ fn eval_expr(expr: &Expr, env: &BTreeMap<String, f64>) -> Option<f64> {
         Expr::FloatLit { value, .. } => Some(*value),
         Expr::BoolLit { value, .. } => Some(if *value { 1.0 } else { 0.0 }),
         Expr::Path { segments, .. } if segments.len() == 1 => env.get(&segments[0]).copied(),
+        Expr::Path { segments, .. } if segments.len() == 2 => env
+            .get(&format!("{}.{}", segments[0], segments[1]))
+            .copied(),
+        Expr::FieldAccess {
+            receiver, field, ..
+        } => {
+            if let Expr::Path { segments, .. } = receiver.as_ref() {
+                if segments.len() == 1 {
+                    return env.get(&format!("{}.{field}", segments[0])).copied();
+                }
+            }
+            None
+        }
         Expr::UnaryNeg { inner, .. } => Some(-eval_expr(inner, env)?),
         Expr::UnaryNot { inner, .. } => {
             let v = eval_expr(inner, env)?;
@@ -527,6 +593,15 @@ fn eval_expr(expr: &Expr, env: &BTreeMap<String, f64>) -> Option<f64> {
                 }
                 if name == "abs" && args.len() == 1 {
                     return Some(eval_expr(&args[0].expr, env)?.abs());
+                }
+                if name == "ord" && args.len() == 1 {
+                    return eval_expr(&args[0].expr, env);
+                }
+                if name == "succ" && args.len() == 1 {
+                    return Some(eval_expr(&args[0].expr, env)? + 1.0);
+                }
+                if name == "pred" && args.len() == 1 {
+                    return Some(eval_expr(&args[0].expr, env)? - 1.0);
                 }
                 if name == "min" && args.len() == 2 {
                     return Some(
@@ -622,6 +697,14 @@ fn eval_expr(expr: &Expr, env: &BTreeMap<String, f64>) -> Option<f64> {
                 BinOp::BitXor => (((l as i64 as u64) ^ (r as i64 as u64)) as i64) as f64,
                 BinOp::Shl => (((l as i64 as u64) << ((r as i64 as u64) & 63)) as i64) as f64,
                 BinOp::Shr => (((l as i64 as u64) >> ((r as i64 as u64) & 63)) as i64) as f64,
+                BinOp::In => {
+                    let bit = ((r as i64 as u64) >> ((l as i64 as u64) & 63)) & 1;
+                    if bit != 0 {
+                        1.0
+                    } else {
+                        0.0
+                    }
+                }
                 BinOp::Pipe => return None,
             };
             Some(res)
@@ -701,11 +784,33 @@ fn omega_term_offset(
         Expr::Path { segments, .. } if segments.len() == 1 => {
             Some((omega_var_idx(&segments[0], vars), 0))
         }
+        Expr::Path { segments, .. } if segments.len() == 2 => Some((
+            omega_var_idx(&format!("{}.{}", segments[0], segments[1]), vars),
+            0,
+        )),
+        Expr::FieldAccess {
+            receiver, field, ..
+        } => {
+            if let Expr::Path { segments, .. } = receiver.as_ref() {
+                if segments.len() == 1 {
+                    return Some((omega_var_idx(&format!("{}.{field}", segments[0]), vars), 0));
+                }
+            }
+            None
+        }
         Expr::Call { callee, args, .. } => {
             if let Expr::Path { segments, .. } = callee.as_ref() {
                 if segments.len() == 1 {
-                    if segments[0] == "old" && args.len() == 1 {
+                    if matches!(segments[0].as_str(), "old" | "ord") && args.len() == 1 {
                         return omega_term_offset(&args[0].expr, vars, call_terms);
+                    }
+                    if segments[0] == "succ" && args.len() == 1 {
+                        let (u, c) = omega_term_offset(&args[0].expr, vars, call_terms)?;
+                        return Some((u, c.saturating_add(1)));
+                    }
+                    if segments[0] == "pred" && args.len() == 1 {
+                        let (u, c) = omega_term_offset(&args[0].expr, vars, call_terms)?;
+                        return Some((u, c.saturating_sub(1)));
                     }
                     let mut arg_vars = Vec::with_capacity(args.len());
                     for a in args {
@@ -1058,7 +1163,11 @@ fn grind_verify_stmts(
                 *saw_return = true;
                 return check_omega_cc_entails_ensures(ret_expr, ensures, vars, edges, call_terms);
             }
-            Stmt::Defer { .. } | Stmt::ErrDefer { .. } => {}
+            Stmt::Defer { .. }
+            | Stmt::ErrDefer { .. }
+            | Stmt::OkDefer { .. }
+            | Stmt::StaticIf { .. }
+            | Stmt::StaticFor { .. } => {}
             _ => return false,
         }
     }
@@ -2160,7 +2269,10 @@ fn eval_stmts_interval(
                 }
                 refine_interval_env(cond, true, env);
             }
-            Stmt::ErrDefer { .. } => {}
+            Stmt::ErrDefer { .. }
+            | Stmt::OkDefer { .. }
+            | Stmt::StaticIf { .. }
+            | Stmt::StaticFor { .. } => {}
             Stmt::Return { expr, .. } => {
                 let r = match expr {
                     Some(e) => eval_expr_interval_inner(e, env, ctx)?,
@@ -2221,6 +2333,28 @@ fn eval_expr_interval_inner(
         Expr::IntLit { value, .. } => Some(Interval::point(*value as f64)),
         Expr::FloatLit { value, .. } => Some(Interval::point(*value)),
         Expr::Path { segments, .. } if segments.len() == 1 => env.get(&segments[0]).copied(),
+        Expr::Path { segments, .. } if segments.len() == 2 => {
+            let key = format!("{}.{}", segments[0], segments[1]);
+            if let Some(iv) = env.get(&key).copied() {
+                return Some(iv);
+            }
+            ctx.and_then(|c| c.unit_enums.get(&segments[0]))
+                .and_then(|vs| vs.iter().position(|v| v == &segments[1]))
+                .map(|idx| Interval::point(idx as f64))
+        }
+        Expr::FieldAccess {
+            receiver, field, ..
+        } => {
+            if let Expr::Path { segments, .. } = receiver.as_ref() {
+                if segments.len() == 1 {
+                    return env.get(&format!("{}.{field}", segments[0])).copied();
+                }
+            }
+            None
+        }
+        Expr::MethodCall { method, .. } => ctx
+            .and_then(|c| c.fn_ret_ranges.get(method))
+            .map(|&(lo, hi)| Interval { lo, hi }),
         Expr::UnaryNeg { inner, .. } => {
             let iv = eval_expr_interval_inner(inner, env, ctx)?;
             Some(Interval {
@@ -2287,6 +2421,93 @@ fn eval_expr_interval_inner(
                 }
                 if matches!(name.as_str(), "abs" | "abs_i64" | "abs_f64") && args.len() == 1 {
                     return Some(eval_expr_interval_inner(&args[0].expr, env, ctx)?.abs());
+                }
+                if name == "ord" && args.len() == 1 {
+                    return eval_expr_interval_inner(&args[0].expr, env, ctx);
+                }
+                if name == "succ" && args.len() == 1 {
+                    return Some(
+                        eval_expr_interval_inner(&args[0].expr, env, ctx)?
+                            .add(Interval::point(1.0)),
+                    );
+                }
+                if name == "pred" && args.len() == 1 {
+                    return Some(
+                        eval_expr_interval_inner(&args[0].expr, env, ctx)?
+                            .sub(Interval::point(1.0)),
+                    );
+                }
+                if matches!(name.as_str(), "low" | "high") && args.len() == 1 {
+                    let is_low = name == "low";
+                    match &args[0].expr {
+                        Expr::Path { segments: tseg, .. } if tseg.len() == 1 => {
+                            let tname = &tseg[0];
+                            if let Some(c) = ctx {
+                                if let Some(vs) = c.unit_enums.get(tname) {
+                                    if !vs.is_empty() {
+                                        return Some(Interval::point(if is_low {
+                                            0.0
+                                        } else {
+                                            (vs.len() - 1) as f64
+                                        }));
+                                    }
+                                }
+                                if let Some(&(lo, hi)) = c.alias_ranges.get(tname) {
+                                    return Some(Interval::point(if is_low { lo } else { hi }));
+                                }
+                            }
+                            if let Some((lo, hi)) = crate::checker::bounded_int_min_max_i64(tname) {
+                                return Some(Interval::point(if is_low {
+                                    lo as f64
+                                } else {
+                                    hi as f64
+                                }));
+                            }
+                            if let Some(len_iv) = env.get(&format!("__arr_len__{tname}")).copied() {
+                                if len_iv.lo == len_iv.hi && len_iv.lo >= 1.0 {
+                                    return Some(Interval::point(if is_low {
+                                        0.0
+                                    } else {
+                                        len_iv.hi - 1.0
+                                    }));
+                                }
+                            }
+                        }
+                        Expr::ArrayLit { elements, .. } if !elements.is_empty() => {
+                            return Some(Interval::point(if is_low {
+                                0.0
+                            } else {
+                                (elements.len() - 1) as f64
+                            }));
+                        }
+                        Expr::EnumArrayLit { entries, .. } if !entries.is_empty() => {
+                            return Some(Interval::point(if is_low {
+                                0.0
+                            } else {
+                                (entries.len() - 1) as f64
+                            }));
+                        }
+                        _ => {}
+                    }
+                }
+                if matches!(name.as_str(), "len" | "__index_len") && args.len() == 1 {
+                    match &args[0].expr {
+                        Expr::ArrayLit { elements, .. } => {
+                            return Some(Interval::point(elements.len() as f64));
+                        }
+                        Expr::EnumArrayLit { entries, .. } => {
+                            return Some(Interval::point(entries.len() as f64));
+                        }
+                        Expr::StringLit { value, .. } => {
+                            return Some(Interval::point(value.len() as f64));
+                        }
+                        Expr::Path { segments: aseg, .. } if aseg.len() == 1 => {
+                            if let Some(iv) = env.get(&format!("__arr_len__{}", aseg[0])).copied() {
+                                return Some(iv);
+                            }
+                        }
+                        _ => {}
+                    }
                 }
                 if matches!(name.as_str(), "clamp" | "clamp_i64" | "clamp_f64") && args.len() == 3 {
                     let x = eval_expr_interval_inner(&args[0].expr, env, ctx)?;
@@ -2483,6 +2704,12 @@ fn verify_refinement_subtypes(f: &FnDecl, ctx: &RefinementCtx, diagnostics: &mut
     for (cname, &cval) in &ctx.const_vals {
         env.insert(cname.clone(), Interval::point(cval));
     }
+    for (ename, variants) in &ctx.unit_enums {
+        for (idx, vname) in variants.iter().enumerate() {
+            env.insert(format!("{ename}.{vname}"), Interval::point(idx as f64));
+        }
+    }
+    let empty_ints: BTreeMap<String, IntTypeInfo> = BTreeMap::new();
     let mut local_ranges: BTreeMap<String, (f64, f64)> = BTreeMap::new();
     for p in &f.params {
         let mut iv = if p.ty.name.starts_with('u') {
@@ -2493,6 +2720,17 @@ fn verify_refinement_subtypes(f: &FnDecl, ctx: &RefinementCtx, diagnostics: &mut
         } else {
             Interval::top()
         };
+        if ctx.resolve_int_type_info(&p.ty.name).is_some() {
+            env.insert(format!("__int_var__{}", p.name), Interval::point(1.0));
+        }
+        if let Some(vs) = ctx.unit_enums.get(&p.ty.name) {
+            if !vs.is_empty() {
+                env.insert(
+                    format!("__enum_max__{}", p.name),
+                    Interval::point((vs.len() - 1) as f64),
+                );
+            }
+        }
         if let Some((lo, hi)) = ctx.resolve_type_range(&p.ty) {
             iv = iv.meet(Interval { lo, hi });
             local_ranges.insert(p.name.clone(), (lo, hi));
@@ -2501,6 +2739,7 @@ fn verify_refinement_subtypes(f: &FnDecl, ctx: &RefinementCtx, diagnostics: &mut
     }
     for req in &f.requires {
         refine_interval_env(req, true, &mut env);
+        refine_discrete_ordinal_env(req, true, &mut env, &empty_ints, ctx);
     }
     let ret_range = f.ret_ty.as_ref().and_then(|rt| ctx.resolve_type_range(rt));
     let _ = verify_refinement_stmts(
@@ -2569,12 +2808,15 @@ fn check_expr_call_refinements(
             else_expr,
             ..
         } => {
+            let empty_ints: BTreeMap<String, IntTypeInfo> = BTreeMap::new();
             check_expr_call_refinements(cond, env, ctx, diagnostics);
             let mut te = env.clone();
             refine_interval_env(cond, true, &mut te);
+            refine_discrete_ordinal_env(cond, true, &mut te, &empty_ints, ctx);
             check_expr_call_refinements(then_expr, &te, ctx, diagnostics);
             let mut ee = env.clone();
             refine_interval_env(cond, false, &mut ee);
+            refine_discrete_ordinal_env(cond, false, &mut ee, &empty_ints, ctx);
             check_expr_call_refinements(else_expr, &ee, ctx, diagnostics);
         }
         Expr::StructInit {
@@ -2586,6 +2828,7 @@ fn check_expr_call_refinements(
                     for (fname, fexpr) in fields {
                         if let Some(iv) = eval_expr_interval_ctx(fexpr, env, ctx) {
                             field_env.insert(fname.clone(), iv);
+                            field_env.insert(format!("self.{fname}"), iv);
                         }
                     }
                     for inv in invs {
@@ -2630,6 +2873,21 @@ fn verify_refinement_stmts(
                 ..
             } => {
                 check_expr_call_refinements(init, env, ctx, diagnostics);
+                if let Some(t) = ty.as_deref() {
+                    if ctx.resolve_int_type_info(&t.name).is_some() {
+                        env.insert(format!("__int_var__{name}"), Interval::point(1.0));
+                    }
+                    if let Some(vs) = ctx.unit_enums.get(&t.name) {
+                        if !vs.is_empty() {
+                            env.insert(
+                                format!("__enum_max__{name}"),
+                                Interval::point((vs.len() - 1) as f64),
+                            );
+                        }
+                    }
+                } else if let Some(emax) = infer_expr_unit_enum_max(init, env, ctx) {
+                    env.insert(format!("__enum_max__{name}"), Interval::point(emax));
+                }
                 let val_iv = eval_expr_interval_ctx(init, env, ctx);
                 if let Some((lo, hi)) = ty.as_deref().and_then(|t| ctx.resolve_type_range(t)) {
                     local_ranges.insert(name.clone(), (lo, hi));
@@ -2655,9 +2913,11 @@ fn verify_refinement_stmts(
             Stmt::Guard {
                 cond, else_body, ..
             } => {
+                let empty_ints: BTreeMap<String, IntTypeInfo> = BTreeMap::new();
                 check_expr_call_refinements(cond, env, ctx, diagnostics);
                 let mut else_env = env.clone();
                 refine_interval_env(cond, false, &mut else_env);
+                refine_discrete_ordinal_env(cond, false, &mut else_env, &empty_ints, ctx);
                 verify_refinement_stmts(
                     else_body,
                     &mut else_env,
@@ -2668,10 +2928,12 @@ fn verify_refinement_stmts(
                     diagnostics,
                 );
                 refine_interval_env(cond, true, env);
+                refine_discrete_ordinal_env(cond, true, env, &empty_ints, ctx);
             }
-            Stmt::ErrDefer { expr, .. } => {
+            Stmt::ErrDefer { expr, .. } | Stmt::OkDefer { expr, .. } => {
                 check_expr_call_refinements(expr, env, ctx, diagnostics);
             }
+            Stmt::StaticIf { .. } | Stmt::StaticFor { .. } => {}
             Stmt::Assign {
                 target,
                 op,
@@ -2712,9 +2974,11 @@ fn verify_refinement_stmts(
                 else_body,
                 ..
             } => {
+                let empty_ints: BTreeMap<String, IntTypeInfo> = BTreeMap::new();
                 check_expr_call_refinements(cond, env, ctx, diagnostics);
                 let mut te = env.clone();
                 refine_interval_env(cond, true, &mut te);
+                refine_discrete_ordinal_env(cond, true, &mut te, &empty_ints, ctx);
                 let mut tr = local_ranges.clone();
                 let then_term = verify_refinement_stmts(
                     then_body,
@@ -2728,6 +2992,7 @@ fn verify_refinement_stmts(
 
                 let mut ee = env.clone();
                 refine_interval_env(cond, false, &mut ee);
+                refine_discrete_ordinal_env(cond, false, &mut ee, &empty_ints, ctx);
                 let mut er = local_ranges.clone();
                 let else_term = verify_refinement_stmts(
                     else_body,
@@ -3038,7 +3303,10 @@ fn check_stmts_loop_invariants(
                     return false;
                 }
             }
-            Stmt::ErrDefer { .. } => {}
+            Stmt::ErrDefer { .. }
+            | Stmt::OkDefer { .. }
+            | Stmt::StaticIf { .. }
+            | Stmt::StaticFor { .. } => {}
             Stmt::While {
                 cond,
                 invariant,
@@ -3341,14 +3609,39 @@ fn verify_callsite_preconditions_and_bounds(
     for (k, &v) in &ctx.const_vals {
         env.insert(k.clone(), Interval::point(v));
     }
+    for (ename, variants) in &ctx.unit_enums {
+        for (idx, vname) in variants.iter().enumerate() {
+            env.insert(format!("{ename}.{vname}"), Interval::point(idx as f64));
+        }
+    }
     let mut float_vars: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
     let mut int_types: BTreeMap<String, IntTypeInfo> = BTreeMap::new();
+    let mut array_lens: BTreeMap<String, usize> = BTreeMap::new();
     for p in &f.params {
         if matches!(p.ty.name.as_str(), "f64" | "f32") {
             float_vars.insert(p.name.clone());
         }
-        if let Some(info) = int_type_info(&p.ty.name) {
+        if let Some(info) = ctx.resolve_int_type_info(&p.ty.name) {
             int_types.insert(p.name.clone(), info);
+        }
+        if let Some(vs) = ctx.unit_enums.get(&p.ty.name) {
+            if !vs.is_empty() {
+                env.insert(
+                    format!("__enum_max__{}", p.name),
+                    Interval::point((vs.len() - 1) as f64),
+                );
+            }
+        }
+        if p.ty.name == "EnumArray" {
+            if let Some(TypeArg::Type(k)) = p.ty.args.first() {
+                if let Some(vs) = ctx.unit_enums.get(&k.name) {
+                    array_lens.insert(p.name.clone(), vs.len());
+                    env.insert(
+                        format!("__arr_len__{}", p.name),
+                        Interval::point(vs.len() as f64),
+                    );
+                }
+            }
         }
         if let Some((lo, hi)) = ctx.resolve_type_range(&p.ty) {
             env.insert(p.name.clone(), Interval { lo, hi });
@@ -3372,6 +3665,7 @@ fn verify_callsite_preconditions_and_bounds(
     }
     for req in &f.requires {
         refine_interval_env(req, true, &mut env);
+        refine_discrete_ordinal_env(req, true, &mut env, &int_types, ctx);
     }
     // SPARK vacuous-contract check (`E0514`): detect contradictory `requires` preconditions
     // that leave no feasible input state (e.g. `requires x > 10 && x < 5` or `u < 0` on `u8`).
@@ -3417,7 +3711,6 @@ fn verify_callsite_preconditions_and_bounds(
                 )
             })
     });
-    let mut array_lens: BTreeMap<String, usize> = BTreeMap::new();
     check_stmts_precond_bounds(
         &f.body,
         &mut env,
@@ -3487,10 +3780,32 @@ fn check_stmts_precond_bounds(
                 }
                 if let Expr::ArrayLit { elements, .. } = init.as_ref() {
                     array_lens.insert(name.clone(), elements.len());
+                    env.insert(
+                        format!("__arr_len__{name}"),
+                        Interval::point(elements.len() as f64),
+                    );
                 } else if let Expr::EnumArrayLit { entries, .. } = init.as_ref() {
                     array_lens.insert(name.clone(), entries.len());
+                    env.insert(
+                        format!("__arr_len__{name}"),
+                        Interval::point(entries.len() as f64),
+                    );
+                } else if let Expr::StringLit { value, .. } = init.as_ref() {
+                    env.insert(
+                        format!("__arr_len__{name}"),
+                        Interval::point(value.len() as f64),
+                    );
                 } else if let Some(iv) = eval_expr_interval_ctx(init, env, ctx) {
                     env.insert(name.clone(), iv);
+                }
+                if let Some(emax) = ty
+                    .as_deref()
+                    .and_then(|t| ctx.unit_enums.get(&t.name))
+                    .filter(|vs| !vs.is_empty())
+                    .map(|vs| (vs.len() - 1) as f64)
+                    .or_else(|| infer_expr_unit_enum_max(init, env, ctx))
+                {
+                    env.insert(format!("__enum_max__{name}"), Interval::point(emax));
                 }
                 widen_expr_inout_mutations(init, env, ctx);
             }
@@ -3620,6 +3935,13 @@ fn check_stmts_precond_bounds(
                                 ));
                             } else {
                                 refine_interval_env(&args[0].expr, true, env);
+                                refine_discrete_ordinal_env(
+                                    &args[0].expr,
+                                    true,
+                                    env,
+                                    int_types,
+                                    ctx,
+                                );
                             }
                         } else if segments.len() == 1
                             && segments[0] == "unreachable"
@@ -3639,7 +3961,8 @@ fn check_stmts_precond_bounds(
             }
             Stmt::Return { expr: Some(v), .. }
             | Stmt::Defer { expr: v, .. }
-            | Stmt::ErrDefer { expr: v, .. } => {
+            | Stmt::ErrDefer { expr: v, .. }
+            | Stmt::OkDefer { expr: v, .. } => {
                 check_expr_precond_bounds(
                     v,
                     env,
@@ -3664,6 +3987,7 @@ fn check_stmts_precond_bounds(
                 );
                 let mut else_env = env.clone();
                 refine_interval_env(cond, false, &mut else_env);
+                refine_discrete_ordinal_env(cond, false, &mut else_env, int_types, ctx);
                 check_stmts_precond_bounds(
                     else_body,
                     &mut else_env,
@@ -3675,6 +3999,7 @@ fn check_stmts_precond_bounds(
                     diagnostics,
                 );
                 refine_interval_env(cond, true, env);
+                refine_discrete_ordinal_env(cond, true, env, int_types, ctx);
             }
             Stmt::If {
                 cond,
@@ -3721,6 +4046,7 @@ fn check_stmts_precond_bounds(
                     {
                         let mut tenv = cur_env.clone();
                         refine_interval_env(cur_cond, true, &mut tenv);
+                        refine_discrete_ordinal_env(cur_cond, true, &mut tenv, int_types, ctx);
                         if cond_pred == Some(false) {
                             tenv.insert("__unreachable".to_string(), Interval { lo: 1.0, hi: 0.0 });
                         }
@@ -3742,6 +4068,7 @@ fn check_stmts_precond_bounds(
                         break;
                     }
                     refine_interval_env(cur_cond, false, &mut cur_env);
+                    refine_discrete_ordinal_env(cur_cond, false, &mut cur_env, int_types, ctx);
                     if cond_pred == Some(true) {
                         cur_env.insert("__unreachable".to_string(), Interval { lo: 1.0, hi: 0.0 });
                     }
@@ -4118,6 +4445,17 @@ fn check_expr_precond_bounds(
             if let Expr::Path { segments, .. } = callee.as_ref() {
                 if segments.len() == 1 {
                     let fname = &segments[0];
+                    if matches!(fname.as_str(), "succ" | "pred") && args.len() == 1 {
+                        check_ordinal_succ_pred_bounds(
+                            fname,
+                            &args[0].expr,
+                            *span,
+                            env,
+                            int_types,
+                            ctx,
+                            diagnostics,
+                        );
+                    }
                     if let Some((pnames, reqs)) = ctx.fn_requires.get(fname) {
                         let mut cenv: BTreeMap<String, Interval> = BTreeMap::new();
                         for (k, &v) in &ctx.const_vals {
@@ -4149,6 +4487,77 @@ fn check_expr_precond_bounds(
                                     ));
                                 }
                             }
+                        }
+                    }
+                }
+            }
+        }
+        Expr::MethodCall {
+            receiver,
+            method,
+            args,
+            span,
+        } => {
+            check_expr_precond_bounds(
+                receiver,
+                env,
+                array_lens,
+                float_vars,
+                int_types,
+                ctx,
+                diagnostics,
+            );
+            for a in args {
+                check_expr_precond_bounds(
+                    &a.expr,
+                    env,
+                    array_lens,
+                    float_vars,
+                    int_types,
+                    ctx,
+                    diagnostics,
+                );
+            }
+            if let Some((pnames, reqs)) = ctx.fn_requires.get(method) {
+                let mut cenv: BTreeMap<String, Interval> = BTreeMap::new();
+                for (k, &v) in &ctx.const_vals {
+                    cenv.insert(k.clone(), Interval::point(v));
+                }
+                for (ename, variants) in &ctx.unit_enums {
+                    for (idx, vname) in variants.iter().enumerate() {
+                        cenv.insert(format!("{ename}.{vname}"), Interval::point(idx as f64));
+                    }
+                }
+                let mut bound_any = false;
+                if let Some(self_name) = pnames.first() {
+                    if let Some(iv) = eval_expr_interval_ctx(receiver, env, ctx) {
+                        cenv.insert(self_name.clone(), iv);
+                        bound_any = true;
+                    }
+                }
+                for (i, a) in args.iter().enumerate() {
+                    let target_name = if let Some(lbl) = &a.label {
+                        Some(lbl.as_str())
+                    } else {
+                        pnames.get(i + 1).map(|s| s.as_str())
+                    };
+                    if let Some(pname) = target_name {
+                        if let Some(iv) = eval_expr_interval_ctx(&a.expr, env, ctx) {
+                            cenv.insert(pname.to_string(), iv);
+                            bound_any = true;
+                        }
+                    }
+                }
+                if bound_any {
+                    for req in reqs {
+                        if check_interval_predicate(req, &cenv) == Some(false) {
+                            diagnostics.push(Diagnostic::error(
+                                "E0507",
+                                format!(
+                                    "inter-procedural precondition violation: call to `{method}` statically violates its `requires` contract"
+                                ),
+                                *span,
+                            ));
                         }
                     }
                 }
@@ -4499,6 +4908,12 @@ fn collect_expr_flow(
                 }
             }
         }
+        Expr::MethodCall { receiver, args, .. } => {
+            collect_expr_flow(receiver, var_deps, out);
+            for a in args {
+                collect_expr_flow(&a.expr, var_deps, out);
+            }
+        }
         Expr::Index {
             receiver, index, ..
         } => {
@@ -4739,5 +5154,1069 @@ pub fn verify_smtlib2_with_z3(query: &str) -> Option<bool> {
         "unsat" => Some(true),
         "sat" => Some(false),
         _ => None,
+    }
+}
+
+fn infer_expr_unit_enum_max(
+    expr: &Expr,
+    env: &BTreeMap<String, Interval>,
+    ctx: &RefinementCtx,
+) -> Option<f64> {
+    match expr {
+        Expr::Path { segments, .. } if segments.len() == 1 => env
+            .get(&format!("__enum_max__{}", segments[0]))
+            .map(|iv| iv.hi),
+        Expr::Path { segments, .. } if segments.len() == 2 => ctx
+            .unit_enums
+            .get(&segments[0])
+            .filter(|vs| !vs.is_empty())
+            .map(|vs| (vs.len() - 1) as f64),
+        Expr::Call { callee, args, .. } if args.len() == 1 => {
+            let Expr::Path { segments, .. } = callee.as_ref() else {
+                return None;
+            };
+            if segments.len() != 1 {
+                return None;
+            }
+            match segments[0].as_str() {
+                "succ" | "pred" => infer_expr_unit_enum_max(&args[0].expr, env, ctx),
+                "low" | "high" => match &args[0].expr {
+                    Expr::Path { segments: tseg, .. } if tseg.len() == 1 => ctx
+                        .unit_enums
+                        .get(&tseg[0])
+                        .filter(|vs| !vs.is_empty())
+                        .map(|vs| (vs.len() - 1) as f64),
+                    _ => None,
+                },
+                _ => None,
+            }
+        }
+        _ => None,
+    }
+}
+
+fn refine_discrete_ordinal_env(
+    expr: &Expr,
+    truth: bool,
+    env: &mut BTreeMap<String, Interval>,
+    int_types: &BTreeMap<String, IntTypeInfo>,
+    ctx: &RefinementCtx,
+) {
+    if let Expr::UnaryNot { inner, .. } = expr {
+        refine_discrete_ordinal_env(inner, !truth, env, int_types, ctx);
+        return;
+    }
+    let Expr::Binary { op, lhs, rhs, .. } = expr else {
+        return;
+    };
+    if *op == BinOp::And && truth {
+        refine_discrete_ordinal_env(lhs, true, env, int_types, ctx);
+        refine_discrete_ordinal_env(rhs, true, env, int_types, ctx);
+        return;
+    }
+    if *op == BinOp::Or && !truth {
+        refine_discrete_ordinal_env(lhs, false, env, int_types, ctx);
+        refine_discrete_ordinal_env(rhs, false, env, int_types, ctx);
+        return;
+    }
+    let eff_op = if truth {
+        *op
+    } else {
+        match op {
+            BinOp::Lt => BinOp::GtEq,
+            BinOp::LtEq => BinOp::Gt,
+            BinOp::Gt => BinOp::LtEq,
+            BinOp::GtEq => BinOp::Lt,
+            BinOp::Eq => BinOp::NotEq,
+            BinOp::NotEq => BinOp::Eq,
+            _ => return,
+        }
+    };
+
+    let eval_point_int = |e: &Expr, env: &BTreeMap<String, Interval>| -> Option<f64> {
+        let iv = eval_expr_interval_ctx(e, env, ctx)?;
+        if (iv.lo - iv.hi).abs() < 1e-9 && iv.lo.is_finite() && (iv.lo.fract()).abs() < 1e-9 {
+            Some(iv.lo.round())
+        } else {
+            None
+        }
+    };
+    let extract_var = |e: &Expr| -> Option<String> {
+        match e {
+            Expr::Path { segments, .. } if segments.len() == 1 => Some(segments[0].clone()),
+            Expr::Call { callee, args, .. }
+                if args.len() == 1
+                    && matches!(
+                        callee.as_ref(),
+                        Expr::Path { segments, .. } if segments.len() == 1 && segments[0] == "ord"
+                    ) =>
+            {
+                match &args[0].expr {
+                    Expr::Path { segments, .. } if segments.len() == 1 => Some(segments[0].clone()),
+                    _ => None,
+                }
+            }
+            _ => None,
+        }
+    };
+
+    let apply = |vname: String, op: BinOp, c: f64, env: &mut BTreeMap<String, Interval>| {
+        let is_discrete = int_types.contains_key(&vname)
+            || env.contains_key(&format!("__enum_max__{vname}"))
+            || env.contains_key(&format!("__int_var__{vname}"));
+        if !is_discrete {
+            return;
+        }
+        let cur = env.get(&vname).copied().unwrap_or_else(Interval::top);
+        let next = match op {
+            BinOp::Lt => cur.meet(Interval {
+                lo: f64::NEG_INFINITY,
+                hi: c - 1.0,
+            }),
+            BinOp::LtEq => cur.meet(Interval {
+                lo: f64::NEG_INFINITY,
+                hi: c,
+            }),
+            BinOp::Gt => cur.meet(Interval {
+                lo: c + 1.0,
+                hi: f64::INFINITY,
+            }),
+            BinOp::GtEq => cur.meet(Interval {
+                lo: c,
+                hi: f64::INFINITY,
+            }),
+            BinOp::Eq => cur.meet(Interval::point(c)),
+            BinOp::NotEq => {
+                let mut adj = cur;
+                if (adj.hi - c).abs() < 1e-9 {
+                    adj.hi = c - 1.0;
+                }
+                if (adj.lo - c).abs() < 1e-9 {
+                    adj.lo = c + 1.0;
+                }
+                adj
+            }
+            _ => cur,
+        };
+        env.insert(vname, next);
+    };
+
+    if let (Some(v), Some(c)) = (extract_var(lhs), eval_point_int(rhs, env)) {
+        apply(v, eff_op, c, env);
+    } else if let (Some(c), Some(v)) = (eval_point_int(lhs, env), extract_var(rhs)) {
+        let flipped = match eff_op {
+            BinOp::Lt => BinOp::Gt,
+            BinOp::LtEq => BinOp::GtEq,
+            BinOp::Gt => BinOp::Lt,
+            BinOp::GtEq => BinOp::LtEq,
+            other => other,
+        };
+        apply(v, flipped, c, env);
+    }
+}
+
+fn check_ordinal_succ_pred_bounds(
+    fname: &str,
+    arg: &Expr,
+    span: Span,
+    env: &BTreeMap<String, Interval>,
+    int_types: &BTreeMap<String, IntTypeInfo>,
+    ctx: &RefinementCtx,
+    diagnostics: &mut Vec<Diagnostic>,
+) {
+    let iv = eval_expr_interval_ctx(arg, env, ctx);
+    if let Some(emax) = infer_expr_unit_enum_max(arg, env, ctx) {
+        if fname == "succ" {
+            let safe = iv.is_some_and(|v| v.hi <= emax - 1.0);
+            if !safe {
+                diagnostics.push(Diagnostic::error(
+                    "E0521",
+                    format!(
+                        "ordinal AoRTE overflow: `succ(...)` is not statically proven `< high` (ordinal interval {:?}, max ordinal `{emax}`)",
+                        iv.map(|v| (v.lo, v.hi))
+                    ),
+                    span,
+                ));
+            }
+        } else {
+            let safe = iv.is_some_and(|v| v.lo >= 1.0);
+            if !safe {
+                diagnostics.push(Diagnostic::error(
+                    "E0521",
+                    format!(
+                        "ordinal AoRTE underflow: `pred(...)` is not statically proven `> low` (ordinal interval {:?}, min ordinal `0`)",
+                        iv.map(|v| (v.lo, v.hi))
+                    ),
+                    span,
+                ));
+            }
+        }
+        return;
+    }
+
+    if let Some(info) = infer_int_type(arg, int_types) {
+        let exact = eval_const_i128(arg);
+        if fname == "succ" {
+            let bad = exact.is_some_and(|c| c >= info.max)
+                || (info.bits < 64 && iv.is_some_and(|v| v.hi > (info.max - 1) as f64));
+            if bad {
+                diagnostics.push(Diagnostic::error(
+                    "E0521",
+                    format!(
+                        "ordinal AoRTE overflow: `succ(...)` on `{}` is not proven `< {}` (interval {:?})",
+                        info.name,
+                        info.max,
+                        iv.map(|v| (v.lo, v.hi))
+                    ),
+                    span,
+                ));
+            }
+        } else {
+            let bad = exact.is_some_and(|c| c <= info.min)
+                || (info.bits < 64 && iv.is_some_and(|v| v.lo < (info.min + 1) as f64));
+            if bad {
+                diagnostics.push(Diagnostic::error(
+                    "E0521",
+                    format!(
+                        "ordinal AoRTE underflow: `pred(...)` on `{}` is not proven `> {}` (interval {:?})",
+                        info.name,
+                        info.min,
+                        iv.map(|v| (v.lo, v.hi))
+                    ),
+                    span,
+                ));
+            }
+        }
+    }
+}
+
+fn qualify_type_inv_for_param(expr: &Expr, pname: &str, fields: &[String]) -> Expr {
+    let rec = |e: &Expr| qualify_type_inv_for_param(e, pname, fields);
+    match expr {
+        Expr::Path { segments, span } if segments.len() == 1 => {
+            if fields.contains(&segments[0]) {
+                Expr::Path {
+                    segments: vec![pname.to_string(), segments[0].clone()],
+                    span: *span,
+                }
+            } else {
+                expr.clone()
+            }
+        }
+        Expr::Path { segments, span } if segments.len() == 2 && segments[0] == "self" => {
+            Expr::Path {
+                segments: vec![pname.to_string(), segments[1].clone()],
+                span: *span,
+            }
+        }
+        Expr::FieldAccess {
+            receiver,
+            field,
+            span,
+        } => {
+            if matches!(
+                receiver.as_ref(),
+                Expr::Path { segments, .. } if segments.len() == 1 && segments[0] == "self"
+            ) {
+                Expr::Path {
+                    segments: vec![pname.to_string(), field.clone()],
+                    span: *span,
+                }
+            } else {
+                Expr::FieldAccess {
+                    receiver: Box::new(rec(receiver)),
+                    field: field.clone(),
+                    span: *span,
+                }
+            }
+        }
+        Expr::Binary { op, lhs, rhs, span } => Expr::Binary {
+            op: *op,
+            lhs: Box::new(rec(lhs)),
+            rhs: Box::new(rec(rhs)),
+            span: *span,
+        },
+        Expr::UnaryNeg { inner, span } => Expr::UnaryNeg {
+            inner: Box::new(rec(inner)),
+            span: *span,
+        },
+        Expr::UnaryNot { inner, span } => Expr::UnaryNot {
+            inner: Box::new(rec(inner)),
+            span: *span,
+        },
+        Expr::Call {
+            callee,
+            type_args,
+            args,
+            span,
+        } => Expr::Call {
+            callee: Box::new(rec(callee)),
+            type_args: type_args.clone(),
+            args: args
+                .iter()
+                .map(|a| CallArg {
+                    label: a.label.clone(),
+                    mode: a.mode,
+                    expr: rec(&a.expr),
+                    span: a.span,
+                })
+                .collect(),
+            span: *span,
+        },
+        Expr::MethodCall {
+            receiver,
+            method,
+            args,
+            span,
+        } => Expr::MethodCall {
+            receiver: Box::new(rec(receiver)),
+            method: method.clone(),
+            args: args
+                .iter()
+                .map(|a| CallArg {
+                    label: a.label.clone(),
+                    mode: a.mode,
+                    expr: rec(&a.expr),
+                    span: a.span,
+                })
+                .collect(),
+            span: *span,
+        },
+        _ => expr.clone(),
+    }
+}
+
+#[derive(Clone)]
+struct InoutInvState {
+    vars: Vec<String>,
+    edges: Vec<(usize, usize, i64)>,
+    call_terms: Vec<(String, Vec<usize>, usize)>,
+    linear_env: BTreeMap<String, CalcLinearForm>,
+    assumed_nonneg: Vec<CalcLinearForm>,
+    iv_env: BTreeMap<String, Interval>,
+    fresh_counter: usize,
+}
+
+impl InoutInvState {
+    fn var_form(&mut self, key: &str) -> CalcLinearForm {
+        if let Some(f) = self.linear_env.get(key) {
+            return f.clone();
+        }
+        let idx = omega_var_idx(key, &mut self.vars);
+        let mut coeffs = BTreeMap::new();
+        coeffs.insert(idx, 1);
+        let f = CalcLinearForm { const_c: 0, coeffs };
+        self.linear_env.insert(key.to_string(), f.clone());
+        f
+    }
+
+    fn havoc_var(&mut self, key: &str) -> usize {
+        self.fresh_counter += 1;
+        let sym = format!("{key}#{}", self.fresh_counter);
+        let idx = omega_var_idx(&sym, &mut self.vars);
+        let mut coeffs = BTreeMap::new();
+        coeffs.insert(idx, 1);
+        self.linear_env
+            .insert(key.to_string(), CalcLinearForm { const_c: 0, coeffs });
+        self.iv_env.insert(key.to_string(), Interval::top());
+        idx
+    }
+
+    fn eval_linear_expr(&mut self, expr: &Expr) -> Option<CalcLinearForm> {
+        match expr {
+            Expr::IntLit { value, .. } => Some(CalcLinearForm {
+                const_c: *value as i128,
+                coeffs: BTreeMap::new(),
+            }),
+            Expr::Path { segments, .. } if segments.len() == 1 => {
+                if let Some(&cv) = self
+                    .iv_env
+                    .get(&segments[0])
+                    .filter(|iv| iv.lo == iv.hi && iv.lo.is_finite() && iv.lo.fract().abs() < 1e-9)
+                {
+                    if !self.linear_env.contains_key(&segments[0]) {
+                        return Some(CalcLinearForm {
+                            const_c: cv.lo.round() as i128,
+                            coeffs: BTreeMap::new(),
+                        });
+                    }
+                }
+                Some(self.var_form(&segments[0]))
+            }
+            Expr::Path { segments, .. } if segments.len() == 2 => {
+                Some(self.var_form(&format!("{}.{}", segments[0], segments[1])))
+            }
+            Expr::FieldAccess {
+                receiver, field, ..
+            } => {
+                if let Expr::Path { segments, .. } = receiver.as_ref() {
+                    if segments.len() == 1 {
+                        return Some(self.var_form(&format!("{}.{field}", segments[0])));
+                    }
+                }
+                None
+            }
+            Expr::UnaryNeg { inner, .. } => {
+                let sub = self.eval_linear_expr(inner)?;
+                let mut out = CalcLinearForm::default();
+                out.add_scaled(&sub, -1);
+                Some(out)
+            }
+            Expr::Call { callee, args, .. } if args.len() == 1 => {
+                let Expr::Path { segments, .. } = callee.as_ref() else {
+                    return None;
+                };
+                if segments.len() != 1 {
+                    return None;
+                }
+                match segments[0].as_str() {
+                    "ord" => self.eval_linear_expr(&args[0].expr),
+                    "succ" => {
+                        let mut f = self.eval_linear_expr(&args[0].expr)?;
+                        f.const_c = f.const_c.saturating_add(1);
+                        Some(f)
+                    }
+                    "pred" => {
+                        let mut f = self.eval_linear_expr(&args[0].expr)?;
+                        f.const_c = f.const_c.saturating_sub(1);
+                        Some(f)
+                    }
+                    _ => None,
+                }
+            }
+            Expr::Binary { op, lhs, rhs, .. } => match op {
+                BinOp::Add => {
+                    let mut l = self.eval_linear_expr(lhs)?;
+                    let r = self.eval_linear_expr(rhs)?;
+                    l.add_scaled(&r, 1);
+                    Some(l)
+                }
+                BinOp::Sub => {
+                    let mut l = self.eval_linear_expr(lhs)?;
+                    let r = self.eval_linear_expr(rhs)?;
+                    l.add_scaled(&r, -1);
+                    Some(l)
+                }
+                BinOp::Mul => {
+                    let l = self.eval_linear_expr(lhs)?;
+                    let r = self.eval_linear_expr(rhs)?;
+                    if l.coeffs.is_empty() {
+                        let mut out = CalcLinearForm::default();
+                        out.add_scaled(&r, l.const_c);
+                        Some(out)
+                    } else if r.coeffs.is_empty() {
+                        let mut out = CalcLinearForm::default();
+                        out.add_scaled(&l, r.const_c);
+                        Some(out)
+                    } else {
+                        None
+                    }
+                }
+                _ => None,
+            },
+            _ => None,
+        }
+    }
+
+    fn assume_fact(&mut self, expr: &Expr, truth: bool) {
+        if let Expr::UnaryNot { inner, .. } = expr {
+            self.assume_fact(inner, !truth);
+            return;
+        }
+        refine_interval_env(expr, truth, &mut self.iv_env);
+        let Expr::Binary { op, lhs, rhs, .. } = expr else {
+            return;
+        };
+        if *op == BinOp::And && truth {
+            self.assume_fact(lhs, true);
+            self.assume_fact(rhs, true);
+            return;
+        }
+        if *op == BinOp::Or && !truth {
+            self.assume_fact(lhs, false);
+            self.assume_fact(rhs, false);
+            return;
+        }
+        let eff_op = if truth {
+            *op
+        } else {
+            match op {
+                BinOp::Gt => BinOp::LtEq,
+                BinOp::GtEq => BinOp::Lt,
+                BinOp::Lt => BinOp::GtEq,
+                BinOp::LtEq => BinOp::Gt,
+                BinOp::Eq => BinOp::NotEq,
+                BinOp::NotEq => BinOp::Eq,
+                _ => return,
+            }
+        };
+
+        let (Some(lf), Some(rf)) = (self.eval_linear_expr(lhs), self.eval_linear_expr(rhs)) else {
+            collect_omega_fact(
+                expr,
+                truth,
+                &mut self.vars,
+                &mut self.edges,
+                &mut self.call_terms,
+            );
+            return;
+        };
+        // Encode `nonneg >= 0` linear form AND add direct 1/2-variable difference edges when applicable!
+        let push_nonneg = |mut f: CalcLinearForm, st: &mut Self| {
+            // Check if `f` is `u - v + c >= 0` (`u - v >= -c`) or `u + c >= 0` (`u - 0 >= -c`) or `-v + c >= 0` (`0 - v >= -c`)
+            let pos: Vec<(usize, i128)> = f
+                .coeffs
+                .iter()
+                .filter(|(_, &k)| k > 0)
+                .map(|(&v, &k)| (v, k))
+                .collect();
+            let neg: Vec<(usize, i128)> = f
+                .coeffs
+                .iter()
+                .filter(|(_, &k)| k < 0)
+                .map(|(&v, &k)| (v, -k))
+                .collect();
+            if pos.len() <= 1
+                && neg.len() <= 1
+                && pos.first().is_none_or(|(_, k)| *k == 1)
+                && neg.first().is_none_or(|(_, k)| *k == 1)
+            {
+                let u = pos.first().map_or(0, |(v, _)| *v);
+                let v = neg.first().map_or(0, |(v, _)| *v);
+                let rhs_lb = (-f.const_c).clamp(i64::MIN as i128, i64::MAX as i128) as i64;
+                st.edges.push((u, v, rhs_lb));
+            }
+            st.assumed_nonneg.push(std::mem::take(&mut f));
+        };
+
+        match eff_op {
+            BinOp::GtEq => {
+                let mut f = lf;
+                f.add_scaled(&rf, -1);
+                push_nonneg(f, self);
+            }
+            BinOp::Gt => {
+                let mut f = lf;
+                f.add_scaled(&rf, -1);
+                f.const_c = f.const_c.saturating_sub(1);
+                push_nonneg(f, self);
+            }
+            BinOp::LtEq => {
+                let mut f = rf;
+                f.add_scaled(&lf, -1);
+                push_nonneg(f, self);
+            }
+            BinOp::Lt => {
+                let mut f = rf;
+                f.add_scaled(&lf, -1);
+                f.const_c = f.const_c.saturating_sub(1);
+                push_nonneg(f, self);
+            }
+            BinOp::Eq => {
+                let mut f1 = lf.clone();
+                f1.add_scaled(&rf, -1);
+                let mut f2 = rf;
+                f2.add_scaled(&lf, -1);
+                push_nonneg(f1, self);
+                push_nonneg(f2, self);
+            }
+            _ => {}
+        }
+    }
+
+    fn proves_predicate(&mut self, pred: &Expr) -> bool {
+        let mut conjuncts = Vec::new();
+        flatten_conjuncts(pred, &mut conjuncts);
+        let (reach, infeasible) =
+            build_omega_cc_closure(self.vars.len(), &self.edges, &self.call_terms);
+        if infeasible {
+            return true;
+        }
+        // Also check infeasible interval state (dead branch)
+        if self
+            .iv_env
+            .iter()
+            .any(|(k, iv)| !k.starts_with("__") && iv.is_empty())
+        {
+            return true;
+        }
+
+        'conj: for gc in &conjuncts {
+            if check_interval_predicate(gc, &self.iv_env) == Some(true) {
+                continue;
+            }
+            if let Expr::Binary { op, lhs, rhs, .. } = gc {
+                if *op == BinOp::Or && (self.proves_predicate(lhs) || self.proves_predicate(rhs)) {
+                    continue;
+                }
+                if let (Some(lf), Some(rf)) =
+                    (self.eval_linear_expr(lhs), self.eval_linear_expr(rhs))
+                {
+                    let form_ge =
+                        |diff: &CalcLinearForm, req_lb: i128, assumed: &[CalcLinearForm]| {
+                            if diff.min_lower_bound(&reach).is_some_and(|b| b >= req_lb) {
+                                return true;
+                            }
+                            for f in assumed {
+                                let mut rem = diff.clone();
+                                rem.add_scaled(f, -1);
+                                if rem.min_lower_bound(&reach).is_some_and(|b| b >= req_lb) {
+                                    return true;
+                                }
+                            }
+                            false
+                        };
+
+                    let mut diff_lr = lf.clone();
+                    diff_lr.add_scaled(&rf, -1);
+                    let mut diff_rl = rf;
+                    diff_rl.add_scaled(&lf, -1);
+
+                    let ok = match op {
+                        BinOp::GtEq => form_ge(&diff_lr, 0, &self.assumed_nonneg),
+                        BinOp::Gt => form_ge(&diff_lr, 1, &self.assumed_nonneg),
+                        BinOp::LtEq => form_ge(&diff_rl, 0, &self.assumed_nonneg),
+                        BinOp::Lt => form_ge(&diff_rl, 1, &self.assumed_nonneg),
+                        BinOp::Eq => {
+                            form_ge(&diff_lr, 0, &self.assumed_nonneg)
+                                && form_ge(&diff_rl, 0, &self.assumed_nonneg)
+                        }
+                        _ => false,
+                    };
+                    if ok {
+                        continue 'conj;
+                    }
+                }
+            }
+            return false;
+        }
+        true
+    }
+}
+
+/// D-inspired struct `type invariant { ... }` preservation proof (`E0504`) across functions and
+/// `impl` methods accepting `inout self: T` or `inout p: T`.
+/// Assumes `T`'s invariants on entry (alongside `f.requires`), tracks field mutations across
+/// straight-line code, `if/else`, and `guard`, and emits `E0504` if any exit path fails to
+/// re-establish `T`'s invariants.
+fn verify_inout_type_invariants(
+    f: &FnDecl,
+    ctx: &RefinementCtx,
+    diagnostics: &mut Vec<Diagnostic>,
+) {
+    if f.is_ghost {
+        return;
+    }
+    // Collect `(param_name, struct_type_name, qualified_invariant_goals)`
+    let mut tracked: Vec<(String, String, Vec<Expr>)> = Vec::new();
+    let mut any_body_mutates_param = BTreeMap::<String, bool>::new();
+    fn body_touches_root(stmts: &[Stmt], root: &str) -> bool {
+        fn expr_touches_inout_root(e: &Expr, root: &str) -> bool {
+            match e {
+                Expr::Call { args, .. } => args.iter().any(|a| {
+                    (a.mode == ArgMode::Inout
+                        && matches!(&a.expr, Expr::Path { segments, .. } if segments.first().is_some_and(|s| s == root)))
+                        || expr_touches_inout_root(&a.expr, root)
+                }),
+                Expr::MethodCall { receiver, args, .. } => {
+                    matches!(receiver.as_ref(), Expr::Path { segments, .. } if segments.first().is_some_and(|s| s == root))
+                        || expr_touches_inout_root(receiver, root)
+                        || args.iter().any(|a| expr_touches_inout_root(&a.expr, root))
+                }
+                Expr::Binary { lhs, rhs, .. } => {
+                    expr_touches_inout_root(lhs, root) || expr_touches_inout_root(rhs, root)
+                }
+                _ => false,
+            }
+        }
+        stmts.iter().any(|st| match st {
+            Stmt::Assign { target, .. } => {
+                target == root || target.split_once('.').is_some_and(|(r, _)| r == root)
+            }
+            Stmt::Expr { expr, .. } => expr_touches_inout_root(expr, root),
+            Stmt::If {
+                then_body,
+                else_body,
+                ..
+            } => body_touches_root(then_body, root) || body_touches_root(else_body, root),
+            Stmt::Guard { else_body, .. } => body_touches_root(else_body, root),
+            Stmt::While { body, .. } | Stmt::ForRange { body, .. } | Stmt::ForIn { body, .. } => {
+                body_touches_root(body, root)
+            }
+            Stmt::Match { arms, .. } => arms.iter().any(|a| body_touches_root(&a.body, root)),
+            _ => false,
+        })
+    }
+
+    for p in &f.params {
+        if p.mode == ParamMode::Inout {
+            if let Some(invs) = ctx.type_invariants.get(&p.ty.name) {
+                let fields = ctx
+                    .struct_field_names
+                    .get(&p.ty.name)
+                    .cloned()
+                    .unwrap_or_default();
+                let goals: Vec<Expr> = invs
+                    .iter()
+                    .map(|inv| qualify_type_inv_for_param(inv, &p.name, &fields))
+                    .collect();
+                any_body_mutates_param.insert(p.name.clone(), body_touches_root(&f.body, &p.name));
+                tracked.push((p.name.clone(), p.ty.name.clone(), goals));
+            }
+        }
+    }
+    if tracked.is_empty() || !any_body_mutates_param.values().any(|&b| b) {
+        return;
+    }
+
+    let mut init_state = InoutInvState {
+        vars: vec!["$0".to_string()],
+        edges: Vec::new(),
+        call_terms: Vec::new(),
+        linear_env: BTreeMap::new(),
+        assumed_nonneg: Vec::new(),
+        iv_env: BTreeMap::new(),
+        fresh_counter: 0,
+    };
+    for (k, &v) in &ctx.const_vals {
+        init_state.iv_env.insert(k.clone(), Interval::point(v));
+    }
+    for p in &f.params {
+        let _ = init_state.var_form(&p.name);
+        if let Some((lo, hi)) = ctx.resolve_type_range(&p.ty) {
+            init_state
+                .iv_env
+                .insert(p.name.clone(), Interval { lo, hi });
+            let u = omega_var_idx(&p.name, &mut init_state.vars);
+            if lo.is_finite() {
+                init_state.edges.push((u, 0, lo.ceil() as i64));
+            }
+            if hi.is_finite() {
+                init_state.edges.push((0, u, -(hi.floor() as i64)));
+            }
+        }
+        if let Some(fields) = ctx.struct_field_names.get(&p.ty.name) {
+            for fld in fields {
+                let _ = init_state.var_form(&format!("{}.{fld}", p.name));
+            }
+        }
+    }
+    // Seed pre-state type invariants of all `inout` invariant parameters AND `f.requires`!
+    for (_, _, goals) in &tracked {
+        for g in goals {
+            init_state.assume_fact(g, true);
+        }
+    }
+    for req in &f.requires {
+        init_state.assume_fact(req, true);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn walk_inout_inv_stmts(
+        stmts: &[Stmt],
+        state: &mut InoutInvState,
+        tracked: &[(String, String, Vec<Expr>)],
+        ctx: &RefinementCtx,
+        fn_name: &str,
+        fn_span: Span,
+        reported: &mut std::collections::BTreeSet<(String, usize, usize)>,
+        diagnostics: &mut Vec<Diagnostic>,
+    ) -> bool {
+        let check_exit = |st_state: &mut InoutInvState,
+                          exit_span: Span,
+                          reported: &mut std::collections::BTreeSet<(String, usize, usize)>,
+                          diagnostics: &mut Vec<Diagnostic>| {
+            for (pname, tname, goals) in tracked {
+                for g in goals {
+                    if !st_state.proves_predicate(g)
+                        && reported.insert((tname.clone(), exit_span.line, exit_span.col))
+                    {
+                        diagnostics.push(Diagnostic::error(
+                            "E0504",
+                            format!(
+                                "type invariant violation on `{tname}` in `{fn_name}`: mutation of `inout {pname}` is not proven to preserve `invariant` clause"
+                            ),
+                            exit_span,
+                        ));
+                    }
+                }
+            }
+        };
+
+        for st in stmts {
+            match st {
+                Stmt::Let { name, init, .. } => {
+                    if let Some(lf) = state.eval_linear_expr(init) {
+                        state.linear_env.insert(name.clone(), lf);
+                    } else {
+                        let _ = state.havoc_var(name);
+                    }
+                    if let Some(iv) = eval_expr_interval_ctx(init, &state.iv_env, ctx) {
+                        state.iv_env.insert(name.clone(), iv);
+                    }
+                }
+                Stmt::Assign {
+                    target, op, value, ..
+                } => {
+                    let rhs_lf = state.eval_linear_expr(value);
+                    let rhs_iv = eval_expr_interval_ctx(value, &state.iv_env, ctx);
+                    match op {
+                        AssignOp::Assign => {
+                            if let Some(lf) = rhs_lf {
+                                state.linear_env.insert(target.clone(), lf);
+                            } else {
+                                let _ = state.havoc_var(target);
+                            }
+                            if let Some(iv) = rhs_iv {
+                                state.iv_env.insert(target.clone(), iv);
+                            } else {
+                                state.iv_env.insert(target.clone(), Interval::top());
+                            }
+                        }
+                        AssignOp::AddAssign => {
+                            if let Some(rf) = rhs_lf {
+                                let mut cur = state.var_form(target);
+                                cur.add_scaled(&rf, 1);
+                                state.linear_env.insert(target.clone(), cur);
+                            } else {
+                                let _ = state.havoc_var(target);
+                            }
+                            let cur_iv = state
+                                .iv_env
+                                .get(target)
+                                .copied()
+                                .unwrap_or_else(Interval::top);
+                            state.iv_env.insert(
+                                target.clone(),
+                                rhs_iv.map_or_else(Interval::top, |r| cur_iv.add(r)),
+                            );
+                        }
+                        AssignOp::SubAssign => {
+                            if let Some(rf) = rhs_lf {
+                                let mut cur = state.var_form(target);
+                                cur.add_scaled(&rf, -1);
+                                state.linear_env.insert(target.clone(), cur);
+                            } else {
+                                let _ = state.havoc_var(target);
+                            }
+                            let cur_iv = state
+                                .iv_env
+                                .get(target)
+                                .copied()
+                                .unwrap_or_else(Interval::top);
+                            state.iv_env.insert(
+                                target.clone(),
+                                rhs_iv.map_or_else(Interval::top, |r| cur_iv.sub(r)),
+                            );
+                        }
+                        AssignOp::MulAssign => {
+                            if let Some(rf) = rhs_lf.filter(|f| f.coeffs.is_empty()) {
+                                let cur = state.var_form(target);
+                                let mut next = CalcLinearForm::default();
+                                next.add_scaled(&cur, rf.const_c);
+                                state.linear_env.insert(target.clone(), next);
+                            } else {
+                                let _ = state.havoc_var(target);
+                            }
+                            let cur_iv = state
+                                .iv_env
+                                .get(target)
+                                .copied()
+                                .unwrap_or_else(Interval::top);
+                            state.iv_env.insert(
+                                target.clone(),
+                                rhs_iv.map_or_else(Interval::top, |r| cur_iv.mul(r)),
+                            );
+                        }
+                        _ => {
+                            let _ = state.havoc_var(target);
+                        }
+                    }
+                }
+                Stmt::Expr { expr, .. } => match expr.as_ref() {
+                    Expr::Call { callee, args, .. } => {
+                        if let Expr::Path { segments, .. } = callee.as_ref() {
+                            if segments.len() == 1
+                                && matches!(segments[0].as_str(), "assert" | "ghost_assert")
+                                && args.len() == 1
+                            {
+                                state.assume_fact(&args[0].expr, true);
+                                continue;
+                            }
+                        }
+                        for a in args {
+                            if a.mode == ArgMode::Inout {
+                                if let Expr::Path { segments, .. } = &a.expr {
+                                    if segments.len() == 1 {
+                                        if let Some((pname, tname, goals)) =
+                                            tracked.iter().find(|(p, _, _)| p == &segments[0])
+                                        {
+                                            if let Some(fields) = ctx.struct_field_names.get(tname)
+                                            {
+                                                for fld in fields {
+                                                    let _ =
+                                                        state.havoc_var(&format!("{pname}.{fld}"));
+                                                }
+                                            }
+                                            for g in goals {
+                                                state.assume_fact(g, true);
+                                            }
+                                        }
+                                    } else if segments.len() == 2 {
+                                        let _ = state
+                                            .havoc_var(&format!("{}.{}", segments[0], segments[1]));
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    Expr::MethodCall {
+                        receiver, method, ..
+                    } if ctx.inout_first_methods.contains(method) => {
+                        if let Expr::Path { segments, .. } = receiver.as_ref() {
+                            if segments.len() == 1 {
+                                if let Some((pname, tname, goals)) =
+                                    tracked.iter().find(|(p, _, _)| p == &segments[0])
+                                {
+                                    if let Some(fields) = ctx.struct_field_names.get(tname) {
+                                        for fld in fields {
+                                            let _ = state.havoc_var(&format!("{pname}.{fld}"));
+                                        }
+                                    }
+                                    for g in goals {
+                                        state.assume_fact(g, true);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    _ => {}
+                },
+                Stmt::Guard {
+                    cond, else_body, ..
+                } => {
+                    let mut else_state = state.clone();
+                    else_state.assume_fact(cond, false);
+                    let _ = walk_inout_inv_stmts(
+                        else_body,
+                        &mut else_state,
+                        tracked,
+                        ctx,
+                        fn_name,
+                        fn_span,
+                        reported,
+                        diagnostics,
+                    );
+                    state.assume_fact(cond, true);
+                }
+                Stmt::If {
+                    cond,
+                    then_body,
+                    else_body,
+                    ..
+                } => {
+                    let rest_idx = stmts
+                        .iter()
+                        .position(|x| std::ptr::eq(x, st))
+                        .map_or(stmts.len(), |i| i + 1);
+                    let rest = &stmts[rest_idx..];
+
+                    let mut then_seq = then_body.clone();
+                    then_seq.extend_from_slice(rest);
+                    let mut then_state = state.clone();
+                    then_state.assume_fact(cond, true);
+                    let t_ret = walk_inout_inv_stmts(
+                        &then_seq,
+                        &mut then_state,
+                        tracked,
+                        ctx,
+                        fn_name,
+                        fn_span,
+                        reported,
+                        diagnostics,
+                    );
+                    if !t_ret {
+                        check_exit(&mut then_state, fn_span, reported, diagnostics);
+                    }
+
+                    let mut else_seq = else_body.clone();
+                    else_seq.extend_from_slice(rest);
+                    let mut else_state = state.clone();
+                    else_state.assume_fact(cond, false);
+                    let e_ret = walk_inout_inv_stmts(
+                        &else_seq,
+                        &mut else_state,
+                        tracked,
+                        ctx,
+                        fn_name,
+                        fn_span,
+                        reported,
+                        diagnostics,
+                    );
+                    if !e_ret {
+                        check_exit(&mut else_state, fn_span, reported, diagnostics);
+                    }
+                    return true;
+                }
+                Stmt::Return { span, .. } => {
+                    check_exit(state, *span, reported, diagnostics);
+                    return true;
+                }
+                Stmt::While { body, .. }
+                | Stmt::ForRange { body, .. }
+                | Stmt::ForIn { body, .. } => {
+                    for (pname, tname, _) in tracked {
+                        if body_touches_root(body, pname) {
+                            if let Some(fields) = ctx.struct_field_names.get(tname) {
+                                for fld in fields {
+                                    let _ = state.havoc_var(&format!("{pname}.{fld}"));
+                                }
+                            }
+                        }
+                    }
+                    if let Stmt::While {
+                        cond,
+                        invariant: Some(inv),
+                        ..
+                    } = st
+                    {
+                        state.assume_fact(inv, true);
+                        state.assume_fact(cond, false);
+                    }
+                }
+                _ => {}
+            }
+        }
+        false
+    }
+
+    let mut reported = std::collections::BTreeSet::new();
+    let returned = walk_inout_inv_stmts(
+        &f.body,
+        &mut init_state,
+        &tracked,
+        ctx,
+        &f.name,
+        f.span,
+        &mut reported,
+        diagnostics,
+    );
+    if !returned {
+        for (pname, tname, goals) in &tracked {
+            for g in goals {
+                if !init_state.proves_predicate(g)
+                    && reported.insert((tname.clone(), f.span.line, f.span.col))
+                {
+                    diagnostics.push(Diagnostic::error(
+                        "E0504",
+                        format!(
+                            "type invariant violation on `{tname}` in `{}`: mutation of `inout {pname}` is not proven to preserve `invariant` clause",
+                            f.name
+                        ),
+                        f.span,
+                    ));
+                }
+            }
+        }
     }
 }

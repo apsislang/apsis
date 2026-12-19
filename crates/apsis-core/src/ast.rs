@@ -146,6 +146,7 @@ pub enum TypeArg {
     Shape(Vec<String>),
     KeyValue { key: String, value: Box<TypeArg> },
     ConstInt(i64),
+    Expr(Box<Expr>),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -309,6 +310,25 @@ pub enum Stmt {
         expr: Box<Expr>,
         span: Span,
     },
+    OkDefer {
+        expr: Box<Expr>,
+        span: Span,
+    },
+    StaticIf {
+        cond: Box<Expr>,
+        then_body: Vec<Stmt>,
+        else_body: Vec<Stmt>,
+        span: Span,
+    },
+    StaticFor {
+        var: String,
+        start: Box<Expr>,
+        end: Box<Expr>,
+        inclusive: bool,
+        enum_iter: Option<String>,
+        body: Vec<Stmt>,
+        span: Span,
+    },
     Break {
         label: Option<String>,
         span: Span,
@@ -372,6 +392,7 @@ pub enum BinOp {
     BitXor,
     Shl,
     Shr,
+    In,
     Pipe,
 }
 
@@ -508,6 +529,9 @@ pub enum Expr {
         path: String,
         span: Span,
     },
+    IndexDollar {
+        span: Span,
+    },
     Block {
         stmts: Vec<Stmt>,
         span: Span,
@@ -542,6 +566,7 @@ impl Expr {
             | Expr::Handle { span, .. }
             | Expr::OrElse { span, .. }
             | Expr::EmbedFile { span, .. }
+            | Expr::IndexDollar { span }
             | Expr::Block { span, .. } => *span,
         }
     }

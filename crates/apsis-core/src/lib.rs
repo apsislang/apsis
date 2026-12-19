@@ -34,6 +34,7 @@ pub fn check_source(source: &str) -> Result<(Module, CheckSummary), Vec<Diagnost
     let mut visited = BTreeSet::new();
     let raw_module = loader::resolve_source_with_imports(source, None, &mut visited)?;
     let mut module = mono::monomorphize_module(&raw_module);
+    checker::expand_static_constructs(&mut module)?;
     checker::resolve_inferred_struct_inits(&mut module);
     let mut checker = Checker::new();
     let summary = checker.check_module(&module)?;
@@ -43,6 +44,7 @@ pub fn check_source(source: &str) -> Result<(Module, CheckSummary), Vec<Diagnost
 pub fn check_file(path: &Path) -> Result<(String, Module, CheckSummary), Vec<Diagnostic>> {
     let (raw_src, raw_module) = loader::load_and_resolve_file(path)?;
     let mut module = mono::monomorphize_module(&raw_module);
+    checker::expand_static_constructs(&mut module)?;
     checker::resolve_inferred_struct_inits(&mut module);
     let mut checker = Checker::new();
     let summary = checker.check_module(&module)?;
@@ -1490,6 +1492,7 @@ mod tests {
             "../../examples/64_omega_grind_cc_lemmas.apsis",
             "../../examples/65_clojure_and_polyglot_ten.apsis",
             "../../examples/66_orbital_safety_sim.apsis",
+            "../../examples/67_dlang_and_delphi_seven.apsis",
         ] {
             let src = std::fs::read_to_string(
                 std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(file),
@@ -2913,6 +2916,152 @@ mod tests {
         assert!(
             e9b.iter().any(|e| e.kind == "E0520"),
             "expected E0520 on @simd loop-carried read, got: {e9b:?}"
+        );
+    }
+
+    #[test]
+    fn enforces_all_seven_dlang_and_delphi_diagnostics() {
+        // 1. E0320: `BitSet[...]` rejects payload enums and cross-enum bitset operations / `in`
+        let bad_payload_bs =
+            "enum Msg { Ping, Data { x: i64 } }\nfn f(s: BitSet[Msg]) -> i64 { return 0 }\n";
+        let e1 = check_source(bad_payload_bs).unwrap_err();
+        assert!(
+            e1.iter().any(|e| e.kind == "E0320"),
+            "expected E0320 on payload enum BitSet, got: {e1:?}"
+        );
+
+        let bad_mix_bs = "enum A { X, Y }\nenum B { P, Q }\nfn f() -> bool { s: BitSet[A] = [.X]; return B.P in s }\n";
+        let e1b = check_source(bad_mix_bs).unwrap_err();
+        assert!(
+            e1b.iter().any(|e| e.kind == "E0320"),
+            "expected E0320 on mismatched `in`, got: {e1b:?}"
+        );
+
+        // 2. E0321 & E0521: ordinal intrinsics reject non-ordinals (`E0321`) and unguarded `succ`/`pred` overflow (`E0521`)
+        let bad_ord_ty = "fn f() -> i64 { return ord(3.14) }\n";
+        let e2 = check_source(bad_ord_ty).unwrap_err();
+        assert!(
+            e2.iter().any(|e| e.kind == "E0321"),
+            "expected E0321 on float ord, got: {e2:?}"
+        );
+
+        let bad_succ_ovf =
+            "enum Phase { Idle, Run, Done }\nfn f() -> Phase { return succ(high(Phase)) }\n";
+        let e2b = check_source(bad_succ_ovf).unwrap_err();
+        assert!(
+            e2b.iter().any(|e| e.kind == "E0521"),
+            "expected E0521 on succ(high(Phase)), got: {e2b:?}"
+        );
+
+        let bad_pred_udf =
+            "enum Phase { Idle, Run, Done }\nfn f(p: Phase) -> Phase { return pred(p) }\n";
+        let e2c = check_source(bad_pred_udf).unwrap_err();
+        assert!(
+            e2c.iter().any(|e| e.kind == "E0521"),
+            "expected E0521 on unguarded pred(p), got: {e2c:?}"
+        );
+
+        // 3. E0316: `okdefer` outside `Result`/`Option`-returning function
+        let bad_okdefer = "fn f(x: i64) -> i64 { okdefer { _y := x + 1 }; return x }\n";
+        let e3 = check_source(bad_okdefer).unwrap_err();
+        assert!(
+            e3.iter().any(|e| e.kind == "E0316"),
+            "expected E0316 on okdefer in non-Result fn, got: {e3:?}"
+        );
+
+        // 4. E0322: `static if` with runtime variable & `static for` exceeding 256 trip cap
+        let bad_static_if = "fn f(x: i64) -> i64 { static if x > 0 { return 1 }; return 0 }\n";
+        let e4 = check_source(bad_static_if).unwrap_err();
+        assert!(
+            e4.iter().any(|e| e.kind == "E0322"),
+            "expected E0322 on runtime static if, got: {e4:?}"
+        );
+
+        let bad_static_for =
+            "fn f() -> i64 { mut s := 0; static for i in 0..300 { s += i }; return s }\n";
+        let e4b = check_source(bad_static_for).unwrap_err();
+        assert!(
+            e4b.iter().any(|e| e.kind == "E0322"),
+            "expected E0322 on >256 static for, got: {e4b:?}"
+        );
+
+        // `typeof(expr)` preserves SI unit checking (`E0204` on mismatch)
+        let bad_typeof_unit =
+            "unit m\nunit s\nfn f() -> i64 { d: i64[m] = 4_m; bad: typeof(d) = 2_s; return 0 }\n";
+        let e4c = check_source(bad_typeof_unit).unwrap_err();
+        assert!(
+            e4c.iter().any(|e| e.kind == "E0204"),
+            "expected E0204 on typeof SI unit mismatch, got: {e4c:?}"
+        );
+
+        // 5. E0323 & E0508: `$` outside `[...]` (`E0323`) and `arr[$]` out-of-bounds (`E0508`)
+        let bad_dollar_outside = "fn f() -> i64 { return $ - 1 }\n";
+        let e5 = check_source(bad_dollar_outside).unwrap_err();
+        assert!(
+            e5.iter().any(|e| e.kind == "E0323"),
+            "expected E0323 on stray $, got: {e5:?}"
+        );
+
+        let bad_dollar_oob = "fn f() -> i64 { arr := [10, 20, 30]; return arr[$] }\n";
+        let e5b = check_source(bad_dollar_oob).unwrap_err();
+        assert!(
+            e5b.iter().any(|e| e.kind == "E0508"),
+            "expected E0508 on arr[$], got: {e5b:?}"
+        );
+
+        // 6. E0324 & E0507: invalid `@property` signature / read-only property write (`E0324`), plus setter `requires` (`E0507`)
+        let bad_prop_readonly = r#"
+            type Box = { w: i64 }
+            impl Box {
+                @property
+                fn area(self) -> i64 { return self.w * self.w }
+            }
+            fn f() -> i64 {
+                mut b := Box { w: 3 }
+                b.area = 16
+                return b.area
+            }
+        "#;
+        let e6 = check_source(bad_prop_readonly).unwrap_err();
+        assert!(
+            e6.iter().any(|e| e.kind == "E0324"),
+            "expected E0324 on read-only @property write, got: {e6:?}"
+        );
+
+        let bad_prop_contract = r#"
+            type Thruster = { pct: i64 }
+            impl Thruster {
+                @property
+                fn set_power(inout self, v: i64) requires v >= 0 && v <= 100 {
+                    self.pct = v
+                }
+            }
+            fn f() -> i64 {
+                mut t := Thruster { pct: 10 }
+                t.power = 150
+                return t.pct
+            }
+        "#;
+        let e6b = check_source(bad_prop_contract).unwrap_err();
+        assert!(
+            e6b.iter().any(|e| e.kind == "E0507"),
+            "expected E0507 on @property setter contract violation, got: {e6b:?}"
+        );
+
+        // 7. E0504: `inout` mutation breaking struct `type invariant { ... }`
+        let bad_inout_inv = r#"
+            type Window = { lo: i64, hi: i64 }
+            invariant { self.lo <= self.hi }
+            impl Window {
+                fn corrupt(inout self) {
+                    self.lo = self.hi + 5
+                }
+            }
+        "#;
+        let e7 = check_source(bad_inout_inv).unwrap_err();
+        assert!(
+            e7.iter().any(|e| e.kind == "E0504"),
+            "expected E0504 on inout invariant violation, got: {e7:?}"
         );
     }
 }

@@ -328,7 +328,18 @@ impl Parser {
             while matches!(self.peek().kind, TokenKind::At) {
                 mattrs.push(self.parse_attribute()?);
             }
-            methods.push(self.parse_fn_decl(mattrs)?);
+            let mut m = self.parse_fn_decl(mattrs)?;
+            for p in &mut m.params {
+                if p.ty.name == "Self" && p.ty.args.is_empty() {
+                    p.ty = target_ty.clone();
+                }
+            }
+            if let Some(rt) = &mut m.ret_ty {
+                if rt.name == "Self" && rt.args.is_empty() {
+                    *rt = target_ty.clone();
+                }
+            }
+            methods.push(m);
         }
         let end = self.expect(&TokenKind::RBrace, "`}` closing impl")?;
         Ok(Item::ImplDecl {
@@ -565,9 +576,20 @@ impl Parser {
             } else {
                 ParamMode::Let
             };
-            let (pname, _) = self.expect_ident("parameter name")?;
-            self.expect(&TokenKind::Colon, "`:` after parameter name")?;
-            let ty = self.parse_type_expr()?;
+            let (pname, pspan) = self.expect_ident("parameter name")?;
+            let ty = if pname == "self" && !matches!(self.peek().kind, TokenKind::Colon) {
+                TypeExpr {
+                    is_linear: false,
+                    is_dyn: false,
+                    name: "Self".to_string(),
+                    args: Vec::new(),
+                    refinement: None,
+                    span: pspan,
+                }
+            } else {
+                self.expect(&TokenKind::Colon, "`:` after parameter name")?;
+                self.parse_type_expr()?
+            };
             let default = if self.eat(&TokenKind::Eq) {
                 Some(self.parse_expr()?)
             } else {
@@ -815,6 +837,18 @@ impl Parser {
         }
 
         let (name, mut end) = self.expect_ident("type name")?;
+        if name == "typeof" && self.eat(&TokenKind::LParen) {
+            let probe = self.parse_expr()?;
+            end = self.expect(&TokenKind::RParen, "`)` closing `typeof(...)`")?;
+            return Ok(TypeExpr {
+                is_linear,
+                is_dyn,
+                name: "typeof".to_string(),
+                args: vec![TypeArg::Expr(Box::new(probe))],
+                refinement: None,
+                span: Span::new(start.start, end.end, start.line, start.col),
+            });
+        }
         let mut args = Vec::new();
 
         if self.eat(&TokenKind::LBracket) {
@@ -990,6 +1024,80 @@ impl Parser {
                 expr: Box::new(expr),
                 span: start,
             });
+        }
+
+        if self.eat(&TokenKind::OkDefer) {
+            let expr = if matches!(self.peek().kind, TokenKind::LBrace) {
+                let b = self.parse_block_stmts()?;
+                Expr::Block {
+                    stmts: b,
+                    span: start,
+                }
+            } else {
+                self.parse_expr()?
+            };
+            return Ok(Stmt::OkDefer {
+                expr: Box::new(expr),
+                span: start,
+            });
+        }
+
+        // D-style `static if cond { ... } else { ... }` & `static for x in ... { ... }`
+        if matches!(&self.peek().kind, TokenKind::Ident(s) if s == "static")
+            && matches!(self.peek_n(1).kind, TokenKind::If)
+        {
+            self.bump(); // `static`
+            self.bump(); // `if`
+            return self.parse_static_if_stmt(start);
+        }
+        if matches!(&self.peek().kind, TokenKind::Ident(s) if s == "static")
+            && matches!(self.peek_n(1).kind, TokenKind::For)
+        {
+            self.bump(); // `static`
+            self.bump(); // `for`
+            let (var, _) = self.expect_ident("loop variable after `static for`")?;
+            self.expect(&TokenKind::In, "`in` in `static for`")?;
+            let first = Box::new(self.parse_expr_no_struct()?);
+            if self.eat(&TokenKind::DotDotEq) {
+                let range_end = Box::new(self.parse_expr_no_struct()?);
+                let body = self.parse_block_stmts()?;
+                return Ok(Stmt::StaticFor {
+                    var,
+                    start: first,
+                    end: range_end,
+                    inclusive: true,
+                    enum_iter: None,
+                    body,
+                    span: start,
+                });
+            } else if self.eat(&TokenKind::DotDot) {
+                let range_end = Box::new(self.parse_expr_no_struct()?);
+                let body = self.parse_block_stmts()?;
+                return Ok(Stmt::StaticFor {
+                    var,
+                    start: first,
+                    end: range_end,
+                    inclusive: false,
+                    enum_iter: None,
+                    body,
+                    span: start,
+                });
+            } else {
+                let enum_name = match first.as_ref() {
+                    Expr::Path { segments, .. } if segments.len() == 1 => Some(segments[0].clone()),
+                    _ => None,
+                };
+                let body = self.parse_block_stmts()?;
+                return Ok(Stmt::StaticFor {
+                    var,
+                    start: first.clone(),
+                    end: first,
+                    inclusive: false,
+                    enum_iter: enum_name,
+                    body,
+                    span: start,
+                });
+            }
         }
 
         if self.eat(&TokenKind::Guard) {
@@ -1508,6 +1616,34 @@ impl Parser {
         Ok(else_acc.pop().unwrap())
     }
 
+    fn parse_static_if_stmt(&mut self, start: Span) -> Result<Stmt, Diagnostic> {
+        let cond = Box::new(self.parse_expr_no_struct()?);
+        let then_body = self.parse_block_stmts()?;
+        let else_body = if self.eat(&TokenKind::Else) {
+            if matches!(&self.peek().kind, TokenKind::Ident(s) if s == "static")
+                && matches!(self.peek_n(1).kind, TokenKind::If)
+            {
+                let next_start = self.peek().span;
+                self.bump();
+                self.bump();
+                vec![self.parse_static_if_stmt(next_start)?]
+            } else if self.eat(&TokenKind::If) {
+                let next_start = self.peek().span;
+                vec![self.parse_static_if_stmt(next_start)?]
+            } else {
+                self.parse_block_stmts()?
+            }
+        } else {
+            Vec::new()
+        };
+        Ok(Stmt::StaticIf {
+            cond,
+            then_body,
+            else_body,
+            span: start,
+        })
+    }
+
     fn parse_pattern(&mut self) -> Result<Pattern, Diagnostic> {
         let start = self.peek().span;
         let first = self.parse_single_pattern()?;
@@ -1804,6 +1940,7 @@ impl Parser {
             TokenKind::LtEq => Some(BinOp::LtEq),
             TokenKind::Gt => Some(BinOp::Gt),
             TokenKind::GtEq => Some(BinOp::GtEq),
+            TokenKind::In => Some(BinOp::In),
             _ => None,
         };
         if let Some(op) = op {
@@ -2241,6 +2378,10 @@ impl Parser {
                     value: false,
                     span: tok.span,
                 })
+            }
+            TokenKind::Dollar => {
+                let sp = self.bump().span;
+                Ok(Expr::IndexDollar { span: sp })
             }
             TokenKind::At => {
                 let start = self.bump().span;

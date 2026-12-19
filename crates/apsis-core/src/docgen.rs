@@ -302,6 +302,7 @@ fn fmt_type(t: &TypeExpr) -> String {
                 }
                 TypeArg::ConstInt(n) => s.push_str(&format!("{n}")),
                 TypeArg::KeyValue { key, .. } => s.push_str(&format!("{key}: ...")),
+                TypeArg::Expr(e) => s.push_str(&fmt_expr_brief(e)),
             }
         }
         s.push(']');

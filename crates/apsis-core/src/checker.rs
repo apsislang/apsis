@@ -54,6 +54,9 @@ pub enum Ty {
         enum_name: String,
         elem: Box<Ty>,
     },
+    BitSet {
+        enum_name: String,
+    },
     Tuple(Vec<Ty>),
     UnitVoid,
     Unknown,
@@ -103,6 +106,10 @@ pub struct Checker {
     pub spaces: BTreeSet<String>,
     pub types: BTreeSet<String>,
     enums: BTreeMap<String, Vec<String>>,
+    payload_enums: BTreeSet<String>,
+    refinement_aliases: BTreeSet<String>,
+    prop_getters: BTreeSet<(String, String)>,
+    prop_setters: BTreeSet<(String, String)>,
     traits: BTreeMap<String, Vec<String>>,
     impl_methods: BTreeMap<(String, String), FnSigInfo>,
     distinct_types: BTreeMap<String, Ty>,
@@ -129,6 +136,10 @@ impl Checker {
             spaces: BTreeSet::new(),
             types: BTreeSet::new(),
             enums: BTreeMap::new(),
+            payload_enums: BTreeSet::new(),
+            refinement_aliases: BTreeSet::new(),
+            prop_getters: BTreeSet::new(),
+            prop_setters: BTreeSet::new(),
             traits: BTreeMap::new(),
             impl_methods: BTreeMap::new(),
             distinct_types: BTreeMap::new(),
@@ -169,6 +180,9 @@ impl Checker {
                 }
                 Item::EnumDecl { name, variants, .. } => {
                     self.types.insert(name.clone());
+                    if variants.iter().any(|v| !v.fields.is_empty()) {
+                        self.payload_enums.insert(name.clone());
+                    }
                     self.enums.insert(
                         name.clone(),
                         variants.iter().map(|v| v.name.clone()).collect(),
@@ -198,6 +212,9 @@ impl Checker {
             {
                 match body {
                     TypeDefBody::Alias(inner) => {
+                        if inner.refinement.is_some() {
+                            self.refinement_aliases.insert(name.clone());
+                        }
                         let underlying = self.lower_type(inner);
                         if *is_distinct {
                             self.distinct_types.insert(name.clone(), underlying);
@@ -278,6 +295,16 @@ impl Checker {
         for item in &module.items {
             if let Item::FnDecl(f) = item {
                 fn_count += 1;
+                if let Some(pattr) = f.attrs.iter().find(|a| a.name == "property") {
+                    self.diagnostics.push(Diagnostic::error(
+                        "E0324",
+                        format!(
+                            "`@property` on free function `{}` is invalid; `@property` getters and setters must be declared inside an `impl` block",
+                            f.name
+                        ),
+                        pattr.span,
+                    ));
+                }
                 self.register_fn_sig(f);
             } else if let Item::ImplDecl {
                 trait_name,
@@ -307,6 +334,61 @@ impl Checker {
                 }
                 for m in methods {
                     fn_count += 1;
+                    if let Some(pattr) = m.attrs.iter().find(|a| a.name == "property") {
+                        match m.params.as_slice() {
+                            [p0] => {
+                                if p0.name != "self"
+                                    || p0.mode != ParamMode::Let
+                                    || m.ret_ty.is_none()
+                                {
+                                    self.diagnostics.push(Diagnostic::error(
+                                        "E0324",
+                                        format!(
+                                            "`@property` getter `{}` on `{}` must take `(self)` by value and declare a non-void return type",
+                                            m.name, target_ty.name
+                                        ),
+                                        pattr.span,
+                                    ));
+                                } else {
+                                    self.prop_getters
+                                        .insert((target_ty.name.clone(), m.name.clone()));
+                                }
+                            }
+                            [p0, _] => {
+                                if p0.name != "self"
+                                    || p0.mode != ParamMode::Inout
+                                    || m.ret_ty.is_some()
+                                {
+                                    self.diagnostics.push(Diagnostic::error(
+                                        "E0324",
+                                        format!(
+                                            "`@property` setter `{}` on `{}` must take `(inout self, value: T)` and return void",
+                                            m.name, target_ty.name
+                                        ),
+                                        pattr.span,
+                                    ));
+                                } else {
+                                    let prop = m
+                                        .name
+                                        .strip_prefix("__set_")
+                                        .or_else(|| m.name.strip_prefix("set_"))
+                                        .unwrap_or(m.name.as_str())
+                                        .to_string();
+                                    self.prop_setters.insert((target_ty.name.clone(), prop));
+                                }
+                            }
+                            _ => {
+                                self.diagnostics.push(Diagnostic::error(
+                                    "E0324",
+                                    format!(
+                                        "`@property` method `{}` on `{}` must be a 1-parameter getter `(self) -> T` or 2-parameter setter `(inout self, value: T)`",
+                                        m.name, target_ty.name
+                                    ),
+                                    pattr.span,
+                                ));
+                            }
+                        }
+                    }
                     self.register_fn_sig(m);
                     if let Some(sig) = self.fns.get(&m.name).cloned() {
                         self.impl_methods
@@ -989,6 +1071,62 @@ impl Checker {
                     elem: Box::new(elem),
                 }
             }
+            "BitSet" => {
+                let enum_name = match te.args.first() {
+                    Some(TypeArg::Type(t)) => t.name.clone(),
+                    _ => String::new(),
+                };
+                if enum_name.is_empty()
+                    || !self.enums.contains_key(&enum_name)
+                    || self.payload_enums.contains(&enum_name)
+                {
+                    self.diagnostics.push(Diagnostic::error(
+                        "E0320",
+                        format!(
+                            "`BitSet[...]` requires a declared unit `enum` without payload variants, found `{enum_name}`"
+                        ),
+                        te.span,
+                    ));
+                } else if let Some(vs) = self.enums.get(&enum_name) {
+                    if vs.is_empty() || vs.len() > 63 {
+                        self.diagnostics.push(Diagnostic::error(
+                            "E0320",
+                            format!(
+                                "`BitSet[{enum_name}]` supports unit enums with `1..=63` variants (found {})",
+                                vs.len()
+                            ),
+                            te.span,
+                        ));
+                    }
+                }
+                Ty::BitSet { enum_name }
+            }
+            "typeof" => {
+                if let Some(TypeArg::Expr(probe)) = te.args.first() {
+                    let mut empty_scope = BTreeMap::new();
+                    let probe_ctx = FnCheckCtx {
+                        fn_name: "typeof".to_string(),
+                        expected_ret: Ty::Unknown,
+                        caller_effects: BTreeSet::new(),
+                        has_wcet: false,
+                        has_zero_heap: false,
+                        in_loop: false,
+                        loop_labels: Vec::new(),
+                        in_ghost: true,
+                        is_enclave: false,
+                        authorize_role: None,
+                        envelope: EnvelopeSpec::default(),
+                    };
+                    self.check_expr(probe, &mut empty_scope, &probe_ctx)
+                } else {
+                    self.diagnostics.push(Diagnostic::error(
+                        "E0322",
+                        "`typeof(...)` requires an expression argument",
+                        te.span,
+                    ));
+                    Ty::Unknown
+                }
+            }
             _ => {
                 if let Some(aliased) = self.type_aliases.get(&te.name) {
                     aliased.clone()
@@ -999,6 +1137,59 @@ impl Checker {
                 }
             }
         }
+    }
+
+    fn lower_type_in_scope(
+        &mut self,
+        te: &TypeExpr,
+        scope: &BTreeMap<String, VarBinding>,
+        ctx: &FnCheckCtx,
+    ) -> Ty {
+        if te.name == "typeof" && !te.is_linear && !te.is_dyn {
+            if let Some(TypeArg::Expr(probe)) = te.args.first() {
+                let mut probe_scope = scope.clone();
+                return self.check_expr(probe, &mut probe_scope, ctx);
+            }
+        }
+        if te
+            .args
+            .iter()
+            .any(|a| matches!(a, TypeArg::Type(inner) if inner.name == "typeof"))
+        {
+            match te.name.as_str() {
+                "Option" => {
+                    if let Some(TypeArg::Type(t)) = te.args.first() {
+                        return Ty::Option(Box::new(self.lower_type_in_scope(t, scope, ctx)));
+                    }
+                }
+                "Claim" => {
+                    if let Some(TypeArg::Type(t)) = te.args.first() {
+                        return Ty::Claim(Box::new(self.lower_type_in_scope(t, scope, ctx)));
+                    }
+                }
+                "Result" => {
+                    let ok = te
+                        .args
+                        .first()
+                        .and_then(|a| match a {
+                            TypeArg::Type(t) => Some(self.lower_type_in_scope(t, scope, ctx)),
+                            _ => None,
+                        })
+                        .unwrap_or(Ty::Unknown);
+                    let err = te
+                        .args
+                        .get(1)
+                        .and_then(|a| match a {
+                            TypeArg::Type(t) => Some(self.lower_type_in_scope(t, scope, ctx)),
+                            _ => None,
+                        })
+                        .unwrap_or(Ty::Unknown);
+                    return Ty::Result(Box::new(ok), Box::new(err));
+                }
+                _ => {}
+            }
+        }
+        self.lower_type(te)
     }
 
     fn extract_unit_arg(&mut self, arg: &TypeArg, span: Span) -> UnitMap {
@@ -1178,7 +1369,7 @@ impl Checker {
 
                     let inferred = self.check_expr(init, scope, &init_ctx);
                     let final_ty = if let Some(ann) = ty {
-                        let declared = self.lower_type(ann);
+                        let declared = self.lower_type_in_scope(ann, scope, &init_ctx);
                         if let (
                             Ty::EnumArray {
                                 enum_name,
@@ -1404,6 +1595,20 @@ impl Checker {
                                     .cloned()
                                 {
                                     self.verify_assignable(&fty, &rhs_ty, *span);
+                                } else if self
+                                    .prop_getters
+                                    .contains(&(sname.clone(), field.to_string()))
+                                    && !self
+                                        .prop_setters
+                                        .contains(&(sname.clone(), field.to_string()))
+                                {
+                                    self.diagnostics.push(Diagnostic::error(
+                                        "E0324",
+                                        format!(
+                                            "cannot assign to read-only `@property` `{sname}.{field}` (no `@property` setter defined)"
+                                        ),
+                                        *span,
+                                    ));
                                 }
                             }
                         } else {
@@ -1973,6 +2178,18 @@ impl Checker {
                     let mut ed_scope = scope.clone();
                     self.check_expr(expr, &mut ed_scope, ctx);
                 }
+                Stmt::OkDefer { expr, span } => {
+                    if !matches!(ctx.expected_ret, Ty::Result { .. } | Ty::Option(_)) {
+                        self.diagnostics.push(Diagnostic::error(
+                            "E0316",
+                            "`okdefer` is only allowed in functions returning `Result[T, E]` or `Option[T]`",
+                            *span,
+                        ));
+                    }
+                    let mut od_scope = scope.clone();
+                    self.check_expr(expr, &mut od_scope, ctx);
+                }
+                Stmt::StaticIf { .. } | Stmt::StaticFor { .. } => {}
                 Stmt::Break { label, span } => {
                     if !ctx.in_loop {
                         self.diagnostics.push(Diagnostic::error(
@@ -2145,6 +2362,31 @@ impl Checker {
             }
             (Ty::Array { elem: e1, .. }, Ty::Array { elem: e2, .. }) => {
                 self.verify_assignable(e1, e2, span);
+            }
+            (Ty::BitSet { enum_name: e1 }, Ty::BitSet { enum_name: e2 }) => {
+                if e1 != e2 {
+                    self.diagnostics.push(Diagnostic::error(
+                        "E0320",
+                        format!(
+                            "enum bitset type mismatch: expected `BitSet[{e1}]`, found `BitSet[{e2}]`"
+                        ),
+                        span,
+                    ));
+                }
+            }
+            (Ty::BitSet { enum_name }, other) => {
+                self.diagnostics.push(Diagnostic::error(
+                    "E0320",
+                    format!("type mismatch: expected `BitSet[{enum_name}]`, found `{other:?}`"),
+                    span,
+                ));
+            }
+            (other, Ty::BitSet { enum_name }) => {
+                self.diagnostics.push(Diagnostic::error(
+                    "E0320",
+                    format!("type mismatch: expected `{other:?}`, found `BitSet[{enum_name}]`"),
+                    span,
+                ));
             }
             (Ty::Result(e_ok, e_err), Ty::Result(a_ok, a_err)) => {
                 self.verify_assignable(e_ok, a_ok, span);
@@ -2380,6 +2622,17 @@ impl Checker {
                     *span,
                 ));
                 Ty::Unknown
+            }
+            Expr::IndexDollar { span } => {
+                self.diagnostics.push(Diagnostic::error(
+                    "E0323",
+                    "`$` length shorthand is only valid inside an index expression `arr[...]`",
+                    *span,
+                ));
+                Ty::Scalar {
+                    base: "i64".to_string(),
+                    unit: UnitMap::new(),
+                }
             }
             Expr::Path { segments, span } => {
                 if segments.len() == 1 {
@@ -3192,6 +3445,225 @@ impl Checker {
 
                 if callee_name == "freeze" && args.len() == 1 {
                     return self.check_call_arg(&args[0], scope, ctx);
+                }
+
+                if let Some(enum_name) = callee_name.strip_prefix("__bitset_lit.") {
+                    for a in args {
+                        let aty = self.check_call_arg(a, scope, ctx);
+                        let ok = matches!(&aty, Ty::Named { name } if name == enum_name)
+                            || matches!(aty, Ty::Unknown);
+                        if !ok {
+                            self.diagnostics.push(Diagnostic::error(
+                                "E0320",
+                                format!(
+                                    "`BitSet[{enum_name}]` literal element must have enum type `{enum_name}`, found `{aty:?}`"
+                                ),
+                                a.span,
+                            ));
+                        }
+                    }
+                    return Ty::BitSet {
+                        enum_name: enum_name.to_string(),
+                    };
+                }
+
+                if callee_name == "__index_len" && args.len() == 1 {
+                    let aty = self.check_call_arg(&args[0], scope, ctx);
+                    let ok = matches!(
+                        &aty,
+                        Ty::Array { .. } | Ty::EnumArray { .. } | Ty::Tensor { .. } | Ty::Unknown
+                    ) || matches!(&aty, Ty::Named { name } if name == "Str")
+                        || matches!(
+                            &aty,
+                            Ty::Linear { name }
+                                if matches!(name.as_str(), "Arena" | "Place" | "SecretBuf")
+                        );
+                    if !ok {
+                        self.diagnostics.push(Diagnostic::error(
+                            "E0323",
+                            format!(
+                                "`$` length shorthand inside `[...]` requires an array, enum-array, tensor, string, or region (`~Arena`/`~Place`), found `{aty:?}`"
+                            ),
+                            *span,
+                        ));
+                    }
+                    return Ty::Scalar {
+                        base: "i64".to_string(),
+                        unit: UnitMap::new(),
+                    };
+                }
+
+                if matches!(callee_name.as_str(), "low" | "high") {
+                    if args.len() != 1 {
+                        self.diagnostics.push(Diagnostic::error(
+                            "E0321",
+                            format!(
+                                "`{callee_name}(...)` requires 1 argument (a unit `enum`, refinement alias, bounded integer type, or fixed/enum array)"
+                            ),
+                            *span,
+                        ));
+                        return Ty::Unknown;
+                    }
+                    if let Expr::Path { segments, .. } = &args[0].expr {
+                        if segments.len() == 1
+                            && !scope.contains_key(&segments[0])
+                            && !self.consts.contains_key(&segments[0])
+                        {
+                            let tname = &segments[0];
+                            if self.enums.contains_key(tname) {
+                                if self.payload_enums.contains(tname)
+                                    || self.enums.get(tname).is_none_or(|v| v.is_empty())
+                                {
+                                    self.diagnostics.push(Diagnostic::error(
+                                        "E0321",
+                                        format!(
+                                            "`{callee_name}({tname})` requires a non-empty unit `enum` without payload variants"
+                                        ),
+                                        *span,
+                                    ));
+                                    return Ty::Unknown;
+                                }
+                                return Ty::Named {
+                                    name: tname.clone(),
+                                };
+                            }
+                            if let Some(aliased) = self.type_aliases.get(tname).cloned() {
+                                if self.refinement_aliases.contains(tname) {
+                                    return aliased;
+                                }
+                                if let Ty::Scalar { base, unit } = &aliased {
+                                    if unit.is_empty() && is_bounded_int_type_name(base) {
+                                        return aliased;
+                                    }
+                                }
+                                self.diagnostics.push(Diagnostic::error(
+                                    "E0321",
+                                    format!(
+                                        "`{callee_name}({tname})` requires a refinement subtype alias (`in lo..=hi`), unit `enum`, or bounded integer type"
+                                    ),
+                                    *span,
+                                ));
+                                return Ty::Unknown;
+                            }
+                            if is_bounded_int_type_name(tname) {
+                                return Ty::Scalar {
+                                    base: tname.clone(),
+                                    unit: UnitMap::new(),
+                                };
+                            }
+                            self.diagnostics.push(Diagnostic::error(
+                                "E0321",
+                                format!(
+                                    "`{callee_name}({tname})` requires a declared unit `enum`, refinement subtype alias, bounded integer type, or fixed/enum array"
+                                ),
+                                *span,
+                            ));
+                            return Ty::Unknown;
+                        }
+                    }
+                    let aty = self.check_call_arg(&args[0], scope, ctx);
+                    return match aty {
+                        Ty::Array { len: Some(n), .. } => {
+                            if n == 0 {
+                                self.diagnostics.push(Diagnostic::error(
+                                    "E0321",
+                                    format!(
+                                        "`{callee_name}(...)` cannot be applied to an empty array"
+                                    ),
+                                    *span,
+                                ));
+                                Ty::Unknown
+                            } else {
+                                Ty::Scalar {
+                                    base: "i64".to_string(),
+                                    unit: UnitMap::new(),
+                                }
+                            }
+                        }
+                        Ty::EnumArray { enum_name, .. } => Ty::Named { name: enum_name },
+                        Ty::Unknown => Ty::Unknown,
+                        other => {
+                            self.diagnostics.push(Diagnostic::error(
+                                "E0321",
+                                format!(
+                                    "`{callee_name}(...)` requires a unit `enum`, refinement alias, bounded integer type, or fixed/enum array, found `{other:?}`"
+                                ),
+                                *span,
+                            ));
+                            Ty::Unknown
+                        }
+                    };
+                }
+
+                if callee_name == "ord" {
+                    if args.len() != 1 {
+                        self.diagnostics.push(Diagnostic::error(
+                            "E0321",
+                            "`ord(...)` requires 1 ordinal argument",
+                            *span,
+                        ));
+                        return Ty::Unknown;
+                    }
+                    let aty = self.check_call_arg(&args[0], scope, ctx);
+                    let ok = match &aty {
+                        Ty::Named { name } => {
+                            name == "bool"
+                                || (self.enums.contains_key(name)
+                                    && !self.payload_enums.contains(name))
+                        }
+                        Ty::Scalar { base, unit } => unit.is_empty() && is_int_scalar_base(base),
+                        Ty::Unknown => true,
+                        _ => false,
+                    };
+                    if !ok {
+                        self.diagnostics.push(Diagnostic::error(
+                            "E0321",
+                            format!(
+                                "`ord(...)` requires an ordinal value (unit `enum`, `bool`, or dimensionless integer), found `{aty:?}`"
+                            ),
+                            *span,
+                        ));
+                    }
+                    return Ty::Scalar {
+                        base: "i64".to_string(),
+                        unit: UnitMap::new(),
+                    };
+                }
+
+                if matches!(callee_name.as_str(), "succ" | "pred") {
+                    if args.len() != 1 {
+                        self.diagnostics.push(Diagnostic::error(
+                            "E0321",
+                            format!("`{callee_name}(...)` requires 1 ordinal argument"),
+                            *span,
+                        ));
+                        return Ty::Unknown;
+                    }
+                    let aty = self.check_call_arg(&args[0], scope, ctx);
+                    return match aty {
+                        Ty::Named { name }
+                            if self.enums.contains_key(&name)
+                                && !self.payload_enums.contains(&name) =>
+                        {
+                            Ty::Named { name }
+                        }
+                        Ty::Scalar { base, unit }
+                            if unit.is_empty() && is_int_scalar_base(&base) =>
+                        {
+                            Ty::Scalar { base, unit }
+                        }
+                        Ty::Unknown => Ty::Unknown,
+                        other => {
+                            self.diagnostics.push(Diagnostic::error(
+                                "E0321",
+                                format!(
+                                    "`{callee_name}(...)` requires a unit `enum` or dimensionless integer ordinal value, found `{other:?}`"
+                                ),
+                                *span,
+                            ));
+                            Ty::Unknown
+                        }
+                    };
                 }
 
                 if matches!(callee_name.as_str(), "__range_excl" | "__range_incl")
@@ -4129,6 +4601,43 @@ impl Checker {
             | BinOp::WrapSub
             | BinOp::SatAdd
             | BinOp::SatSub => {
+                if matches!(op, BinOp::Add | BinOp::Sub)
+                    && (matches!(lt, Ty::BitSet { .. }) || matches!(rt, Ty::BitSet { .. }))
+                {
+                    return match (&lt, &rt) {
+                        (Ty::BitSet { enum_name: e1 }, Ty::BitSet { enum_name: e2 }) => {
+                            if e1 != e2 {
+                                self.diagnostics.push(Diagnostic::error(
+                                    "E0320",
+                                    format!(
+                                        "cannot combine mismatched enum bitsets `BitSet[{e1}]` and `BitSet[{e2}]`"
+                                    ),
+                                    span,
+                                ));
+                            }
+                            Ty::BitSet {
+                                enum_name: e1.clone(),
+                            }
+                        }
+                        (Ty::BitSet { enum_name }, Ty::Unknown)
+                        | (Ty::Unknown, Ty::BitSet { enum_name }) => Ty::BitSet {
+                            enum_name: enum_name.clone(),
+                        },
+                        (Ty::BitSet { enum_name }, other) | (other, Ty::BitSet { enum_name }) => {
+                            self.diagnostics.push(Diagnostic::error(
+                                "E0320",
+                                format!(
+                                    "cannot apply set operator `{op:?}` between `BitSet[{enum_name}]` and `{other:?}`"
+                                ),
+                                span,
+                            ));
+                            Ty::BitSet {
+                                enum_name: enum_name.clone(),
+                            }
+                        }
+                        _ => unreachable!(),
+                    };
+                }
                 if let (Ty::Scalar { base, unit: u1 }, Ty::Scalar { unit: u2, .. }) = (&lt, &rt) {
                     if u1 != u2 {
                         self.diagnostics.push(Diagnostic::error(
@@ -4346,7 +4855,74 @@ impl Checker {
                 }
             }
             BinOp::Rem | BinOp::BitAnd | BinOp::BitOr | BinOp::BitXor | BinOp::Shl | BinOp::Shr => {
+                if matches!(lt, Ty::BitSet { .. }) || matches!(rt, Ty::BitSet { .. }) {
+                    if !matches!(op, BinOp::BitAnd | BinOp::BitOr | BinOp::BitXor) {
+                        self.diagnostics.push(Diagnostic::error(
+                            "E0320",
+                            format!("operator `{op:?}` is not supported on `BitSet`"),
+                            span,
+                        ));
+                    }
+                    return match (&lt, &rt) {
+                        (Ty::BitSet { enum_name: e1 }, Ty::BitSet { enum_name: e2 }) => {
+                            if e1 != e2 {
+                                self.diagnostics.push(Diagnostic::error(
+                                    "E0320",
+                                    format!(
+                                        "cannot combine mismatched enum bitsets `BitSet[{e1}]` and `BitSet[{e2}]`"
+                                    ),
+                                    span,
+                                ));
+                            }
+                            Ty::BitSet {
+                                enum_name: e1.clone(),
+                            }
+                        }
+                        (Ty::BitSet { enum_name }, Ty::Unknown)
+                        | (Ty::Unknown, Ty::BitSet { enum_name }) => Ty::BitSet {
+                            enum_name: enum_name.clone(),
+                        },
+                        (Ty::BitSet { enum_name }, other) | (other, Ty::BitSet { enum_name }) => {
+                            self.diagnostics.push(Diagnostic::error(
+                                "E0320",
+                                format!("cannot combine `BitSet[{enum_name}]` with `{other:?}`"),
+                                span,
+                            ));
+                            Ty::BitSet {
+                                enum_name: enum_name.clone(),
+                            }
+                        }
+                        _ => unreachable!(),
+                    };
+                }
                 lt
+            }
+            BinOp::In => {
+                match (&lt, &rt) {
+                    (Ty::Named { name }, Ty::BitSet { enum_name }) if name == enum_name => {}
+                    (Ty::Unknown, Ty::BitSet { .. }) | (_, Ty::Unknown) => {}
+                    (other_l, Ty::BitSet { enum_name }) => {
+                        self.diagnostics.push(Diagnostic::error(
+                            "E0320",
+                            format!(
+                                "`in` membership test on `BitSet[{enum_name}]` requires left operand of type `{enum_name}`, found `{other_l:?}`"
+                            ),
+                            span,
+                        ));
+                    }
+                    (_, other_r) => {
+                        self.diagnostics.push(Diagnostic::error(
+                            "E0320",
+                            format!(
+                                "`in` membership operator requires `BitSet[Enum]` on the right-hand side, found `{other_r:?}`"
+                            ),
+                            span,
+                        ));
+                    }
+                }
+                Ty::Named {
+                    name: "bool".to_string(),
+                }
             }
             BinOp::Eq
             | BinOp::NotEq
@@ -4355,9 +4931,38 @@ impl Checker {
             | BinOp::Gt
             | BinOp::GtEq
             | BinOp::And
-            | BinOp::Or => Ty::Named {
-                name: "bool".to_string(),
-            },
+            | BinOp::Or => {
+                if matches!(lt, Ty::BitSet { .. }) || matches!(rt, Ty::BitSet { .. }) {
+                    match (&lt, &rt) {
+                        (Ty::BitSet { enum_name: e1 }, Ty::BitSet { enum_name: e2 })
+                            if !matches!(op, BinOp::And | BinOp::Or) =>
+                        {
+                            if e1 != e2 {
+                                self.diagnostics.push(Diagnostic::error(
+                                    "E0320",
+                                    format!(
+                                        "cannot compare mismatched enum bitsets `BitSet[{e1}]` and `BitSet[{e2}]`"
+                                    ),
+                                    span,
+                                ));
+                            }
+                        }
+                        (Ty::BitSet { .. }, Ty::Unknown) | (Ty::Unknown, Ty::BitSet { .. }) => {}
+                        _ => {
+                            self.diagnostics.push(Diagnostic::error(
+                                "E0320",
+                                format!(
+                                    "invalid comparison `{op:?}` between `{lt:?}` and `{rt:?}`"
+                                ),
+                                span,
+                            ));
+                        }
+                    }
+                }
+                Ty::Named {
+                    name: "bool".to_string(),
+                }
+            }
             BinOp::Pipe => rt,
         }
     }
@@ -5242,7 +5847,10 @@ fn collect_declared_and_used_locals(
                 visit_expr(index, declared, used);
                 visit_expr(value, declared, used);
             }
-            Stmt::Expr { expr, .. } | Stmt::Defer { expr, .. } => visit_expr(expr, declared, used),
+            Stmt::Expr { expr, .. }
+            | Stmt::Defer { expr, .. }
+            | Stmt::ErrDefer { expr, .. }
+            | Stmt::OkDefer { expr, .. } => visit_expr(expr, declared, used),
             Stmt::Return { expr: Some(e), .. } => visit_expr(e, declared, used),
             Stmt::If {
                 cond,
@@ -5325,9 +5933,11 @@ fn estimate_stmt_cycles(st: &Stmt) -> u64 {
             2 + estimate_expr_cycles(index) + estimate_expr_cycles(value)
         }
         Stmt::Return { expr, .. } => 2 + expr.as_ref().map_or(0, |e| estimate_expr_cycles(e)),
-        Stmt::Defer { expr, .. } | Stmt::ErrDefer { expr, .. } | Stmt::Expr { expr, .. } => {
-            estimate_expr_cycles(expr)
-        }
+        Stmt::Defer { expr, .. }
+        | Stmt::ErrDefer { expr, .. }
+        | Stmt::OkDefer { expr, .. }
+        | Stmt::Expr { expr, .. } => estimate_expr_cycles(expr),
+        Stmt::StaticIf { .. } | Stmt::StaticFor { .. } => 0,
         Stmt::Guard {
             cond, else_body, ..
         } => 2 + estimate_expr_cycles(cond) + estimate_stmts_wcet_cycles(else_body),
@@ -5397,7 +6007,8 @@ fn estimate_expr_cycles(expr: &Expr) -> u64 {
         | Expr::StringLit { .. }
         | Expr::BoolLit { .. }
         | Expr::Path { .. }
-        | Expr::EmbedFile { .. } => 1,
+        | Expr::EmbedFile { .. }
+        | Expr::IndexDollar { .. } => 1,
         Expr::UnaryNeg { inner, .. } | Expr::UnaryNot { inner, .. } | Expr::Try { inner, .. } => {
             1 + estimate_expr_cycles(inner)
         }
@@ -5477,51 +6088,1179 @@ fn estimate_expr_cycles(expr: &Expr) -> u64 {
     }
 }
 
-/// Resolves inferred composite struct literals (`.{ field: val, ... }`) and enum variant
-/// shorthands (`.Variant` / `.Variant(arg)`) using contextual expected types from `let`
-/// annotations, function return types, call parameter types, assignments, `match` scrutinees,
-/// `==`/`!=` comparisons, and nested struct fields.
+fn is_int_scalar_base(base: &str) -> bool {
+    matches!(
+        base,
+        "i2" | "i4"
+            | "i8"
+            | "i16"
+            | "i32"
+            | "i64"
+            | "isize"
+            | "u1"
+            | "u2"
+            | "u4"
+            | "u8"
+            | "u13"
+            | "u16"
+            | "u32"
+            | "u64"
+            | "usize"
+    )
+}
+
+pub fn bounded_int_min_max_i64(base: &str) -> Option<(i64, i64)> {
+    match base {
+        "i2" => Some((-2, 1)),
+        "i4" => Some((-8, 7)),
+        "i8" => Some((i8::MIN as i64, i8::MAX as i64)),
+        "i16" => Some((i16::MIN as i64, i16::MAX as i64)),
+        "i32" => Some((i32::MIN as i64, i32::MAX as i64)),
+        "i64" | "isize" => Some((i64::MIN, i64::MAX)),
+        "u1" => Some((0, 1)),
+        "u2" => Some((0, 3)),
+        "u4" => Some((0, 15)),
+        "u8" => Some((0, u8::MAX as i64)),
+        "u13" => Some((0, (1 << 13) - 1)),
+        "u16" => Some((0, u16::MAX as i64)),
+        "u32" => Some((0, u32::MAX as i64)),
+        _ => None,
+    }
+}
+
+fn is_bounded_int_type_name(base: &str) -> bool {
+    bounded_int_min_max_i64(base).is_some()
+}
+
+#[derive(Clone, Default)]
+struct StaticEvalEnv {
+    consts: BTreeMap<String, i64>,
+    bool_consts: BTreeMap<String, bool>,
+    unit_enums: BTreeMap<String, Vec<String>>,
+    payload_enums: BTreeSet<String>,
+    alias_bounds: BTreeMap<String, (i64, i64)>,
+}
+
+fn eval_static_i64_ext(expr: &Expr, env: &StaticEvalEnv) -> Option<i64> {
+    match expr {
+        Expr::IntLit { value, .. } => Some(*value),
+        Expr::BoolLit { value, .. } => Some(i64::from(*value)),
+        Expr::Path { segments, .. } if segments.len() == 1 => env
+            .consts
+            .get(&segments[0])
+            .copied()
+            .or_else(|| env.bool_consts.get(&segments[0]).copied().map(i64::from)),
+        Expr::Path { segments, .. } if segments.len() == 2 => env
+            .unit_enums
+            .get(&segments[0])
+            .and_then(|vs| vs.iter().position(|v| v == &segments[1]))
+            .map(|idx| idx as i64),
+        Expr::UnaryNeg { inner, .. } => eval_static_i64_ext(inner, env)?.checked_neg(),
+        Expr::Call { callee, args, .. } if args.len() == 1 => {
+            let Expr::Path { segments, .. } = callee.as_ref() else {
+                return None;
+            };
+            if segments.len() != 1 {
+                return None;
+            }
+            match segments[0].as_str() {
+                "ord" => eval_static_i64_ext(&args[0].expr, env),
+                "succ" => eval_static_i64_ext(&args[0].expr, env)?.checked_add(1),
+                "pred" => eval_static_i64_ext(&args[0].expr, env)?.checked_sub(1),
+                "low" | "high" => {
+                    let is_low = segments[0] == "low";
+                    match &args[0].expr {
+                        Expr::Path { segments: tseg, .. } if tseg.len() == 1 => {
+                            let tname = &tseg[0];
+                            if let Some(vs) = env.unit_enums.get(tname) {
+                                if vs.is_empty() {
+                                    None
+                                } else if is_low {
+                                    Some(0)
+                                } else {
+                                    Some((vs.len() as i64) - 1)
+                                }
+                            } else if let Some(&(lo, hi)) = env.alias_bounds.get(tname) {
+                                Some(if is_low { lo } else { hi })
+                            } else if let Some((lo, hi)) = bounded_int_min_max_i64(tname) {
+                                Some(if is_low { lo } else { hi })
+                            } else {
+                                None
+                            }
+                        }
+                        Expr::ArrayLit { elements, .. } if !elements.is_empty() => {
+                            Some(if is_low {
+                                0
+                            } else {
+                                (elements.len() as i64) - 1
+                            })
+                        }
+                        Expr::EnumArrayLit { entries, .. } if !entries.is_empty() => {
+                            Some(if is_low {
+                                0
+                            } else {
+                                (entries.len() as i64) - 1
+                            })
+                        }
+                        _ => None,
+                    }
+                }
+                "len" => match &args[0].expr {
+                    Expr::ArrayLit { elements, .. } => Some(elements.len() as i64),
+                    Expr::EnumArrayLit { entries, .. } => Some(entries.len() as i64),
+                    Expr::StringLit { value, .. } => Some(value.len() as i64),
+                    Expr::Path { segments: tseg, .. } if tseg.len() == 1 => {
+                        env.unit_enums.get(&tseg[0]).map(|vs| vs.len() as i64)
+                    }
+                    _ => None,
+                },
+                _ => None,
+            }
+        }
+        Expr::Binary { op, lhs, rhs, .. } => {
+            let l = eval_static_i64_ext(lhs, env)?;
+            let r = eval_static_i64_ext(rhs, env)?;
+            match op {
+                BinOp::Add => l.checked_add(r),
+                BinOp::Sub => l.checked_sub(r),
+                BinOp::Mul => l.checked_mul(r),
+                BinOp::Div => (r != 0).then(|| l.checked_div(r)).flatten(),
+                BinOp::Rem => (r != 0).then(|| l.checked_rem(r)).flatten(),
+                BinOp::BitAnd => Some(l & r),
+                BinOp::BitOr => Some(l | r),
+                BinOp::BitXor => Some(l ^ r),
+                BinOp::Shl => Some(l.wrapping_shl(r as u32)),
+                BinOp::Shr => Some(l.wrapping_shr(r as u32)),
+                _ => None,
+            }
+        }
+        _ => None,
+    }
+}
+
+fn eval_static_bool_ext(expr: &Expr, env: &StaticEvalEnv) -> Option<bool> {
+    match expr {
+        Expr::BoolLit { value, .. } => Some(*value),
+        Expr::Path { segments, .. } if segments.len() == 1 => {
+            env.bool_consts.get(&segments[0]).copied()
+        }
+        Expr::UnaryNot { inner, .. } => Some(!eval_static_bool_ext(inner, env)?),
+        Expr::Binary { op, lhs, rhs, .. } => match op {
+            BinOp::And => Some(eval_static_bool_ext(lhs, env)? && eval_static_bool_ext(rhs, env)?),
+            BinOp::Or => Some(eval_static_bool_ext(lhs, env)? || eval_static_bool_ext(rhs, env)?),
+            BinOp::Eq | BinOp::NotEq | BinOp::Lt | BinOp::LtEq | BinOp::Gt | BinOp::GtEq => {
+                if let (Some(lb), Some(rb)) = (
+                    eval_static_bool_ext(lhs, env),
+                    eval_static_bool_ext(rhs, env),
+                ) {
+                    if matches!(op, BinOp::Eq | BinOp::NotEq) {
+                        return Some(if *op == BinOp::Eq { lb == rb } else { lb != rb });
+                    }
+                }
+                let l = eval_static_i64_ext(lhs, env)?;
+                let r = eval_static_i64_ext(rhs, env)?;
+                Some(match op {
+                    BinOp::Eq => l == r,
+                    BinOp::NotEq => l != r,
+                    BinOp::Lt => l < r,
+                    BinOp::LtEq => l <= r,
+                    BinOp::Gt => l > r,
+                    BinOp::GtEq => l >= r,
+                    _ => unreachable!(),
+                })
+            }
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+fn subst_static_var_in_type_expr(te: &mut TypeExpr, var: &str, replacement: &Expr) {
+    for arg in &mut te.args {
+        match arg {
+            TypeArg::Type(inner) => subst_static_var_in_type_expr(inner, var, replacement),
+            TypeArg::Expr(probe) => subst_static_var_in_expr(probe, var, replacement),
+            _ => {}
+        }
+    }
+    if let Some(bounds) = te.refinement.as_mut() {
+        subst_static_var_in_expr(&mut bounds.0, var, replacement);
+        subst_static_var_in_expr(&mut bounds.1, var, replacement);
+    }
+}
+
+fn subst_static_var_in_expr(expr: &mut Expr, var: &str, replacement: &Expr) {
+    match expr {
+        Expr::Path { segments, span } if segments.len() == 1 && segments[0] == var => {
+            let sp = *span;
+            let mut rep = replacement.clone();
+            if let Expr::IntLit { span: rsp, .. } | Expr::Path { span: rsp, .. } = &mut rep {
+                *rsp = sp;
+            }
+            *expr = rep;
+        }
+        Expr::ArrayLit { elements, .. } | Expr::Tuple { elements, .. } => {
+            for e in elements {
+                subst_static_var_in_expr(e, var, replacement);
+            }
+        }
+        Expr::EnumArrayLit { entries, .. } => {
+            for (_, ve, _) in entries {
+                subst_static_var_in_expr(ve, var, replacement);
+            }
+        }
+        Expr::BitPack { segments, .. } => {
+            for (se, _, _) in segments {
+                subst_static_var_in_expr(se, var, replacement);
+            }
+        }
+        Expr::StructInit { fields, base, .. } => {
+            if let Some(b) = base {
+                subst_static_var_in_expr(b, var, replacement);
+            }
+            for (_, fe) in fields {
+                subst_static_var_in_expr(fe, var, replacement);
+            }
+        }
+        Expr::InferredVariant {
+            payload: Some(p), ..
+        } => subst_static_var_in_expr(p, var, replacement),
+        Expr::Call {
+            callee,
+            type_args,
+            args,
+            ..
+        } => {
+            subst_static_var_in_expr(callee, var, replacement);
+            for ta in type_args {
+                match ta {
+                    TypeArg::Type(t) => subst_static_var_in_type_expr(t, var, replacement),
+                    TypeArg::Expr(pe) => subst_static_var_in_expr(pe, var, replacement),
+                    _ => {}
+                }
+            }
+            for a in args {
+                subst_static_var_in_expr(&mut a.expr, var, replacement);
+            }
+        }
+        Expr::MethodCall { receiver, args, .. } => {
+            subst_static_var_in_expr(receiver, var, replacement);
+            for a in args {
+                subst_static_var_in_expr(&mut a.expr, var, replacement);
+            }
+        }
+        Expr::FieldAccess { receiver, .. } => subst_static_var_in_expr(receiver, var, replacement),
+        Expr::Index {
+            receiver, index, ..
+        } => {
+            subst_static_var_in_expr(receiver, var, replacement);
+            subst_static_var_in_expr(index, var, replacement);
+        }
+        Expr::OrElse { expr, fallback, .. } => {
+            subst_static_var_in_expr(expr, var, replacement);
+            subst_static_var_in_stmts(fallback, var, replacement);
+        }
+        Expr::Try { inner, .. } | Expr::UnaryNeg { inner, .. } | Expr::UnaryNot { inner, .. } => {
+            subst_static_var_in_expr(inner, var, replacement)
+        }
+        Expr::Binary { lhs, rhs, .. } => {
+            subst_static_var_in_expr(lhs, var, replacement);
+            subst_static_var_in_expr(rhs, var, replacement);
+        }
+        Expr::IfExpr {
+            cond,
+            then_expr,
+            else_expr,
+            ..
+        } => {
+            subst_static_var_in_expr(cond, var, replacement);
+            subst_static_var_in_expr(then_expr, var, replacement);
+            subst_static_var_in_expr(else_expr, var, replacement);
+        }
+        Expr::MatchExpr {
+            scrutinee, arms, ..
+        } => {
+            subst_static_var_in_expr(scrutinee, var, replacement);
+            for arm in arms {
+                if let Some(g) = &mut arm.guard {
+                    subst_static_var_in_expr(g, var, replacement);
+                }
+                subst_static_var_in_stmts(&mut arm.body, var, replacement);
+            }
+        }
+        Expr::Closure { params, body, .. } => {
+            if !params.iter().any(|p| p == var) {
+                subst_static_var_in_expr(body, var, replacement);
+            }
+        }
+        Expr::Handle {
+            expr,
+            arms,
+            handler,
+            ..
+        } => {
+            subst_static_var_in_expr(expr, var, replacement);
+            for arm in arms {
+                if !arm.params.iter().any(|p| p == var) {
+                    subst_static_var_in_expr(&mut arm.body, var, replacement);
+                }
+            }
+            if let Some(h) = handler {
+                subst_static_var_in_expr(h, var, replacement);
+            }
+        }
+        Expr::Block { stmts, .. } => subst_static_var_in_stmts(stmts, var, replacement),
+        _ => {}
+    }
+}
+
+fn subst_static_var_in_stmts(stmts: &mut [Stmt], var: &str, replacement: &Expr) {
+    for st in stmts {
+        match st {
+            Stmt::Let { name, ty, init, .. } => {
+                if let Some(t) = ty {
+                    subst_static_var_in_type_expr(t, var, replacement);
+                }
+                subst_static_var_in_expr(init, var, replacement);
+                if name == var {
+                    return;
+                }
+            }
+            Stmt::TupleLet { names, init, .. } | Stmt::ArrayLet { names, init, .. } => {
+                subst_static_var_in_expr(init, var, replacement);
+                if names.iter().any(|n| n == var) {
+                    return;
+                }
+            }
+            Stmt::BitLet { segments, init, .. } => {
+                subst_static_var_in_expr(init, var, replacement);
+                if segments.iter().any(|(n, _, _)| n == var) {
+                    return;
+                }
+            }
+            Stmt::Calc {
+                start_expr, steps, ..
+            } => {
+                subst_static_var_in_expr(start_expr, var, replacement);
+                for (_, e, _) in steps {
+                    subst_static_var_in_expr(e, var, replacement);
+                }
+            }
+            Stmt::Assign { value, .. } => subst_static_var_in_expr(value, var, replacement),
+            Stmt::IndexAssign { index, value, .. } => {
+                subst_static_var_in_expr(index, var, replacement);
+                subst_static_var_in_expr(value, var, replacement);
+            }
+            Stmt::ForRange {
+                var: iv,
+                start,
+                end,
+                body,
+                ..
+            } => {
+                subst_static_var_in_expr(start, var, replacement);
+                subst_static_var_in_expr(end, var, replacement);
+                if iv != var {
+                    subst_static_var_in_stmts(body, var, replacement);
+                }
+            }
+            Stmt::ForIn {
+                var: iv,
+                iter,
+                body,
+                ..
+            } => {
+                subst_static_var_in_expr(iter, var, replacement);
+                if iv != var {
+                    subst_static_var_in_stmts(body, var, replacement);
+                }
+            }
+            Stmt::StaticIf {
+                cond,
+                then_body,
+                else_body,
+                ..
+            } => {
+                subst_static_var_in_expr(cond, var, replacement);
+                subst_static_var_in_stmts(then_body, var, replacement);
+                subst_static_var_in_stmts(else_body, var, replacement);
+            }
+            Stmt::StaticFor {
+                var: iv,
+                start,
+                end,
+                enum_iter,
+                body,
+                ..
+            } => {
+                if enum_iter.is_none() {
+                    subst_static_var_in_expr(start, var, replacement);
+                    subst_static_var_in_expr(end, var, replacement);
+                }
+                if iv != var {
+                    subst_static_var_in_stmts(body, var, replacement);
+                }
+            }
+            Stmt::If {
+                cond,
+                then_body,
+                else_body,
+                ..
+            } => {
+                subst_static_var_in_expr(cond, var, replacement);
+                subst_static_var_in_stmts(then_body, var, replacement);
+                subst_static_var_in_stmts(else_body, var, replacement);
+            }
+            Stmt::Guard {
+                cond, else_body, ..
+            } => {
+                subst_static_var_in_expr(cond, var, replacement);
+                subst_static_var_in_stmts(else_body, var, replacement);
+            }
+            Stmt::While {
+                cond,
+                invariant,
+                decreases,
+                body,
+                ..
+            } => {
+                subst_static_var_in_expr(cond, var, replacement);
+                if let Some(inv) = invariant {
+                    subst_static_var_in_expr(inv, var, replacement);
+                }
+                if let Some(dec) = decreases {
+                    subst_static_var_in_expr(dec, var, replacement);
+                }
+                subst_static_var_in_stmts(body, var, replacement);
+            }
+            Stmt::Match {
+                scrutinee, arms, ..
+            } => {
+                subst_static_var_in_expr(scrutinee, var, replacement);
+                for arm in arms {
+                    if let Some(g) = &mut arm.guard {
+                        subst_static_var_in_expr(g, var, replacement);
+                    }
+                    subst_static_var_in_stmts(&mut arm.body, var, replacement);
+                }
+            }
+            Stmt::Return { expr: Some(e), .. } => subst_static_var_in_expr(e, var, replacement),
+            Stmt::Defer { expr, .. }
+            | Stmt::ErrDefer { expr, .. }
+            | Stmt::OkDefer { expr, .. }
+            | Stmt::Expr { expr, .. } => subst_static_var_in_expr(expr, var, replacement),
+            Stmt::GhostBlock { body, .. } => subst_static_var_in_stmts(body, var, replacement),
+            Stmt::Return { expr: None, .. } | Stmt::Break { .. } | Stmt::Continue { .. } => {}
+        }
+    }
+}
+
+fn expand_static_in_expr(expr: &mut Expr, env: &StaticEvalEnv, diags: &mut Vec<Diagnostic>) {
+    match expr {
+        Expr::Block { stmts, .. } => {
+            *stmts = expand_static_in_stmts(std::mem::take(stmts), env, diags);
+        }
+        Expr::OrElse { expr, fallback, .. } => {
+            expand_static_in_expr(expr, env, diags);
+            *fallback = expand_static_in_stmts(std::mem::take(fallback), env, diags);
+        }
+        Expr::MatchExpr {
+            scrutinee, arms, ..
+        } => {
+            expand_static_in_expr(scrutinee, env, diags);
+            for arm in arms {
+                if let Some(g) = &mut arm.guard {
+                    expand_static_in_expr(g, env, diags);
+                }
+                arm.body = expand_static_in_stmts(std::mem::take(&mut arm.body), env, diags);
+            }
+        }
+        Expr::Call { callee, args, .. } => {
+            expand_static_in_expr(callee, env, diags);
+            for a in args {
+                expand_static_in_expr(&mut a.expr, env, diags);
+            }
+        }
+        Expr::MethodCall { receiver, args, .. } => {
+            expand_static_in_expr(receiver, env, diags);
+            for a in args {
+                expand_static_in_expr(&mut a.expr, env, diags);
+            }
+        }
+        Expr::Binary { lhs, rhs, .. } => {
+            expand_static_in_expr(lhs, env, diags);
+            expand_static_in_expr(rhs, env, diags);
+        }
+        Expr::UnaryNeg { inner, .. } | Expr::UnaryNot { inner, .. } | Expr::Try { inner, .. } => {
+            expand_static_in_expr(inner, env, diags);
+        }
+        Expr::IfExpr {
+            cond,
+            then_expr,
+            else_expr,
+            ..
+        } => {
+            expand_static_in_expr(cond, env, diags);
+            expand_static_in_expr(then_expr, env, diags);
+            expand_static_in_expr(else_expr, env, diags);
+        }
+        Expr::Closure { body, .. } => expand_static_in_expr(body, env, diags),
+        _ => {}
+    }
+}
+
+fn expand_static_in_stmts(
+    stmts: Vec<Stmt>,
+    env: &StaticEvalEnv,
+    diags: &mut Vec<Diagnostic>,
+) -> Vec<Stmt> {
+    let mut out = Vec::with_capacity(stmts.len());
+    for mut st in stmts {
+        match st {
+            Stmt::StaticIf {
+                cond,
+                then_body,
+                else_body,
+                span,
+            } => match eval_static_bool_ext(&cond, env) {
+                Some(true) => {
+                    out.extend(expand_static_in_stmts(then_body, env, diags));
+                }
+                Some(false) => {
+                    out.extend(expand_static_in_stmts(else_body, env, diags));
+                }
+                None => {
+                    diags.push(Diagnostic::error(
+                        "E0322",
+                        "`static if` condition must be a compile-time constant boolean expression",
+                        span,
+                    ));
+                }
+            },
+            Stmt::StaticFor {
+                var,
+                start,
+                end,
+                inclusive,
+                enum_iter,
+                body,
+                span,
+            } => match enum_iter {
+                None => {
+                    let (Some(lo), Some(hi)) = (
+                        eval_static_i64_ext(&start, env),
+                        eval_static_i64_ext(&end, env),
+                    ) else {
+                        diags.push(Diagnostic::error(
+                            "E0322",
+                            "`static for` range bounds must be compile-time constant integer expressions",
+                            span,
+                        ));
+                        continue;
+                    };
+                    let trips = (if inclusive { hi - lo + 1 } else { hi - lo }).max(0);
+                    if trips > 256 {
+                        diags.push(Diagnostic::error(
+                            "E0322",
+                            format!(
+                                "`static for` trip count `{trips}` exceeds compile-time unroll limit of `256`"
+                            ),
+                            span,
+                        ));
+                        continue;
+                    }
+                    for k in 0..trips {
+                        let val = lo + k;
+                        let rep = Expr::IntLit {
+                            value: val,
+                            unit: None,
+                            span,
+                        };
+                        let mut iter_body = body.clone();
+                        subst_static_var_in_stmts(&mut iter_body, &var, &rep);
+                        let mut sub_env = env.clone();
+                        sub_env.consts.insert(var.clone(), val);
+                        out.extend(expand_static_in_stmts(iter_body, &sub_env, diags));
+                    }
+                }
+                Some(enum_name) => {
+                    if env.payload_enums.contains(&enum_name) {
+                        diags.push(Diagnostic::error(
+                            "E0322",
+                            format!(
+                                "`static for` over enum `{enum_name}` requires a unit `enum` without payload variants"
+                            ),
+                            span,
+                        ));
+                        continue;
+                    }
+                    let Some(variants) = env.unit_enums.get(&enum_name).cloned() else {
+                        diags.push(Diagnostic::error(
+                            "E0322",
+                            format!(
+                                "`static for` target `{enum_name}` is not a declared unit `enum`"
+                            ),
+                            span,
+                        ));
+                        continue;
+                    };
+                    if variants.len() > 256 {
+                        diags.push(Diagnostic::error(
+                            "E0322",
+                            format!(
+                                "`static for` over `{enum_name}` ({} variants) exceeds compile-time unroll limit of `256`",
+                                variants.len()
+                            ),
+                            span,
+                        ));
+                        continue;
+                    }
+                    for (ord_idx, vname) in variants.iter().enumerate() {
+                        let rep = Expr::Path {
+                            segments: vec![enum_name.clone(), vname.clone()],
+                            span,
+                        };
+                        let mut iter_body = body.clone();
+                        subst_static_var_in_stmts(&mut iter_body, &var, &rep);
+                        let mut sub_env = env.clone();
+                        sub_env.consts.insert(var.clone(), ord_idx as i64);
+                        out.extend(expand_static_in_stmts(iter_body, &sub_env, diags));
+                    }
+                }
+            },
+            Stmt::If {
+                ref mut cond,
+                ref mut then_body,
+                ref mut else_body,
+                ..
+            } => {
+                expand_static_in_expr(cond, env, diags);
+                *then_body = expand_static_in_stmts(std::mem::take(then_body), env, diags);
+                *else_body = expand_static_in_stmts(std::mem::take(else_body), env, diags);
+                out.push(st);
+            }
+            Stmt::Guard {
+                ref mut cond,
+                ref mut else_body,
+                ..
+            } => {
+                expand_static_in_expr(cond, env, diags);
+                *else_body = expand_static_in_stmts(std::mem::take(else_body), env, diags);
+                out.push(st);
+            }
+            Stmt::While {
+                ref mut cond,
+                ref mut body,
+                ..
+            } => {
+                expand_static_in_expr(cond, env, diags);
+                *body = expand_static_in_stmts(std::mem::take(body), env, diags);
+                out.push(st);
+            }
+            Stmt::ForRange {
+                ref mut start,
+                ref mut end,
+                ref mut body,
+                ..
+            } => {
+                expand_static_in_expr(start, env, diags);
+                expand_static_in_expr(end, env, diags);
+                *body = expand_static_in_stmts(std::mem::take(body), env, diags);
+                out.push(st);
+            }
+            Stmt::ForIn {
+                ref mut iter,
+                ref mut body,
+                ..
+            } => {
+                expand_static_in_expr(iter, env, diags);
+                *body = expand_static_in_stmts(std::mem::take(body), env, diags);
+                out.push(st);
+            }
+            Stmt::Match {
+                ref mut scrutinee,
+                ref mut arms,
+                ..
+            } => {
+                expand_static_in_expr(scrutinee, env, diags);
+                for arm in arms {
+                    if let Some(g) = &mut arm.guard {
+                        expand_static_in_expr(g, env, diags);
+                    }
+                    arm.body = expand_static_in_stmts(std::mem::take(&mut arm.body), env, diags);
+                }
+                out.push(st);
+            }
+            Stmt::GhostBlock { ref mut body, .. } => {
+                *body = expand_static_in_stmts(std::mem::take(body), env, diags);
+                out.push(st);
+            }
+            Stmt::Let { ref mut init, .. }
+            | Stmt::TupleLet { ref mut init, .. }
+            | Stmt::ArrayLet { ref mut init, .. }
+            | Stmt::BitLet { ref mut init, .. } => {
+                expand_static_in_expr(init, env, diags);
+                out.push(st);
+            }
+            Stmt::Assign { ref mut value, .. } => {
+                expand_static_in_expr(value, env, diags);
+                out.push(st);
+            }
+            Stmt::IndexAssign {
+                ref mut index,
+                ref mut value,
+                ..
+            } => {
+                expand_static_in_expr(index, env, diags);
+                expand_static_in_expr(value, env, diags);
+                out.push(st);
+            }
+            Stmt::Return {
+                expr: Some(ref mut e),
+                ..
+            } => {
+                expand_static_in_expr(e, env, diags);
+                out.push(st);
+            }
+            Stmt::Defer { ref mut expr, .. }
+            | Stmt::ErrDefer { ref mut expr, .. }
+            | Stmt::OkDefer { ref mut expr, .. }
+            | Stmt::Expr { ref mut expr, .. } => {
+                expand_static_in_expr(expr, env, diags);
+                out.push(st);
+            }
+            _ => out.push(st),
+        }
+    }
+    out
+}
+
+/// Evaluates D-inspired compile-time `static if` conditional pruning and `static for`
+/// unrolling (over integer ranges and unit `enum` variants) prior to typechecking and IR lowering.
+pub fn expand_static_constructs(module: &mut Module) -> Result<(), Vec<Diagnostic>> {
+    let mut env = StaticEvalEnv::default();
+    for item in &module.items {
+        if let Item::EnumDecl { name, variants, .. } = item {
+            if variants.iter().any(|v| !v.fields.is_empty()) {
+                env.payload_enums.insert(name.clone());
+            } else {
+                env.unit_enums.insert(
+                    name.clone(),
+                    variants.iter().map(|v| v.name.clone()).collect(),
+                );
+            }
+        }
+    }
+    for item in &module.items {
+        match item {
+            Item::ConstDecl {
+                name, ty, value, ..
+            } => {
+                if ty.name == "bool" {
+                    if let Some(b) = eval_static_bool_ext(value, &env) {
+                        env.bool_consts.insert(name.clone(), b);
+                    }
+                }
+                if let Some(v) = eval_static_i64_ext(value, &env) {
+                    env.consts.insert(name.clone(), v);
+                }
+            }
+            Item::TypeDecl {
+                name,
+                body: TypeDefBody::Alias(inner),
+                ..
+            } => {
+                if let Some((lo_e, hi_e)) = inner.refinement.as_deref() {
+                    if let (Some(lo), Some(hi)) = (
+                        eval_static_i64_ext(lo_e, &env),
+                        eval_static_i64_ext(hi_e, &env),
+                    ) {
+                        env.alias_bounds.insert(name.clone(), (lo, hi));
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    let mut diags = Vec::new();
+    for item in &mut module.items {
+        match item {
+            Item::FnDecl(f) => {
+                f.body = expand_static_in_stmts(std::mem::take(&mut f.body), &env, &mut diags);
+            }
+            Item::ImplDecl { methods, .. } => {
+                for m in methods {
+                    m.body = expand_static_in_stmts(std::mem::take(&mut m.body), &env, &mut diags);
+                }
+            }
+            _ => {}
+        }
+    }
+    if diags.is_empty() {
+        Ok(())
+    } else {
+        Err(diags)
+    }
+}
+
+fn encode_type_hint(te: &TypeExpr) -> String {
+    match te.name.as_str() {
+        "EnumArray" => match te.args.first() {
+            Some(TypeArg::Type(k)) => format!("[{}]", k.name),
+            _ => te.name.clone(),
+        },
+        "BitSet" => match te.args.first() {
+            Some(TypeArg::Type(k)) => format!("BitSet:{}", k.name),
+            _ => te.name.clone(),
+        },
+        _ => te.name.clone(),
+    }
+}
+
+fn rewrite_index_dollar_in_expr(expr: &mut Expr, dollar_rep: Option<&Expr>) {
+    match expr {
+        Expr::IndexDollar { span } => {
+            if let Some(rep) = dollar_rep {
+                let mut cloned = rep.clone();
+                if let Expr::Call { span: csp, .. } = &mut cloned {
+                    *csp = *span;
+                }
+                *expr = cloned;
+            }
+        }
+        Expr::Index {
+            receiver,
+            index,
+            span,
+        } => {
+            rewrite_index_dollar_in_expr(receiver, dollar_rep);
+            let inner_rep = Expr::Call {
+                callee: Box::new(Expr::Path {
+                    segments: vec!["__index_len".to_string()],
+                    span: *span,
+                }),
+                type_args: Vec::new(),
+                args: vec![CallArg {
+                    label: None,
+                    mode: ArgMode::Let,
+                    expr: (**receiver).clone(),
+                    span: *span,
+                }],
+                span: *span,
+            };
+            rewrite_index_dollar_in_expr(index, Some(&inner_rep));
+        }
+        Expr::ArrayLit { elements, .. } | Expr::Tuple { elements, .. } => {
+            for e in elements {
+                rewrite_index_dollar_in_expr(e, dollar_rep);
+            }
+        }
+        Expr::EnumArrayLit { entries, .. } => {
+            for (_, ve, _) in entries {
+                rewrite_index_dollar_in_expr(ve, dollar_rep);
+            }
+        }
+        Expr::BitPack { segments, .. } => {
+            for (se, _, _) in segments {
+                rewrite_index_dollar_in_expr(se, dollar_rep);
+            }
+        }
+        Expr::StructInit { fields, base, .. } => {
+            if let Some(b) = base {
+                rewrite_index_dollar_in_expr(b, dollar_rep);
+            }
+            for (_, fe) in fields {
+                rewrite_index_dollar_in_expr(fe, dollar_rep);
+            }
+        }
+        Expr::InferredVariant {
+            payload: Some(p), ..
+        } => rewrite_index_dollar_in_expr(p, dollar_rep),
+        Expr::Call {
+            callee,
+            type_args,
+            args,
+            ..
+        } => {
+            rewrite_index_dollar_in_expr(callee, dollar_rep);
+            for ta in type_args {
+                if let TypeArg::Expr(pe) = ta {
+                    rewrite_index_dollar_in_expr(pe, dollar_rep);
+                }
+            }
+            for a in args {
+                rewrite_index_dollar_in_expr(&mut a.expr, dollar_rep);
+            }
+        }
+        Expr::MethodCall { receiver, args, .. } => {
+            rewrite_index_dollar_in_expr(receiver, dollar_rep);
+            for a in args {
+                rewrite_index_dollar_in_expr(&mut a.expr, dollar_rep);
+            }
+        }
+        Expr::FieldAccess { receiver, .. } => rewrite_index_dollar_in_expr(receiver, dollar_rep),
+        Expr::OrElse { expr, fallback, .. } => {
+            rewrite_index_dollar_in_expr(expr, dollar_rep);
+            rewrite_index_dollar_in_stmts(fallback);
+        }
+        Expr::Try { inner, .. } | Expr::UnaryNeg { inner, .. } | Expr::UnaryNot { inner, .. } => {
+            rewrite_index_dollar_in_expr(inner, dollar_rep)
+        }
+        Expr::Binary { lhs, rhs, .. } => {
+            rewrite_index_dollar_in_expr(lhs, dollar_rep);
+            rewrite_index_dollar_in_expr(rhs, dollar_rep);
+        }
+        Expr::IfExpr {
+            cond,
+            then_expr,
+            else_expr,
+            ..
+        } => {
+            rewrite_index_dollar_in_expr(cond, dollar_rep);
+            rewrite_index_dollar_in_expr(then_expr, dollar_rep);
+            rewrite_index_dollar_in_expr(else_expr, dollar_rep);
+        }
+        Expr::MatchExpr {
+            scrutinee, arms, ..
+        } => {
+            rewrite_index_dollar_in_expr(scrutinee, dollar_rep);
+            for arm in arms {
+                if let Some(g) = &mut arm.guard {
+                    rewrite_index_dollar_in_expr(g, dollar_rep);
+                }
+                rewrite_index_dollar_in_stmts(&mut arm.body);
+            }
+        }
+        Expr::Closure { body, .. } => rewrite_index_dollar_in_expr(body, dollar_rep),
+        Expr::Handle {
+            expr,
+            arms,
+            handler,
+            ..
+        } => {
+            rewrite_index_dollar_in_expr(expr, dollar_rep);
+            for arm in arms {
+                rewrite_index_dollar_in_expr(&mut arm.body, dollar_rep);
+            }
+            if let Some(h) = handler {
+                rewrite_index_dollar_in_expr(h, dollar_rep);
+            }
+        }
+        Expr::Block { stmts, .. } => rewrite_index_dollar_in_stmts(stmts),
+        _ => {}
+    }
+}
+
+fn rewrite_index_dollar_in_stmts(stmts: &mut [Stmt]) {
+    for st in stmts {
+        match st {
+            Stmt::Let { ty, init, .. } => {
+                if let Some(t) = ty {
+                    for ta in &mut t.args {
+                        if let TypeArg::Expr(pe) = ta {
+                            rewrite_index_dollar_in_expr(pe, None);
+                        }
+                    }
+                }
+                rewrite_index_dollar_in_expr(init, None);
+            }
+            Stmt::TupleLet { init, .. }
+            | Stmt::ArrayLet { init, .. }
+            | Stmt::BitLet { init, .. } => rewrite_index_dollar_in_expr(init, None),
+            Stmt::Calc {
+                start_expr, steps, ..
+            } => {
+                rewrite_index_dollar_in_expr(start_expr, None);
+                for (_, e, _) in steps {
+                    rewrite_index_dollar_in_expr(e, None);
+                }
+            }
+            Stmt::Assign { value, .. } => rewrite_index_dollar_in_expr(value, None),
+            Stmt::IndexAssign {
+                target,
+                index,
+                value,
+                span,
+                ..
+            } => {
+                let target_rep = Expr::Call {
+                    callee: Box::new(Expr::Path {
+                        segments: vec!["__index_len".to_string()],
+                        span: *span,
+                    }),
+                    type_args: Vec::new(),
+                    args: vec![CallArg {
+                        label: None,
+                        mode: ArgMode::Let,
+                        expr: Expr::Path {
+                            segments: vec![target.clone()],
+                            span: *span,
+                        },
+                        span: *span,
+                    }],
+                    span: *span,
+                };
+                rewrite_index_dollar_in_expr(index, Some(&target_rep));
+                rewrite_index_dollar_in_expr(value, None);
+            }
+            Stmt::Return { expr: Some(e), .. } => rewrite_index_dollar_in_expr(e, None),
+            Stmt::Defer { expr, .. }
+            | Stmt::ErrDefer { expr, .. }
+            | Stmt::OkDefer { expr, .. }
+            | Stmt::Expr { expr, .. } => rewrite_index_dollar_in_expr(expr, None),
+            Stmt::If {
+                cond,
+                then_body,
+                else_body,
+                ..
+            } => {
+                rewrite_index_dollar_in_expr(cond, None);
+                rewrite_index_dollar_in_stmts(then_body);
+                rewrite_index_dollar_in_stmts(else_body);
+            }
+            Stmt::Guard {
+                cond, else_body, ..
+            } => {
+                rewrite_index_dollar_in_expr(cond, None);
+                rewrite_index_dollar_in_stmts(else_body);
+            }
+            Stmt::While {
+                cond,
+                invariant,
+                decreases,
+                body,
+                ..
+            } => {
+                rewrite_index_dollar_in_expr(cond, None);
+                if let Some(inv) = invariant {
+                    rewrite_index_dollar_in_expr(inv, None);
+                }
+                if let Some(dec) = decreases {
+                    rewrite_index_dollar_in_expr(dec, None);
+                }
+                rewrite_index_dollar_in_stmts(body);
+            }
+            Stmt::ForRange {
+                start, end, body, ..
+            } => {
+                rewrite_index_dollar_in_expr(start, None);
+                rewrite_index_dollar_in_expr(end, None);
+                rewrite_index_dollar_in_stmts(body);
+            }
+            Stmt::ForIn { iter, body, .. } => {
+                rewrite_index_dollar_in_expr(iter, None);
+                rewrite_index_dollar_in_stmts(body);
+            }
+            Stmt::Match {
+                scrutinee, arms, ..
+            } => {
+                rewrite_index_dollar_in_expr(scrutinee, None);
+                for arm in arms {
+                    if let Some(g) = &mut arm.guard {
+                        rewrite_index_dollar_in_expr(g, None);
+                    }
+                    rewrite_index_dollar_in_stmts(&mut arm.body);
+                }
+            }
+            Stmt::GhostBlock { body, .. } => rewrite_index_dollar_in_stmts(body),
+            _ => {}
+        }
+    }
+}
+
+fn assign_op_to_bin_op(op: AssignOp) -> Option<BinOp> {
+    match op {
+        AssignOp::Assign => None,
+        AssignOp::AddAssign => Some(BinOp::Add),
+        AssignOp::SubAssign => Some(BinOp::Sub),
+        AssignOp::MulAssign => Some(BinOp::Mul),
+        AssignOp::DivAssign => Some(BinOp::Div),
+        AssignOp::BitAndAssign => Some(BinOp::BitAnd),
+        AssignOp::BitOrAssign => Some(BinOp::BitOr),
+        AssignOp::BitXorAssign => Some(BinOp::BitXor),
+        AssignOp::ShlAssign => Some(BinOp::Shl),
+        AssignOp::ShrAssign => Some(BinOp::Shr),
+    }
+}
+
+/// Resolves inferred composite struct literals (`.{ field: val, ... }`), enum variant
+/// shorthands (`.Variant` / `.Variant(arg)`), `BitSet[Enum]` set literals (`[.Armed, ...]`),
+/// D `$` collection-length indexing (`arr[$ - 1]`), and Delphi/D `@property` getters & setters.
 pub fn resolve_inferred_struct_inits(module: &mut Module) {
     let mut struct_fields: BTreeMap<String, BTreeMap<String, String>> = BTreeMap::new();
     let mut enum_names: BTreeSet<String> = BTreeSet::new();
+    let mut type_names: BTreeSet<String> = BTreeSet::new();
+    let mut bitset_tags: BTreeMap<String, String> = BTreeMap::new();
+    let mut prop_getters: BTreeMap<(String, String), String> = BTreeMap::new();
+    let mut prop_setters: BTreeMap<(String, String), String> = BTreeMap::new();
     enum_names.insert("Result".to_string());
     enum_names.insert("Option".to_string());
     let mut fn_params: BTreeMap<String, Vec<String>> = BTreeMap::new();
     let mut fn_rets: BTreeMap<String, String> = BTreeMap::new();
 
-    for item in &module.items {
+    for item in &mut module.items {
         match item {
-            Item::TypeDecl {
-                name,
-                body: TypeDefBody::Struct(fields),
-                ..
-            } => {
-                let mut fmp = BTreeMap::new();
-                for f in fields {
-                    fmp.insert(f.name.clone(), f.ty.name.clone());
+            Item::TypeDecl { name, body, .. } => {
+                type_names.insert(name.clone());
+                if let TypeDefBody::Struct(fields) = body {
+                    let mut fmp = BTreeMap::new();
+                    for f in fields {
+                        fmp.insert(f.name.clone(), encode_type_hint(&f.ty));
+                    }
+                    struct_fields.insert(name.clone(), fmp);
                 }
-                struct_fields.insert(name.clone(), fmp);
             }
             Item::EnumDecl { name, .. } => {
                 enum_names.insert(name.clone());
+                type_names.insert(name.clone());
+                bitset_tags.insert(name.clone(), format!("BitSet:{name}"));
             }
             Item::FnDecl(f) => {
                 fn_params.insert(
                     f.name.clone(),
-                    f.params.iter().map(|p| p.ty.name.clone()).collect(),
+                    f.params.iter().map(|p| encode_type_hint(&p.ty)).collect(),
                 );
                 if let Some(rt) = &f.ret_ty {
-                    fn_rets.insert(f.name.clone(), rt.name.clone());
+                    fn_rets.insert(f.name.clone(), encode_type_hint(rt));
                 }
             }
-            Item::ImplDecl { methods, .. } => {
+            Item::ImplDecl {
+                target_ty, methods, ..
+            } => {
+                type_names.insert(target_ty.name.clone());
                 for m in methods {
+                    if m.attrs.iter().any(|a| a.name == "property") {
+                        if m.params.len() == 1
+                            && m.params[0].name == "self"
+                            && m.params[0].mode == ParamMode::Let
+                            && m.ret_ty.is_some()
+                        {
+                            prop_getters
+                                .insert((target_ty.name.clone(), m.name.clone()), m.name.clone());
+                        } else if m.params.len() == 2
+                            && m.params[0].name == "self"
+                            && m.params[0].mode == ParamMode::Inout
+                            && m.ret_ty.is_none()
+                        {
+                            let orig = m.name.clone();
+                            let prop_name = orig
+                                .strip_prefix("set_")
+                                .unwrap_or(orig.as_str())
+                                .to_string();
+                            if !m.name.starts_with("set_") && !m.name.starts_with("__set_") {
+                                m.name = format!("__set_{orig}");
+                            }
+                            prop_setters
+                                .insert((target_ty.name.clone(), prop_name), m.name.clone());
+                        }
+                    }
                     fn_params.insert(
                         m.name.clone(),
-                        m.params.iter().map(|p| p.ty.name.clone()).collect(),
+                        m.params.iter().map(|p| encode_type_hint(&p.ty)).collect(),
                     );
                     if let Some(rt) = &m.ret_ty {
-                        fn_rets.insert(m.name.clone(), rt.name.clone());
+                        fn_rets.insert(m.name.clone(), encode_type_hint(rt));
                     }
                 }
             }
@@ -5532,6 +7271,10 @@ pub fn resolve_inferred_struct_inits(module: &mut Module) {
     let ctx = InferCtx {
         struct_fields,
         enum_names,
+        type_names,
+        bitset_tags,
+        prop_getters,
+        prop_setters,
         fn_params,
         fn_rets,
     };
@@ -5552,13 +7295,21 @@ pub fn resolve_inferred_struct_inits(module: &mut Module) {
 struct InferCtx {
     struct_fields: BTreeMap<String, BTreeMap<String, String>>,
     enum_names: BTreeSet<String>,
+    type_names: BTreeSet<String>,
+    bitset_tags: BTreeMap<String, String>,
+    prop_getters: BTreeMap<(String, String), String>,
+    prop_setters: BTreeMap<(String, String), String>,
     fn_params: BTreeMap<String, Vec<String>>,
     fn_rets: BTreeMap<String, String>,
 }
 
 impl InferCtx {
-    fn is_composite(&self, name: &str) -> bool {
-        self.struct_fields.contains_key(name) || self.enum_names.contains(name)
+    fn is_tracked(&self, name: &str) -> bool {
+        self.struct_fields.contains_key(name)
+            || self.enum_names.contains(name)
+            || self.type_names.contains(name)
+            || name.starts_with("BitSet:")
+            || (name.starts_with('[') && name.ends_with(']'))
     }
 
     fn infer_expr_type<'a>(
@@ -5570,10 +7321,38 @@ impl InferCtx {
             Expr::Path { segments, .. } if segments.len() == 1 => {
                 locals.get(&segments[0]).map(String::as_str)
             }
-            Expr::Path { segments, .. }
-                if segments.len() == 2 && self.enum_names.contains(&segments[0]) =>
-            {
-                Some(segments[0].as_str())
+            Expr::Path { segments, .. } if segments.len() == 2 => {
+                if self.enum_names.contains(&segments[0]) {
+                    Some(segments[0].as_str())
+                } else if let Some(tname) = locals.get(&segments[0]) {
+                    self.struct_fields
+                        .get(tname)
+                        .and_then(|fm| fm.get(&segments[1]))
+                        .map(String::as_str)
+                        .or_else(|| {
+                            self.prop_getters
+                                .get(&(tname.clone(), segments[1].clone()))
+                                .and_then(|g| self.fn_rets.get(g))
+                                .map(String::as_str)
+                        })
+                } else {
+                    None
+                }
+            }
+            Expr::FieldAccess {
+                receiver, field, ..
+            } => {
+                let tname = self.infer_expr_type(receiver, locals)?;
+                self.struct_fields
+                    .get(tname)
+                    .and_then(|fm| fm.get(field))
+                    .map(String::as_str)
+                    .or_else(|| {
+                        self.prop_getters
+                            .get(&(tname.to_string(), field.clone()))
+                            .and_then(|g| self.fn_rets.get(g))
+                            .map(String::as_str)
+                    })
             }
             Expr::StructInit { path, base, .. } => {
                 if let Some(first) = path.first() {
@@ -5584,32 +7363,57 @@ impl InferCtx {
                     None
                 }
             }
-            Expr::Call { callee, .. } => match callee.as_ref() {
+            Expr::Call { callee, args, .. } => match callee.as_ref() {
                 Expr::Path { segments, .. } if segments.len() == 1 => {
-                    self.fn_rets.get(&segments[0]).map(String::as_str)
+                    if matches!(segments[0].as_str(), "succ" | "pred") && args.len() == 1 {
+                        return self.infer_expr_type(&args[0].expr, locals);
+                    }
+                    if matches!(segments[0].as_str(), "low" | "high") && args.len() == 1 {
+                        if let Expr::Path { segments: tseg, .. } = &args[0].expr {
+                            if tseg.len() == 1 && self.enum_names.contains(&tseg[0]) {
+                                return Some(tseg[0].as_str());
+                            }
+                        }
+                    }
+                    self.fn_rets
+                        .get(&segments[0])
+                        .map(String::as_str)
+                        .or_else(|| self.type_names.get(&segments[0]).map(String::as_str))
                 }
-                Expr::Path { segments, .. }
-                    if segments.len() == 2 && self.enum_names.contains(&segments[0]) =>
-                {
-                    Some(segments[0].as_str())
+                Expr::Path { segments, .. } if segments.len() == 2 => {
+                    if segments[0] == "__bitset_lit" {
+                        self.bitset_tags.get(&segments[1]).map(String::as_str)
+                    } else if self.enum_names.contains(&segments[0]) {
+                        Some(segments[0].as_str())
+                    } else {
+                        None
+                    }
                 }
                 _ => None,
             },
+            Expr::MethodCall { method, .. } => self.fn_rets.get(method).map(String::as_str),
+            Expr::Binary {
+                op: BinOp::BitOr | BinOp::BitAnd | BinOp::BitXor | BinOp::Add | BinOp::Sub,
+                lhs,
+                rhs,
+                ..
+            } => self
+                .infer_expr_type(lhs, locals)
+                .or_else(|| self.infer_expr_type(rhs, locals)),
             _ => None,
         }
     }
 }
 
 fn resolve_fn_inferred(f: &mut FnDecl, ctx: &InferCtx) {
-    let ret_ty = f
-        .ret_ty
-        .as_ref()
-        .map(|t| t.name.as_str())
-        .filter(|n| ctx.is_composite(n));
+    rewrite_index_dollar_in_stmts(&mut f.body);
+    let ret_hint = f.ret_ty.as_ref().map(encode_type_hint);
+    let ret_ty = ret_hint.as_deref().filter(|n| ctx.is_tracked(n));
     let mut locals: BTreeMap<String, String> = BTreeMap::new();
     for p in &f.params {
-        if ctx.is_composite(&p.ty.name) {
-            locals.insert(p.name.clone(), p.ty.name.clone());
+        let h = encode_type_hint(&p.ty);
+        if ctx.is_tracked(&h) {
+            locals.insert(p.name.clone(), h);
         }
     }
     resolve_stmts_inferred(&mut f.body, ret_ty, &mut locals, ctx);
@@ -5642,29 +7446,25 @@ fn resolve_stmts_inferred(
     for st in stmts {
         match st {
             Stmt::Let { name, ty, init, .. } => {
-                if let Some(ann) = ty.as_deref() {
-                    if ann.name == "EnumArray" {
-                        if let Some(TypeArg::Type(k)) = ann.args.first() {
-                            if ctx.enum_names.contains(&k.name) {
-                                resolve_expr_inferred(
-                                    init,
-                                    Some(&format!("[{}]", k.name)),
-                                    locals,
-                                    ctx,
-                                );
-                                locals.insert(name.clone(), format!("[{}]", k.name));
-                                continue;
-                            }
+                if let Some(ann) = ty.as_mut() {
+                    for ta in &mut ann.args {
+                        if let TypeArg::Expr(pe) = ta {
+                            resolve_expr_inferred(pe, None, locals, ctx);
                         }
                     }
                 }
-                let expected = ty
-                    .as_ref()
-                    .map(|t| t.name.as_str())
-                    .filter(|n| ctx.is_composite(n));
-                resolve_expr_inferred(init, expected, locals, ctx);
-                if let Some(sn) = expected {
-                    locals.insert(name.clone(), sn.to_string());
+                let expected_owned: Option<String> = ty.as_deref().and_then(|ann| {
+                    if ann.name == "typeof" {
+                        if let Some(TypeArg::Expr(pe)) = ann.args.first() {
+                            return ctx.infer_expr_type(pe, locals).map(str::to_string);
+                        }
+                    }
+                    let h = encode_type_hint(ann);
+                    ctx.is_tracked(&h).then_some(h)
+                });
+                resolve_expr_inferred(init, expected_owned.as_deref(), locals, ctx);
+                if let Some(sn) = expected_owned {
+                    locals.insert(name.clone(), sn);
                 } else if let Expr::EnumArrayLit { entries, .. } = init.as_ref() {
                     if let Some((k0, _, _)) = entries.first() {
                         if k0.len() == 2 && ctx.enum_names.contains(&k0[0]) {
@@ -5672,7 +7472,7 @@ fn resolve_stmts_inferred(
                         }
                     }
                 } else if let Some(inferred) = ctx.infer_expr_type(init, locals) {
-                    if ctx.is_composite(inferred) {
+                    if ctx.is_tracked(inferred) {
                         locals.insert(name.clone(), inferred.to_string());
                     }
                 }
@@ -5682,8 +7482,80 @@ fn resolve_stmts_inferred(
             | Stmt::BitLet { init, .. } => {
                 resolve_expr_inferred(init, None, locals, ctx);
             }
-            Stmt::Assign { target, value, .. } => {
-                let expected = locals.get(target).cloned();
+            Stmt::Assign {
+                target,
+                op,
+                value,
+                span,
+            } => {
+                if let Some((root, prop)) = target.split_once('.') {
+                    if let Some(tname) = locals.get(root).cloned() {
+                        let is_real_field = ctx
+                            .struct_fields
+                            .get(&tname)
+                            .is_some_and(|fm| fm.contains_key(prop));
+                        if !is_real_field {
+                            if let Some(setter) =
+                                ctx.prop_setters.get(&(tname.clone(), prop.to_string()))
+                            {
+                                let p_expected = ctx
+                                    .fn_params
+                                    .get(setter)
+                                    .and_then(|ps| ps.get(1))
+                                    .map(String::as_str)
+                                    .filter(|n| ctx.is_tracked(n));
+                                resolve_expr_inferred(value, p_expected, locals, ctx);
+                                let sp = *span;
+                                let recv = Expr::Path {
+                                    segments: vec![root.to_string()],
+                                    span: sp,
+                                };
+                                let rhs_val = if *op == AssignOp::Assign {
+                                    (**value).clone()
+                                } else if let (Some(bin_op), Some(getter)) = (
+                                    assign_op_to_bin_op(*op),
+                                    ctx.prop_getters.get(&(tname, prop.to_string())),
+                                ) {
+                                    let get_call = Expr::MethodCall {
+                                        receiver: Box::new(recv.clone()),
+                                        method: getter.clone(),
+                                        args: Vec::new(),
+                                        span: sp,
+                                    };
+                                    Expr::Binary {
+                                        op: bin_op,
+                                        lhs: Box::new(get_call),
+                                        rhs: value.clone(),
+                                        span: sp,
+                                    }
+                                } else {
+                                    (**value).clone()
+                                };
+                                *st = Stmt::Expr {
+                                    expr: Box::new(Expr::MethodCall {
+                                        receiver: Box::new(recv),
+                                        method: setter.clone(),
+                                        args: vec![CallArg {
+                                            label: None,
+                                            mode: ArgMode::Let,
+                                            expr: rhs_val,
+                                            span: sp,
+                                        }],
+                                        span: sp,
+                                    }),
+                                    span: sp,
+                                };
+                                continue;
+                            }
+                        }
+                    }
+                }
+                let expected = locals.get(target).cloned().or_else(|| {
+                    target.split_once('.').and_then(|(r, f)| {
+                        let sn = locals.get(r)?;
+                        ctx.struct_fields.get(sn)?.get(f).cloned()
+                    })
+                });
                 resolve_expr_inferred(value, expected.as_deref(), locals, ctx);
             }
             Stmt::IndexAssign {
@@ -5702,7 +7574,10 @@ fn resolve_stmts_inferred(
             Stmt::Return { expr: Some(e), .. } => {
                 resolve_expr_inferred(e, ret_ty, locals, ctx);
             }
-            Stmt::Expr { expr, .. } | Stmt::Defer { expr, .. } | Stmt::ErrDefer { expr, .. } => {
+            Stmt::Expr { expr, .. }
+            | Stmt::Defer { expr, .. }
+            | Stmt::ErrDefer { expr, .. }
+            | Stmt::OkDefer { expr, .. } => {
                 resolve_expr_inferred(expr, None, locals, ctx);
             }
             Stmt::If {
@@ -5816,7 +7691,65 @@ fn resolve_expr_inferred(
         }
     }
 
+    // Rewrite `[...]` set literal into `__bitset_lit.<Enum>(...)` when expected type is `BitSet[Enum]`
+    if let Expr::ArrayLit { elements, span } = expr {
+        if let Some(enum_name) = expected
+            .and_then(|s| s.strip_prefix("BitSet:"))
+            .filter(|en| ctx.enum_names.contains(*en))
+        {
+            let sp = *span;
+            let mut call_args = Vec::with_capacity(elements.len());
+            for el in elements.drain(..) {
+                let mut resolved_el = el;
+                resolve_expr_inferred(&mut resolved_el, Some(enum_name), locals, ctx);
+                let esp = resolved_el.span();
+                call_args.push(CallArg {
+                    label: None,
+                    mode: ArgMode::Let,
+                    expr: resolved_el,
+                    span: esp,
+                });
+            }
+            *expr = Expr::Call {
+                callee: Box::new(Expr::Path {
+                    segments: vec!["__bitset_lit".to_string(), enum_name.to_string()],
+                    span: sp,
+                }),
+                type_args: Vec::new(),
+                args: call_args,
+                span: sp,
+            };
+            return;
+        }
+    }
+
     match expr {
+        Expr::Path { segments, span } if segments.len() == 2 => {
+            if !ctx.enum_names.contains(&segments[0]) {
+                if let Some(tname) = locals.get(&segments[0]) {
+                    let is_real_field = ctx
+                        .struct_fields
+                        .get(tname)
+                        .is_some_and(|fm| fm.contains_key(&segments[1]));
+                    if !is_real_field {
+                        if let Some(getter) =
+                            ctx.prop_getters.get(&(tname.clone(), segments[1].clone()))
+                        {
+                            let sp = *span;
+                            *expr = Expr::MethodCall {
+                                receiver: Box::new(Expr::Path {
+                                    segments: vec![segments[0].clone()],
+                                    span: sp,
+                                }),
+                                method: getter.clone(),
+                                args: Vec::new(),
+                                span: sp,
+                            };
+                        }
+                    }
+                }
+            }
+        }
         Expr::StructInit {
             path, fields, base, ..
         } => {
@@ -5841,7 +7774,7 @@ fn resolve_expr_inferred(
                     .and_then(|sn| ctx.struct_fields.get(sn))
                     .and_then(|fm| fm.get(fname))
                     .map(String::as_str)
-                    .filter(|n| ctx.is_composite(n));
+                    .filter(|n| ctx.is_tracked(n));
                 resolve_expr_inferred(fexpr, f_expected, locals, ctx);
             }
         }
@@ -5864,8 +7797,28 @@ fn resolve_expr_inferred(
                 resolve_expr_inferred(vexpr, None, locals, ctx);
             }
         }
-        Expr::Call { callee, args, .. } => {
+        Expr::Call {
+            callee,
+            type_args,
+            args,
+            span,
+        } => {
             resolve_expr_inferred(callee, None, locals, ctx);
+            // Support explicit `BitSet[NavFlag]([.Armed, .ImuLocked])` constructor calls!
+            if matches!(callee.as_ref(), Expr::Path { segments, .. } if segments.len() == 1 && segments[0] == "BitSet")
+                && args.len() == 1
+            {
+                if let Some(TypeArg::Type(t)) = type_args.first() {
+                    if ctx.enum_names.contains(&t.name) {
+                        let hint = format!("BitSet:{}", t.name);
+                        let mut inner = args[0].expr.clone();
+                        resolve_expr_inferred(&mut inner, Some(&hint), locals, ctx);
+                        let _ = span;
+                        *expr = inner;
+                        return;
+                    }
+                }
+            }
             let cname = match callee.as_ref() {
                 Expr::Path { segments, .. } if segments.len() == 1 => Some(segments[0].as_str()),
                 _ => None,
@@ -5875,7 +7828,7 @@ fn resolve_expr_inferred(
                 let p_expected = param_tys
                     .and_then(|ps| ps.get(idx))
                     .map(String::as_str)
-                    .filter(|n| ctx.is_composite(n));
+                    .filter(|n| ctx.is_tracked(n));
                 resolve_expr_inferred(&mut a.expr, p_expected, locals, ctx);
             }
         }
@@ -5891,7 +7844,7 @@ fn resolve_expr_inferred(
                 let p_expected = param_tys
                     .and_then(|ps| ps.get(idx + 1))
                     .map(String::as_str)
-                    .filter(|n| ctx.is_composite(n));
+                    .filter(|n| ctx.is_tracked(n));
                 resolve_expr_inferred(&mut a.expr, p_expected, locals, ctx);
             }
         }
@@ -5932,11 +7885,38 @@ fn resolve_expr_inferred(
             }
         }
         Expr::Binary { op, lhs, rhs, .. } => {
-            let lhs_ty = ctx.infer_expr_type(lhs, locals).map(str::to_string);
-            let rhs_ty = ctx.infer_expr_type(rhs, locals).map(str::to_string);
-            if matches!(op, BinOp::Eq | BinOp::NotEq) {
-                resolve_expr_inferred(lhs, rhs_ty.as_deref(), locals, ctx);
-                resolve_expr_inferred(rhs, lhs_ty.as_deref(), locals, ctx);
+            if *op == BinOp::In {
+                let lhs_enum = ctx
+                    .infer_expr_type(lhs, locals)
+                    .filter(|n| ctx.enum_names.contains(*n))
+                    .map(|en| format!("BitSet:{en}"));
+                resolve_expr_inferred(rhs, lhs_enum.as_deref(), locals, ctx);
+                let rhs_enum = ctx
+                    .infer_expr_type(rhs, locals)
+                    .and_then(|s| s.strip_prefix("BitSet:"))
+                    .map(str::to_string);
+                resolve_expr_inferred(lhs, rhs_enum.as_deref(), locals, ctx);
+            } else if matches!(
+                op,
+                BinOp::Eq
+                    | BinOp::NotEq
+                    | BinOp::LtEq
+                    | BinOp::GtEq
+                    | BinOp::Lt
+                    | BinOp::Gt
+                    | BinOp::BitOr
+                    | BinOp::BitAnd
+                    | BinOp::BitXor
+                    | BinOp::Add
+                    | BinOp::Sub
+            ) {
+                let lhs_ty = ctx.infer_expr_type(lhs, locals).map(str::to_string);
+                let rhs_ty = ctx.infer_expr_type(rhs, locals).map(str::to_string);
+                let exp_for_lhs = rhs_ty.as_deref().or(expected);
+                let exp_for_rhs = lhs_ty.as_deref().or(expected);
+                resolve_expr_inferred(lhs, exp_for_lhs, locals, ctx);
+                let lhs_ty_after = ctx.infer_expr_type(lhs, locals).map(str::to_string);
+                resolve_expr_inferred(rhs, lhs_ty_after.as_deref().or(exp_for_rhs), locals, ctx);
             } else {
                 resolve_expr_inferred(lhs, None, locals, ctx);
                 resolve_expr_inferred(rhs, None, locals, ctx);
@@ -5945,8 +7925,30 @@ fn resolve_expr_inferred(
         Expr::UnaryNeg { inner, .. } | Expr::UnaryNot { inner, .. } | Expr::Try { inner, .. } => {
             resolve_expr_inferred(inner, None, locals, ctx);
         }
-        Expr::FieldAccess { receiver, .. } => {
+        Expr::FieldAccess {
+            receiver,
+            field,
+            span,
+        } => {
             resolve_expr_inferred(receiver, None, locals, ctx);
+            if let Some(tname) = ctx.infer_expr_type(receiver, locals) {
+                let is_real_field = ctx
+                    .struct_fields
+                    .get(tname)
+                    .is_some_and(|fm| fm.contains_key(field));
+                if !is_real_field {
+                    if let Some(getter) = ctx.prop_getters.get(&(tname.to_string(), field.clone()))
+                    {
+                        let sp = *span;
+                        *expr = Expr::MethodCall {
+                            receiver: receiver.clone(),
+                            method: getter.clone(),
+                            args: Vec::new(),
+                            span: sp,
+                        };
+                    }
+                }
+            }
         }
         Expr::Index {
             receiver, index, ..

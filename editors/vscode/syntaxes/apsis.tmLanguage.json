@@ -77,11 +77,11 @@
       "patterns": [
         {
           "name": "keyword.control.apsis",
-          "match": "\\b(if|else|cond|match|guard|or|while|for|in|return|break|continue|defer|errdefer|handle|with|unreachable)\\b"
+          "match": "\\b(if|else|cond|match|guard|or|while|for|in|return|break|continue|defer|errdefer|okdefer|handle|with|unreachable)\\b"
         },
         {
           "name": "keyword.declaration.apsis",
-          "match": "\\b(fn|const|type|enum|trait|impl|where|unit|space|import|allow|distinct|linear|ghost|calc|comptime)\\b"
+          "match": "\\b(fn|const|static|typeof|type|enum|trait|impl|where|unit|space|import|allow|distinct|linear|ghost|calc|comptime)\\b"
         },
         {
           "name": "keyword.contract.apsis",
@@ -105,7 +105,7 @@
         },
         {
           "name": "support.type.builtin.apsis",
-          "match": "\\b(Result|Option|Claim|Secret|Untrusted|Arena|Budget|Qubit|Tx|Grant|Task|Chan|Pose|Point3|Vec2|Vec3|Vec4|Tensor|Array|Ok|Err|Some|None)\\b"
+          "match": "\\b(Result|Option|BitSet|EnumArray|Claim|Secret|Untrusted|Arena|Budget|Qubit|Tx|Grant|Task|Chan|Pose|Point3|Vec2|Vec3|Vec4|Tensor|Array|Ok|Err|Some|None)\\b"
         }
       ]
     },
@@ -121,7 +121,7 @@
       "patterns": [
         {
           "name": "keyword.operator.apsis",
-          "match": "(:=|=>|->|\\|>|\\.\\+|\\.-|\\.\\*|\\./|\\+%|-%|\\*%|\\+\\||-\\||\\*\\||\\.\\.=|\\.\\.|&&|\\|\\||==|!=|<=|>=|<<=|>>=|<<|>>|\\+=|-=|\\*=|/=|&=|\\|=|\\^=|[+\\-*/%&|^~!<>?])"
+          "match": "(:=|=>|->|\\|>|\\.\\+|\\.-|\\.\\*|\\./|\\+%|-%|\\*%|\\+\\||-\\||\\*\\||\\.\\.=|\\.\\.|&&|\\|\\||==|!=|<=|>=|<<=|>>=|<<|>>|\\+=|-=|\\*=|/=|&=|\\|=|\\^=|[+\\-*/%&|^~!<>?$])"
         }
       ]
     }
