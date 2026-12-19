@@ -2610,6 +2610,10 @@ impl Checker {
                     return Ty::UnitVoid;
                 }
 
+                if callee_name == "proof_hole" && args.is_empty() {
+                    return Ty::UnitVoid;
+                }
+
                 if matches!(callee_name.as_str(), "bswap16" | "bswap32" | "bswap64") && args.len() == 1 {
                     let _ = self.check_call_arg(&args[0], scope, ctx);
                     return Ty::Scalar {

@@ -360,6 +360,7 @@ fn compile_fn_arm64(
     let mut neon_f64_pairs: BTreeMap<ValueId, (ValueId, OpCode, ValueId, ValueId, ValueId, ValueId)> =
         BTreeMap::new();
     let mut ubfx_fusion: BTreeMap<ValueId, (ValueId, u32, u32)> = BTreeMap::new();
+    let mut tst_fusion: BTreeMap<ValueId, (ValueId, u32)> = BTreeMap::new();
     let mut skip_insts: std::collections::BTreeSet<ValueId> = std::collections::BTreeSet::new();
     for bb in &f.blocks {
         for win in bb.insts.windows(2) {
@@ -473,6 +474,24 @@ fn compile_fn_arm64(
                 && f.ops[cmp_op.b as usize].ty != IrType::F64
             {
                 skip_insts.insert(cmp_vid);
+                // Fuse `(x & low_mask) == 0` / `!= 0` into single-instruction `TST Xn, #mask` (`ANDS XZR, Xn, #mask`)
+                if matches!(cmp_op.opcode, OpCode::Eq | OpCode::NotEq)
+                    && const_i64(cmp_op.b) == Some(0)
+                {
+                    let and_op = f.ops[cmp_op.a as usize];
+                    if and_op.opcode == OpCode::BitAnd
+                        && use_counts[cmp_op.a as usize] == 1
+                        && !direct_slot_dst.contains_key(&cmp_op.a)
+                    {
+                        if let Some(k) = const_i64(and_op.b).and_then(low_mask_bits) {
+                            tst_fusion.insert(cmp_vid, (and_op.a, k));
+                            skip_insts.insert(cmp_op.a);
+                        } else if let Some(k) = const_i64(and_op.a).and_then(low_mask_bits) {
+                            tst_fusion.insert(cmp_vid, (and_op.b, k));
+                            skip_insts.insert(cmp_op.a);
+                        }
+                    }
+                }
             }
         }
     }
@@ -694,8 +713,18 @@ fn compile_fn_arm64(
         }
     }
 
-    // Layout basic blocks with cold return blocks pushed to the end so loop latches
-    // fall through directly without mid-loop unconditional jumps.
+    // Layout basic blocks with cold return/exit blocks pushed to the end so loop latches
+    // and `CSEL` diamond joins fall through directly without mid-loop unconditional jumps.
+    let ret_bb_ids: std::collections::BTreeSet<BlockId> = f
+        .blocks
+        .iter()
+        .filter(|b| {
+            b.insts.last().is_some_and(|&v| {
+                matches!(f.ops[v as usize].opcode, OpCode::Ret | OpCode::RetVoid)
+            })
+        })
+        .map(|b| b.id)
+        .collect();
     let mut emit_order: Vec<usize> = Vec::with_capacity(f.blocks.len());
     let mut cold_rets: Vec<usize> = Vec::new();
     for (bi, bb) in f.blocks.iter().enumerate() {
@@ -704,7 +733,9 @@ fn compile_fn_arm64(
         }
         let is_cold_ret = bi > 0
             && bb.insts.last().is_some_and(|&v| {
-                matches!(f.ops[v as usize].opcode, OpCode::Ret | OpCode::RetVoid)
+                let lop = f.ops[v as usize];
+                matches!(lop.opcode, OpCode::Ret | OpCode::RetVoid)
+                    || (lop.opcode == OpCode::Jump && ret_bb_ids.contains(&lop.a))
             });
         if is_cold_ret {
             cold_rets.push(bi);
@@ -718,6 +749,76 @@ fn compile_fn_arm64(
         let bb = &f.blocks[bi];
         let next_bb_id = emit_order.get(pos_idx + 1).map(|&nbi| f.blocks[nbi].id);
         bb_word_starts.insert(bb.id, words.len());
+
+        // Pre-scan `bb` for coalescable `arena_push` / `place_push` batches on the same arena
+        // separated only by pure ALU/Move/Const ops (eliminates serialized `[ptr, #-16]` stalls).
+        let mut batched_pushes: BTreeMap<ValueId, (usize, usize)> = BTreeMap::new();
+        {
+            let arena_key = |v: ValueId| -> (u8, u32) {
+                let op = f.ops[v as usize];
+                if op.opcode == OpCode::Move && op.flags == 1 {
+                    (1, op.a)
+                } else {
+                    (0, v)
+                }
+            };
+            let mut run_arena: Option<(u8, u32)> = None;
+            let mut run_vids: Vec<ValueId> = Vec::new();
+            let flush_run = |run_vids: &mut Vec<ValueId>,
+                             batched: &mut BTreeMap<ValueId, (usize, usize)>| {
+                if (2..=64).contains(&run_vids.len()) {
+                    let n = run_vids.len();
+                    for (idx, &pvid) in run_vids.iter().enumerate() {
+                        batched.insert(pvid, (idx, n));
+                    }
+                }
+                run_vids.clear();
+            };
+            for &ivid in &bb.insts {
+                let iop = f.ops[ivid as usize];
+                match iop.opcode {
+                    OpCode::Call => {
+                        let c = &f.calls[iop.a as usize];
+                        if matches!(c.callee.as_str(), "arena_push" | "place_push")
+                            && c.args.len() == 2
+                            && use_counts[ivid as usize] == 0
+                        {
+                            let akey = arena_key(c.args[0]);
+                            if run_arena == Some(akey) {
+                                run_vids.push(ivid);
+                            } else {
+                                flush_run(&mut run_vids, &mut batched_pushes);
+                                run_arena = Some(akey);
+                                run_vids.push(ivid);
+                            }
+                        } else {
+                            flush_run(&mut run_vids, &mut batched_pushes);
+                            run_arena = None;
+                        }
+                    }
+                    OpCode::Nop
+                    | OpCode::ConstInt
+                    | OpCode::ConstBool
+                    | OpCode::Move
+                    | OpCode::Add
+                    | OpCode::Sub
+                    | OpCode::Mul
+                    | OpCode::BitAnd
+                    | OpCode::BitOr
+                    | OpCode::BitXor
+                    | OpCode::Shl
+                    | OpCode::Shr
+                    | OpCode::Neg
+                    | OpCode::Not
+                        if iop.ty != IrType::F64 => {}
+                    _ => {
+                        flush_run(&mut run_vids, &mut batched_pushes);
+                        run_arena = None;
+                    }
+                }
+            }
+            flush_run(&mut run_vids, &mut batched_pushes);
+        }
         for &vid in &bb.insts {
             if skip_insts.contains(&vid) || alias_slot_reg.contains_key(&vid) {
                 continue;
@@ -1121,22 +1222,46 @@ fn compile_fn_arm64(
                     } else if matches!(c.callee.as_str(), "arena_push" | "place_push")
                         && c.args.len() == 2
                     {
-                        let r_ptr = reg_of_val(words, c.args[0], 9);
-                        let r_val = reg_of_val(words, c.args[1], 10);
-                        // ldur x11, [r_ptr, #-16] (idx = len)
-                        words.push(0xF85F_000B | (u32::from(r_ptr & 0x1F) << 5));
-                        // str r_val, [r_ptr, x11, lsl #3]
-                        words.push(
-                            0xF82B_7800
-                                | (u32::from(r_ptr & 0x1F) << 5)
-                                | u32::from(r_val & 0x1F),
-                        );
-                        // add x16, x11, #1
-                        words.push(0x9100_0570);
-                        // stur x16, [r_ptr, #-16]
-                        words.push(0xF81F_0010 | (u32::from(r_ptr & 0x1F) << 5));
-                        if use_counts[vid as usize] > 0 {
-                            store_val(words, 11, vid);
+                        if let Some(&(seq_idx, batch_len)) = batched_pushes.get(&vid) {
+                            if seq_idx == 0 {
+                                let r_ptr = reg_of_val(words, c.args[0], 9);
+                                let r_val = reg_of_val(words, c.args[1], 10);
+                                // ldur x11, [r_ptr, #-16] (len)
+                                words.push(0xF85F_000B | (u32::from(r_ptr & 0x1F) << 5));
+                                // add x17, r_ptr, x11, lsl #3 (`x17 = &data[len]`)
+                                words.push(0x8B0B_0C11 | (u32::from(r_ptr & 0x1F) << 5));
+                                // str r_val, [x17, #0]
+                                words.push(0xF900_0220 | u32::from(r_val & 0x1F));
+                                // add x11, x11, #batch_len; stur x11, [r_ptr, #-16]
+                                words.push(enc_add_imm(11, 11, batch_len as u32));
+                                words.push(0xF81F_000B | (u32::from(r_ptr & 0x1F) << 5));
+                            } else {
+                                let r_val = reg_of_val(words, c.args[1], 10);
+                                // Single-instruction immediate offset store: str r_val, [x17, #(seq_idx * 8)]
+                                words.push(
+                                    0xF900_0220
+                                        | ((seq_idx as u32) << 10)
+                                        | u32::from(r_val & 0x1F),
+                                );
+                            }
+                        } else {
+                            let r_ptr = reg_of_val(words, c.args[0], 9);
+                            let r_val = reg_of_val(words, c.args[1], 10);
+                            // ldur x11, [r_ptr, #-16] (idx = len)
+                            words.push(0xF85F_000B | (u32::from(r_ptr & 0x1F) << 5));
+                            // str r_val, [r_ptr, x11, lsl #3]
+                            words.push(
+                                0xF82B_7800
+                                    | (u32::from(r_ptr & 0x1F) << 5)
+                                    | u32::from(r_val & 0x1F),
+                            );
+                            // add x16, x11, #1
+                            words.push(0x9100_0570);
+                            // stur x16, [r_ptr, #-16]
+                            words.push(0xF81F_0010 | (u32::from(r_ptr & 0x1F) << 5));
+                            if use_counts[vid as usize] > 0 {
+                                store_val(words, 11, vid);
+                            }
                         }
                     } else if matches!(c.callee.as_str(), "arena_get" | "place_get")
                         && c.args.len() == 2
@@ -1876,20 +2001,29 @@ fn compile_fn_arm64(
                         // None of the pure ops in `emit_arm` modify NZCV flags (`S = 0`).
                         let true_cond: u32 = if skip_insts.contains(&br.cond) {
                             let cop = f.ops[br.cond as usize];
-                            let rn = reg_of_val(words, cop.a, 9);
-                            if let Some(imm) = const_i64(cop.b).filter(|v| (0..=4095).contains(v)) {
+                            if let Some(&(src_v, k)) = tst_fusion.get(&br.cond) {
+                                let rn = reg_of_val(words, src_v, 9);
                                 words.push(
-                                    0xF100_001F
-                                        | ((imm as u32) << 10)
+                                    0xF240_001F
+                                        | (((k - 1) & 0x3F) << 10)
                                         | (u32::from(rn & 0x1F) << 5),
                                 );
                             } else {
-                                let rm = reg_of_val(words, cop.b, 10);
-                                words.push(
-                                    0xEB00_001F
-                                        | (u32::from(rm & 0x1F) << 16)
-                                        | (u32::from(rn & 0x1F) << 5),
-                                );
+                                let rn = reg_of_val(words, cop.a, 9);
+                                if let Some(imm) = const_i64(cop.b).filter(|v| (0..=4095).contains(v)) {
+                                    words.push(
+                                        0xF100_001F
+                                            | ((imm as u32) << 10)
+                                            | (u32::from(rn & 0x1F) << 5),
+                                    );
+                                } else {
+                                    let rm = reg_of_val(words, cop.b, 10);
+                                    words.push(
+                                        0xEB00_001F
+                                            | (u32::from(rm & 0x1F) << 16)
+                                            | (u32::from(rn & 0x1F) << 5),
+                                    );
+                                }
                             }
                             match cop.opcode {
                                 OpCode::Eq => 0x0,    // EQ
@@ -1926,23 +2060,32 @@ fn compile_fn_arm64(
                         }
                         continue;
                     } else if skip_insts.contains(&br.cond) {
-                        // Fused integer compare-and-branch (`CMP + B.<inv_cond> else_bb`)
+                        // Fused integer compare-and-branch (`CMP/TST + B.<inv_cond> else_bb`)
                         let cop = f.ops[br.cond as usize];
-                        let rn = reg_of_val(words, cop.a, 9);
-                        if let Some(imm) = const_i64(cop.b).filter(|v| (0..=4095).contains(v)) {
-                            // CMP Xn, #imm12  (SUBS XZR, Xn, #imm12)
+                        if let Some(&(src_v, k)) = tst_fusion.get(&br.cond) {
+                            let rn = reg_of_val(words, src_v, 9);
                             words.push(
-                                0xF100_001F
-                                    | ((imm as u32) << 10)
+                                0xF240_001F
+                                    | (((k - 1) & 0x3F) << 10)
                                     | (u32::from(rn & 0x1F) << 5),
                             );
                         } else {
-                            let rm = reg_of_val(words, cop.b, 10);
-                            words.push(
-                                0xEB00_001F
-                                    | (u32::from(rm & 0x1F) << 16)
-                                    | (u32::from(rn & 0x1F) << 5),
-                            );
+                            let rn = reg_of_val(words, cop.a, 9);
+                            if let Some(imm) = const_i64(cop.b).filter(|v| (0..=4095).contains(v)) {
+                                // CMP Xn, #imm12  (SUBS XZR, Xn, #imm12)
+                                words.push(
+                                    0xF100_001F
+                                        | ((imm as u32) << 10)
+                                        | (u32::from(rn & 0x1F) << 5),
+                                );
+                            } else {
+                                let rm = reg_of_val(words, cop.b, 10);
+                                words.push(
+                                    0xEB00_001F
+                                        | (u32::from(rm & 0x1F) << 16)
+                                        | (u32::from(rn & 0x1F) << 5),
+                                );
+                            }
                         }
                         let inv_cond: u32 = match cop.opcode {
                             OpCode::Eq => 0x1,    // NE

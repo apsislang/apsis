@@ -20,6 +20,7 @@ pub struct RefinementCtx {
     pub const_vals: BTreeMap<String, f64>,
     pub type_invariants: BTreeMap<String, Vec<Expr>>,
     pub fn_requires: BTreeMap<String, (Vec<String>, Vec<Expr>)>,
+    pub fn_lemmas: BTreeMap<String, (Vec<String>, Vec<Expr>)>,
 }
 
 impl RefinementCtx {
@@ -121,6 +122,12 @@ impl RefinementCtx {
             self.fn_requires
                 .insert(f.name.clone(), (pnames, f.requires.clone()));
         }
+
+        if f.attrs.iter().any(|a| a.name == "lemma") && !f.ensures.is_empty() {
+            let pnames: Vec<String> = f.params.iter().map(|p| p.name.clone()).collect();
+            self.fn_lemmas
+                .insert(f.name.clone(), (pnames, f.ensures.clone()));
+        }
     }
 
     pub fn resolve_type_range(&self, ty: &TypeExpr) -> Option<(f64, f64)> {
@@ -162,12 +169,16 @@ pub fn verify_fn_contracts_with_ctx(
     // Verify SPARK `@depends(...)` information-flow contracts (`E0510`)
     verify_depends_contracts(f, diagnostics);
 
+    // Inspect any AnTT-style `proof_hole()` sites (`E0518`) before postcondition discharge
+    inspect_proof_holes(f, ctx, diagnostics);
+
     if f.ensures.is_empty() {
         return;
     }
 
-    // Fast path 1: discharge pure symbolic difference-logic obligations (`x > y && y > z |- x > z`)
-    if discharge_symbolic_difference_logic(f) {
+    // Fast path 1: Rattle/AnTT-class automated `omega` (weighted difference logic) +
+    // `grind` (path-sensitive branch case-splitting) + `cc` (congruence closure) + `@lemma` import
+    if discharge_omega_grind_cc(f, ctx) {
         return;
     }
 
@@ -551,137 +562,745 @@ fn eval_expr(expr: &Expr, env: &BTreeMap<String, f64>) -> Option<f64> {
     }
 }
 
-/// Difference-logic Bellman-Ford / Floyd-Warshall transitive closure over `x - y >= c` facts
-/// extracted from `requires` clauses (`a > b && b >= c` proves `a > c` symbolically over all reals/ints).
-fn discharge_symbolic_difference_logic(f: &FnDecl) -> bool {
-    // Only apply when function directly returns a parameter or simple expression `return x`
-    let Some(Stmt::Return {
-        expr: Some(ret_expr),
-        ..
-    }) = f.body.last()
-    else {
-        return false;
-    };
-    let Expr::Path { segments, .. } = ret_expr.as_ref() else {
-        return false;
-    };
-    if segments.len() != 1 {
-        return false;
+/// Automated `omega` (weighted difference-logic `u - v >= c`), `grind` (path-sensitive
+/// branch case-splitting across `if/else` & `guard`), `cc` (congruence closure `a == b => g(a) == g(b)`),
+/// and modular `@lemma` proof-import engine.
+fn discharge_omega_grind_cc(f: &FnDecl, ctx: &RefinementCtx) -> bool {
+    const ZERO_VAR: &str = "$0";
+    let mut vars: Vec<String> = vec![ZERO_VAR.to_string()];
+    for p in &f.params {
+        if !vars.contains(&p.name) {
+            vars.push(p.name.clone());
+        }
     }
-    let ret_var = &segments[0];
+    let mut base_edges: Vec<(usize, usize, i64)> = Vec::new();
+    let mut call_terms: Vec<(String, Vec<usize>, usize)> = Vec::new();
 
-    // Collect `lhs >= rhs + strict` edges (`strict = 1` for `>`, `0` for `>=`)
-    let mut vars: Vec<String> = f.params.iter().map(|p| p.name.clone()).collect();
-    let mut edges: Vec<(usize, usize, i32)> = Vec::new();
-    let mut get_idx = |name: &str, vars: &mut Vec<String>| -> usize {
-        if let Some(p) = vars.iter().position(|v| v == name) {
-            p
-        } else {
-            vars.push(name.to_string());
-            vars.len() - 1
+    for p in &f.params {
+        if let Some((lo, hi)) = ctx.resolve_type_range(&p.ty) {
+            let u = omega_var_idx(&p.name, &mut vars);
+            let z = 0usize;
+            if lo.is_finite() {
+                base_edges.push((u, z, lo.ceil() as i64));
+            }
+            if hi.is_finite() {
+                base_edges.push((z, u, -(hi.floor() as i64)));
+            }
+        }
+    }
+    for req in &f.requires {
+        collect_omega_fact(req, true, &mut vars, &mut base_edges, &mut call_terms);
+    }
+
+    let mut saw_return = false;
+    let ok = grind_verify_stmts(
+        &f.body,
+        &f.ensures,
+        ctx,
+        &mut vars,
+        &mut base_edges,
+        &mut call_terms,
+        &mut saw_return,
+    );
+    ok && saw_return
+}
+
+fn omega_var_idx(name: &str, vars: &mut Vec<String>) -> usize {
+    if let Some(p) = vars.iter().position(|v| v == name) {
+        p
+    } else {
+        vars.push(name.to_string());
+        vars.len() - 1
+    }
+}
+
+/// Parses an expression as `(var_idx, constant_offset)` representing `var + offset`,
+/// or registers a pure function call term `fn_name(arg0, ...)` for Congruence Closure (`cc`).
+fn omega_term_offset(
+    expr: &Expr,
+    vars: &mut Vec<String>,
+    call_terms: &mut Vec<(String, Vec<usize>, usize)>,
+) -> Option<(usize, i64)> {
+    match expr {
+        Expr::IntLit { value, .. } => Some((0, *value)),
+        Expr::UnaryNeg { inner, .. } => {
+            if let Expr::IntLit { value, .. } = inner.as_ref() {
+                Some((0, -(*value)))
+            } else {
+                None
+            }
+        }
+        Expr::Path { segments, .. } if segments.len() == 1 => {
+            Some((omega_var_idx(&segments[0], vars), 0))
+        }
+        Expr::Call { callee, args, .. } => {
+            if let Expr::Path { segments, .. } = callee.as_ref() {
+                if segments.len() == 1 {
+                    if segments[0] == "old" && args.len() == 1 {
+                        return omega_term_offset(&args[0].expr, vars, call_terms);
+                    }
+                    let mut arg_vars = Vec::with_capacity(args.len());
+                    for a in args {
+                        let (vi, off) = omega_term_offset(&a.expr, vars, call_terms)?;
+                        if off != 0 {
+                            return None;
+                        }
+                        arg_vars.push(vi);
+                    }
+                    let key = format!(
+                        "$cc:{}({})",
+                        segments[0],
+                        arg_vars
+                            .iter()
+                            .map(usize::to_string)
+                            .collect::<Vec<_>>()
+                            .join(",")
+                    );
+                    let term_idx = omega_var_idx(&key, vars);
+                    if !call_terms.iter().any(|(_, _, ti)| *ti == term_idx) {
+                        call_terms.push((segments[0].clone(), arg_vars, term_idx));
+                    }
+                    return Some((term_idx, 0));
+                }
+            }
+            None
+        }
+        Expr::Binary { op, lhs, rhs, .. } => match op {
+            BinOp::Add => {
+                if let (Some((u, c1)), Some((0, c2))) = (
+                    omega_term_offset(lhs, vars, call_terms),
+                    omega_term_offset(rhs, vars, call_terms),
+                ) {
+                    Some((u, c1.saturating_add(c2)))
+                } else if let (Some((0, c1)), Some((u, c2))) = (
+                    omega_term_offset(lhs, vars, call_terms),
+                    omega_term_offset(rhs, vars, call_terms),
+                ) {
+                    Some((u, c1.saturating_add(c2)))
+                } else {
+                    None
+                }
+            }
+            BinOp::Sub => {
+                if let (Some((u, c1)), Some((0, c2))) = (
+                    omega_term_offset(lhs, vars, call_terms),
+                    omega_term_offset(rhs, vars, call_terms),
+                ) {
+                    Some((u, c1.saturating_sub(c2)))
+                } else {
+                    None
+                }
+            }
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+/// Also recognizes `u - v` on one side against a constant `k` on the other (e.g. `a - b >= 0` or `hash(a) - hash(b) == 0`).
+fn omega_diff_vs_const(
+    expr: &Expr,
+    vars: &mut Vec<String>,
+    call_terms: &mut Vec<(String, Vec<usize>, usize)>,
+) -> Option<(usize, usize, i64)> {
+    if let Expr::Binary {
+        op: BinOp::Sub,
+        lhs,
+        rhs,
+        ..
+    } = expr
+    {
+        let (u, c1) = omega_term_offset(lhs, vars, call_terms)?;
+        let (v, c2) = omega_term_offset(rhs, vars, call_terms)?;
+        return Some((u, v, c1.saturating_sub(c2)));
+    }
+    let (u, c) = omega_term_offset(expr, vars, call_terms)?;
+    Some((u, 0, c))
+}
+
+fn collect_omega_fact(
+    expr: &Expr,
+    truth: bool,
+    vars: &mut Vec<String>,
+    edges: &mut Vec<(usize, usize, i64)>,
+    call_terms: &mut Vec<(String, Vec<usize>, usize)>,
+) {
+    if let Expr::UnaryNot { inner, .. } = expr {
+        collect_omega_fact(inner, !truth, vars, edges, call_terms);
+        return;
+    }
+    let Expr::Binary { op, lhs, rhs, .. } = expr else {
+        return;
+    };
+    if *op == BinOp::And && truth {
+        collect_omega_fact(lhs, true, vars, edges, call_terms);
+        collect_omega_fact(rhs, true, vars, edges, call_terms);
+        return;
+    }
+    if *op == BinOp::Or && !truth {
+        collect_omega_fact(lhs, false, vars, edges, call_terms);
+        collect_omega_fact(rhs, false, vars, edges, call_terms);
+        return;
+    }
+    let eff_op = if truth {
+        *op
+    } else {
+        match op {
+            BinOp::Gt => BinOp::LtEq,
+            BinOp::GtEq => BinOp::Lt,
+            BinOp::Lt => BinOp::GtEq,
+            BinOp::LtEq => BinOp::Gt,
+            BinOp::Eq => BinOp::NotEq,
+            BinOp::NotEq => BinOp::Eq,
+            _ => return,
         }
     };
 
-    for req in &f.requires {
-        collect_diff_edges(req, &mut vars, &mut edges, &mut get_idx);
-    }
-    if edges.is_empty() {
-        return false;
+    // Case A: `(u - v + off) <op> k`
+    if let (Some((u, v, off)), Some((0, k))) = (
+        omega_diff_vs_const(lhs, vars, call_terms),
+        omega_term_offset(rhs, vars, call_terms),
+    ) {
+        let c = k.saturating_sub(off);
+        match eff_op {
+            BinOp::GtEq => edges.push((u, v, c)),
+            BinOp::Gt => edges.push((u, v, c.saturating_add(1))),
+            BinOp::LtEq => edges.push((v, u, -c)),
+            BinOp::Lt => edges.push((v, u, (-c).saturating_add(1))),
+            BinOp::Eq => {
+                edges.push((u, v, c));
+                edges.push((v, u, -c));
+            }
+            _ => {}
+        }
+        return;
     }
 
+    // Case B: `(u + c1) <op> (v + c2)` => `u - v <op> c2 - c1`
+    if let (Some((u, c1)), Some((v, c2))) = (
+        omega_term_offset(lhs, vars, call_terms),
+        omega_term_offset(rhs, vars, call_terms),
+    ) {
+        let c = c2.saturating_sub(c1);
+        match eff_op {
+            BinOp::GtEq => edges.push((u, v, c)),
+            BinOp::Gt => edges.push((u, v, c.saturating_add(1))),
+            BinOp::LtEq => edges.push((v, u, -c)),
+            BinOp::Lt => edges.push((v, u, (-c).saturating_add(1))),
+            BinOp::Eq => {
+                edges.push((u, v, c));
+                edges.push((v, u, -c));
+            }
+            _ => {}
+        }
+    }
+}
+
+fn subst_lemma_expr(expr: &Expr, subst: &BTreeMap<String, Expr>) -> Expr {
+    match expr {
+        Expr::Path { segments, .. } if segments.len() == 1 => {
+            if let Some(rep) = subst.get(&segments[0]) {
+                return rep.clone();
+            }
+            expr.clone()
+        }
+        Expr::Binary { op, lhs, rhs, span } => Expr::Binary {
+            op: *op,
+            lhs: Box::new(subst_lemma_expr(lhs, subst)),
+            rhs: Box::new(subst_lemma_expr(rhs, subst)),
+            span: *span,
+        },
+        Expr::UnaryNeg { inner, span } => Expr::UnaryNeg {
+            inner: Box::new(subst_lemma_expr(inner, subst)),
+            span: *span,
+        },
+        Expr::UnaryNot { inner, span } => Expr::UnaryNot {
+            inner: Box::new(subst_lemma_expr(inner, subst)),
+            span: *span,
+        },
+        Expr::Call {
+            callee,
+            type_args,
+            args,
+            span,
+        } => Expr::Call {
+            callee: Box::new(subst_lemma_expr(callee, subst)),
+            type_args: type_args.clone(),
+            args: args
+                .iter()
+                .map(|a| CallArg {
+                    label: a.label.clone(),
+                    mode: a.mode,
+                    expr: subst_lemma_expr(&a.expr, subst),
+                    span: a.span,
+                })
+                .collect(),
+            span: *span,
+        },
+        Expr::Closure { body, .. } => subst_lemma_expr(body, subst),
+        _ => expr.clone(),
+    }
+}
+
+fn import_lemma_facts_from_expr(
+    expr: &Expr,
+    ctx: &RefinementCtx,
+    vars: &mut Vec<String>,
+    edges: &mut Vec<(usize, usize, i64)>,
+    call_terms: &mut Vec<(String, Vec<usize>, usize)>,
+) {
+    if let Expr::Call { callee, args, .. } = expr {
+        if let Expr::Path { segments, .. } = callee.as_ref() {
+            if segments.len() == 1 {
+                if segments[0] == "assert" || segments[0] == "ghost_assert" {
+                    if let Some(a0) = args.first() {
+                        collect_omega_fact(&a0.expr, true, vars, edges, call_terms);
+                    }
+                    return;
+                }
+                if let Some((pnames, lensures)) = ctx.fn_lemmas.get(&segments[0]) {
+                    if pnames.len() == args.len() {
+                        let mut subst = BTreeMap::new();
+                        for (pn, ca) in pnames.iter().zip(args.iter()) {
+                            subst.insert(pn.clone(), ca.expr.clone());
+                        }
+                        for ens in lensures {
+                            let inst = subst_lemma_expr(ens, &subst);
+                            collect_omega_fact(&inst, true, vars, edges, call_terms);
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn grind_verify_stmts(
+    stmts: &[Stmt],
+    ensures: &[Expr],
+    ctx: &RefinementCtx,
+    vars: &mut Vec<String>,
+    edges: &mut Vec<(usize, usize, i64)>,
+    call_terms: &mut Vec<(String, Vec<usize>, usize)>,
+    saw_return: &mut bool,
+) -> bool {
+    for (idx, st) in stmts.iter().enumerate() {
+        match st {
+            Stmt::Let {
+                is_mut, name, init, ..
+            } => {
+                import_lemma_facts_from_expr(init, ctx, vars, edges, call_terms);
+                if !*is_mut {
+                    if let Some((u, v, off)) = omega_diff_vs_const(init, vars, call_terms) {
+                        if v == 0 {
+                            let lhs_i = omega_var_idx(name, vars);
+                            edges.push((lhs_i, u, off));
+                            edges.push((u, lhs_i, -off));
+                        }
+                    }
+                }
+            }
+            Stmt::Expr { expr, .. } => {
+                import_lemma_facts_from_expr(expr, ctx, vars, edges, call_terms);
+            }
+            Stmt::GhostBlock { body, .. } => {
+                for gs in body {
+                    if let Stmt::Expr { expr, .. } | Stmt::Let { init: expr, .. } = gs {
+                        import_lemma_facts_from_expr(expr, ctx, vars, edges, call_terms);
+                    }
+                }
+            }
+            Stmt::Guard {
+                cond, else_body, ..
+            } => {
+                let mut else_vars = vars.clone();
+                let mut else_edges = edges.clone();
+                let mut else_calls = call_terms.clone();
+                collect_omega_fact(cond, false, &mut else_vars, &mut else_edges, &mut else_calls);
+                if !grind_verify_stmts(
+                    else_body,
+                    ensures,
+                    ctx,
+                    &mut else_vars,
+                    &mut else_edges,
+                    &mut else_calls,
+                    saw_return,
+                ) {
+                    return false;
+                }
+                collect_omega_fact(cond, true, vars, edges, call_terms);
+            }
+            Stmt::If {
+                cond,
+                then_body,
+                else_body,
+                ..
+            } => {
+                let rest = &stmts[idx + 1..];
+                let mut then_seq = then_body.clone();
+                then_seq.extend_from_slice(rest);
+                let mut else_seq = else_body.clone();
+                else_seq.extend_from_slice(rest);
+
+                let mut tv = vars.clone();
+                let mut te = edges.clone();
+                let mut tc = call_terms.clone();
+                collect_omega_fact(cond, true, &mut tv, &mut te, &mut tc);
+                if !grind_verify_stmts(&then_seq, ensures, ctx, &mut tv, &mut te, &mut tc, saw_return)
+                {
+                    return false;
+                }
+
+                let mut ev = vars.clone();
+                let mut ee = edges.clone();
+                let mut ec = call_terms.clone();
+                collect_omega_fact(cond, false, &mut ev, &mut ee, &mut ec);
+                return grind_verify_stmts(
+                    &else_seq, ensures, ctx, &mut ev, &mut ee, &mut ec, saw_return,
+                );
+            }
+            Stmt::Return {
+                expr: Some(ret_expr),
+                ..
+            } => {
+                *saw_return = true;
+                return check_omega_cc_entails_ensures(ret_expr, ensures, vars, edges, call_terms);
+            }
+            Stmt::Defer { .. } | Stmt::ErrDefer { .. } => {}
+            _ => return false,
+        }
+    }
+    true
+}
+
+fn check_omega_cc_entails_ensures(
+    ret_expr: &Expr,
+    ensures: &[Expr],
+    base_vars: &[String],
+    base_edges: &[(usize, usize, i64)],
+    base_calls: &[(String, Vec<usize>, usize)],
+) -> bool {
+    let mut vars = base_vars.to_vec();
+    let mut edges = base_edges.to_vec();
+    let mut call_terms = base_calls.to_vec();
+
+    let res_idx = omega_var_idx("$res", &mut vars);
+    // Bind `$res` to `ret_expr` (`u + off` or `u - v + off`)
+    let ret_diff = omega_diff_vs_const(ret_expr, &mut vars, &mut call_terms);
+    if let Some((u, 0, off)) = ret_diff {
+        edges.push((res_idx, u, off));
+        edges.push((u, res_idx, -off));
+    }
+
+    // Pre-register any call terms appearing inside `ensures` so Congruence Closure (`cc`) sees them!
+    let mut goal_clauses: Vec<Expr> = Vec::new();
+    for ens in ensures {
+        let (alias, body) = match ens {
+            Expr::Closure { params, body, .. } => (
+                params.first().map(String::as_str).unwrap_or("result"),
+                body.as_ref(),
+            ),
+            other => ("result", other),
+        };
+        let mut subst = BTreeMap::new();
+        subst.insert(
+            alias.to_string(),
+            Expr::Path {
+                segments: vec!["$res".to_string()],
+                span: body.span(),
+            },
+        );
+        let norm = subst_lemma_expr(body, &subst);
+        let _ = omega_diff_vs_const(&norm, &mut vars, &mut call_terms);
+        flatten_conjuncts(&norm, &mut goal_clauses);
+    }
+    for gc in &goal_clauses {
+        if let Expr::Binary { lhs, rhs, .. } = gc {
+            let _ = omega_diff_vs_const(lhs, &mut vars, &mut call_terms);
+            let _ = omega_diff_vs_const(rhs, &mut vars, &mut call_terms);
+        }
+    }
+
+    // Compute Floyd-Warshall + Congruence Closure fixed point
     let n = vars.len();
-    // `reach[u][v] = Some(strictness)` means `u >= v` (`1` => `u > v`, `0` => `u >= v`)
-    let mut reach = vec![vec![None::<i32>; n]; n];
+    let mut reach = vec![vec![None::<i64>; n]; n];
     for (i, row) in reach.iter_mut().enumerate() {
         row[i] = Some(0);
     }
-    for &(u, v, s) in &edges {
-        reach[u][v] = Some(reach[u][v].map_or(s, |old| old.max(s)));
-    }
-    for k in 0..n {
-        for i in 0..n {
-            for j in 0..n {
-                if let (Some(s1), Some(s2)) = (reach[i][k], reach[k][j]) {
-                    let combined = (s1 + s2).min(1);
-                    reach[i][j] = Some(reach[i][j].map_or(combined, |old| old.max(combined)));
-                }
-            }
+    for &(u, v, c) in &edges {
+        if u < n && v < n {
+            reach[u][v] = Some(reach[u][v].map_or(c, |old| old.max(c)));
         }
     }
 
-    // Check if every `ensures` clause is entailed by transitive closure
-    for ens in &f.ensures {
-        let body = match ens {
-            Expr::Closure { params, body, .. } => {
-                if let Some(res_alias) = params.first() {
-                    let ri = get_idx(ret_var, &mut vars);
-                    let ai = get_idx(res_alias, &mut vars);
-                    if ai < reach.len() && ri < reach.len() {
-                        reach[ai] = reach[ri].clone();
+    for _round in 0..2 {
+        for k in 0..n {
+            for i in 0..n {
+                for j in 0..n {
+                    if let (Some(c1), Some(c2)) = (reach[i][k], reach[k][j]) {
+                        let sum = c1.saturating_add(c2);
+                        reach[i][j] = Some(reach[i][j].map_or(sum, |old| old.max(sum)));
                     }
                 }
-                body.as_ref()
             }
-            other => other,
-        };
-        let Expr::Binary { op, lhs, rhs, .. } = body else {
-            return false;
-        };
-        let (Expr::Path { segments: ls, .. }, Expr::Path { segments: rs, .. }) =
-            (lhs.as_ref(), rhs.as_ref())
-        else {
-            return false;
-        };
-        if ls.len() != 1 || rs.len() != 1 {
-            return false;
         }
-        let l_name = if ls[0] == "res" || ls[0] == "out" { ret_var } else { &ls[0] };
-        let Some(li) = vars.iter().position(|v| v == l_name) else {
-            return false;
-        };
-        let Some(ri) = vars.iter().position(|v| v == &rs[0]) else {
-            return false;
-        };
-        let proved = match op {
-            BinOp::Gt => reach[li][ri] == Some(1),
-            BinOp::GtEq => reach[li][ri].is_some(),
-            BinOp::Lt => reach[ri][li] == Some(1),
-            BinOp::LtEq => reach[ri][li].is_some(),
-            _ => false,
-        };
-        if !proved {
+        // Infeasible branch (`u - u >= 1`) => vacuously proved!
+        for (i, row) in reach.iter().enumerate() {
+            if row[i].is_some_and(|c| c > 0) {
+                return true;
+            }
+        }
+        // Congruence Closure (`cc`): if `f == g` and all argument pairs `a_m == b_m`, then `f(a) == g(b)`!
+        let mut added_cc = false;
+        for idx1 in 0..call_terms.len() {
+            for idx2 in (idx1 + 1)..call_terms.len() {
+                let (fn1, args1, t1) = &call_terms[idx1];
+                let (fn2, args2, t2) = &call_terms[idx2];
+                if fn1 == fn2 && args1.len() == args2.len() {
+                    let all_eq = args1.iter().zip(args2.iter()).all(|(&a, &b)| {
+                        reach[a][b].is_some_and(|c| c >= 0) && reach[b][a].is_some_and(|c| c >= 0)
+                    });
+                    if all_eq && !(reach[*t1][*t2] == Some(0) && reach[*t2][*t1] == Some(0)) {
+                        reach[*t1][*t2] = Some(reach[*t1][*t2].map_or(0, |o| o.max(0)));
+                        reach[*t2][*t1] = Some(reach[*t2][*t1].map_or(0, |o| o.max(0)));
+                        added_cc = true;
+                    }
+                }
+            }
+        }
+        if !added_cc {
+            break;
+        }
+    }
+
+    // Now check each goal conjunct
+    for gc in &goal_clauses {
+        if !omega_goal_holds(gc, ret_diff, res_idx, &mut vars, &mut call_terms, &reach) {
             return false;
         }
     }
     true
 }
 
-fn collect_diff_edges(
-    expr: &Expr,
+fn flatten_conjuncts(e: &Expr, out: &mut Vec<Expr>) {
+    if let Expr::Binary {
+        op: BinOp::And,
+        lhs,
+        rhs,
+        ..
+    } = e
+    {
+        flatten_conjuncts(lhs, out);
+        flatten_conjuncts(rhs, out);
+    } else {
+        out.push(e.clone());
+    }
+}
+
+fn omega_goal_holds(
+    gc: &Expr,
+    ret_diff: Option<(usize, usize, i64)>,
+    res_idx: usize,
     vars: &mut Vec<String>,
-    edges: &mut Vec<(usize, usize, i32)>,
-    get_idx: &mut impl FnMut(&str, &mut Vec<String>) -> usize,
-) {
-    if let Expr::Binary { op, lhs, rhs, .. } = expr {
-        if *op == BinOp::And {
-            collect_diff_edges(lhs, vars, edges, get_idx);
-            collect_diff_edges(rhs, vars, edges, get_idx);
-            return;
-        }
-        if let (Expr::Path { segments: ls, .. }, Expr::Path { segments: rs, .. }) =
-            (lhs.as_ref(), rhs.as_ref())
-        {
-            if ls.len() == 1 && rs.len() == 1 {
-                let u = get_idx(&ls[0], vars);
-                let v = get_idx(&rs[0], vars);
-                match op {
-                    BinOp::Gt => edges.push((u, v, 1)),
-                    BinOp::GtEq => edges.push((u, v, 0)),
-                    BinOp::Lt => edges.push((v, u, 1)),
-                    BinOp::LtEq => edges.push((v, u, 0)),
-                    _ => {}
+    call_terms: &mut Vec<(String, Vec<usize>, usize)>,
+    reach: &[Vec<Option<i64>>],
+) -> bool {
+    let Expr::Binary { op, lhs, rhs, .. } = gc else {
+        return false;
+    };
+    let n = reach.len();
+
+    // Special case: `$res` is `u - v + off`, and goal compares `$res <op> k`
+    if let (Some((lu, 0, loff)), Some((0, k))) = (
+        omega_diff_vs_const(lhs, vars, call_terms),
+        omega_term_offset(rhs, vars, call_terms),
+    ) {
+        if lu == res_idx {
+            if let Some((ru, rv, roff)) = ret_diff {
+                if ru < n && rv < n {
+                    let needed = k.saturating_sub(loff).saturating_sub(roff);
+                    return match op {
+                        BinOp::GtEq => reach[ru][rv].is_some_and(|c| c >= needed),
+                        BinOp::Gt => reach[ru][rv].is_some_and(|c| c >= needed.saturating_add(1)),
+                        BinOp::LtEq => reach[rv][ru].is_some_and(|c| c >= -needed),
+                        BinOp::Lt => reach[rv][ru].is_some_and(|c| c >= (-needed).saturating_add(1)),
+                        BinOp::Eq => {
+                            reach[ru][rv].is_some_and(|c| c >= needed)
+                                && reach[rv][ru].is_some_and(|c| c >= -needed)
+                        }
+                        _ => false,
+                    };
                 }
             }
+        }
+    }
+
+    if let (Some((u, c1)), Some((v, c2))) = (
+        omega_term_offset(lhs, vars, call_terms),
+        omega_term_offset(rhs, vars, call_terms),
+    ) {
+        if u < n && v < n {
+            let needed = c2.saturating_sub(c1);
+            return match op {
+                BinOp::GtEq => reach[u][v].is_some_and(|c| c >= needed),
+                BinOp::Gt => reach[u][v].is_some_and(|c| c >= needed.saturating_add(1)),
+                BinOp::LtEq => reach[v][u].is_some_and(|c| c >= -needed),
+                BinOp::Lt => reach[v][u].is_some_and(|c| c >= (-needed).saturating_add(1)),
+                BinOp::Eq => {
+                    reach[u][v].is_some_and(|c| c >= needed)
+                        && reach[v][u].is_some_and(|c| c >= -needed)
+                }
+                _ => false,
+            };
+        }
+    }
+    false
+}
+
+/// Emits AnTT-style `E0518` proof-context & goal inspection whenever `proof_hole()` is encountered.
+fn inspect_proof_holes(f: &FnDecl, ctx: &RefinementCtx, diagnostics: &mut Vec<Diagnostic>) {
+    let mut env: BTreeMap<String, Interval> = ctx
+        .const_vals
+        .iter()
+        .map(|(k, &v)| (k.clone(), Interval::point(v)))
+        .collect();
+    for p in &f.params {
+        let iv = ctx
+            .resolve_type_range(&p.ty)
+            .map(|(lo, hi)| Interval { lo, hi })
+            .unwrap_or_else(Interval::top);
+        env.insert(p.name.clone(), iv);
+    }
+    for req in &f.requires {
+        refine_interval_env(req, true, &mut env);
+    }
+    let mut facts: Vec<String> = f.requires.iter().map(fmt_hole_expr).collect();
+    let goals: Vec<String> = f.ensures.iter().map(fmt_hole_expr).collect();
+    walk_stmts_for_proof_holes(&f.body, &mut env, &mut facts, &goals, &f.name, diagnostics);
+}
+
+fn fmt_hole_expr(e: &Expr) -> String {
+    match e {
+        Expr::IntLit { value, .. } => value.to_string(),
+        Expr::FloatLit { value, .. } => format!("{value}"),
+        Expr::BoolLit { value, .. } => value.to_string(),
+        Expr::Path { segments, .. } => segments.join("."),
+        Expr::UnaryNeg { inner, .. } => format!("-{}", fmt_hole_expr(inner)),
+        Expr::UnaryNot { inner, .. } => format!("!{}", fmt_hole_expr(inner)),
+        Expr::Binary { op, lhs, rhs, .. } => {
+            let sym = match op {
+                BinOp::Add => "+",
+                BinOp::Sub => "-",
+                BinOp::Mul => "*",
+                BinOp::Div => "/",
+                BinOp::Rem => "%",
+                BinOp::Eq => "==",
+                BinOp::NotEq => "!=",
+                BinOp::Lt => "<",
+                BinOp::LtEq => "<=",
+                BinOp::Gt => ">",
+                BinOp::GtEq => ">=",
+                BinOp::And => "&&",
+                BinOp::Or => "||",
+                _ => "?",
+            };
+            format!("({} {sym} {})", fmt_hole_expr(lhs), fmt_hole_expr(rhs))
+        }
+        Expr::Closure { params, body, .. } => {
+            format!("|{}| {}", params.join(", "), fmt_hole_expr(body))
+        }
+        Expr::Call { callee, args, .. } => {
+            let a = args
+                .iter()
+                .map(|x| fmt_hole_expr(&x.expr))
+                .collect::<Vec<_>>()
+                .join(", ");
+            format!("{}({a})", fmt_hole_expr(callee))
+        }
+        _ => "<expr>".to_string(),
+    }
+}
+
+fn walk_stmts_for_proof_holes(
+    stmts: &[Stmt],
+    env: &mut BTreeMap<String, Interval>,
+    facts: &mut Vec<String>,
+    goals: &[String],
+    fn_name: &str,
+    diagnostics: &mut Vec<Diagnostic>,
+) {
+    for st in stmts {
+        match st {
+            Stmt::Let { name, init, .. } => {
+                if let Some(iv) = eval_expr_interval(init, env) {
+                    env.insert(name.clone(), iv);
+                }
+                facts.push(format!("{name} == {}", fmt_hole_expr(init)));
+            }
+            Stmt::Guard {
+                cond, else_body, ..
+            } => {
+                let mut eenv = env.clone();
+                let mut efacts = facts.clone();
+                refine_interval_env(cond, false, &mut eenv);
+                efacts.push(format!("!{}", fmt_hole_expr(cond)));
+                walk_stmts_for_proof_holes(else_body, &mut eenv, &mut efacts, goals, fn_name, diagnostics);
+                refine_interval_env(cond, true, env);
+                facts.push(fmt_hole_expr(cond));
+            }
+            Stmt::If {
+                cond,
+                then_body,
+                else_body,
+                ..
+            } => {
+                let mut tenv = env.clone();
+                let mut tfacts = facts.clone();
+                refine_interval_env(cond, true, &mut tenv);
+                tfacts.push(fmt_hole_expr(cond));
+                walk_stmts_for_proof_holes(then_body, &mut tenv, &mut tfacts, goals, fn_name, diagnostics);
+
+                let mut eenv = env.clone();
+                let mut efacts = facts.clone();
+                refine_interval_env(cond, false, &mut eenv);
+                efacts.push(format!("!{}", fmt_hole_expr(cond)));
+                walk_stmts_for_proof_holes(else_body, &mut eenv, &mut efacts, goals, fn_name, diagnostics);
+            }
+            Stmt::GhostBlock { body, .. } => {
+                walk_stmts_for_proof_holes(body, env, facts, goals, fn_name, diagnostics);
+            }
+            Stmt::Expr { expr, span } => {
+                if let Expr::Call { callee, args, .. } = expr.as_ref() {
+                    if let Expr::Path { segments, .. } = callee.as_ref() {
+                        if segments.len() == 1 && segments[0] == "proof_hole" && args.is_empty() {
+                            let iv_summary = env
+                                .iter()
+                                .filter(|(k, _)| !k.starts_with("__"))
+                                .map(|(k, iv)| format!("{k} in [{}, {}]", iv.lo, iv.hi))
+                                .collect::<Vec<_>>()
+                                .join(", ");
+                            let fact_str = if facts.is_empty() {
+                                "true".to_string()
+                            } else {
+                                facts.join(" && ")
+                            };
+                            let goal_str = if goals.is_empty() {
+                                "(no ensures clause)".to_string()
+                            } else {
+                                goals.join(" && ")
+                            };
+                            diagnostics.push(Diagnostic::error(
+                                "E0518",
+                                format!(
+                                    "proof hole `?` in `{fn_name}` — context intervals: {{{iv_summary}}} | facts: [{fact_str}] | goal: {goal_str}"
+                                ),
+                                *span,
+                            ));
+                        }
+                    }
+                }
+            }
+            _ => {}
         }
     }
 }

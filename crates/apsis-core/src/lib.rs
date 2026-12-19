@@ -1389,6 +1389,7 @@ mod tests {
             "../../examples/37_chem_regex_quant_core.apsis",
             "../../examples/38_baremetal_arm64_sync_arena_io.apsis",
             "../../examples/39_dsp_net_and_ir_opt.apsis",
+            "../../examples/64_omega_grind_cc_lemmas.apsis",
         ] {
             let src = std::fs::read_to_string(
                 std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(file),
@@ -2603,5 +2604,87 @@ mod tests {
         let bad_unr = "fn f(x: i64) -> i64 { if x < 0 { unreachable() }; return x }\n";
         let e6 = check_source(bad_unr).unwrap_err();
         assert!(e6.iter().any(|e| e.kind == "E0517"), "got: {e6:?}");
+    }
+
+    #[test]
+    fn proves_omega_grind_cc_lemmas_and_reports_proof_hole_e0518_and_fmt_char_braces() {
+        // 1. `omega` + `grind` + `cc` + `@lemma` all discharge cleanly
+        let ok_proofs = r#"
+            fn mix(v: i64) -> i64 { return (v *% 17) +% 3 }
+
+            @lemma
+            ghost fn gap_lemma(a: i64, b: i64, c: i64) -> i64
+                requires a > b
+                requires b > c
+                ensures a >= c + 2
+            {
+                return 0
+            }
+
+            fn abs_diff(a: i64, b: i64) -> i64
+                ensures |r| r >= 0
+            {
+                if a >= b {
+                    return a - b
+                } else {
+                    return b - a
+                }
+            }
+
+            fn cong(a: i64, b: i64) -> i64
+                requires a == b
+                ensures |r| r == 0
+            {
+                return mix(a) - mix(b)
+            }
+
+            fn use_gap(hi: i64, mid: i64, lo: i64) -> i64
+                requires hi > mid
+                requires mid > lo
+                ensures |r| r >= 2
+            {
+                ghost _p := gap_lemma(hi, mid, lo)
+                return hi - lo
+            }
+        "#;
+        check_source(ok_proofs).expect("omega+grind+cc+lemma proofs must pass");
+
+        // 2. Unsound relational postcondition is refuted with E0501
+        let bad_omega = r#"
+            fn bad_diff(a: i64, b: i64) -> i64
+                requires a >= b
+                ensures |r| r >= 1
+            {
+                return a - b
+            }
+        "#;
+        let e_bad = check_source(bad_omega).unwrap_err();
+        assert!(e_bad.iter().any(|e| e.kind == "E0501"), "expected E0501, got: {e_bad:?}");
+
+        // 3. `proof_hole()` reports live context and postcondition goal via E0518
+        let hole_src = r#"
+            fn work_in_progress(x: i64) -> i64
+                requires x >= 5
+                ensures |r| r >= 10
+            {
+                y := x + 5
+                proof_hole()
+                return y
+            }
+        "#;
+        let e_hole = check_source(hole_src).unwrap_err();
+        assert!(
+            e_hole.iter().any(|e| e.kind == "E0518" && e.message.contains("proof hole")),
+            "expected E0518 proof hole context, got: {e_hole:?}"
+        );
+
+        // 4. Formatter ignores braces inside character literals `'{'` / `'}'` while handling `'outer:` labels
+        let unformatted = "fn lex(c: i64) -> i64 {\nif c == '{' {\nreturn 1\n}\nif c == '}' {\nreturn 2\n}\n'outer: for i in 0..2 {\nbreak 'outer\n}\nreturn 0\n}\n";
+        let formatted = fmt::format_source(unformatted);
+        assert!(
+            formatted.contains("    if c == '{' {\n        return 1\n    }\n    if c == '}' {\n        return 2\n    }\n"),
+            "char literal braces corrupted indentation:\n{formatted}"
+        );
+        check_source(&formatted).expect("formatted char-brace code must typecheck");
     }
 }

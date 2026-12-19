@@ -3774,4 +3774,41 @@ mod tests {
             "Stage-1 self-hosted compiler emitted ARM64 ELF64 must evaluate to 42!"
         );
     }
+
+    #[test]
+    fn proves_example64_deterministic_o3_and_multi_isa_equivalence() {
+        let src = std::fs::read_to_string(
+            workspace_root().join("examples/64_omega_grind_cc_lemmas.apsis"),
+        )
+        .expect("read example 64");
+        let (ast, _) = apsis_core::check_source(&src).expect("check example 64");
+        let ir = lower_module(&ast);
+
+        let mut vm = apsis_ir::vm::Vm::new(&ir, apsis_ir::vm::Timeline::new_live());
+        let (vm_ret, _) = vm.call_fn("main", vec![]).expect("vm run example 64");
+        assert_eq!(vm_ret.as_i64(), 42);
+
+        for target in [
+            Target::LinuxX86_64,
+            Target::FreestandingArm64,
+            Target::FreestandingRiscv64,
+        ] {
+            let b1 = emit_target_binary(&ir, target).expect("emit 1");
+            let b2 = emit_target_binary(&ir, target).expect("emit 2");
+            assert_eq!(b1, b2, "non-deterministic codegen for {target:?}");
+        }
+
+        let elf_x86 = emit_target_binary(&ir, Target::LinuxX86_64).unwrap();
+        let x86_res = x86_64_emu::run_linux_x86_64_elf(&elf_x86, 1_000_000).expect("x86_64 emu");
+        assert_eq!(x86_res.exit_code, 42);
+
+        let arm_bin = emit_target_binary(&ir, Target::FreestandingArm64).unwrap();
+        let arm_ret = arm64_emu::execute_freestanding_arm64(&arm_bin, 1_000_000).expect("arm64 emu");
+        assert_eq!(arm_ret, 42);
+
+        let rv_bin = emit_target_binary(&ir, Target::FreestandingRiscv64).unwrap();
+        let mut rv_cpu = rv64_emu::Rv64Emu::new(&rv_bin, 256 * 1024);
+        let rv_ret = rv_cpu.run(1_000_000).expect("rv64 emu");
+        assert_eq!(rv_ret, 42);
+    }
 }

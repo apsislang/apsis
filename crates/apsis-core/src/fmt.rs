@@ -68,6 +68,16 @@ fn net_brace_delta(line: &str) -> i32 {
         if !in_str && i + 1 < bytes.len() && bytes[i] == b'/' && bytes[i + 1] == b'/' {
             break;
         }
+        // Skip character literals (`'{'`, `'\''`, `'\n'`) without confusing `'label:` loop labels
+        if !in_str && bytes[i] == b'\'' {
+            if i + 2 < bytes.len() && bytes[i + 1] != b'\\' && bytes[i + 2] == b'\'' {
+                i += 3;
+                continue;
+            } else if i + 3 < bytes.len() && bytes[i + 1] == b'\\' && bytes[i + 3] == b'\'' {
+                i += 4;
+                continue;
+            }
+        }
         if bytes[i] == b'"' {
             in_str = !in_str;
         } else if !in_str {

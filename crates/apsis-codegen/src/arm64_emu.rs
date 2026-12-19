@@ -232,12 +232,19 @@ pub fn execute_freestanding_arm64(image: &[u8], max_steps: usize) -> Result<i64,
                 x[rd] = res;
             }
         }
-        // AND immediate (64-bit, N=1, immr=0 -> low-bit mask (1 << (imms + 1)) - 1)
-        else if (w & 0xFFC0_0000) == 0x9240_0000 {
+        // AND / ANDS (TST) immediate (64-bit, N=1, immr=0 -> low-bit mask (1 << (imms + 1)) - 1)
+        else if (w & 0x9FC0_0000) == 0x9240_0000 {
+            let is_ands = ((w >> 29) & 0x3) == 0x3;
             let imms = (w >> 10) & 0x3F;
             let k = imms + 1;
             let mask = if k >= 64 { u64::MAX } else { (1u64 << k) - 1 };
             let res = read_x_zr(&x, rn) & mask;
+            if is_ands {
+                flags.n = (res as i64) < 0;
+                flags.z = res == 0;
+                flags.c = false;
+                flags.v = false;
+            }
             if rd < 31 {
                 x[rd] = res;
             }
@@ -347,8 +354,16 @@ pub fn execute_freestanding_arm64(image: &[u8], max_steps: usize) -> Result<i64,
         else if (w & 0x9F20_0000) == 0x8B00_0000 {
             let is_sub = ((w >> 30) & 1) == 1;
             let set_flags = ((w >> 29) & 1) == 1;
+            let shift_type = (w >> 22) & 0x3;
+            let imm6 = (w >> 10) & 0x3F;
             let a = read_x_zr(&x, rn);
-            let b = read_x_zr(&x, rm);
+            let raw_b = read_x_zr(&x, rm);
+            let b = match shift_type {
+                0 => raw_b.wrapping_shl(imm6),
+                1 => raw_b.wrapping_shr(imm6),
+                2 => ((raw_b as i64).wrapping_shr(imm6)) as u64,
+                _ => raw_b,
+            };
             let res = if is_sub {
                 if set_flags {
                     flags.set_sub64(a, b);

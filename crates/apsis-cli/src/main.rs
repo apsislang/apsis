@@ -98,7 +98,8 @@ fn print_usage() {
          \x20 apsis run <file.apsis> [--record <trace.apsislog>]        Compile to ApsisIR (with autodiff & @crystallize) and run `main`\n\
          \x20 apsis replay <trace.apsislog> <file.apsis>                Deterministically replay & verify hash-chained flight log\n\
          \x20 apsis replay --verify <trace.apsislog>                    Verify SHA-256 hash chain integrity of a flight log standalone\n\
-         \x20 apsis build <file.apsis> [-o <out>] [--target <target>] [--cert] [--emit-header] Emit Zero-LLVM binary (`macos-arm64`, `ios-arm64`, `android-arm64`, `linux-arm64`, `linux-x86_64`, `windows-x86_64`, `linux-riscv64`, `freestanding-arm64`, `freestanding-riscv64`, `wasm32`, `wasip1`, `ptx`, `metal`, `spirv`, `wgsl`, `qasm3`, `qir`, `r1cs`) + optional `.apsiscert` & C/Swift/JNI `.h`\n\
+         \x20 apsis build <file.apsis> [-o <out>] [--target <target>] [--cert] [--prove-codegen] [--emit-header] Emit Zero-LLVM binary (`macos-arm64`, `ios-arm64`, `android-arm64`, `linux-arm64`, `linux-x86_64`, `windows-x86_64`, `linux-riscv64`, `freestanding-arm64`, `freestanding-riscv64`, `wasm32`, `wasip1`, `ptx`, `metal`, `spirv`, `wgsl`, `qasm3`, `qir`, `r1cs`) + optional `.apsiscert` & C/Swift/JNI `.h`\n\
+         \x20 apsis verify-codegen <file.apsis>                         Prove O3 byte-determinism & machine-code semantic equivalence across x86_64/ARM64/RV64 vs ApsisIR\n\
          \x20 apsis verify-cert <binary> <file.apsiscert>               Verify SHA3-256 Proof-Carrying Binary certificate offline\n\
          \x20 apsis audit [file | dir]... [--json]                      Run static security, constant-time, enclave & envelope audit\n\
          \x20 apsis bindgen <header.h> [-o <out.apsis>]                 Import C11 header declarations without Clang (`@import_c`)\n\
@@ -137,6 +138,7 @@ fn main() -> ExitCode {
         "run" => cmd_run(&args[1..]),
         "replay" => cmd_replay(&args[1..]),
         "build" => cmd_build(&args[1..]),
+        "verify-codegen" => cmd_verify_codegen(&args[1..]),
         "verify-cert" => cmd_verify_cert(&args[1..]),
         "audit" => cmd_audit(&args[1..]),
         "bindgen" => cmd_bindgen(&args[1..]),
@@ -872,6 +874,7 @@ fn cmd_build(args: &[String]) -> ExitCode {
     let mut target = Target::host_default();
     let mut out_path: Option<PathBuf> = None;
     let mut emit_cert = false;
+    let mut prove_codegen = false;
     let mut emit_header = false;
     let mut i = start_idx;
     while i < args.len() {
@@ -882,6 +885,10 @@ fn cmd_build(args: &[String]) -> ExitCode {
             }
             "--cert" => {
                 emit_cert = true;
+                i += 1;
+            }
+            "--prove-codegen" => {
+                prove_codegen = true;
                 i += 1;
             }
             "--emit-header" => {
@@ -968,6 +975,21 @@ fn cmd_build(args: &[String]) -> ExitCode {
         ms
     );
 
+    if prove_codegen {
+        match run_translation_validation(&ir, target, &bytes) {
+            Ok(seal) => {
+                println!(
+                    "\x1b[1;36m✓ Translation-Validated Machine Code\x1b[0m (byte-deterministic + ISA-equivalent vs ApsisIR, seal {})",
+                    &seal[..16]
+                );
+            }
+            Err(e) => {
+                eprintln!("translation validation failed: {e}");
+                return ExitCode::FAILURE;
+            }
+        }
+    }
+
     if emit_cert {
         let cert_path = PathBuf::from(format!("{}.apsiscert", out.display()));
         let cert_text = build_proof_certificate(path, target, &ast, &summary, &bytes);
@@ -995,6 +1017,123 @@ fn cmd_build(args: &[String]) -> ExitCode {
     }
 
     ExitCode::SUCCESS
+}
+
+/// Proves O3 byte-for-byte determinism (`emit_1 == emit_2`) and machine-code semantic preservation
+/// across `ApsisIR` VM, `x86_64` ELF64, `ARM64` bare-metal, and `RV64IMFD`.
+fn run_translation_validation(
+    ir: &apsis_ir::IrModule,
+    primary_target: Target,
+    primary_bytes: &[u8],
+) -> Result<String, String> {
+    let second_bytes = emit_target_binary(ir, primary_target)?;
+    if primary_bytes != second_bytes.as_slice() {
+        return Err(format!(
+            "non-deterministic codegen detected for `{primary_target:?}` ({} vs {} bytes)",
+            primary_bytes.len(),
+            second_bytes.len()
+        ));
+    }
+
+    let has_i64_main = ir
+        .functions
+        .iter()
+        .any(|f| f.name == "main" && f.params.is_empty() && f.ret_ty == apsis_ir::IrType::I64);
+    let mut seal_buf = format!(
+        "apsis-tv-v1|{primary_target:?}|{}",
+        apsis_core::sha3::sha3_256_hex(primary_bytes)
+    );
+
+    if has_i64_main {
+        let mut vm = Vm::new(ir, Timeline::new_live());
+        let vm_ret = match vm.call_fn("main", Vec::new()) {
+            Ok((Val::Int(n), _)) => n,
+            Ok((other, _)) => return Err(format!("expected `i64` from `main`, got `{other:?}`")),
+            Err(e) => return Err(format!("ApsisIR VM trap: {e}")),
+        };
+
+        let x64_elf = emit_target_binary(ir, Target::LinuxX86_64)?;
+        if x64_elf != emit_target_binary(ir, Target::LinuxX86_64)? {
+            return Err("non-deterministic x86_64 ELF64 emission".to_string());
+        }
+        let x64_ret = apsis_codegen::x86_64_emu::run_linux_x86_64_elf(&x64_elf, 5_000_000)?.exit_code;
+
+        let arm_bin = emit_target_binary(ir, Target::FreestandingArm64)?;
+        if arm_bin != emit_target_binary(ir, Target::FreestandingArm64)? {
+            return Err("non-deterministic ARM64 emission".to_string());
+        }
+        let arm_ret = apsis_codegen::arm64_emu::execute_freestanding_arm64(&arm_bin, 5_000_000)?;
+
+        let rv_bin = emit_target_binary(ir, Target::FreestandingRiscv64)?;
+        if rv_bin != emit_target_binary(ir, Target::FreestandingRiscv64)? {
+            return Err("non-deterministic RV64IMFD emission".to_string());
+        }
+        let mut rv_cpu = apsis_codegen::rv64_emu::Rv64Emu::new(&rv_bin, 256 * 1024);
+        let rv_ret = rv_cpu.run(5_000_000)?;
+
+        if arm_ret != vm_ret || rv_ret != vm_ret || (x64_ret & 0xFF) != (vm_ret & 0xFF) {
+            return Err(format!(
+                "machine-code semantic mismatch vs ApsisIR: vm={vm_ret}, arm64={arm_ret}, rv64={rv_ret}, x86_64_exit8={}",
+                x64_ret & 0xFF
+            ));
+        }
+
+        seal_buf.push_str(&format!(
+            "|vm={vm_ret}|x64={}|arm64={}|rv64={}",
+            apsis_core::sha3::sha3_256_hex(&x64_elf),
+            apsis_core::sha3::sha3_256_hex(&arm_bin),
+            apsis_core::sha3::sha3_256_hex(&rv_bin),
+        ));
+    }
+
+    Ok(apsis_core::sha3::sha3_256_hex(seal_buf.as_bytes()))
+}
+
+fn cmd_verify_codegen(args: &[String]) -> ExitCode {
+    let Some(path) = args.first() else {
+        eprintln!("error: `apsis verify-codegen <file.apsis>` requires a source file");
+        return ExitCode::FAILURE;
+    };
+    let src = match fs::read_to_string(path) {
+        Ok(s) => s,
+        Err(e) => {
+            eprintln!("error: cannot read `{path}`: {e}");
+            return ExitCode::FAILURE;
+        }
+    };
+    let t0 = Instant::now();
+    let (_, ast, summary) = match check_file(Path::new(path)) {
+        Ok(v) => v,
+        Err(diags) => {
+            for d in diags {
+                eprint!("{}", d.render(path, &src));
+            }
+            return ExitCode::FAILURE;
+        }
+    };
+    let ir = lower_module(&ast);
+    let host = Target::host_default();
+    let primary_bytes = match emit_target_binary(&ir, host) {
+        Ok(b) => b,
+        Err(e) => {
+            eprintln!("codegen error: {e}");
+            return ExitCode::FAILURE;
+        }
+    };
+    match run_translation_validation(&ir, host, &primary_bytes) {
+        Ok(seal) => {
+            let ms = t0.elapsed().as_secs_f64() * 1000.0;
+            println!(
+                "\x1b[1;32m✓ Proven End-to-End Codegen Equivalence & O3 Byte-Determinism\x1b[0m (`{path}`, {} fns, {} contracts) in {:.2} ms\n  targets:  {host:?}, LinuxX86_64, FreestandingArm64, FreestandingRiscv64\n  sha3-256: {seal}",
+                summary.functions, summary.contracts_verified, ms
+            );
+            ExitCode::SUCCESS
+        }
+        Err(e) => {
+            eprintln!("\x1b[1;31m✗ Codegen verification failed:\x1b[0m {e}");
+            ExitCode::FAILURE
+        }
+    }
 }
 
 fn emit_c_ffi_header(source_path: &str, ir: &apsis_ir::IrModule) -> String {

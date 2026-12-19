@@ -1851,6 +1851,44 @@ fn lower_stmts(b: &mut FnBuilder<'_>, stmts: &[Stmt]) {
             Stmt::Assign {
                 target, op, value, ..
             } => {
+                // Whole-struct SROA reassignment (`p = .{ x: 3, y: 4 }`, `p = q`, `p = make_vec(...)`)
+                if *op == AssignOp::Assign {
+                    if let Some(sname) = b.struct_locals.get(target).cloned() {
+                        if let Some(sfields) = b.scalar_structs.get(&sname).cloned() {
+                            if let Expr::Path { segments, .. } = value.as_ref() {
+                                if segments.len() == 1 && b.struct_locals.contains_key(&segments[0]) {
+                                    let mut vals = Vec::with_capacity(sfields.len());
+                                    for (fname, _) in &sfields {
+                                        vals.push(b.read_var(&format!("{}__f_{fname}", segments[0])).0);
+                                    }
+                                    for ((fname, fty), fv) in sfields.iter().zip(vals) {
+                                        let slot_name = format!("{target}__f_{fname}");
+                                        if let Some(&(slot, _)) = b.locals.get(&slot_name) {
+                                            b.emit(OpCode::Move, *fty, 0, slot, fv);
+                                            b.slot_values.insert(slot, fv);
+                                        }
+                                    }
+                                    continue;
+                                }
+                            }
+                            let mut dest_slots = Vec::with_capacity(sfields.len());
+                            for (fname, fty) in &sfields {
+                                if let Some(&(slot, _)) = b.locals.get(&format!("{target}__f_{fname}")) {
+                                    dest_slots.push((fname.clone(), slot, *fty));
+                                }
+                            }
+                            if dest_slots.len() == sfields.len()
+                                && try_lower_expr_into_struct_slots(b, value, &dest_slots)
+                            {
+                                for (_, slot, fty) in dest_slots {
+                                    let reloaded = b.emit(OpCode::Move, fty, 1, slot, 0);
+                                    b.slot_values.insert(slot, reloaded);
+                                }
+                                continue;
+                            }
+                        }
+                    }
+                }
                 let (rhs, _) = lower_expr(b, value);
                 let resolved_target = if let Some((root, field)) = target.split_once('.') {
                     if b.struct_locals.contains_key(root) {
@@ -4148,7 +4186,7 @@ fn lower_expr(b: &mut FnBuilder<'_>, expr: &Expr) -> (ValueId, IrType) {
                 _ => String::new(),
             };
 
-            if callee_name == "unreachable" && args.is_empty() {
+            if matches!(callee_name.as_str(), "unreachable" | "proof_hole") && args.is_empty() {
                 return (b.const_int(0), IrType::Void);
             }
 
