@@ -96,10 +96,10 @@ fn emit_apple_arm64_macho(module: &IrModule, platform: u32, minos: u32) -> Resul
     );
     ncmds += 1;
 
-    // 3. LC_SEGMENT_64 __DATA_CONST + `__got` (holds 8-byte `_write` pointer fixed up by `dyld`)
+    // 3. LC_SEGMENT_64 __DATA + `__got` (holds 8-byte `_write` pointer fixed up by `dyld` + runtime argc/argv slots)
     let got_sec = Section64 {
         sectname: *b"__got\0\0\0\0\0\0\0\0\0\0\0",
-        segname: *b"__DATA_CONST\0\0\0\0",
+        segname: *b"__DATA\0\0\0\0\0\0\0\0\0\0",
         addr: 0x1_0000_0000 + (data_const_off as u64),
         size: 8,
         offset: data_const_off as u32,
@@ -108,7 +108,7 @@ fn emit_apple_arm64_macho(module: &IrModule, platform: u32, minos: u32) -> Resul
     };
     push_segment_64(
         &mut cmds,
-        b"__DATA_CONST",
+        b"__DATA",
         0x1_0000_0000 + (data_const_off as u64),
         PAGE_SIZE_ARM64 as u64,
         data_const_off as u64,
@@ -174,12 +174,12 @@ fn emit_apple_arm64_macho(module: &IrModule, platform: u32, minos: u32) -> Resul
     cmds.extend_from_slice(&0u32.to_le_bytes());
     ncmds += 1;
 
-    // 11. LC_MAIN
+    // 11. LC_MAIN (256 MB main-thread stack ceiling for large zero-heap `~Arena` toolchains)
     let entry_off = (TEXT_OFFSET + main_off) as u64;
     cmds.extend_from_slice(&0x8000_0028u32.to_le_bytes());
     cmds.extend_from_slice(&24u32.to_le_bytes());
     cmds.extend_from_slice(&entry_off.to_le_bytes());
-    cmds.extend_from_slice(&0u64.to_le_bytes());
+    cmds.extend_from_slice(&0x1000_0000u64.to_le_bytes());
     ncmds += 1;
 
     // 12. LC_LOAD_DYLIB (`libSystem.B.dylib`, ordinal = 1)

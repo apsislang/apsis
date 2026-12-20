@@ -1,0 +1,1815 @@
+// Stage-2 Self-Hosted WebAssembly (`wasm32`/`wasip1`/`wasm-contract`), BPF (`solana-sbpf`/`ebpf`),
+// and Ethereum Virtual Machine (`evm`) Backends (`selfhost/codegen_wasm_chain.apsis`)
+//
+// Targets 10..15 (6 of 23):
+//  10: `wasm32`        — Direct binary `.wasm` module (`\0asm\x01\0\0\0`)
+//  11: `wasip1`        — WASI Preview 1 `.wasm` with `fd_write` / `proc_exit` + `_start`
+//  12: `wasm-contract` — Deterministic float-free `.wasm` + `SHA3-256` `contractmetav0` Custom Section
+//  13: `solana-sbpf`   — 64-bit Solana sBPF `.so` (`ET_DYN`, `EM_SBPF = 0x0107`, 4 KB frame check)
+//  14: `ebpf`          — 64-bit Linux kernel eBPF `.o` (`ET_REL`, `EM_BPF = 247`, 512 B stack check)
+//  15: `evm`           — Cancun 256-bit Ethereum runtime bytecode + pure-Apsis Keccak-256 ABI dispatcher
+
+import codegen_x86_rv64
+
+// =============================================================================
+// PART 1: WebAssembly (`wasm32`, `wasip1`, `wasm-contract`) Binary Emitter
+// =============================================================================
+
+fn wasm_valtype(irt: i64) -> i64 {
+    if irt == IR_F64 { return 0x7C } // f64
+    return 0x7E                      // i64
+}
+
+fn wasm_push_section(inout wasm: ~Arena, sec_id: i64, inout sec_buf: ~Arena) {
+    out_push_u8(inout wasm, sec_id)
+    n := arena_len(sec_buf)
+    out_push_uleb128(inout wasm, n)
+    mut i: i64 = 0
+    while i < n {
+        out_push_u8(inout wasm, arena_get(sec_buf, i))
+        i += 1
+    }
+}
+
+fn wasm_push_name_lit(inout buf: ~Arena, s: Str) {
+    n := str_len(s)
+    out_push_uleb128(inout buf, n)
+    out_push_str_lit(inout buf, s)
+}
+
+fn wasm_push_name_span(inout buf: ~Arena, inout src: ~Arena, span: i64) {
+    blen := span & 0xFFFFF
+    out_push_uleb128(inout buf, blen)
+    out_push_src_span(inout buf, inout src, span)
+}
+
+fn wasm_emit_wasi_print_i64(inout body: ~Arena) {
+    arena_reset(inout body)
+    // 3 local declarations: 1: i32 pos, 2: i64 v, 3: i32 is_neg
+    out_push_uleb128(inout body, 3)
+    out_push_u8(inout body, 1); out_push_u8(inout body, 0x7F)
+    out_push_u8(inout body, 1); out_push_u8(inout body, 0x7E)
+    out_push_u8(inout body, 1); out_push_u8(inout body, 0x7F)
+    // mem[63] = '\n'; pos = 63
+    out_push_u8(inout body, 0x41); out_push_sleb128(inout body, 63)
+    out_push_u8(inout body, 0x41); out_push_sleb128(inout body, 10)
+    out_push_u8(inout body, 0x3A); out_push_u8(inout body, 0); out_push_u8(inout body, 0)
+    out_push_u8(inout body, 0x41); out_push_sleb128(inout body, 63); out_push_u8(inout body, 0x21); out_push_u8(inout body, 1)
+    // v = param 0; is_neg = 0
+    out_push_u8(inout body, 0x20); out_push_u8(inout body, 0); out_push_u8(inout body, 0x21); out_push_u8(inout body, 2)
+    out_push_u8(inout body, 0x41); out_push_u8(inout body, 0); out_push_u8(inout body, 0x21); out_push_u8(inout body, 3)
+    // if v < 0 { is_neg = 1; v = 0 - v }
+    out_push_u8(inout body, 0x20); out_push_u8(inout body, 2); out_push_u8(inout body, 0x42); out_push_u8(inout body, 0); out_push_u8(inout body, 0x53)
+    out_push_u8(inout body, 0x04); out_push_u8(inout body, 0x40)
+    out_push_u8(inout body, 0x41); out_push_u8(inout body, 1); out_push_u8(inout body, 0x21); out_push_u8(inout body, 3)
+    out_push_u8(inout body, 0x42); out_push_u8(inout body, 0); out_push_u8(inout body, 0x20); out_push_u8(inout body, 2); out_push_u8(inout body, 0x7D); out_push_u8(inout body, 0x21); out_push_u8(inout body, 2)
+    out_push_u8(inout body, 0x0B)
+    // loop: pos -= 1; mem[pos] = 48 + i32(v %_u 10); v = v /_u 10; br_if 0 (v != 0)
+    out_push_u8(inout body, 0x03); out_push_u8(inout body, 0x40)
+    out_push_u8(inout body, 0x20); out_push_u8(inout body, 1); out_push_u8(inout body, 0x41); out_push_u8(inout body, 1); out_push_u8(inout body, 0x6B); out_push_u8(inout body, 0x22); out_push_u8(inout body, 1)
+    out_push_u8(inout body, 0x20); out_push_u8(inout body, 2); out_push_u8(inout body, 0x42); out_push_u8(inout body, 10); out_push_u8(inout body, 0x82); out_push_u8(inout body, 0xA7); out_push_u8(inout body, 0x41); out_push_sleb128(inout body, 48); out_push_u8(inout body, 0x6A)
+    out_push_u8(inout body, 0x3A); out_push_u8(inout body, 0); out_push_u8(inout body, 0)
+    out_push_u8(inout body, 0x20); out_push_u8(inout body, 2); out_push_u8(inout body, 0x42); out_push_u8(inout body, 10); out_push_u8(inout body, 0x80); out_push_u8(inout body, 0x22); out_push_u8(inout body, 2)
+    out_push_u8(inout body, 0x42); out_push_u8(inout body, 0); out_push_u8(inout body, 0x52); out_push_u8(inout body, 0x0D); out_push_u8(inout body, 0)
+    out_push_u8(inout body, 0x0B)
+    // if is_neg != 0 { pos -= 1; mem[pos] = '-' }
+    out_push_u8(inout body, 0x20); out_push_u8(inout body, 3); out_push_u8(inout body, 0x04); out_push_u8(inout body, 0x40)
+    out_push_u8(inout body, 0x20); out_push_u8(inout body, 1); out_push_u8(inout body, 0x41); out_push_u8(inout body, 1); out_push_u8(inout body, 0x6B); out_push_u8(inout body, 0x22); out_push_u8(inout body, 1)
+    out_push_u8(inout body, 0x41); out_push_sleb128(inout body, 45); out_push_u8(inout body, 0x3A); out_push_u8(inout body, 0); out_push_u8(inout body, 0)
+    out_push_u8(inout body, 0x0B)
+    // iovec[0] = pos; iovec[4] = 64 - pos; fd_write(1, 0, 1, 8); drop; end
+    out_push_u8(inout body, 0x41); out_push_u8(inout body, 0); out_push_u8(inout body, 0x20); out_push_u8(inout body, 1); out_push_u8(inout body, 0x36); out_push_u8(inout body, 2); out_push_u8(inout body, 0)
+    out_push_u8(inout body, 0x41); out_push_u8(inout body, 4); out_push_u8(inout body, 0x41); out_push_sleb128(inout body, 64); out_push_u8(inout body, 0x20); out_push_u8(inout body, 1); out_push_u8(inout body, 0x6B); out_push_u8(inout body, 0x36); out_push_u8(inout body, 2); out_push_u8(inout body, 0)
+    out_push_u8(inout body, 0x41); out_push_u8(inout body, 1); out_push_u8(inout body, 0x41); out_push_u8(inout body, 0); out_push_u8(inout body, 0x41); out_push_u8(inout body, 1); out_push_u8(inout body, 0x41); out_push_u8(inout body, 8); out_push_u8(inout body, 0x10); out_push_u8(inout body, 0); out_push_u8(inout body, 0x1A)
+    out_push_u8(inout body, 0x0B)
+}
+
+fn emit_wasm_common_out(inout ctx: ~Arena, inout src: ~Arena, is_wasi: i64, is_contract: i64, inout out: ~Arena) -> i64 {
+    if is_contract == 1 {
+        if arena_get(ctx, CTX_HAS_FLOATS) == 1 || arena_get(ctx, CTX_HAS_HOST_EFF) == 1 {
+            ctx_emit_diag(inout ctx, 433) // E0433 non-deterministic float or host effect!
+            return -1
+        }
+    }
+
+    // Collect non-shader IR function indices
+    ir_fn_cnt := arena_get(ctx, CTX_IR_FN_CNT)
+    mut emit_fns := arena_new(512); defer arena_free(take emit_fns)
+    mut fi: i64 = 0
+    while fi < ir_fn_cnt {
+        fl := arena_get(ctx, BASE_IR_FN + fi * 8 + 7) & 0xFFFF
+        if (fl & ATTR_SHADER) == 0 {
+            arena_push(inout emit_fns, fi)
+        }
+        fi += 1
+    }
+    nfns := arena_len(emit_fns)
+    mut user_base: i64 = 0
+    mut extra_types: i64 = 0
+    if is_wasi == 1 { user_base = 3; extra_types = 4 }
+
+    // Collect WASI `.rodata` string literals (with trailing `\n` for `print_str`) at linear memory `64..`
+    mut wasi_ro := arena_new(16384); defer arena_free(take wasi_ro)
+    mut ro_op_ids := arena_new(2048); defer arena_free(take ro_op_ids)
+    mut ro_offs := arena_new(2048); defer arena_free(take ro_offs)
+    mut ro_lens := arena_new(2048); defer arena_free(take ro_lens)
+    if is_wasi == 1 {
+        mut fk: i64 = 0
+        while fk < nfns {
+            ir_i := arena_get(emit_fns, fk)
+            ops_s := arena_get(ctx, BASE_IR_FN + ir_i * 8 + 4)
+            ops_e := arena_get(ctx, BASE_IR_FN + ir_i * 8 + 5)
+            mut oi := ops_s
+            while oi < ops_e {
+                if ir_op_code(inout ctx, oi) == OP_CONST_STR {
+                    soff := 64 + arena_len(wasi_ro)
+                    out_push_src_span(inout wasi_ro, inout src, ir_extra_get(inout ctx, ir_op_a(inout ctx, oi)))
+                    out_push_u8(inout wasi_ro, 10) // '\n'
+                    slen := (64 + arena_len(wasi_ro)) - soff
+                    arena_push(inout ro_op_ids, oi)
+                    arena_push(inout ro_offs, soff)
+                    arena_push(inout ro_lens, slen)
+                }
+                oi += 1
+            }
+            fk += 1
+        }
+    }
+
+    mut init_sp: i64 = 16
+    if is_wasi == 1 {
+        init_sp = ((64 + arena_len(wasi_ro) + 15) / 16) * 16
+    }
+
+    arena_reset(inout out)
+    // Magic `\0asm` + Version `1`
+    out_push_u8(inout out, 0x00); out_push_u8(inout out, 0x61); out_push_u8(inout out, 0x73); out_push_u8(inout out, 0x6D)
+    out_push_u8(inout out, 0x01); out_push_u8(inout out, 0x00); out_push_u8(inout out, 0x00); out_push_u8(inout out, 0x00)
+
+    mut sec := arena_new(65536); defer arena_free(take sec)
+
+    // 1. Type Section (id = 1)
+    arena_reset(inout sec)
+    out_push_uleb128(inout sec, extra_types + nfns)
+    if is_wasi == 1 {
+        // type 0: fd_write(i32,i32,i32,i32)->i32
+        out_push_u8(inout sec, 0x60); out_push_u8(inout sec, 4); out_push_u8(inout sec, 0x7F); out_push_u8(inout sec, 0x7F); out_push_u8(inout sec, 0x7F); out_push_u8(inout sec, 0x7F); out_push_u8(inout sec, 1); out_push_u8(inout sec, 0x7F)
+        // type 1: proc_exit(i32)->()
+        out_push_u8(inout sec, 0x60); out_push_u8(inout sec, 1); out_push_u8(inout sec, 0x7F); out_push_u8(inout sec, 0)
+        // type 2: __wasi_print_i64(i64)->()
+        out_push_u8(inout sec, 0x60); out_push_u8(inout sec, 1); out_push_u8(inout sec, 0x7E); out_push_u8(inout sec, 0)
+        // type 3: _start()->()
+        out_push_u8(inout sec, 0x60); out_push_u8(inout sec, 0); out_push_u8(inout sec, 0)
+    }
+    mut fk: i64 = 0
+    while fk < nfns {
+        ir_i := arena_get(emit_fns, fk)
+        ib := BASE_IR_FN + ir_i * 8
+        ret_irt := arena_get(ctx, ib + 2)
+        pcnt := arena_get(ctx, ib + 3) >> 16
+        f64_mask := arena_get(ctx, ib + 7) >> 48
+        out_push_u8(inout sec, 0x60)
+        out_push_uleb128(inout sec, pcnt)
+        mut pi: i64 = 0
+        while pi < pcnt {
+            if ((f64_mask >> pi) & 1) != 0 { out_push_u8(inout sec, 0x7C) }
+            else { out_push_u8(inout sec, 0x7E) }
+            pi += 1
+        }
+        if ret_irt == IR_VOID {
+            out_push_u8(inout sec, 0)
+        } else {
+            out_push_u8(inout sec, 1)
+            out_push_u8(inout sec, wasm_valtype(ret_irt))
+        }
+        fk += 1
+    }
+    wasm_push_section(inout out, 1, inout sec)
+
+    // 2. Import Section (id = 2, WASI only)
+    if is_wasi == 1 {
+        arena_reset(inout sec)
+        out_push_uleb128(inout sec, 2)
+        wasm_push_name_lit(inout sec, "wasi_snapshot_preview1")
+        wasm_push_name_lit(inout sec, "fd_write")
+        out_push_u8(inout sec, 0x00); out_push_u8(inout sec, 0)
+        wasm_push_name_lit(inout sec, "wasi_snapshot_preview1")
+        wasm_push_name_lit(inout sec, "proc_exit")
+        out_push_u8(inout sec, 0x00); out_push_u8(inout sec, 1)
+        wasm_push_section(inout out, 2, inout sec)
+    }
+
+    // 3. Function Section (id = 3)
+    arena_reset(inout sec)
+    mut def_cnt := nfns
+    if is_wasi == 1 { def_cnt = nfns + 2 }
+    out_push_uleb128(inout sec, def_cnt)
+    if is_wasi == 1 { out_push_u8(inout sec, 2) }
+    fk = 0
+    while fk < nfns {
+        out_push_uleb128(inout sec, extra_types + fk)
+        fk += 1
+    }
+    if is_wasi == 1 { out_push_u8(inout sec, 3) }
+    wasm_push_section(inout out, 3, inout sec)
+
+    // 5. Memory Section (id = 5, 16 pages = 1 MiB)
+    arena_reset(inout sec)
+    out_push_u8(inout sec, 1); out_push_u8(inout sec, 0x00); out_push_uleb128(inout sec, 16)
+    wasm_push_section(inout out, 5, inout sec)
+
+    // 6. Global Section (id = 6, global 0 = mutable i32 `$sp`)
+    arena_reset(inout sec)
+    out_push_u8(inout sec, 1); out_push_u8(inout sec, 0x7F); out_push_u8(inout sec, 0x01); out_push_u8(inout sec, 0x41)
+    out_push_sleb128(inout sec, init_sp)
+    out_push_u8(inout sec, 0x0B)
+    wasm_push_section(inout out, 6, inout sec)
+
+    // 7. Export Section (id = 7)
+    arena_reset(inout sec)
+    mut exp_cnt := nfns
+    if is_wasi == 1 { exp_cnt = nfns + 2 }
+    out_push_uleb128(inout sec, exp_cnt)
+    if is_wasi == 1 {
+        wasm_push_name_lit(inout sec, "memory"); out_push_u8(inout sec, 0x02); out_push_u8(inout sec, 0)
+        wasm_push_name_lit(inout sec, "_start"); out_push_u8(inout sec, 0x00); out_push_uleb128(inout sec, user_base + nfns)
+    }
+    fk = 0
+    while fk < nfns {
+        ir_i := arena_get(emit_fns, fk)
+        nsp := arena_get(ctx, BASE_IR_FN + ir_i * 8 + 1)
+        wasm_push_name_span(inout sec, inout src, nsp)
+        out_push_u8(inout sec, 0x00)
+        out_push_uleb128(inout sec, user_base + fk)
+        fk += 1
+    }
+    wasm_push_section(inout out, 7, inout sec)
+
+    // 10. Code Section (id = 10)
+    arena_reset(inout sec)
+    out_push_uleb128(inout sec, def_cnt)
+    mut body := arena_new(32768); defer arena_free(take body)
+    mut slot_tys := arena_new(512); defer arena_free(take slot_tys)
+
+    if is_wasi == 1 {
+        wasm_emit_wasi_print_i64(inout body)
+        out_push_uleb128(inout sec, arena_len(body))
+        mut bi: i64 = 0
+        while bi < arena_len(body) { out_push_u8(inout sec, arena_get(body, bi)); bi += 1 }
+    }
+
+    mut main_wasm_idx: i64 = -1
+    mut main_ret_irt: i64 = IR_VOID
+
+    fk = 0
+    while fk < nfns {
+        ir_i := arena_get(emit_fns, fk)
+        ib := BASE_IR_FN + ir_i * 8
+        fn_h := arena_get(ctx, ib + 0)
+        ret_irt := arena_get(ctx, ib + 2)
+        ps_pack := arena_get(ctx, ib + 3)
+        pcnt := ps_pack >> 16
+        num_slots := ps_pack & 0xFFFF
+        op_start := arena_get(ctx, ib + 4)
+        op_end := arena_get(ctx, ib + 5)
+        num_ops := op_end - op_start
+
+        if fn_h == H_MAIN {
+            main_wasm_idx = user_base + fk
+            main_ret_irt = ret_irt
+        }
+
+        arena_reset(inout slot_tys)
+        mut si: i64 = 0
+        while si < num_slots { arena_push(inout slot_tys, IR_I64); si += 1 }
+        mut scan_i := op_start
+        while scan_i < op_end {
+            if ir_op_code(inout ctx, scan_i) == OP_STORE_SLOT {
+                sl := ir_op_a(inout ctx, scan_i)
+                if sl < num_slots {
+                    arena_set(inout slot_tys, sl, ir_op_ty(inout ctx, scan_i))
+                }
+            }
+            scan_i += 1
+        }
+
+        base_slots := pcnt
+        base_regs := base_slots + num_slots
+        bb_loc := base_regs + num_ops
+        ptr_loc := bb_loc + 1
+        idx_loc := bb_loc + 2
+        sp_save_loc := bb_loc + 3
+        n_locals := num_slots + num_ops + 4
+
+        arena_reset(inout body)
+        out_push_uleb128(inout body, n_locals)
+        si = 0
+        while si < num_slots {
+            out_push_u8(inout body, 1)
+            out_push_u8(inout body, wasm_valtype(arena_get(slot_tys, si)))
+            si += 1
+        }
+        scan_i = op_start
+        while scan_i < op_end {
+            out_push_u8(inout body, 1)
+            out_push_u8(inout body, wasm_valtype(ir_op_ty(inout ctx, scan_i)))
+            scan_i += 1
+        }
+        // bb_loc (i32), ptr_loc (i32), idx_loc (i64), sp_save_loc (i32)
+        out_push_u8(inout body, 1); out_push_u8(inout body, 0x7F)
+        out_push_u8(inout body, 1); out_push_u8(inout body, 0x7F)
+        out_push_u8(inout body, 1); out_push_u8(inout body, 0x7E)
+        out_push_u8(inout body, 1); out_push_u8(inout body, 0x7F)
+
+        // `$sp_save = global.get 0; $bb = -1; loop { if ($bb == -1) { ... } }`
+        out_push_u8(inout body, 0x23); out_push_u8(inout body, 0)
+        out_push_u8(inout body, 0x21); out_push_uleb128(inout body, sp_save_loc)
+        out_push_u8(inout body, 0x41); out_push_sleb128(inout body, -1)
+        out_push_u8(inout body, 0x21); out_push_uleb128(inout body, bb_loc)
+        out_push_u8(inout body, 0x03); out_push_u8(inout body, 0x40) // loop (void)
+
+        // Open entry segment: `if ($bb == -1)` (disjoint from `OP_LABEL(0..)`!)
+        out_push_u8(inout body, 0x20); out_push_uleb128(inout body, bb_loc)
+        out_push_u8(inout body, 0x41); out_push_sleb128(inout body, -1)
+        out_push_u8(inout body, 0x46); out_push_u8(inout body, 0x04); out_push_u8(inout body, 0x40)
+
+        mut oi := op_start
+        while oi < op_end {
+            dst := base_regs + (oi - op_start)
+            opc := ir_op_code(inout ctx, oi)
+            oty := ir_op_ty(inout ctx, oi)
+            oa := ir_op_a(inout ctx, oi)
+            ob := ir_op_b(inout ctx, oi)
+
+            if opc == OP_LABEL {
+                // Fallthrough transition to `oa`, close current `if`, open `if ($bb == oa)`!
+                out_push_u8(inout body, 0x41); out_push_sleb128(inout body, oa)
+                out_push_u8(inout body, 0x21); out_push_uleb128(inout body, bb_loc)
+                out_push_u8(inout body, 0x0C); out_push_u8(inout body, 1) // br 1 (continue loop)
+                out_push_u8(inout body, 0x0B) // end previous `if`
+
+                out_push_u8(inout body, 0x20); out_push_uleb128(inout body, bb_loc)
+                out_push_u8(inout body, 0x41); out_push_sleb128(inout body, oa)
+                out_push_u8(inout body, 0x46); out_push_u8(inout body, 0x04); out_push_u8(inout body, 0x40)
+            } else if opc == OP_PARAM {
+                out_push_u8(inout body, 0x20); out_push_uleb128(inout body, oa)
+                out_push_u8(inout body, 0x21); out_push_uleb128(inout body, dst)
+            } else if opc == OP_CONST_INT {
+                out_push_u8(inout body, 0x42); out_push_sleb128(inout body, ir_extra_get(inout ctx, oa))
+                out_push_u8(inout body, 0x21); out_push_uleb128(inout body, dst)
+            } else if opc == OP_CONST_FLOAT {
+                out_push_u8(inout body, 0x44); out_push_u64_le(inout body, ir_extra_get(inout ctx, oa))
+                out_push_u8(inout body, 0x21); out_push_uleb128(inout body, dst)
+            } else if opc == OP_CONST_BOOL {
+                out_push_u8(inout body, 0x42); out_push_sleb128(inout body, oa)
+                out_push_u8(inout body, 0x21); out_push_uleb128(inout body, dst)
+            } else if opc == OP_CONST_STR {
+                out_push_u8(inout body, 0x42); out_push_sleb128(inout body, oi)
+                out_push_u8(inout body, 0x21); out_push_uleb128(inout body, dst)
+            } else if opc == OP_STORE_SLOT {
+                out_push_u8(inout body, 0x20); out_push_uleb128(inout body, base_regs + (ob - op_start))
+                if ir_op_ty(inout ctx, ob) != arena_get(slot_tys, oa) {
+                    if arena_get(slot_tys, oa) == IR_F64 { out_push_u8(inout body, 0xB7) }
+                    else { out_push_u8(inout body, 0xBD) }
+                }
+                out_push_u8(inout body, 0x21); out_push_uleb128(inout body, base_slots + oa)
+            } else if opc == OP_LOAD_SLOT {
+                out_push_u8(inout body, 0x20); out_push_uleb128(inout body, base_slots + oa)
+                out_push_u8(inout body, 0x21); out_push_uleb128(inout body, dst)
+            } else if opc == OP_NEG {
+                if oty == IR_F64 {
+                    out_push_u8(inout body, 0x20); out_push_uleb128(inout body, base_regs + (oa - op_start))
+                    out_push_u8(inout body, 0x9A) // f64.neg
+                } else {
+                    out_push_u8(inout body, 0x42); out_push_u8(inout body, 0)
+                    out_push_u8(inout body, 0x20); out_push_uleb128(inout body, base_regs + (oa - op_start))
+                    out_push_u8(inout body, 0x7D) // i64.sub
+                }
+                out_push_u8(inout body, 0x21); out_push_uleb128(inout body, dst)
+            } else if opc == OP_NOT {
+                out_push_u8(inout body, 0x20); out_push_uleb128(inout body, base_regs + (oa - op_start))
+                out_push_u8(inout body, 0x50) // i64.eqz -> i32
+                out_push_u8(inout body, 0xAC) // i64.extend_i32_u
+                out_push_u8(inout body, 0x21); out_push_uleb128(inout body, dst)
+            } else if opc >= OP_ADD && opc <= OP_SHR {
+                is_f := ir_op_ty(inout ctx, oa) == IR_F64 || ir_op_ty(inout ctx, ob) == IR_F64
+                out_push_u8(inout body, 0x20); out_push_uleb128(inout body, base_regs + (oa - op_start))
+                out_push_u8(inout body, 0x20); out_push_uleb128(inout body, base_regs + (ob - op_start))
+                if is_f {
+                    if opc == OP_ADD { out_push_u8(inout body, 0xA0) }
+                    else if opc == OP_SUB { out_push_u8(inout body, 0xA1) }
+                    else if opc == OP_MUL { out_push_u8(inout body, 0xA2) }
+                    else if opc == OP_DIV { out_push_u8(inout body, 0xA3) }
+                    else {
+                        if opc == OP_EQ { out_push_u8(inout body, 0x61) }
+                        else if opc == OP_NEQ { out_push_u8(inout body, 0x62) }
+                        else if opc == OP_LT { out_push_u8(inout body, 0x63) }
+                        else if opc == OP_GT { out_push_u8(inout body, 0x64) }
+                        else if opc == OP_LE { out_push_u8(inout body, 0x65) }
+                        else { out_push_u8(inout body, 0x66) }
+                        out_push_u8(inout body, 0xAC)
+                    }
+                } else if opc == OP_ADD { out_push_u8(inout body, 0x7C) }
+                else if opc == OP_SUB { out_push_u8(inout body, 0x7D) }
+                else if opc == OP_MUL { out_push_u8(inout body, 0x7E) }
+                else if opc == OP_DIV { out_push_u8(inout body, 0x7F) }
+                else if opc == OP_REM { out_push_u8(inout body, 0x81) }
+                else if opc == OP_BITAND { out_push_u8(inout body, 0x83) }
+                else if opc == OP_BITOR { out_push_u8(inout body, 0x84) }
+                else if opc == OP_BITXOR { out_push_u8(inout body, 0x85) }
+                else if opc == OP_SHL { out_push_u8(inout body, 0x86) }
+                else if opc == OP_SHR { out_push_u8(inout body, 0x88) }
+                else {
+                    if opc == OP_EQ { out_push_u8(inout body, 0x51) }
+                    else if opc == OP_NEQ { out_push_u8(inout body, 0x52) }
+                    else if opc == OP_LT { out_push_u8(inout body, 0x53) }
+                    else if opc == OP_GT { out_push_u8(inout body, 0x55) }
+                    else if opc == OP_LE { out_push_u8(inout body, 0x57) }
+                    else { out_push_u8(inout body, 0x59) }
+                    out_push_u8(inout body, 0xAC)
+                }
+                out_push_u8(inout body, 0x21); out_push_uleb128(inout body, dst)
+            } else if opc == OP_ARENA_NEW {
+                // Allocate `(2 + oa) * 8` bytes from `global 0` (`[0]=len(0), [8]=cap(oa), [16..]=data`)
+                out_push_u8(inout body, 0x23); out_push_u8(inout body, 0)
+                out_push_u8(inout body, 0x22); out_push_uleb128(inout body, ptr_loc)
+                out_push_u8(inout body, 0x42); out_push_u8(inout body, 0)
+                out_push_u8(inout body, 0x37); out_push_u8(inout body, 3); out_push_u8(inout body, 0)
+                out_push_u8(inout body, 0x20); out_push_uleb128(inout body, ptr_loc)
+                out_push_u8(inout body, 0x42); out_push_sleb128(inout body, oa)
+                out_push_u8(inout body, 0x37); out_push_u8(inout body, 3); out_push_u8(inout body, 8)
+                out_push_u8(inout body, 0x20); out_push_uleb128(inout body, ptr_loc)
+                out_push_u8(inout body, 0x41); out_push_sleb128(inout body, (2 + oa) * 8)
+                out_push_u8(inout body, 0x6A); out_push_u8(inout body, 0x24); out_push_u8(inout body, 0)
+                out_push_u8(inout body, 0x20); out_push_uleb128(inout body, ptr_loc)
+                out_push_u8(inout body, 0xAD); out_push_u8(inout body, 0x21); out_push_uleb128(inout body, dst)
+            } else if opc == OP_ARRAY_ADDR {
+                out_push_u8(inout body, 0x23); out_push_u8(inout body, 0)
+                out_push_u8(inout body, 0x22); out_push_uleb128(inout body, ptr_loc)
+                out_push_u8(inout body, 0x41); out_push_sleb128(inout body, oa * 8)
+                out_push_u8(inout body, 0x6A); out_push_u8(inout body, 0x24); out_push_u8(inout body, 0)
+                out_push_u8(inout body, 0x20); out_push_uleb128(inout body, ptr_loc)
+                out_push_u8(inout body, 0xAD); out_push_u8(inout body, 0x21); out_push_uleb128(inout body, dst)
+            } else if opc == OP_MEM_LOAD {
+                out_push_u8(inout body, 0x20); out_push_uleb128(inout body, base_regs + (oa - op_start)); out_push_u8(inout body, 0xA7)
+                out_push_u8(inout body, 0x20); out_push_uleb128(inout body, base_regs + (ob - op_start)); out_push_u8(inout body, 0xA7)
+                out_push_u8(inout body, 0x41); out_push_u8(inout body, 3); out_push_u8(inout body, 0x74); out_push_u8(inout body, 0x6A)
+                if oty == IR_F64 { out_push_u8(inout body, 0x2B) } else { out_push_u8(inout body, 0x29) }
+                out_push_u8(inout body, 3); out_push_u8(inout body, 0)
+                out_push_u8(inout body, 0x21); out_push_uleb128(inout body, dst)
+            } else if opc == OP_MEM_STORE {
+                idx_op := ir_extra_get(inout ctx, ob)
+                val_op := ir_extra_get(inout ctx, ob + 1)
+                out_push_u8(inout body, 0x20); out_push_uleb128(inout body, base_regs + (oa - op_start)); out_push_u8(inout body, 0xA7)
+                out_push_u8(inout body, 0x20); out_push_uleb128(inout body, base_regs + (idx_op - op_start)); out_push_u8(inout body, 0xA7)
+                out_push_u8(inout body, 0x41); out_push_u8(inout body, 3); out_push_u8(inout body, 0x74); out_push_u8(inout body, 0x6A)
+                out_push_u8(inout body, 0x20); out_push_uleb128(inout body, base_regs + (val_op - op_start))
+                if ir_op_ty(inout ctx, val_op) == IR_F64 { out_push_u8(inout body, 0x39) } else { out_push_u8(inout body, 0x37) }
+                out_push_u8(inout body, 3); out_push_u8(inout body, 0)
+            } else if opc == OP_JUMP {
+                out_push_u8(inout body, 0x41); out_push_sleb128(inout body, oa)
+                out_push_u8(inout body, 0x21); out_push_uleb128(inout body, bb_loc)
+                out_push_u8(inout body, 0x0C); out_push_u8(inout body, 1) // br 1 (continue loop)
+            } else if opc == OP_BRZ {
+                out_push_u8(inout body, 0x20); out_push_uleb128(inout body, base_regs + (oa - op_start))
+                out_push_u8(inout body, 0x50) // i64.eqz
+                out_push_u8(inout body, 0x04); out_push_u8(inout body, 0x40)
+                out_push_u8(inout body, 0x41); out_push_sleb128(inout body, ob)
+                out_push_u8(inout body, 0x21); out_push_uleb128(inout body, bb_loc)
+                out_push_u8(inout body, 0x0C); out_push_u8(inout body, 2) // br 2 (continue outer loop!)
+                out_push_u8(inout body, 0x0B)
+            } else if opc == OP_RET {
+                out_push_u8(inout body, 0x20); out_push_uleb128(inout body, sp_save_loc)
+                out_push_u8(inout body, 0x24); out_push_u8(inout body, 0)
+                if ret_irt != IR_VOID {
+                    out_push_u8(inout body, 0x20); out_push_uleb128(inout body, base_regs + (oa - op_start))
+                }
+                out_push_u8(inout body, 0x0F) // return
+            } else if opc == OP_RET_VOID {
+                out_push_u8(inout body, 0x20); out_push_uleb128(inout body, sp_save_loc)
+                out_push_u8(inout body, 0x24); out_push_u8(inout body, 0)
+                if ret_irt == IR_F64 { out_push_u8(inout body, 0x44); out_push_u64_le(inout body, 0) }
+                else if ret_irt != IR_VOID { out_push_u8(inout body, 0x42); out_push_u8(inout body, 0) }
+                out_push_u8(inout body, 0x0F)
+            } else if opc == OP_CALL {
+                ch := ir_extra_get(inout ctx, oa)
+                acnt := ob
+
+                if ch == H_ARENA_PUSH && acnt == 2 {
+                    a0 := ir_extra_get(inout ctx, oa + 1)
+                    a1 := ir_extra_get(inout ctx, oa + 2)
+                    out_push_u8(inout body, 0x20); out_push_uleb128(inout body, base_regs + (a0 - op_start)); out_push_u8(inout body, 0xA7)
+                    out_push_u8(inout body, 0x22); out_push_uleb128(inout body, ptr_loc)
+                    out_push_u8(inout body, 0x29); out_push_u8(inout body, 3); out_push_u8(inout body, 0)
+                    out_push_u8(inout body, 0x21); out_push_uleb128(inout body, idx_loc)
+                    out_push_u8(inout body, 0x20); out_push_uleb128(inout body, ptr_loc)
+                    out_push_u8(inout body, 0x20); out_push_uleb128(inout body, idx_loc); out_push_u8(inout body, 0xA7)
+                    out_push_u8(inout body, 0x41); out_push_u8(inout body, 3); out_push_u8(inout body, 0x74); out_push_u8(inout body, 0x6A)
+                    out_push_u8(inout body, 0x20); out_push_uleb128(inout body, base_regs + (a1 - op_start))
+                    if ir_op_ty(inout ctx, a1) == IR_F64 { out_push_u8(inout body, 0xBD) }
+                    out_push_u8(inout body, 0x37); out_push_u8(inout body, 3); out_push_u8(inout body, 16)
+                    out_push_u8(inout body, 0x20); out_push_uleb128(inout body, ptr_loc)
+                    out_push_u8(inout body, 0x20); out_push_uleb128(inout body, idx_loc)
+                    out_push_u8(inout body, 0x42); out_push_u8(inout body, 1); out_push_u8(inout body, 0x7C)
+                    out_push_u8(inout body, 0x37); out_push_u8(inout body, 3); out_push_u8(inout body, 0)
+                    out_push_u8(inout body, 0x20); out_push_uleb128(inout body, idx_loc)
+                    out_push_u8(inout body, 0x21); out_push_uleb128(inout body, dst)
+                } else if ch == H_ARENA_GET && acnt == 2 {
+                    a0 := ir_extra_get(inout ctx, oa + 1)
+                    a1 := ir_extra_get(inout ctx, oa + 2)
+                    out_push_u8(inout body, 0x20); out_push_uleb128(inout body, base_regs + (a0 - op_start)); out_push_u8(inout body, 0xA7)
+                    out_push_u8(inout body, 0x20); out_push_uleb128(inout body, base_regs + (a1 - op_start)); out_push_u8(inout body, 0xA7)
+                    out_push_u8(inout body, 0x41); out_push_u8(inout body, 3); out_push_u8(inout body, 0x74); out_push_u8(inout body, 0x6A)
+                    out_push_u8(inout body, 0x29); out_push_u8(inout body, 3); out_push_u8(inout body, 16)
+                    out_push_u8(inout body, 0x21); out_push_uleb128(inout body, dst)
+                } else if ch == H_ARENA_SET && acnt == 3 {
+                    a0 := ir_extra_get(inout ctx, oa + 1)
+                    a1 := ir_extra_get(inout ctx, oa + 2)
+                    a2 := ir_extra_get(inout ctx, oa + 3)
+                    out_push_u8(inout body, 0x20); out_push_uleb128(inout body, base_regs + (a0 - op_start)); out_push_u8(inout body, 0xA7)
+                    out_push_u8(inout body, 0x20); out_push_uleb128(inout body, base_regs + (a1 - op_start)); out_push_u8(inout body, 0xA7)
+                    out_push_u8(inout body, 0x41); out_push_u8(inout body, 3); out_push_u8(inout body, 0x74); out_push_u8(inout body, 0x6A)
+                    out_push_u8(inout body, 0x20); out_push_uleb128(inout body, base_regs + (a2 - op_start))
+                    if ir_op_ty(inout ctx, a2) == IR_F64 { out_push_u8(inout body, 0xBD) }
+                    out_push_u8(inout body, 0x37); out_push_u8(inout body, 3); out_push_u8(inout body, 16)
+                } else if ch == H_ARENA_LEN && acnt == 1 {
+                    a0 := ir_extra_get(inout ctx, oa + 1)
+                    out_push_u8(inout body, 0x20); out_push_uleb128(inout body, base_regs + (a0 - op_start)); out_push_u8(inout body, 0xA7)
+                    out_push_u8(inout body, 0x29); out_push_u8(inout body, 3); out_push_u8(inout body, 0)
+                    out_push_u8(inout body, 0x21); out_push_uleb128(inout body, dst)
+                } else if ch == H_ARENA_CAP && acnt == 1 {
+                    a0 := ir_extra_get(inout ctx, oa + 1)
+                    out_push_u8(inout body, 0x20); out_push_uleb128(inout body, base_regs + (a0 - op_start)); out_push_u8(inout body, 0xA7)
+                    out_push_u8(inout body, 0x29); out_push_u8(inout body, 3); out_push_u8(inout body, 8)
+                    out_push_u8(inout body, 0x21); out_push_uleb128(inout body, dst)
+                } else if ch == H_ARENA_RESET && acnt == 1 {
+                    a0 := ir_extra_get(inout ctx, oa + 1)
+                    out_push_u8(inout body, 0x20); out_push_uleb128(inout body, base_regs + (a0 - op_start)); out_push_u8(inout body, 0xA7)
+                    out_push_u8(inout body, 0x42); out_push_u8(inout body, 0)
+                    out_push_u8(inout body, 0x37); out_push_u8(inout body, 3); out_push_u8(inout body, 0)
+                } else if ch == H_I64_TO_F64 && acnt == 1 {
+                    a0 := ir_extra_get(inout ctx, oa + 1)
+                    out_push_u8(inout body, 0x20); out_push_uleb128(inout body, base_regs + (a0 - op_start))
+                    out_push_u8(inout body, 0xB9) // f64.convert_i64_s
+                    out_push_u8(inout body, 0x21); out_push_uleb128(inout body, dst)
+                } else if ch == H_F64_TO_I64 && acnt == 1 {
+                    a0 := ir_extra_get(inout ctx, oa + 1)
+                    out_push_u8(inout body, 0x20); out_push_uleb128(inout body, base_regs + (a0 - op_start))
+                    out_push_u8(inout body, 0xB0) // i64.trunc_f64_s
+                    out_push_u8(inout body, 0x21); out_push_uleb128(inout body, dst)
+                } else if ch == H_CLAMP_I64 && acnt == 3 {
+                    a0 := ir_extra_get(inout ctx, oa + 1)
+                    a1 := ir_extra_get(inout ctx, oa + 2)
+                    a2 := ir_extra_get(inout ctx, oa + 3)
+                    // t = select(a1, a0, a0 < a1); select(a2, t, t > a2)
+                    out_push_u8(inout body, 0x20); out_push_uleb128(inout body, base_regs + (a1 - op_start))
+                    out_push_u8(inout body, 0x20); out_push_uleb128(inout body, base_regs + (a0 - op_start))
+                    out_push_u8(inout body, 0x20); out_push_uleb128(inout body, base_regs + (a0 - op_start))
+                    out_push_u8(inout body, 0x20); out_push_uleb128(inout body, base_regs + (a1 - op_start))
+                    out_push_u8(inout body, 0x53); out_push_u8(inout body, 0x1B) // select -> idx_loc
+                    out_push_u8(inout body, 0x21); out_push_uleb128(inout body, idx_loc)
+                    out_push_u8(inout body, 0x20); out_push_uleb128(inout body, base_regs + (a2 - op_start))
+                    out_push_u8(inout body, 0x20); out_push_uleb128(inout body, idx_loc)
+                    out_push_u8(inout body, 0x20); out_push_uleb128(inout body, idx_loc)
+                    out_push_u8(inout body, 0x20); out_push_uleb128(inout body, base_regs + (a2 - op_start))
+                    out_push_u8(inout body, 0x55); out_push_u8(inout body, 0x1B)
+                    out_push_u8(inout body, 0x21); out_push_uleb128(inout body, dst)
+                } else if ch == H_PRINT_I64 && acnt == 1 {
+                    if is_wasi == 1 {
+                        a0 := ir_extra_get(inout ctx, oa + 1)
+                        out_push_u8(inout body, 0x20); out_push_uleb128(inout body, base_regs + (a0 - op_start))
+                        out_push_u8(inout body, 0x10); out_push_u8(inout body, 2) // call __wasi_print_i64
+                    }
+                } else if ch == H_PRINT_STR && acnt == 1 {
+                    if is_wasi == 1 {
+                        a0 := ir_extra_get(inout ctx, oa + 1)
+                        mut moff: i64 = -1
+                        mut mlen: i64 = 0
+                        mut rk: i64 = 0
+                        while rk < arena_len(ro_op_ids) {
+                            if arena_get(ro_op_ids, rk) == a0 {
+                                moff = arena_get(ro_offs, rk)
+                                mlen = arena_get(ro_lens, rk)
+                                break
+                            }
+                            rk += 1
+                        }
+                        if moff >= 0 {
+                            out_push_u8(inout body, 0x41); out_push_u8(inout body, 0)
+                            out_push_u8(inout body, 0x41); out_push_sleb128(inout body, moff)
+                            out_push_u8(inout body, 0x36); out_push_u8(inout body, 2); out_push_u8(inout body, 0)
+                            out_push_u8(inout body, 0x41); out_push_u8(inout body, 4)
+                            out_push_u8(inout body, 0x41); out_push_sleb128(inout body, mlen)
+                            out_push_u8(inout body, 0x36); out_push_u8(inout body, 2); out_push_u8(inout body, 0)
+                            out_push_u8(inout body, 0x41); out_push_u8(inout body, 1)
+                            out_push_u8(inout body, 0x41); out_push_u8(inout body, 0)
+                            out_push_u8(inout body, 0x41); out_push_u8(inout body, 1)
+                            out_push_u8(inout body, 0x41); out_push_u8(inout body, 8)
+                            out_push_u8(inout body, 0x10); out_push_u8(inout body, 0); out_push_u8(inout body, 0x1A)
+                        }
+                    }
+                } else {
+                    // User function call
+                    mut callee_widx: i64 = -1
+                    mut callee_rty: i64 = IR_I64
+                    mut ck: i64 = 0
+                    while ck < nfns {
+                        ci := arena_get(emit_fns, ck)
+                        if arena_get(ctx, BASE_IR_FN + ci * 8) == ch {
+                            callee_widx = user_base + ck
+                            callee_rty = arena_get(ctx, BASE_IR_FN + ci * 8 + 2)
+                            break
+                        }
+                        ck += 1
+                    }
+                    if callee_widx >= 0 {
+                        mut ai: i64 = 0
+                        while ai < acnt {
+                            arg_op := ir_extra_get(inout ctx, oa + 1 + ai)
+                            out_push_u8(inout body, 0x20); out_push_uleb128(inout body, base_regs + (arg_op - op_start))
+                            ai += 1
+                        }
+                        out_push_u8(inout body, 0x10); out_push_uleb128(inout body, callee_widx)
+                        if callee_rty != IR_VOID {
+                            out_push_u8(inout body, 0x21); out_push_uleb128(inout body, dst)
+                        }
+                    }
+                }
+            }
+            oi += 1
+        }
+
+        out_push_u8(inout body, 0x0B) // close last `if ($bb == ...)`
+        out_push_u8(inout body, 0x0B) // close `loop`
+        if ret_irt == IR_F64 { out_push_u8(inout body, 0x44); out_push_u64_le(inout body, 0) }
+        else if ret_irt != IR_VOID { out_push_u8(inout body, 0x42); out_push_u8(inout body, 0) }
+        out_push_u8(inout body, 0x0B) // end function
+
+        out_push_uleb128(inout sec, arena_len(body))
+        mut bi: i64 = 0
+        while bi < arena_len(body) { out_push_u8(inout sec, arena_get(body, bi)); bi += 1 }
+        fk += 1
+    }
+
+    if is_wasi == 1 {
+        // `_start`: `call main; i32.wrap_i64 / const 0; call proc_exit(1); end`
+        arena_reset(inout body)
+        out_push_u8(inout body, 0) // 0 locals
+        if main_wasm_idx >= 0 {
+            out_push_u8(inout body, 0x10); out_push_uleb128(inout body, main_wasm_idx)
+            if main_ret_irt == IR_VOID { out_push_u8(inout body, 0x41); out_push_u8(inout body, 0) }
+            else if main_ret_irt == IR_F64 { out_push_u8(inout body, 0xA8) }
+            else { out_push_u8(inout body, 0xA7) }
+        } else {
+            out_push_u8(inout body, 0x41); out_push_u8(inout body, 0)
+        }
+        out_push_u8(inout body, 0x10); out_push_u8(inout body, 1) // call proc_exit
+        out_push_u8(inout body, 0x0B)
+        out_push_uleb128(inout sec, arena_len(body))
+        mut bi: i64 = 0
+        while bi < arena_len(body) { out_push_u8(inout sec, arena_get(body, bi)); bi += 1 }
+    }
+    wasm_push_section(inout out, 10, inout sec)
+
+    // 11. Active Data Section (id = 11, WASI `.rodata` if non-empty)
+    if is_wasi == 1 && arena_len(wasi_ro) > 0 {
+        arena_reset(inout sec)
+        out_push_u8(inout sec, 1)
+        out_push_u8(inout sec, 0x00)
+        out_push_u8(inout sec, 0x41); out_push_sleb128(inout sec, 64); out_push_u8(inout sec, 0x0B)
+        out_push_uleb128(inout sec, arena_len(wasi_ro))
+        mut ri: i64 = 0
+        while ri < arena_len(wasi_ro) { out_push_u8(inout sec, arena_get(wasi_ro, ri)); ri += 1 }
+        wasm_push_section(inout out, 11, inout sec)
+    }
+
+    // Custom Section `0` (`"contractmetav0"`) with `SHA3-256` verification seal for `wasm-contract`
+    if is_contract == 1 {
+        mut digest := arena_new(32); defer arena_free(take digest)
+        keccak256_sponge(inout out, 0, arena_len(out), 0x06, inout digest) // FIPS 202 SHA3-256 (`0x06`)!
+
+        arena_reset(inout sec)
+        wasm_push_name_lit(inout sec, "contractmetav0")
+        out_push_str_lit(inout sec, "apsis-contract-v1|exports=")
+        mut first_exp: i64 = 1
+        fk = 0
+        while fk < nfns {
+            ir_i := arena_get(emit_fns, fk)
+            fl := arena_get(ctx, BASE_IR_FN + ir_i * 8 + 7) & 0xFFFF
+            if (fl & ATTR_TEST) == 0 {
+                if first_exp == 0 { out_push_u8(inout sec, 44) } // ','
+                out_push_src_span(inout sec, inout src, arena_get(ctx, BASE_IR_FN + ir_i * 8 + 1))
+                first_exp = 0
+            }
+            fk += 1
+        }
+        out_push_str_lit(inout sec, "|sha3=")
+        mut di: i64 = 0
+        while di < 32 {
+            out_push_hex_byte(inout sec, arena_get(digest, di))
+            di += 1
+        }
+        wasm_push_section(inout out, 0, inout sec)
+    }
+
+    return arena_len(out)
+}
+
+// =============================================================================
+// PART 2: 64-Bit Solana `sBPF` & Linux Kernel `eBPF` Emitter + ELF64 Packager
+// =============================================================================
+
+fn bpf_push_insn(inout text: ~Arena, op: i64, dst: i64, src: i64, off: i64, imm: i64) {
+    out_push_u8(inout text, op)
+    out_push_u8(inout text, (dst & 15) | ((src & 15) << 4))
+    out_push_u16_le(inout text, off)
+    out_push_u32_le(inout text, imm)
+}
+
+fn bpf_emit_li(inout text: ~Arena, dst: i64, val: i64) {
+    if val >= -2147483648 && val <= 2147483647 {
+        bpf_push_insn(inout text, 0xB7, dst, 0, 0, val)
+    } else {
+        bpf_push_insn(inout text, 0x18, dst, 0, 0, val & 0xFFFFFFFF)
+        bpf_push_insn(inout text, 0x00, 0, 0, 0, (val >> 32) & 0xFFFFFFFF)
+    }
+}
+
+fn bpf_emit_load_op(inout ctx: ~Arena, inout text: ~Arena, dst: i64, op_idx: i64, op_start: i64, inout op_offs: ~Arena) {
+    opc := ir_op_code(inout ctx, op_idx)
+    if opc == OP_CONST_INT {
+        bpf_emit_li(inout text, dst, ir_extra_get(inout ctx, ir_op_a(inout ctx, op_idx)))
+    } else if opc == OP_CONST_BOOL {
+        bpf_emit_li(inout text, dst, ir_op_a(inout ctx, op_idx))
+    } else if opc == OP_CONST_STR {
+        bpf_emit_li(inout text, dst, 0)
+    } else {
+        off := arena_get(op_offs, op_idx - op_start)
+        bpf_push_insn(inout text, 0x79, dst, 10, off, 0) // ldxdw dst, [r10 + off]
+    }
+}
+
+fn bpf_push_shdr(inout elf: ~Arena, name_off: i64, shtype: i64, flags: i64, addr: i64, foff: i64, sz_and_entsz: i64) {
+    // Helper with <= 7 args! `link_info` derived from `shtype == 2` (`.symtab`: `link=3, info=1, align=8`)
+    sz := sz_and_entsz >> 8
+    entsz := sz_and_entsz & 0xFF
+    mut link: i64 = 0
+    mut info: i64 = 0
+    mut align: i64 = 1
+    if shtype == 0 { align = 0 }
+    else if shtype == 1 || shtype == 2 { align = 8 }
+    if shtype == 2 { link = 3; info = 1 }
+    out_push_u32_le(inout elf, name_off)
+    out_push_u32_le(inout elf, shtype)
+    out_push_u64_le(inout elf, flags)
+    out_push_u64_le(inout elf, addr)
+    out_push_u64_le(inout elf, foff)
+    out_push_u64_le(inout elf, sz)
+    out_push_u32_le(inout elf, link)
+    out_push_u32_le(inout elf, info)
+    out_push_u64_le(inout elf, align)
+    out_push_u64_le(inout elf, entsz)
+}
+
+fn bpf_trans_stack_dfs(inout ctx: ~Arena, fi: i64, inout own_bytes: ~Arena, depth: i64) -> i64 {
+    if depth > 64 { return 1000000 }
+    own := arena_get(own_bytes, fi)
+    ops_s := arena_get(ctx, BASE_IR_FN + fi * 8 + 4)
+    ops_e := arena_get(ctx, BASE_IR_FN + fi * 8 + 5)
+    ir_fn_cnt := arena_get(ctx, CTX_IR_FN_CNT)
+    mut max_child: i64 = 0
+    mut oi := ops_s
+    while oi < ops_e {
+        if ir_op_code(inout ctx, oi) == OP_CALL {
+            ch := ir_extra_get(inout ctx, ir_op_a(inout ctx, oi))
+            mut cf: i64 = 0
+            while cf < ir_fn_cnt {
+                if arena_get(ctx, BASE_IR_FN + cf * 8) == ch {
+                    sub := bpf_trans_stack_dfs(inout ctx, cf, inout own_bytes, depth + 1)
+                    if sub > max_child { max_child = sub }
+                    break
+                }
+                cf += 1
+            }
+        }
+        oi += 1
+    }
+    return own + max_child
+}
+
+fn emit_bpf_common_out(inout ctx: ~Arena, inout src: ~Arena, is_solana: i64, inout out: ~Arena) -> i64 {
+    if arena_get(ctx, CTX_HAS_FLOATS) == 1 {
+        ctx_emit_diag(inout ctx, 433) // E0433 float forbidden on BPF/sBPF!
+        return -1
+    }
+    if arena_get(ctx, CTX_HAS_CYCLE) == 1 {
+        ctx_emit_diag(inout ctx, 414) // E0414 recursion forbidden on BPF/sBPF!
+        return -1
+    }
+
+    ir_fn_cnt := arena_get(ctx, CTX_IR_FN_CNT)
+    mut own_bytes := arena_new(512); defer arena_free(take own_bytes)
+    mut main_pcnt: i64 = -1
+    mut fi: i64 = 0
+    while fi < ir_fn_cnt {
+        ib := BASE_IR_FN + fi * 8
+        fn_h := arena_get(ctx, ib + 0)
+        ps := arena_get(ctx, ib + 3)
+        pcnt := ps >> 16
+        nslots := ps & 0xFFFF
+        ops_s := arena_get(ctx, ib + 4)
+        ops_e := arena_get(ctx, ib + 5)
+        aqw := arena_get(ctx, ib + 6) & 0xFFFFFFFF
+        fl := arena_get(ctx, ib + 7) & 0xFFFF
+        if fn_h == H_MAIN { main_pcnt = pcnt }
+
+        mut live_ops: i64 = 0
+        mut oi := ops_s
+        while oi < ops_e {
+            opc := ir_op_code(inout ctx, oi)
+            if opc == OP_PARAM || opc == OP_LOAD_SLOT || (opc >= OP_NEG && opc <= OP_MEM_LOAD) || opc == OP_CALL {
+                live_ops += 1
+            }
+            oi += 1
+        }
+        fb := (nslots + live_ops + aqw) * 8
+        if (fl & ATTR_SHADER) == 0 && is_solana == 1 && fb > 4096 {
+            ctx_emit_diag(inout ctx, 414)
+            return -1
+        }
+        arena_push(inout own_bytes, fb)
+        fi += 1
+    }
+    if main_pcnt < 0 { return -1 }
+
+    // Transitive call-graph stack verification (512 B Linux eBPF + `@envelope(max_stack)`)
+    fi = 0
+    while fi < ir_fn_cnt {
+        fl_p := arena_get(ctx, BASE_IR_FN + fi * 8 + 7)
+        max_lim := (fl_p >> 16) & 0xFFFFFFFF
+        fl := fl_p & 0xFFFF
+        if (fl & ATTR_SHADER) == 0 {
+            tb := bpf_trans_stack_dfs(inout ctx, fi, inout own_bytes, 0)
+            if is_solana == 0 && tb > 512 {
+                ctx_emit_diag(inout ctx, 414)
+                return -1
+            }
+            if max_lim > 0 && tb > max_lim {
+                ctx_emit_diag(inout ctx, 414)
+                return -1
+            }
+        }
+        fi += 1
+    }
+
+    mut text := arena_new(65536); defer arena_free(take text)
+    mut fn_hashes := arena_new(512); defer arena_free(take fn_hashes)
+    mut fn_spans := arena_new(512); defer arena_free(take fn_spans)
+    mut fn_slots := arena_new(512); defer arena_free(take fn_slots)
+    mut call_slots := arena_new(4096); defer arena_free(take call_slots)
+    mut call_targets := arena_new(4096); defer arena_free(take call_targets)
+
+    // Slot 0: `entrypoint` / `xdp_main` wrapper -> zero r2..r5, call main, exit
+    mut pi: i64 = 2
+    while pi <= main_pcnt && pi <= 5 {
+        bpf_push_insn(inout text, 0xB7, pi, 0, 0, 0)
+        pi += 1
+    }
+    arena_push(inout call_slots, arena_len(text) / 8)
+    arena_push(inout call_targets, H_MAIN)
+    bpf_push_insn(inout text, 0x85, 0, 1, 0, 0)
+    bpf_push_insn(inout text, 0x95, 0, 0, 0, 0) // exit
+
+    mut op_offs := arena_new(4096); defer arena_free(take op_offs)
+    mut lbl_slots := arena_new(1024); defer arena_free(take lbl_slots)
+    mut br_slots := arena_new(2048); defer arena_free(take br_slots)
+    mut br_lbls := arena_new(2048); defer arena_free(take br_lbls)
+
+    fi = 0
+    while fi < ir_fn_cnt {
+        ib := BASE_IR_FN + fi * 8
+        fn_h := arena_get(ctx, ib + 0)
+        nsp := arena_get(ctx, ib + 1)
+        ps := arena_get(ctx, ib + 3)
+        nslots := ps & 0xFFFF
+        ops_s := arena_get(ctx, ib + 4)
+        ops_e := arena_get(ctx, ib + 5)
+        la := arena_get(ctx, ib + 6)
+        nlbls := la >> 32
+        aqw := la & 0xFFFFFFFF
+        fl := arena_get(ctx, ib + 7) & 0xFFFF
+
+        if (fl & ATTR_SHADER) == 0 {
+            arena_push(inout fn_hashes, fn_h)
+            arena_push(inout fn_spans, nsp)
+            arena_push(inout fn_slots, arena_len(text) / 8)
+
+            arena_reset(inout op_offs)
+            mut live_k: i64 = 0
+            mut oi := ops_s
+            while oi < ops_e {
+                opc := ir_op_code(inout ctx, oi)
+                if opc == OP_PARAM || opc == OP_LOAD_SLOT || (opc >= OP_NEG && opc <= OP_MEM_LOAD) || opc == OP_CALL {
+                    arena_push(inout op_offs, -((1 + nslots + live_k) * 8))
+                    live_k += 1
+                } else {
+                    arena_push(inout op_offs, 0)
+                }
+                oi += 1
+            }
+            region_bottom := -((nslots + live_k + aqw) * 8)
+
+            arena_reset(inout lbl_slots)
+            mut li: i64 = 0
+            while li <= nlbls { arena_push(inout lbl_slots, 0); li += 1 }
+            arena_reset(inout br_slots)
+            arena_reset(inout br_lbls)
+
+            // Save incoming `r1..r5` into `OP_PARAM` stack slots FIRST before `r1..r5` are used as scratch!
+            oi = ops_s
+            while oi < ops_e {
+                if ir_op_code(inout ctx, oi) == OP_PARAM {
+                    pa := ir_op_a(inout ctx, oi)
+                    if pa < 5 {
+                        bpf_push_insn(inout text, 0x7B, 10, 1 + pa, arena_get(op_offs, oi - ops_s), 0)
+                    }
+                }
+                oi += 1
+            }
+
+            oi = ops_s
+            while oi < ops_e {
+                v_off := arena_get(op_offs, oi - ops_s)
+                opc := ir_op_code(inout ctx, oi)
+                oa := ir_op_a(inout ctx, oi)
+                ob := ir_op_b(inout ctx, oi)
+
+                if opc == OP_STORE_SLOT {
+                    bpf_emit_load_op(inout ctx, inout text, 1, ob, ops_s, inout op_offs)
+                    bpf_push_insn(inout text, 0x7B, 10, 1, -((1 + oa) * 8), 0)
+                } else if opc == OP_LOAD_SLOT {
+                    bpf_push_insn(inout text, 0x79, 1, 10, -((1 + oa) * 8), 0)
+                    bpf_push_insn(inout text, 0x7B, 10, 1, v_off, 0)
+                } else if opc == OP_NEG {
+                    bpf_emit_load_op(inout ctx, inout text, 1, oa, ops_s, inout op_offs)
+                    bpf_push_insn(inout text, 0x87, 1, 0, 0, 0) // neg64 r1
+                    bpf_push_insn(inout text, 0x7B, 10, 1, v_off, 0)
+                } else if opc == OP_NOT {
+                    bpf_emit_load_op(inout ctx, inout text, 1, oa, ops_s, inout op_offs)
+                    bpf_push_insn(inout text, 0xB7, 0, 0, 0, 1)
+                    bpf_push_insn(inout text, 0x15, 1, 0, 1, 0) // jeq r1, 0, +1
+                    bpf_push_insn(inout text, 0xB7, 0, 0, 0, 0)
+                    bpf_push_insn(inout text, 0x7B, 10, 0, v_off, 0)
+                } else if opc >= OP_ADD && opc <= OP_SHR {
+                    bpf_emit_load_op(inout ctx, inout text, 1, oa, ops_s, inout op_offs)
+                    bpf_emit_load_op(inout ctx, inout text, 2, ob, ops_s, inout op_offs)
+                    if opc == OP_ADD {
+                        bpf_push_insn(inout text, 0x0F, 1, 2, 0, 0)
+                        bpf_push_insn(inout text, 0x7B, 10, 1, v_off, 0)
+                    } else if opc == OP_SUB {
+                        bpf_push_insn(inout text, 0x1F, 1, 2, 0, 0)
+                        bpf_push_insn(inout text, 0x7B, 10, 1, v_off, 0)
+                    } else if opc == OP_MUL {
+                        bpf_push_insn(inout text, 0x2F, 1, 2, 0, 0)
+                        bpf_push_insn(inout text, 0x7B, 10, 1, v_off, 0)
+                    } else if opc == OP_DIV || opc == OP_REM {
+                        // Signed 64-bit div/rem via UDIV64/UMOD64 + explicit zero guard & sign restore
+                        bpf_push_insn(inout text, 0xB7, 0, 0, 0, 0)
+                        bpf_push_insn(inout text, 0x15, 2, 0, 12, 0)
+                        bpf_push_insn(inout text, 0xB7, 3, 0, 0, 0)
+                        bpf_push_insn(inout text, 0x75, 1, 0, 2, 0)
+                        bpf_push_insn(inout text, 0x87, 1, 0, 0, 0)
+                        bpf_push_insn(inout text, 0xB7, 3, 0, 0, 1)
+                        bpf_push_insn(inout text, 0x75, 2, 0, 2, 0)
+                        bpf_push_insn(inout text, 0x87, 2, 0, 0, 0)
+                        if opc == OP_REM {
+                            bpf_push_insn(inout text, 0xB7, 4, 0, 0, 0)
+                            bpf_push_insn(inout text, 0xBF, 0, 1, 0, 0)
+                            bpf_push_insn(inout text, 0x9F, 0, 2, 0, 0)
+                        } else {
+                            bpf_push_insn(inout text, 0xA7, 3, 0, 0, 1)
+                            bpf_push_insn(inout text, 0xBF, 0, 1, 0, 0)
+                            bpf_push_insn(inout text, 0x3F, 0, 2, 0, 0)
+                        }
+                        bpf_push_insn(inout text, 0x15, 3, 0, 1, 0)
+                        bpf_push_insn(inout text, 0x87, 0, 0, 0, 0)
+                        bpf_push_insn(inout text, 0x7B, 10, 0, v_off, 0)
+                    } else if opc == OP_BITAND {
+                        bpf_push_insn(inout text, 0x5F, 1, 2, 0, 0)
+                        bpf_push_insn(inout text, 0x7B, 10, 1, v_off, 0)
+                    } else if opc == OP_BITOR {
+                        bpf_push_insn(inout text, 0x4F, 1, 2, 0, 0)
+                        bpf_push_insn(inout text, 0x7B, 10, 1, v_off, 0)
+                    } else if opc == OP_BITXOR {
+                        bpf_push_insn(inout text, 0xAF, 1, 2, 0, 0)
+                        bpf_push_insn(inout text, 0x7B, 10, 1, v_off, 0)
+                    } else if opc == OP_SHL {
+                        bpf_push_insn(inout text, 0x6F, 1, 2, 0, 0)
+                        bpf_push_insn(inout text, 0x7B, 10, 1, v_off, 0)
+                    } else if opc == OP_SHR {
+                        bpf_push_insn(inout text, 0x7F, 1, 2, 0, 0)
+                        bpf_push_insn(inout text, 0x7B, 10, 1, v_off, 0)
+                    } else {
+                        mut jop: i64 = 0x1D // jeq
+                        if opc == OP_NEQ { jop = 0x5D }
+                        else if opc == OP_LT { jop = 0xCD }
+                        else if opc == OP_LE { jop = 0xDD }
+                        else if opc == OP_GT { jop = 0x6D }
+                        else if opc == OP_GE { jop = 0x7D }
+                        bpf_push_insn(inout text, 0xB7, 0, 0, 0, 1)
+                        bpf_push_insn(inout text, jop, 1, 2, 1, 0)
+                        bpf_push_insn(inout text, 0xB7, 0, 0, 0, 0)
+                        bpf_push_insn(inout text, 0x7B, 10, 0, v_off, 0)
+                    }
+                } else if opc == OP_ARENA_NEW {
+                    // `[0]=len(0), [8]=cap(oa), [16..]=data`
+                    base_disp := region_bottom + ob * 8
+                    bpf_push_insn(inout text, 0xBF, 1, 10, 0, 0)
+                    bpf_push_insn(inout text, 0x07, 1, 0, 0, base_disp)
+                    bpf_push_insn(inout text, 0xB7, 2, 0, 0, 0)
+                    bpf_push_insn(inout text, 0x7B, 1, 2, 0, 0)
+                    bpf_emit_li(inout text, 2, oa)
+                    bpf_push_insn(inout text, 0x7B, 1, 2, 8, 0)
+                    bpf_push_insn(inout text, 0x7B, 10, 1, v_off, 0)
+                } else if opc == OP_ARRAY_ADDR {
+                    base_disp := region_bottom + ob * 8
+                    bpf_push_insn(inout text, 0xBF, 1, 10, 0, 0)
+                    bpf_push_insn(inout text, 0x07, 1, 0, 0, base_disp)
+                    bpf_push_insn(inout text, 0x7B, 10, 1, v_off, 0)
+                } else if opc == OP_MEM_LOAD {
+                    bpf_emit_load_op(inout ctx, inout text, 1, oa, ops_s, inout op_offs)
+                    bpf_emit_load_op(inout ctx, inout text, 2, ob, ops_s, inout op_offs)
+                    bpf_push_insn(inout text, 0x67, 2, 0, 0, 3)
+                    bpf_push_insn(inout text, 0x0F, 1, 2, 0, 0)
+                    bpf_push_insn(inout text, 0x79, 0, 1, 0, 0)
+                    bpf_push_insn(inout text, 0x7B, 10, 0, v_off, 0)
+                } else if opc == OP_MEM_STORE {
+                    idx_op := ir_extra_get(inout ctx, ob)
+                    val_op := ir_extra_get(inout ctx, ob + 1)
+                    bpf_emit_load_op(inout ctx, inout text, 1, oa, ops_s, inout op_offs)
+                    bpf_emit_load_op(inout ctx, inout text, 2, idx_op, ops_s, inout op_offs)
+                    bpf_emit_load_op(inout ctx, inout text, 3, val_op, ops_s, inout op_offs)
+                    bpf_push_insn(inout text, 0x67, 2, 0, 0, 3)
+                    bpf_push_insn(inout text, 0x0F, 1, 2, 0, 0)
+                    bpf_push_insn(inout text, 0x7B, 1, 3, 0, 0)
+                } else if opc == OP_LABEL {
+                    if oa < arena_len(lbl_slots) {
+                        arena_set(inout lbl_slots, oa, arena_len(text) / 8)
+                    }
+                } else if opc == OP_JUMP {
+                    arena_push(inout br_slots, arena_len(text) / 8)
+                    arena_push(inout br_lbls, oa)
+                    bpf_push_insn(inout text, 0x05, 0, 0, 0, 0)
+                } else if opc == OP_BRZ {
+                    bpf_emit_load_op(inout ctx, inout text, 1, oa, ops_s, inout op_offs)
+                    bpf_push_insn(inout text, 0x55, 1, 0, 1, 0) // jne r1, 0, +1
+                    arena_push(inout br_slots, arena_len(text) / 8)
+                    arena_push(inout br_lbls, ob)
+                    bpf_push_insn(inout text, 0x05, 0, 0, 0, 0) // ja target
+                } else if opc == OP_RET {
+                    bpf_emit_load_op(inout ctx, inout text, 0, oa, ops_s, inout op_offs)
+                    bpf_push_insn(inout text, 0x95, 0, 0, 0, 0)
+                } else if opc == OP_RET_VOID {
+                    bpf_push_insn(inout text, 0xB7, 0, 0, 0, 0)
+                    bpf_push_insn(inout text, 0x95, 0, 0, 0, 0)
+                } else if opc == OP_CALL {
+                    ch := ir_extra_get(inout ctx, oa)
+                    acnt := ob
+
+                    if ch == H_ARENA_PUSH && acnt == 2 {
+                        a0 := ir_extra_get(inout ctx, oa + 1)
+                        a1 := ir_extra_get(inout ctx, oa + 2)
+                        bpf_emit_load_op(inout ctx, inout text, 1, a0, ops_s, inout op_offs)
+                        bpf_emit_load_op(inout ctx, inout text, 3, a1, ops_s, inout op_offs)
+                        bpf_push_insn(inout text, 0x79, 2, 1, 0, 0) // r2 = len
+                        bpf_push_insn(inout text, 0xBF, 4, 2, 0, 0)
+                        bpf_push_insn(inout text, 0x67, 4, 0, 0, 3)
+                        bpf_push_insn(inout text, 0x0F, 4, 1, 0, 0)
+                        bpf_push_insn(inout text, 0x7B, 4, 3, 16, 0)
+                        bpf_push_insn(inout text, 0xBF, 4, 2, 0, 0)
+                        bpf_push_insn(inout text, 0x07, 4, 0, 0, 1)
+                        bpf_push_insn(inout text, 0x7B, 1, 4, 0, 0)
+                        bpf_push_insn(inout text, 0x7B, 10, 2, v_off, 0)
+                    } else if ch == H_ARENA_GET && acnt == 2 {
+                        a0 := ir_extra_get(inout ctx, oa + 1)
+                        a1 := ir_extra_get(inout ctx, oa + 2)
+                        bpf_emit_load_op(inout ctx, inout text, 1, a0, ops_s, inout op_offs)
+                        bpf_emit_load_op(inout ctx, inout text, 2, a1, ops_s, inout op_offs)
+                        bpf_push_insn(inout text, 0x67, 2, 0, 0, 3)
+                        bpf_push_insn(inout text, 0x0F, 1, 2, 0, 0)
+                        bpf_push_insn(inout text, 0x79, 0, 1, 16, 0)
+                        bpf_push_insn(inout text, 0x7B, 10, 0, v_off, 0)
+                    } else if ch == H_ARENA_SET && acnt == 3 {
+                        a0 := ir_extra_get(inout ctx, oa + 1)
+                        a1 := ir_extra_get(inout ctx, oa + 2)
+                        a2 := ir_extra_get(inout ctx, oa + 3)
+                        bpf_emit_load_op(inout ctx, inout text, 1, a0, ops_s, inout op_offs)
+                        bpf_emit_load_op(inout ctx, inout text, 2, a1, ops_s, inout op_offs)
+                        bpf_emit_load_op(inout ctx, inout text, 3, a2, ops_s, inout op_offs)
+                        bpf_push_insn(inout text, 0x67, 2, 0, 0, 3)
+                        bpf_push_insn(inout text, 0x0F, 1, 2, 0, 0)
+                        bpf_push_insn(inout text, 0x7B, 1, 3, 16, 0)
+                    } else if ch == H_ARENA_LEN && acnt == 1 {
+                        a0 := ir_extra_get(inout ctx, oa + 1)
+                        bpf_emit_load_op(inout ctx, inout text, 1, a0, ops_s, inout op_offs)
+                        bpf_push_insn(inout text, 0x79, 0, 1, 0, 0)
+                        bpf_push_insn(inout text, 0x7B, 10, 0, v_off, 0)
+                    } else if ch == H_ARENA_CAP && acnt == 1 {
+                        a0 := ir_extra_get(inout ctx, oa + 1)
+                        bpf_emit_load_op(inout ctx, inout text, 1, a0, ops_s, inout op_offs)
+                        bpf_push_insn(inout text, 0x79, 0, 1, 8, 0)
+                        bpf_push_insn(inout text, 0x7B, 10, 0, v_off, 0)
+                    } else if ch == H_ARENA_RESET && acnt == 1 {
+                        a0 := ir_extra_get(inout ctx, oa + 1)
+                        bpf_emit_load_op(inout ctx, inout text, 1, a0, ops_s, inout op_offs)
+                        bpf_push_insn(inout text, 0xB7, 2, 0, 0, 0)
+                        bpf_push_insn(inout text, 0x7B, 1, 2, 0, 0)
+                    } else if ch == H_CLAMP_I64 && acnt == 3 {
+                        a0 := ir_extra_get(inout ctx, oa + 1)
+                        a1 := ir_extra_get(inout ctx, oa + 2)
+                        a2 := ir_extra_get(inout ctx, oa + 3)
+                        bpf_emit_load_op(inout ctx, inout text, 0, a0, ops_s, inout op_offs)
+                        bpf_emit_load_op(inout ctx, inout text, 1, a1, ops_s, inout op_offs)
+                        bpf_emit_load_op(inout ctx, inout text, 2, a2, ops_s, inout op_offs)
+                        bpf_push_insn(inout text, 0x7D, 0, 1, 1, 0) // jsge r0, r1, +1
+                        bpf_push_insn(inout text, 0xBF, 0, 1, 0, 0)
+                        bpf_push_insn(inout text, 0xDD, 0, 2, 1, 0) // jsle r0, r2, +1
+                        bpf_push_insn(inout text, 0xBF, 0, 2, 0, 0)
+                        bpf_push_insn(inout text, 0x7B, 10, 0, v_off, 0)
+                    } else if (ch == H_PRINT_I64 || ch == H_SOL_LOG_64) && acnt >= 1 {
+                        a0 := ir_extra_get(inout ctx, oa + 1)
+                        bpf_emit_load_op(inout ctx, inout text, 1, a0, ops_s, inout op_offs)
+                        bpf_push_insn(inout text, 0xB7, 2, 0, 0, 0)
+                        bpf_push_insn(inout text, 0xB7, 3, 0, 0, 0)
+                        bpf_push_insn(inout text, 0xB7, 4, 0, 0, 0)
+                        bpf_push_insn(inout text, 0xB7, 5, 0, 0, 0)
+                        mut sys_id: i64 = 6
+                        if is_solana == 1 { sys_id = 0x5C2A3178 }
+                        bpf_push_insn(inout text, 0x85, 0, 0, 0, sys_id)
+                        bpf_push_insn(inout text, 0x7B, 10, 0, v_off, 0)
+                    } else if ch == H_ARENA_FREE || ch == H_PRINT_STR {
+                        // No-op on BPF
+                        _ := 0
+                    } else {
+                        mut ai: i64 = 0
+                        while ai < acnt && ai < 5 {
+                            arg_op := ir_extra_get(inout ctx, oa + 1 + ai)
+                            bpf_emit_load_op(inout ctx, inout text, 1 + ai, arg_op, ops_s, inout op_offs)
+                            ai += 1
+                        }
+                        arena_push(inout call_slots, arena_len(text) / 8)
+                        arena_push(inout call_targets, ch)
+                        bpf_push_insn(inout text, 0x85, 0, 1, 0, 0)
+                        bpf_push_insn(inout text, 0x7B, 10, 0, v_off, 0)
+                    }
+                }
+                oi += 1
+            }
+
+            // Ensure trailing labels always land inside `.text` for `verify_bpf_bytecode`
+            bpf_push_insn(inout text, 0x95, 0, 0, 0, 0)
+
+            mut bi: i64 = 0
+            while bi < arena_len(br_slots) {
+                bs := arena_get(br_slots, bi)
+                tl := arena_get(br_lbls, bi)
+                ts := arena_get(lbl_slots, tl)
+                rel := ts - (bs + 1)
+                arena_set(inout text, bs * 8 + 2, rel & 0xFF)
+                arena_set(inout text, bs * 8 + 3, (rel >> 8) & 0xFF)
+                bi += 1
+            }
+        }
+        fi += 1
+    }
+
+    // Backpatch BPF-to-BPF `call` (`0x85, src=1`)
+    mut ci: i64 = 0
+    while ci < arena_len(call_slots) {
+        cs := arena_get(call_slots, ci)
+        th := arena_get(call_targets, ci)
+        mut ts: i64 = -1
+        mut fk: i64 = 0
+        while fk < arena_len(fn_hashes) {
+            if arena_get(fn_hashes, fk) == th {
+                ts = arena_get(fn_slots, fk)
+                break
+            }
+            fk += 1
+        }
+        if ts >= 0 {
+            out_patch_u32_le(inout text, cs * 8 + 4, ts - (cs + 1))
+        }
+        ci += 1
+    }
+
+    // Pack ELF64 `.so` (`solana-sbpf`, `ET_DYN=3`, `EM_SBPF=0x0107`) or `.o` (`ebpf`, `ET_REL=1`, `EM_BPF=247`)
+    mut e_type: i64 = 1
+    mut e_mach: i64 = 247
+    mut phdr_sz: i64 = 0
+    mut text_off: i64 = 64
+    mut text_vaddr: i64 = 0
+    if is_solana == 1 {
+        e_type = 3
+        e_mach = 0x0107
+        phdr_sz = 56
+        text_off = 120
+        text_vaddr = 120
+    }
+
+    mut strtab := arena_new(4096); defer arena_free(take strtab)
+    mut symtab := arena_new(4096); defer arena_free(take symtab)
+    out_push_u8(inout strtab, 0)
+    out_push_zeros(inout symtab, 24) // STN_UNDEF
+
+    // Entrypoint symbol (`entrypoint` or `xdp_main`) at slot 0
+    ep_name_off := arena_len(strtab)
+    if is_solana == 1 { out_push_str_lit(inout strtab, "entrypoint") }
+    else { out_push_str_lit(inout strtab, "xdp_main") }
+    out_push_u8(inout strtab, 0)
+    out_push_u32_le(inout symtab, ep_name_off)
+    out_push_u8(inout symtab, 0x12); out_push_u8(inout symtab, 0)
+    out_push_u16_le(inout symtab, 1)
+    out_push_u64_le(inout symtab, text_vaddr)
+    out_push_u64_le(inout symtab, 8)
+
+    mut sk: i64 = 0
+    while sk < arena_len(fn_spans) {
+        s_off := arena_len(strtab)
+        out_push_src_span(inout strtab, inout src, arena_get(fn_spans, sk))
+        out_push_u8(inout strtab, 0)
+        out_push_u32_le(inout symtab, s_off)
+        out_push_u8(inout symtab, 0x12); out_push_u8(inout symtab, 0)
+        out_push_u16_le(inout symtab, 1)
+        out_push_u64_le(inout symtab, text_vaddr + arena_get(fn_slots, sk) * 8)
+        out_push_u64_le(inout symtab, 8)
+        sk += 1
+    }
+
+    mut shstr := arena_new(128); defer arena_free(take shstr)
+    out_push_u8(inout shstr, 0)
+    sh_text := arena_len(shstr)
+    if is_solana == 1 { out_push_str_lit(inout shstr, ".text") }
+    else { out_push_str_lit(inout shstr, "xdp") }
+    out_push_u8(inout shstr, 0)
+    sh_sym := arena_len(shstr)
+    out_push_str_lit(inout shstr, ".symtab"); out_push_u8(inout shstr, 0)
+    sh_str := arena_len(shstr)
+    out_push_str_lit(inout shstr, ".strtab"); out_push_u8(inout shstr, 0)
+    sh_shstr := arena_len(shstr)
+    out_push_str_lit(inout shstr, ".shstrtab"); out_push_u8(inout shstr, 0)
+
+    tlen := arena_len(text)
+    load_end := text_off + tlen
+    symtab_off := (load_end + 7) & (-8)
+    strtab_off := symtab_off + arena_len(symtab)
+    shstr_off := strtab_off + arena_len(strtab)
+    shdr_off := (shstr_off + arena_len(shstr) + 7) & (-8)
+
+    arena_reset(inout out)
+    out_push_u32_le(inout out, 0x464C457F)
+    out_push_u32_le(inout out, 0x00010102)
+    out_push_u64_le(inout out, 0)
+    out_push_u16_le(inout out, e_type)
+    out_push_u16_le(inout out, e_mach)
+    out_push_u32_le(inout out, 1)
+    out_push_u64_le(inout out, text_vaddr)
+    mut phoff: i64 = 0
+    mut phnum: i64 = 0
+    if is_solana == 1 { phoff = 64; phnum = 1 }
+    out_push_u64_le(inout out, phoff)
+    out_push_u64_le(inout out, shdr_off)
+    out_push_u32_le(inout out, 0)
+    out_push_u16_le(inout out, 64)
+    out_push_u16_le(inout out, phdr_sz)
+    out_push_u16_le(inout out, phnum)
+    out_push_u16_le(inout out, 64)
+    out_push_u16_le(inout out, 5)
+    out_push_u16_le(inout out, 4)
+
+    if is_solana == 1 {
+        out_push_u32_le(inout out, 1)
+        out_push_u32_le(inout out, 5)
+        out_push_u64_le(inout out, 0)
+        out_push_u64_le(inout out, 0)
+        out_push_u64_le(inout out, 0)
+        out_push_u64_le(inout out, load_end)
+        out_push_u64_le(inout out, load_end)
+        out_push_u64_le(inout out, 0x1000)
+    }
+
+    out_pad_to(inout out, text_off)
+    mut ti: i64 = 0
+    while ti < tlen { out_push_u8(inout out, arena_get(text, ti)); ti += 1 }
+    out_pad_to(inout out, symtab_off)
+    ti = 0
+    while ti < arena_len(symtab) { out_push_u8(inout out, arena_get(symtab, ti)); ti += 1 }
+    ti = 0
+    while ti < arena_len(strtab) { out_push_u8(inout out, arena_get(strtab, ti)); ti += 1 }
+    ti = 0
+    while ti < arena_len(shstr) { out_push_u8(inout out, arena_get(shstr, ti)); ti += 1 }
+    out_pad_to(inout out, shdr_off)
+
+    bpf_push_shdr(inout out, 0, 0, 0, 0, 0, 0)
+    bpf_push_shdr(inout out, sh_text, 1, 6, text_vaddr, text_off, tlen << 8)
+    bpf_push_shdr(inout out, sh_sym, 2, 0, 0, symtab_off, (arena_len(symtab) << 8) | 24)
+    bpf_push_shdr(inout out, sh_str, 3, 0, 0, strtab_off, arena_len(strtab) << 8)
+    bpf_push_shdr(inout out, sh_shstr, 3, 0, 0, shstr_off, arena_len(shstr) << 8)
+
+    return arena_len(out)
+}
+
+// =============================================================================
+// PART 3: Ethereum Virtual Machine (`evm`, Cancun) 256-Bit Bytecode Emitter
+// =============================================================================
+
+fn evm_push_u8(inout code: ~Arena, v: i64) {
+    b := v & 0xFF
+    if b == 0 {
+        out_push_u8(inout code, 0x5F) // PUSH0 (Cancun)
+    } else {
+        out_push_u8(inout code, 0x60) // PUSH1
+        out_push_u8(inout code, b)
+    }
+}
+
+fn evm_push_u64(inout code: ~Arena, v: i64) {
+    if v == 0 {
+        out_push_u8(inout code, 0x5F)
+        return
+    }
+    mut first: i64 = 0
+    while first < 7 {
+        sh := (7 - first) * 8
+        if ((v >> sh) & 0xFF) != 0 { break }
+        first += 1
+    }
+    blen := 8 - first
+    out_push_u8(inout code, 0x5F + blen) // PUSH1..PUSH8
+    mut k := first
+    while k < 8 {
+        out_push_u8(inout code, (v >> ((7 - k) * 8)) & 0xFF)
+        k += 1
+    }
+}
+
+fn evm_signext64(inout code: ~Arena) {
+    out_push_u8(inout code, 0x60)
+    out_push_u8(inout code, 0x07)
+    out_push_u8(inout code, 0x0B) // SIGNEXTEND(7)
+}
+
+fn evm_push_i64(inout code: ~Arena, v: i64) {
+    if v >= 0 {
+        evm_push_u64(inout code, v)
+    } else {
+        out_push_u8(inout code, 0x67) // PUSH8
+        out_push_u64_be(inout code, v)
+        evm_signext64(inout code)
+    }
+}
+
+fn evm_fp_load(inout code: ~Arena, byte_off: i64) {
+    evm_push_u8(inout code, 0x20)
+    out_push_u8(inout code, 0x51) // MLOAD(0x20)
+    if byte_off > 0 {
+        evm_push_u64(inout code, byte_off)
+        out_push_u8(inout code, 0x01) // ADD
+    }
+    out_push_u8(inout code, 0x51) // MLOAD
+}
+
+fn evm_fp_store(inout code: ~Arena, byte_off: i64) {
+    evm_push_u8(inout code, 0x20)
+    out_push_u8(inout code, 0x51)
+    if byte_off > 0 {
+        evm_push_u64(inout code, byte_off)
+        out_push_u8(inout code, 0x01)
+    }
+    out_push_u8(inout code, 0x52) // MSTORE
+}
+
+fn evm_heap_alloc(inout code: ~Arena, num_words: i64) {
+    evm_push_u8(inout code, 0x40)
+    out_push_u8(inout code, 0x51)
+    out_push_u8(inout code, 0x80) // DUP1
+    evm_push_u64(inout code, num_words * 32)
+    out_push_u8(inout code, 0x01)
+    evm_push_u8(inout code, 0x40)
+    out_push_u8(inout code, 0x52)
+}
+
+fn evm_push2_patch(inout code: ~Arena, inout patch_offs: ~Arena, inout patch_ids: ~Arena, lbl_id: i64) {
+    out_push_u8(inout code, 0x61) // PUSH2
+    arena_push(inout patch_offs, arena_len(code))
+    arena_push(inout patch_ids, lbl_id)
+    out_push_u8(inout code, 0)
+    out_push_u8(inout code, 0)
+}
+
+fn evm_mark_lbl(inout code: ~Arena, inout lbl_ids: ~Arena, inout lbl_pcs: ~Arena, lbl_id: i64) {
+    arena_push(inout lbl_ids, lbl_id)
+    arena_push(inout lbl_pcs, arena_len(code))
+    out_push_u8(inout code, 0x5B) // JUMPDEST
+}
+
+fn emit_evm_bytecode_out(inout ctx: ~Arena, inout src: ~Arena, inout out: ~Arena) -> i64 {
+    if arena_get(ctx, CTX_HAS_FLOATS) == 1 {
+        ctx_emit_diag(inout ctx, 433)
+        return -1
+    }
+    if arena_get(ctx, CTX_HAS_CYCLE) == 1 {
+        ctx_emit_diag(inout ctx, 414)
+        return -1
+    }
+
+    // Label ID namespace:
+    //   `1`               = `__entry_main`
+    //   `2`               = `__ret_entry_main`
+    //   `1000 + fi`       = `fn::<fi>`
+    //   `2000 + fi`       = `__abi_wrap_<fi>`
+    //   `3000 + fi`       = `__ret_abi_<fi>`
+    //   `10000 + fi*512 + lbl` = intra-function `OP_LABEL(lbl)`
+    //   `500000 + k`      = call return landing pads
+    arena_reset(inout out)
+    mut lbl_ids := arena_new(8192); defer arena_free(take lbl_ids)
+    mut lbl_pcs := arena_new(8192); defer arena_free(take lbl_pcs)
+    mut patch_offs := arena_new(16384); defer arena_free(take patch_offs)
+    mut patch_ids := arena_new(16384); defer arena_free(take patch_ids)
+    mut ret_seq: i64 = 0
+
+    // `M[0x20] = 0x0100` (FP), `M[0x40] = 0x10000` (free heap)
+    evm_push_u64(inout out, 0x0100); evm_push_u8(inout out, 0x20); out_push_u8(inout out, 0x52)
+    evm_push_u64(inout out, 0x10000); evm_push_u8(inout out, 0x40); out_push_u8(inout out, 0x52)
+
+    ir_fn_cnt := arena_get(ctx, CTX_IR_FN_CNT)
+    mut main_fi: i64 = -1
+    mut fi: i64 = 0
+    while fi < ir_fn_cnt {
+        if arena_get(ctx, BASE_IR_FN + fi * 8) == H_MAIN { main_fi = fi }
+        fi += 1
+    }
+
+    if main_fi >= 0 {
+        // `if CALLDATASIZE < 4 -> __entry_main`
+        evm_push_u8(inout out, 4)
+        out_push_u8(inout out, 0x36) // CALLDATASIZE
+        out_push_u8(inout out, 0x10) // LT
+        evm_push2_patch(inout out, inout patch_offs, inout patch_ids, 1)
+        out_push_u8(inout out, 0x57) // JUMPI
+    }
+
+    // `SHR(0xE0, CALLDATALOAD(0))` -> 4-byte Keccak-256 ABI selector
+    evm_push_u8(inout out, 0); out_push_u8(inout out, 0x35)
+    evm_push_u8(inout out, 0xE0); out_push_u8(inout out, 0x1C)
+
+    mut sig_buf := arena_new(256); defer arena_free(take sig_buf)
+    mut digest := arena_new(32); defer arena_free(take digest)
+
+    fi = 0
+    while fi < ir_fn_cnt {
+        ib := BASE_IR_FN + fi * 8
+        fn_h := arena_get(ctx, ib + 0)
+        nsp := arena_get(ctx, ib + 1)
+        pcnt := arena_get(ctx, ib + 3) >> 16
+        ops_s := arena_get(ctx, ib + 4)
+        ops_e := arena_get(ctx, ib + 5)
+        fl := arena_get(ctx, ib + 7) & 0xFFFF
+        if (fl & (ATTR_SHADER | ATTR_TEST)) == 0 {
+            // Build canonical Solidity signature `"name(int256,...)"` (using `"bool"` for `IR_BOOL` params)
+            arena_reset(inout sig_buf)
+            out_push_src_span(inout sig_buf, inout src, nsp)
+            out_push_u8(inout sig_buf, 40) // '('
+            mut pi: i64 = 0
+            while pi < pcnt {
+                if pi > 0 { out_push_u8(inout sig_buf, 44) }
+                // Check param `pi` IR type from `OP_PARAM`
+                mut p_irt: i64 = IR_I64
+                mut oi := ops_s
+                while oi < ops_e {
+                    if ir_op_code(inout ctx, oi) == OP_PARAM && ir_op_a(inout ctx, oi) == pi {
+                        p_irt = ir_op_ty(inout ctx, oi)
+                        break
+                    }
+                    oi += 1
+                }
+                if p_irt == IR_BOOL { out_push_str_lit(inout sig_buf, "bool") }
+                else { out_push_str_lit(inout sig_buf, "int256") }
+                pi += 1
+            }
+            out_push_u8(inout sig_buf, 41) // ')'
+            keccak256_sponge(inout sig_buf, 0, arena_len(sig_buf), 0x01, inout digest) // Keccak-256 (`0x01`)!
+
+            out_push_u8(inout out, 0x80) // DUP1
+            out_push_u8(inout out, 0x63) // PUSH4
+            out_push_u8(inout out, arena_get(digest, 0))
+            out_push_u8(inout out, arena_get(digest, 1))
+            out_push_u8(inout out, arena_get(digest, 2))
+            out_push_u8(inout out, arena_get(digest, 3))
+            out_push_u8(inout out, 0x14) // EQ
+            evm_push2_patch(inout out, inout patch_offs, inout patch_ids, 2000 + fi)
+            out_push_u8(inout out, 0x57) // JUMPI
+        }
+        _ := fn_h
+        fi += 1
+    }
+
+    // Unmatched selector -> `REVERT(0, 0)`
+    evm_push_u8(inout out, 0); evm_push_u8(inout out, 0); out_push_u8(inout out, 0xFD)
+
+    if main_fi >= 0 {
+        evm_mark_lbl(inout out, inout lbl_ids, inout lbl_pcs, 1)
+        evm_push2_patch(inout out, inout patch_offs, inout patch_ids, 2)
+        evm_push2_patch(inout out, inout patch_offs, inout patch_ids, 1000 + main_fi)
+        out_push_u8(inout out, 0x56) // JUMP
+        evm_mark_lbl(inout out, inout lbl_ids, inout lbl_pcs, 2)
+        evm_push_u8(inout out, 0); out_push_u8(inout out, 0x52)
+        evm_push_u8(inout out, 32); evm_push_u8(inout out, 0); out_push_u8(inout out, 0xF3)
+    }
+
+    // ABI calldata wrappers
+    fi = 0
+    while fi < ir_fn_cnt {
+        ib := BASE_IR_FN + fi * 8
+        pcnt := arena_get(ctx, ib + 3) >> 16
+        fl := arena_get(ctx, ib + 7) & 0xFFFF
+        if (fl & (ATTR_SHADER | ATTR_TEST)) == 0 {
+            evm_mark_lbl(inout out, inout lbl_ids, inout lbl_pcs, 2000 + fi)
+            out_push_u8(inout out, 0x50) // POP selector
+            mut pi: i64 = 0
+            while pi < pcnt {
+                evm_push_u64(inout out, 4 + pi * 32)
+                out_push_u8(inout out, 0x35) // CALLDATALOAD
+                evm_signext64(inout out)
+                evm_push_u64(inout out, 0x0100 + pi * 32)
+                out_push_u8(inout out, 0x52) // MSTORE
+                pi += 1
+            }
+            evm_push2_patch(inout out, inout patch_offs, inout patch_ids, 3000 + fi)
+            evm_push2_patch(inout out, inout patch_offs, inout patch_ids, 1000 + fi)
+            out_push_u8(inout out, 0x56) // JUMP
+            evm_mark_lbl(inout out, inout lbl_ids, inout lbl_pcs, 3000 + fi)
+            evm_push_u8(inout out, 0); out_push_u8(inout out, 0x52)
+            evm_push_u8(inout out, 32); evm_push_u8(inout out, 0); out_push_u8(inout out, 0xF3)
+        }
+        fi += 1
+    }
+
+    // Function bodies
+    fi = 0
+    while fi < ir_fn_cnt {
+        ib := BASE_IR_FN + fi * 8
+        ps := arena_get(ctx, ib + 3)
+        pcnt := ps >> 16
+        nslots := ps & 0xFFFF
+        ops_s := arena_get(ctx, ib + 4)
+        ops_e := arena_get(ctx, ib + 5)
+        nops := ops_e - ops_s
+        fl := arena_get(ctx, ib + 7) & 0xFFFF
+
+        if (fl & ATTR_SHADER) == 0 {
+            evm_mark_lbl(inout out, inout lbl_ids, inout lbl_pcs, 1000 + fi)
+            frame_bytes := (pcnt + nslots + nops) * 32
+
+            mut oi := ops_s
+            while oi < ops_e {
+                v_off := (pcnt + nslots + (oi - ops_s)) * 32
+                opc := ir_op_code(inout ctx, oi)
+                oa := ir_op_a(inout ctx, oi)
+                ob := ir_op_b(inout ctx, oi)
+
+                if opc == OP_PARAM {
+                    evm_fp_load(inout out, oa * 32)
+                    evm_fp_store(inout out, v_off)
+                } else if opc == OP_CONST_INT {
+                    evm_push_i64(inout out, ir_extra_get(inout ctx, oa))
+                    evm_fp_store(inout out, v_off)
+                } else if opc == OP_CONST_BOOL {
+                    evm_push_u8(inout out, oa)
+                    evm_fp_store(inout out, v_off)
+                } else if opc == OP_STORE_SLOT {
+                    evm_fp_load(inout out, (pcnt + nslots + (ob - ops_s)) * 32)
+                    evm_fp_store(inout out, (pcnt + oa) * 32)
+                } else if opc == OP_LOAD_SLOT {
+                    evm_fp_load(inout out, (pcnt + oa) * 32)
+                    evm_fp_store(inout out, v_off)
+                } else if opc == OP_NEG {
+                    evm_fp_load(inout out, (pcnt + nslots + (oa - ops_s)) * 32)
+                    evm_push_u8(inout out, 0)
+                    out_push_u8(inout out, 0x03) // SUB(0, a)
+                    evm_signext64(inout out)
+                    evm_fp_store(inout out, v_off)
+                } else if opc == OP_NOT {
+                    evm_fp_load(inout out, (pcnt + nslots + (oa - ops_s)) * 32)
+                    out_push_u8(inout out, 0x15) // ISZERO
+                    evm_fp_store(inout out, v_off)
+                } else if opc >= OP_ADD && opc <= OP_REM {
+                    evm_fp_load(inout out, (pcnt + nslots + (ob - ops_s)) * 32)
+                    evm_fp_load(inout out, (pcnt + nslots + (oa - ops_s)) * 32)
+                    if opc == OP_ADD { out_push_u8(inout out, 0x01) }
+                    else if opc == OP_SUB { out_push_u8(inout out, 0x03) }
+                    else if opc == OP_MUL { out_push_u8(inout out, 0x02) }
+                    else if opc == OP_DIV { out_push_u8(inout out, 0x05) }
+                    else { out_push_u8(inout out, 0x07) }
+                    evm_signext64(inout out)
+                    evm_fp_store(inout out, v_off)
+                } else if opc == OP_BITAND || opc == OP_BITOR || opc == OP_BITXOR {
+                    evm_fp_load(inout out, (pcnt + nslots + (ob - ops_s)) * 32)
+                    evm_fp_load(inout out, (pcnt + nslots + (oa - ops_s)) * 32)
+                    if opc == OP_BITAND { out_push_u8(inout out, 0x16) }
+                    else if opc == OP_BITOR { out_push_u8(inout out, 0x17) }
+                    else { out_push_u8(inout out, 0x18) }
+                    evm_signext64(inout out)
+                    evm_fp_store(inout out, v_off)
+                } else if opc == OP_SHL {
+                    evm_fp_load(inout out, (pcnt + nslots + (oa - ops_s)) * 32)
+                    evm_fp_load(inout out, (pcnt + nslots + (ob - ops_s)) * 32)
+                    evm_push_u8(inout out, 63); out_push_u8(inout out, 0x16)
+                    out_push_u8(inout out, 0x1B) // SHL
+                    evm_signext64(inout out)
+                    evm_fp_store(inout out, v_off)
+                } else if opc == OP_SHR {
+                    evm_fp_load(inout out, (pcnt + nslots + (oa - ops_s)) * 32)
+                    out_push_u8(inout out, 0x67) // PUSH8 0xFFFF_FFFF_FFFF_FFFF
+                    mut mi: i64 = 0
+                    while mi < 8 { out_push_u8(inout out, 0xFF); mi += 1 }
+                    out_push_u8(inout out, 0x16)
+                    evm_fp_load(inout out, (pcnt + nslots + (ob - ops_s)) * 32)
+                    evm_push_u8(inout out, 63); out_push_u8(inout out, 0x16)
+                    out_push_u8(inout out, 0x1C) // SHR
+                    evm_signext64(inout out)
+                    evm_fp_store(inout out, v_off)
+                } else if opc >= OP_EQ && opc <= OP_GE {
+                    evm_fp_load(inout out, (pcnt + nslots + (ob - ops_s)) * 32)
+                    evm_fp_load(inout out, (pcnt + nslots + (oa - ops_s)) * 32)
+                    if opc == OP_EQ { out_push_u8(inout out, 0x14) }
+                    else if opc == OP_NEQ { out_push_u8(inout out, 0x14); out_push_u8(inout out, 0x15) }
+                    else if opc == OP_LT { out_push_u8(inout out, 0x12) }
+                    else if opc == OP_GT { out_push_u8(inout out, 0x13) }
+                    else if opc == OP_LE { out_push_u8(inout out, 0x13); out_push_u8(inout out, 0x15) }
+                    else { out_push_u8(inout out, 0x12); out_push_u8(inout out, 0x15) }
+                    evm_fp_store(inout out, v_off)
+                } else if opc == OP_ARENA_NEW {
+                    evm_heap_alloc(inout out, 2 + oa)
+                    out_push_u8(inout out, 0x80); evm_push_u8(inout out, 0); out_push_u8(inout out, 0x90); out_push_u8(inout out, 0x52) // [base+0] = 0
+                    out_push_u8(inout out, 0x80); evm_push_i64(inout out, oa); out_push_u8(inout out, 0x90); evm_push_u8(inout out, 32); out_push_u8(inout out, 0x01); out_push_u8(inout out, 0x52) // [base+32] = cap
+                    evm_fp_store(inout out, v_off)
+                } else if opc == OP_ARRAY_ADDR {
+                    mut aw := oa
+                    if aw < 1 { aw = 1 }
+                    evm_heap_alloc(inout out, aw)
+                    evm_fp_store(inout out, v_off)
+                } else if opc == OP_MEM_LOAD {
+                    evm_fp_load(inout out, (pcnt + nslots + (oa - ops_s)) * 32)
+                    evm_fp_load(inout out, (pcnt + nslots + (ob - ops_s)) * 32)
+                    evm_push_u8(inout out, 5); out_push_u8(inout out, 0x1B); out_push_u8(inout out, 0x01); out_push_u8(inout out, 0x51)
+                    evm_fp_store(inout out, v_off)
+                } else if opc == OP_MEM_STORE {
+                    idx_op := ir_extra_get(inout ctx, ob)
+                    val_op := ir_extra_get(inout ctx, ob + 1)
+                    evm_fp_load(inout out, (pcnt + nslots + (val_op - ops_s)) * 32)
+                    evm_fp_load(inout out, (pcnt + nslots + (oa - ops_s)) * 32)
+                    evm_fp_load(inout out, (pcnt + nslots + (idx_op - ops_s)) * 32)
+                    evm_push_u8(inout out, 5); out_push_u8(inout out, 0x1B); out_push_u8(inout out, 0x01); out_push_u8(inout out, 0x52)
+                } else if opc == OP_LABEL {
+                    evm_mark_lbl(inout out, inout lbl_ids, inout lbl_pcs, 10000 + fi * 512 + oa)
+                } else if opc == OP_JUMP {
+                    evm_push2_patch(inout out, inout patch_offs, inout patch_ids, 10000 + fi * 512 + oa)
+                    out_push_u8(inout out, 0x56)
+                } else if opc == OP_BRZ {
+                    evm_fp_load(inout out, (pcnt + nslots + (oa - ops_s)) * 32)
+                    out_push_u8(inout out, 0x15) // ISZERO
+                    evm_push2_patch(inout out, inout patch_offs, inout patch_ids, 10000 + fi * 512 + ob)
+                    out_push_u8(inout out, 0x57) // JUMPI
+                } else if opc == OP_RET {
+                    evm_fp_load(inout out, (pcnt + nslots + (oa - ops_s)) * 32)
+                    out_push_u8(inout out, 0x90) // SWAP1
+                    out_push_u8(inout out, 0x56) // JUMP
+                } else if opc == OP_RET_VOID {
+                    evm_push_u8(inout out, 0)
+                    out_push_u8(inout out, 0x90)
+                    out_push_u8(inout out, 0x56)
+                } else if opc == OP_CALL {
+                    ch := ir_extra_get(inout ctx, oa)
+                    acnt := ob
+                    if ch == H_ARENA_PUSH && acnt == 2 {
+                        a0 := ir_extra_get(inout ctx, oa + 1)
+                        a1 := ir_extra_get(inout ctx, oa + 2)
+                        evm_fp_load(inout out, (pcnt + nslots + (a0 - ops_s)) * 32) // [base]
+                        out_push_u8(inout out, 0x80); out_push_u8(inout out, 0x51) // [base, len]
+                        // Store val at `[base + 64 + len*32]`
+                        evm_fp_load(inout out, (pcnt + nslots + (a1 - ops_s)) * 32) // [base, len, val]
+                        out_push_u8(inout out, 0x81); evm_push_u8(inout out, 5); out_push_u8(inout out, 0x1B) // [base, len, val, len*32]
+                        evm_push_u8(inout out, 64); out_push_u8(inout out, 0x01)
+                        out_push_u8(inout out, 0x83); out_push_u8(inout out, 0x01); out_push_u8(inout out, 0x52) // [base, len]
+                        // `[base] = len + 1`
+                        out_push_u8(inout out, 0x80); evm_push_u8(inout out, 1); out_push_u8(inout out, 0x01) // [base, len, len+1]
+                        out_push_u8(inout out, 0x82); out_push_u8(inout out, 0x52) // [base, len]
+                        out_push_u8(inout out, 0x90); out_push_u8(inout out, 0x50) // [len]
+                        evm_fp_store(inout out, v_off)
+                    } else if ch == H_ARENA_GET && acnt == 2 {
+                        a0 := ir_extra_get(inout ctx, oa + 1)
+                        a1 := ir_extra_get(inout ctx, oa + 2)
+                        evm_fp_load(inout out, (pcnt + nslots + (a0 - ops_s)) * 32)
+                        evm_fp_load(inout out, (pcnt + nslots + (a1 - ops_s)) * 32)
+                        evm_push_u8(inout out, 5); out_push_u8(inout out, 0x1B); evm_push_u8(inout out, 64); out_push_u8(inout out, 0x01); out_push_u8(inout out, 0x01); out_push_u8(inout out, 0x51)
+                        evm_fp_store(inout out, v_off)
+                    } else if ch == H_ARENA_SET && acnt == 3 {
+                        a0 := ir_extra_get(inout ctx, oa + 1)
+                        a1 := ir_extra_get(inout ctx, oa + 2)
+                        a2 := ir_extra_get(inout ctx, oa + 3)
+                        evm_fp_load(inout out, (pcnt + nslots + (a2 - ops_s)) * 32)
+                        evm_fp_load(inout out, (pcnt + nslots + (a0 - ops_s)) * 32)
+                        evm_fp_load(inout out, (pcnt + nslots + (a1 - ops_s)) * 32)
+                        evm_push_u8(inout out, 5); out_push_u8(inout out, 0x1B); evm_push_u8(inout out, 64); out_push_u8(inout out, 0x01); out_push_u8(inout out, 0x01); out_push_u8(inout out, 0x52)
+                    } else if ch == H_ARENA_LEN && acnt == 1 {
+                        a0 := ir_extra_get(inout ctx, oa + 1)
+                        evm_fp_load(inout out, (pcnt + nslots + (a0 - ops_s)) * 32)
+                        out_push_u8(inout out, 0x51)
+                        evm_fp_store(inout out, v_off)
+                    } else if ch == H_ARENA_CAP && acnt == 1 {
+                        a0 := ir_extra_get(inout ctx, oa + 1)
+                        evm_fp_load(inout out, (pcnt + nslots + (a0 - ops_s)) * 32)
+                        evm_push_u8(inout out, 32); out_push_u8(inout out, 0x01); out_push_u8(inout out, 0x51)
+                        evm_fp_store(inout out, v_off)
+                    } else if ch == H_ARENA_RESET && acnt == 1 {
+                        a0 := ir_extra_get(inout ctx, oa + 1)
+                        evm_push_u8(inout out, 0)
+                        evm_fp_load(inout out, (pcnt + nslots + (a0 - ops_s)) * 32)
+                        out_push_u8(inout out, 0x52)
+                    } else if ch == H_PRINT_I64 && acnt == 1 {
+                        // Emit EVM `LOG0(0, 32)` event log with value at `M[0]`!
+                        a0 := ir_extra_get(inout ctx, oa + 1)
+                        evm_fp_load(inout out, (pcnt + nslots + (a0 - ops_s)) * 32)
+                        evm_push_u8(inout out, 0); out_push_u8(inout out, 0x52)
+                        evm_push_u8(inout out, 32); evm_push_u8(inout out, 0); out_push_u8(inout out, 0xA0)
+                    } else {
+                        mut callee_fi: i64 = -1
+                        mut cf: i64 = 0
+                        while cf < ir_fn_cnt {
+                            if arena_get(ctx, BASE_IR_FN + cf * 8) == ch {
+                                callee_fi = cf
+                                break
+                            }
+                            cf += 1
+                        }
+                        if callee_fi >= 0 {
+                            ret_seq += 1
+                            ret_id := 500000 + ret_seq
+                            evm_push2_patch(inout out, inout patch_offs, inout patch_ids, ret_id)
+                            mut ai: i64 = 0
+                            while ai < acnt {
+                                arg_op := ir_extra_get(inout ctx, oa + 1 + ai)
+                                evm_fp_load(inout out, (pcnt + nslots + (arg_op - ops_s)) * 32)
+                                evm_push_u8(inout out, 0x20); out_push_u8(inout out, 0x51)
+                                evm_push_u64(inout out, frame_bytes + ai * 32)
+                                out_push_u8(inout out, 0x01); out_push_u8(inout out, 0x52)
+                                ai += 1
+                            }
+                            if frame_bytes > 0 {
+                                evm_push_u8(inout out, 0x20); out_push_u8(inout out, 0x51)
+                                evm_push_u64(inout out, frame_bytes); out_push_u8(inout out, 0x01)
+                                evm_push_u8(inout out, 0x20); out_push_u8(inout out, 0x52)
+                            }
+                            evm_push2_patch(inout out, inout patch_offs, inout patch_ids, 1000 + callee_fi)
+                            out_push_u8(inout out, 0x56) // JUMP
+                            evm_mark_lbl(inout out, inout lbl_ids, inout lbl_pcs, ret_id)
+                            if frame_bytes > 0 {
+                                evm_push_u64(inout out, frame_bytes)
+                                evm_push_u8(inout out, 0x20); out_push_u8(inout out, 0x51)
+                                out_push_u8(inout out, 0x03) // FP - frame_bytes
+                                evm_push_u8(inout out, 0x20); out_push_u8(inout out, 0x52)
+                            }
+                            evm_fp_store(inout out, v_off)
+                        }
+                    }
+                }
+                oi += 1
+            }
+        }
+        fi += 1
+    }
+
+    // Backpatch all `PUSH2` jump targets
+    mut pi: i64 = 0
+    while pi < arena_len(patch_offs) {
+        poff := arena_get(patch_offs, pi)
+        tid := arena_get(patch_ids, pi)
+        mut tpc: i64 = -1
+        mut lk: i64 = 0
+        while lk < arena_len(lbl_ids) {
+            if arena_get(lbl_ids, lk) == tid {
+                tpc = arena_get(lbl_pcs, lk)
+                break
+            }
+            lk += 1
+        }
+        if tpc >= 0 {
+            arena_set(inout out, poff, (tpc >> 8) & 0xFF)
+            arena_set(inout out, poff + 1, tpc & 0xFF)
+        }
+        pi += 1
+    }
+
+    return arena_len(out)
+}

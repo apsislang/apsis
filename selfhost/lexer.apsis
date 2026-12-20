@@ -1,7 +1,12 @@
-// Stage-1 Self-Hosted Apsis Lexer (`selfhost/lexer.apsis`)
-// Tokenizes raw UTF-8 source bytes from a linear `~Arena` into parallel SoA token arenas
-// (`kinds` + `vals`, where identifiers carry their 63-bit FNV-1a symbol hash).
+// Stage-2 Self-Hosted Full Surface Lexer, `@literal` Validator & Shared SoA Schema (`selfhost/lexer.apsis`)
+//
+// Tokenizes the complete Apsis surface grammar (shebangs, `//` and nested `/* ... */` comments,
+// all 48 canonical + polyglot keywords, 62 operators & delimiters, decimal/hex/octal/binary ints
+// with `_` separators & SI unit suffixes, IEEE-754 binary64 floats, Unicode `char` scalars,
+// imaginary literals, loop labels, string literals, and all 10 compile-time `@literal` domains)
+// into a zero-heap 3-word-per-token `~Arena` (`kind`, `val_or_hash`, `(src_off << 20) | byte_len`).
 
+// --- Token Kinds ---
 const TOK_EOF: i64 = 0
 const TOK_INT: i64 = 1
 const TOK_IDENT: i64 = 2
@@ -11,6 +16,8 @@ const TOK_MUT: i64 = 5
 const TOK_IF: i64 = 6
 const TOK_ELSE: i64 = 7
 const TOK_WHILE: i64 = 8
+const TOK_FLOAT: i64 = 9
+
 const TOK_LPAREN: i64 = 10
 const TOK_RPAREN: i64 = 11
 const TOK_LBRACE: i64 = 12
@@ -38,6 +45,406 @@ const TOK_COMMA: i64 = 33
 const TOK_SEMI: i64 = 34
 const TOK_PLUSEQ: i64 = 35
 const TOK_MINUSEQ: i64 = 36
+const TOK_LBRACKET: i64 = 37
+const TOK_RBRACKET: i64 = 38
+const TOK_DOT: i64 = 39
+const TOK_DOTDOT: i64 = 40
+const TOK_DOTDOTEQ: i64 = 41
+const TOK_COLONCOLON: i64 = 42
+const TOK_FATARROW: i64 = 43
+const TOK_PIPEGT: i64 = 44
+const TOK_PERCENT: i64 = 45
+const TOK_AMPAMP: i64 = 46
+const TOK_PIPEPIPE: i64 = 47
+const TOK_BANG: i64 = 48
+const TOK_QUESTION: i64 = 49
+
+const TOK_AT: i64 = 50
+const TOK_HASHLBRACKET: i64 = 51
+const TOK_TILDE: i64 = 52
+const TOK_DOLLAR: i64 = 53
+const TOK_STAREQ: i64 = 54
+const TOK_SLASHEQ: i64 = 55
+const TOK_AMPEQ: i64 = 56
+const TOK_PIPEEQ: i64 = 57
+const TOK_CARETEQ: i64 = 58
+const TOK_SHLEQ: i64 = 59
+const TOK_SHREQ: i64 = 60
+const TOK_PLUSPCT: i64 = 61
+const TOK_MINUSPCT: i64 = 62
+const TOK_STARPCT: i64 = 63
+const TOK_PLUSPIPE: i64 = 64
+const TOK_MINUSPIPE: i64 = 65
+const TOK_STARPIPE: i64 = 66
+const TOK_DOTPLUS: i64 = 67
+const TOK_DOTMINUS: i64 = 68
+const TOK_DOTSTAR: i64 = 69
+const TOK_DOTSLASH: i64 = 70
+const TOK_BANGIN: i64 = 71
+const TOK_STR: i64 = 72
+const TOK_CHAR: i64 = 73
+const TOK_LABEL: i64 = 74
+const TOK_IMAG_INT: i64 = 75
+const TOK_IMAG_FLOAT: i64 = 76
+const TOK_ERR: i64 = 77
+
+const TOK_IMPORT: i64 = 80
+const TOK_CONST: i64 = 81
+const TOK_UNIT: i64 = 82
+const TOK_SPACE: i64 = 83
+const TOK_DISTINCT: i64 = 84
+const TOK_LINEAR: i64 = 85
+const TOK_DYN: i64 = 86
+const TOK_TYPE: i64 = 87
+const TOK_ENUM: i64 = 88
+const TOK_TRAIT: i64 = 89
+const TOK_IMPL: i64 = 90
+const TOK_FOR: i64 = 91
+const TOK_GHOST: i64 = 92
+const TOK_INOUT: i64 = 93
+const TOK_TAKE: i64 = 94
+const TOK_DEFER: i64 = 95
+const TOK_ERRDEFER: i64 = 96
+const TOK_OKDEFER: i64 = 97
+const TOK_GUARD: i64 = 98
+const TOK_WITH: i64 = 99
+const TOK_WHERE: i64 = 100
+const TOK_REQUIRES: i64 = 101
+const TOK_ENSURES: i64 = 102
+const TOK_DECREASES: i64 = 103
+const TOK_INVARIANT: i64 = 104
+const TOK_IN: i64 = 105
+const TOK_MATCH: i64 = 106
+const TOK_BREAK: i64 = 107
+const TOK_CONTINUE: i64 = 108
+const TOK_HANDLE: i64 = 109
+const TOK_TRUE: i64 = 110
+const TOK_FALSE: i64 = 111
+const TOK_PUB: i64 = 112
+const TOK_LET: i64 = 113
+const TOK_STATIC: i64 = 114
+const TOK_CALC: i64 = 115
+const TOK_COND: i64 = 116
+const TOK_COMPTIME: i64 = 117
+const TOK_OR: i64 = 118
+const TOK_ALLOW: i64 = 119
+
+// --- 63-bit FNV-1a Canonical Identifier & Keyword Hashes ---
+const H_UNDERSCORE: i64 = 36342608503257322
+const H_FN: i64 = 3757225044173056469
+const H_RETURN: i64 = 7817274603376359359
+const H_MUT: i64 = 8173535072365103033
+const H_IF: i64 = 3759758438519303686
+const H_ELSE: i64 = 6986203874260376560
+const H_WHILE: i64 = 1131526030763632846
+const H_IMPORT: i64 = 4001142214132142292
+const H_USE: i64 = 1726137221608752372
+const H_CONST: i64 = 4887282045619786196
+const H_UNIT: i64 = 6749571354727881223
+const H_SPACE: i64 = 5341375888893403781
+const H_DISTINCT: i64 = 4893989447804165261
+const H_LINEAR: i64 = 4806041327945225408
+const H_DYN: i64 = 5791918103063144560
+const H_TYPE: i64 = 4091324966369751373
+const H_STRUCT: i64 = 2699577249409187360
+const H_ENUM: i64 = 7721435483287105536
+const H_TRAIT: i64 = 5664252865235213483
+const H_IMPL: i64 = 6712306731223135927
+const H_FOR: i64 = 6528275667764872080
+const H_GHOST: i64 = 2131060283488076752
+const H_INOUT: i64 = 7059128714328147938
+const H_TAKE: i64 = 5108658969341300822
+const H_DEFER: i64 = 7079435151809313595
+const H_ERRDEFER: i64 = 5650051185274807472
+const H_OKDEFER: i64 = 5661227457137922233
+const H_GUARD: i64 = 3970498099663692142
+const H_WITH: i64 = 6154874622854233705
+const H_WHERE: i64 = 5239471097433035864
+const H_REQUIRES: i64 = 2798328529195674197
+const H_ENSURES: i64 = 7169146450205127500
+const H_DECREASES: i64 = 5562581465008815286
+const H_INVARIANT: i64 = 5042719470990343039
+const H_IN: i64 = 3759758438653524638
+const H_MATCH: i64 = 1264395712148287382
+const H_BREAK: i64 = 583631972382048632
+const H_CONTINUE: i64 = 4327533708110364228
+const H_HANDLE: i64 = 6089536591624129491
+const H_TRUE: i64 = 1047381905905947109
+const H_FALSE: i64 = 1323724271025297752
+const H_PUB: i64 = 3380404258673427428
+const H_LET: i64 = 8571833127262684154
+const H_STATIC: i64 = 6106583701826617915
+const H_CALC: i64 = 1336767432558219988
+const H_COND: i64 = 4777601102721862909
+const H_COMPTIME: i64 = 5713523908110451019
+const H_OR: i64 = 3759195463399778692
+const H_ALLOW: i64 = 8837098009921693746
+
+const H_MAIN: i64 = 2400841556523278856
+const H_SELF: i64 = 7680513515439497847
+const H_SELF_TY: i64 = 7737592451837821335
+const H_RESULT: i64 = 4720909077045540388
+const H_OLD: i64 = 8907922218444102614
+const H_NOW: i64 = 13883551186524919
+const H_LENGTH: i64 = 6445657405585896981
+const H_LEN: i64 = 8571833126826466060
+const H_AT: i64 = 3757506531833484680
+const H_ISAT: i64 = 2314595852669457464
+const H_SPECS: i64 = 3944099677875242935
+
+const H_I64: i64 = 354476461863412326
+const H_I32: i64 = 355883905534391461
+const H_I16: i64 = 355320927864668379
+const H_I8: i64 = 3759758440029289396
+const H_U64: i64 = 1708966423972996882
+const H_U32: i64 = 1708121958441514161
+const H_U16: i64 = 1707558980369128223
+const H_U8: i64 = 3760884393489642232
+const H_I128: i64 = 4869265127691482573
+const H_U128: i64 = 2767628918827183601
+const H_USIZE: i64 = 6227633754154498657
+const H_ISIZE: i64 = 980521217394868605
+const H_F64: i64 = 6508289983743482603
+const H_F32: i64 = 6506882542354259652
+const H_BOOL: i64 = 6191328345621566781
+const H_CHAR: i64 = 3720354821271454493
+const H_STR: i64 = 2092686162343127344
+const H_VOID: i64 = 5512095934381912671
+const H_NEVER: i64 = 159046955593977993
+
+const H_ARENA: i64 = 3723284531372515976
+const H_LAMPORTS: i64 = 8154367487782306667
+const H_TX: i64 = 3752158249474174433
+const H_QUBIT: i64 = 1428780985460249110
+const H_BUDGET: i64 = 3130751333730475432
+const H_GRANT: i64 = 6529170393911056653
+const H_OPTION: i64 = 3527510117230861492
+const H_RESULT_TY: i64 = 1287261674881609796
+const H_SOME: i64 = 573822716609390737
+const H_NONE: i64 = 6025866192572381179
+const H_OK: i64 = 3750187830499116495
+const H_ERR: i64 = 3846659218750600140
+const H_CLAIM: i64 = 6454857852046541327
+const H_UNTRUSTED: i64 = 5784990869653625305
+const H_SECRET: i64 = 2367011833259221809
+const H_POSE: i64 = 6699140295265056420
+const H_POINT3: i64 = 9026873728607207462
+const H_VEC3: i64 = 7609354466256246402
+const H_TENSOR: i64 = 3679110579793969732
+const H_GRID: i64 = 3722117770179208881
+const H_MATRIX: i64 = 4080189690690502924
+const H_SLICE: i64 = 4827864607601270257
+const H_BOUNDEDVEC: i64 = 3706106872930669120
+const H_FIN: i64 = 4841978029514112186
+const H_FIXED: i64 = 8501753383041578649
+const H_SIMD_TY: i64 = 9136839082955140592
+const H_BITSET: i64 = 1482819925638672608
+const H_COMPLEX: i64 = 3439687538858719319
+const H_QUATERNION: i64 = 2413286133864836269
+
+const H_M: i64 = 36342608402591608
+const H_S: i64 = 36342608637478274
+const H_MS: i64 = 3758632483263745617
+const H_US: i64 = 3760884394479521753
+const H_KG: i64 = 3760321414528042487
+const H_A: i64 = 36342607798597324
+const H_K: i64 = 36342607966373514
+const H_V: i64 = 36342608050261609
+const H_W: i64 = 36342608033483990
+const H_J: i64 = 36342607983151133
+const H_N: i64 = 36342607916040657
+const H_HZ: i64 = 3751032293832731127
+const H_B: i64 = 36342607848930181
+const H_RAD: i64 = 4111695034179331944
+
+const H_WORLD: i64 = 5324603898393062707
+const H_BODY: i64 = 1136944137187758229
+const H_CAMERA: i64 = 319792552797305710
+const H_LIDAR: i64 = 5074943205263888661
+const H_IMU: i64 = 7872691133815576826
+
+const H_TOTAL: i64 = 349862177677546237
+const H_TEST: i64 = 6499179459110793701
+const H_BENCH: i64 = 1338690390977330873
+const H_FUZZ: i64 = 1296939827978023136
+const H_LEMMA: i64 = 3130955862835410523
+const H_SHADER: i64 = 5755173696983356776
+const H_KERNEL: i64 = 3903117338309709528
+const H_ENVELOPE: i64 = 6004088658772141909
+const H_PROFILE: i64 = 4886469183869864686
+const H_LAYOUT: i64 = 336526934609591551
+const H_ENDIAN: i64 = 3593530753475232210
+const H_SOA: i64 = 3774761475000120770
+const H_SIMD_ATTR: i64 = 9007699095028742352
+const H_UNROLL: i64 = 404463329618595029
+const H_PROPERTY: i64 = 1095067590062179016
+const H_STATIC_ASSERT: i64 = 837823646928368606
+const H_NO_AMBIENT_EFFECTS: i64 = 7796508239707965700
+
+const H_FS: i64 = 3748217411440170462
+const H_IO: i64 = 3750750806155525297
+const H_NET: i64 = 7549831997823396088
+const H_DB: i64 = 3747654434659661187
+const H_CLOCK: i64 = 4410174441034580221
+const H_SENSOR: i64 = 3882183077808156827
+const H_ACTUATOR: i64 = 8115547916172759606
+const H_INFER: i64 = 4589969533525861759
+const H_QPU: i64 = 1374906838511916355
+const H_GPU: i64 = 4517711453407807541
+const H_ALLOC: i64 = 3917638662429158582
+const H_MMIO: i64 = 3548464494056205191
+const H_PURE: i64 = 6340473031521458435
+
+const H_DNA: i64 = 5797266384768127666
+const H_RNA: i64 = 4113665452651061312
+const H_HEX: i64 = 671424338917104970
+const H_SQL: i64 = 3776450405945642879
+const H_IP: i64 = 3759758438821300828
+const H_IPV6: i64 = 1186759190343630584
+const H_UUID: i64 = 7446579620902229042
+const H_JSON: i64 = 7776668855948124739
+const H_SEMVER: i64 = 347244871934771901
+const H_REGEX: i64 = 8331551304740442232
+const H_SMILES: i64 = 4068276151121240756
+
+const H_MATMUL: i64 = 1211244139312984073
+const H_TRANSPOSE: i64 = 1497382682448987072
+const H_DOT: i64 = 5796984897023811360
+const H_VERIFY: i64 = 8619220659275180324
+const H_VERIFY_OR: i64 = 4612869496034070568
+const H_SANITIZE: i64 = 3915177497527654002
+const H_DECLASSIFY: i64 = 2025998156336540372
+const H_CONSUME_LINEAR: i64 = 6611219038359149547
+const H_ASSERT: i64 = 5199311102904982651
+const H_GHOST_ASSERT: i64 = 2189376385808561811
+const H_UNREACHABLE: i64 = 1469442769547043313
+const H_PROOF_HOLE: i64 = 1387687271027001224
+const H_TODO: i64 = 8544707337382332285
+const H_FIELDS_OF: i64 = 2523578454577603372
+const H_TYPEOF: i64 = 4071792929512925344
+
+const H_MAP: i64 = 8176912935497691057
+const H_FILTER: i64 = 5174066054516795511
+const H_FOLD: i64 = 4660082672718222858
+const H_SUM: i64 = 3777576357912787624
+const H_COUNT: i64 = 7928973198089117172
+const H_ANY: i64 = 6848601404645961805
+const H_ALL: i64 = 6848038428503002052
+const H_TAKE_WHILE: i64 = 2101141280379535004
+const H_DROP_WHILE: i64 = 3277293189686102658
+
+const H_CLAMP_I64: i64 = 4933354524898399634
+const H_I64_TO_F64: i64 = 2035156664701840389
+const H_F64_TO_I64: i64 = 8067253020526943831
+const H_PRINT_I64: i64 = 7871409041421746998
+const H_PRINT_STR: i64 = 350216174987578368
+const H_SOL_LOG_64: i64 = 7569921633420378847
+
+const H_ARENA_NEW: i64 = 4207911836352570657
+const H_ARENA_PUSH: i64 = 387063652585253517
+const H_ARENA_GET: i64 = 1107389583316442663
+const H_ARENA_SET: i64 = 6303322265780665971
+const H_ARENA_LEN: i64 = 3491258464572392508
+const H_ARENA_CAP: i64 = 2487776488771790027
+const H_ARENA_RESET: i64 = 3605356182931983120
+const H_ARENA_FREE: i64 = 8338218475966712267
+
+const H_FS_EXISTS: i64 = 759400550883019075
+const H_FS_WRITE_STR: i64 = 9051595630927918402
+const H_FS_READ_LEN: i64 = 6498743871937247423
+const H_FS_READ_BYTE: i64 = 7418997407693525618
+const H_FS_READ_ARENA_U8: i64 = 7881116902455689517
+const H_FS_WRITE_ARENA_U32: i64 = 8638804329936853911
+const H_FS_WRITE_ARENA_U8: i64 = 5579862155466038922
+const H_FS_READ_PATH_ARENA_U8: i64 = 4978393352891469141
+const H_FS_WRITE_PATH_ARENA_U8: i64 = 8844855399881491356
+const H_CLI_ARGC: i64 = 5463102587213889395
+const H_CLI_ARG_ARENA_U8: i64 = 7211782147954183958
+
+const H_ALLOC_ZERO_QUBIT: i64 = 913754837918263275
+const H_H_GATE: i64 = 905668505764668239
+const H_X_GATE: i64 = 7676342910525187551
+const H_Y_GATE: i64 = 9049205601698621590
+const H_Z_GATE: i64 = 6213863299229096297
+const H_S_GATE: i64 = 7301805297401751520
+const H_T_GATE: i64 = 7309860778176557811
+const H_RX_GATE: i64 = 5362007543547390095
+const H_RY_GATE: i64 = 7407520413176595654
+const H_RZ_GATE: i64 = 7714709616262028121
+const H_CNOT_GATE: i64 = 5576829022068747111
+const H_CZ_GATE: i64 = 4258765065856693810
+const H_UNCOMPUTE_ZERO_QUBIT: i64 = 566367247093423200
+const H_MEASURE_Z_EXPECTATION: i64 = 1275620896444734683
+
+const H_STD: i64 = 3777294869430256082
+const H_UNITS: i64 = 6309650618711057564
+const H_CORE: i64 = 4780978965636341886
+const H_MATH: i64 = 2399997088710039951
+const H_BITS: i64 = 6842957871142023033
+const H_CHAIN: i64 = 5093444220945212374
+
+// --- Shared Partitioned SoA `ctx` Arena Offsets (`256,000` words) ---
+const CTX_TOK_POS: i64 = 0
+const CTX_TOK_CNT: i64 = 1
+const CTX_DIAG_CODE: i64 = 2
+const CTX_DIAG_CNT: i64 = 3
+const CTX_AST_CNT: i64 = 4
+const CTX_LIST_CNT: i64 = 5
+const CTX_CONST_CNT: i64 = 6
+const CTX_TY_CNT: i64 = 7
+const CTX_STRUCT_CNT: i64 = 8
+const CTX_FIELD_CNT: i64 = 9
+const CTX_UNIT_CNT: i64 = 10
+const CTX_SPACE_CNT: i64 = 11
+const CTX_FN_CNT: i64 = 12
+const CTX_LOCAL_CNT: i64 = 13
+const CTX_LEMMA_CNT: i64 = 14
+const CTX_HAS_FLOATS: i64 = 15
+const CTX_HAS_HOST_EFF: i64 = 16
+const CTX_HAS_CYCLE: i64 = 17
+const CTX_CUR_FN: i64 = 18
+const CTX_DEFER_CNT: i64 = 19
+const CTX_LOOP_DEPTH: i64 = 20
+const CTX_IR_FN_CNT: i64 = 21
+const CTX_IR_BB_CNT: i64 = 22
+const CTX_IR_OP_CNT: i64 = 23
+const CTX_IR_EXTRA_CNT: i64 = 24
+const CTX_ROOT_START: i64 = 25
+const CTX_ROOT_LEN: i64 = 26
+const CTX_SMT_NODE_CNT: i64 = 27
+const CTX_SMT_CC_CNT: i64 = 28
+const CTX_SMT_UNSAT: i64 = 29
+const CTX_MAX_STACK_LIMIT: i64 = 30
+
+const BASE_AST: i64 = 64
+const BASE_LIST: i64 = 1760064
+const BASE_CONST: i64 = 2260064
+const BASE_TY: i64 = 2272352
+const BASE_STRUCT: i64 = 2288736
+const BASE_FIELD: i64 = 2292832
+const BASE_UNIT: i64 = 2309216
+const BASE_SPACE: i64 = 2309280
+const BASE_FN: i64 = 2309344
+const BASE_LOCAL: i64 = 2319584
+const BASE_SMT_DBM: i64 = 2325728
+const BASE_SMT_NODES: i64 = 2327024
+const BASE_SMT_CC: i64 = 2327168
+const BASE_SMT_IV: i64 = 2327360
+const BASE_DEFER: i64 = 2327488
+const BASE_LOOP: i64 = 2327744
+const BASE_LEMMA: i64 = 2328000
+const BASE_IR_FN: i64 = 2328256
+const BASE_IR_BB: i64 = 2336448
+const BASE_IR_OP: i64 = 2352832
+const BASE_IR_EXTRA: i64 = 3252832
+const CTX_TOTAL_WORDS: i64 = 3800000
+
+fn ctx_emit_diag(inout ctx: ~Arena, code: i64) {
+    if arena_get(ctx, CTX_DIAG_CODE) == 0 {
+        arena_set(inout ctx, CTX_DIAG_CODE, code)
+    }
+    arena_set(inout ctx, CTX_DIAG_CNT, arena_get(ctx, CTX_DIAG_CNT) + 1)
+}
 
 fn is_space(ch: i64) -> bool {
     return ch == 32 || ch == 9 || ch == 10 || ch == 13
@@ -75,139 +482,724 @@ fn hash_bytes(inout src: ~Arena, start: i64, end: i64) -> i64 {
     return h
 }
 
-fn match_kw2(inout src: ~Arena, start: i64, c0: i64, c1: i64) -> bool {
-    return arena_get(src, start) == c0 && arena_get(src, start + 1) == c1
+fn pack_span(off: i64, len: i64) -> i64 {
+    mut clen := len
+    if clen > 1048575 { clen = 1048575 }
+    if clen < 0 { clen = 0 }
+    return (off << 20) | clen
 }
 
-fn match_kw3(inout src: ~Arena, start: i64, c0: i64, c1: i64, c2: i64) -> bool {
-    return arena_get(src, start) == c0
-        && arena_get(src, start + 1) == c1
-        && arena_get(src, start + 2) == c2
+fn span_off(sp: i64) -> i64 {
+    return sp >> 20
 }
 
-fn match_kw4(inout src: ~Arena, start: i64, c0: i64, c1: i64, c2: i64, c3: i64) -> bool {
-    return arena_get(src, start) == c0
-        && arena_get(src, start + 1) == c1
-        && arena_get(src, start + 2) == c2
-        && arena_get(src, start + 3) == c3
+fn span_len(sp: i64) -> i64 {
+    return sp & 1048575
 }
 
-fn match_kw5(inout src: ~Arena, start: i64, c0: i64, c1: i64, c2: i64, c3: i64, c4: i64) -> bool {
-    return arena_get(src, start) == c0
-        && arena_get(src, start + 1) == c1
-        && arena_get(src, start + 2) == c2
-        && arena_get(src, start + 3) == c3
-        && arena_get(src, start + 4) == c4
-}
-
-fn match_kw6(inout src: ~Arena, start: i64, c0: i64, c1: i64, c2: i64, c3: i64, c4: i64, c5: i64) -> bool {
-    return arena_get(src, start) == c0
-        && arena_get(src, start + 1) == c1
-        && arena_get(src, start + 2) == c2
-        && arena_get(src, start + 3) == c3
-        && arena_get(src, start + 4) == c4
-        && arena_get(src, start + 5) == c5
-}
-
-fn classify_ident(inout src: ~Arena, start: i64, end: i64) -> i64 {
-    len := end - start
-    // "fn" = 102, 110
-    if len == 2 && match_kw2(inout src, start, 102, 110) { return TOK_FN }
-    // "if" = 105, 102
-    if len == 2 && match_kw2(inout src, start, 105, 102) { return TOK_IF }
-    // "mut" = 109, 117, 116
-    if len == 3 && match_kw3(inout src, start, 109, 117, 116) { return TOK_MUT }
-    // "else" = 101, 108, 115, 101
-    if len == 4 && match_kw4(inout src, start, 101, 108, 115, 101) { return TOK_ELSE }
-    // "while" = 119, 104, 105, 108, 101
-    if len == 5 && match_kw5(inout src, start, 119, 104, 105, 108, 101) { return TOK_WHILE }
-    // "return" = 114, 101, 116, 117, 114, 110
-    if len == 6 && match_kw6(inout src, start, 114, 101, 116, 117, 114, 110) { return TOK_RETURN }
+fn classify_kw_hash(h: i64) -> i64 {
+    if h == H_FN { return TOK_FN }
+    if h == H_RETURN { return TOK_RETURN }
+    if h == H_MUT { return TOK_MUT }
+    if h == H_IF { return TOK_IF }
+    if h == H_ELSE { return TOK_ELSE }
+    if h == H_WHILE { return TOK_WHILE }
+    if h == H_IMPORT || h == H_USE { return TOK_IMPORT }
+    if h == H_CONST { return TOK_CONST }
+    if h == H_UNIT { return TOK_UNIT }
+    if h == H_SPACE { return TOK_SPACE }
+    if h == H_DISTINCT { return TOK_DISTINCT }
+    if h == H_LINEAR { return TOK_LINEAR }
+    if h == H_DYN { return TOK_DYN }
+    if h == H_TYPE || h == H_STRUCT { return TOK_TYPE }
+    if h == H_ENUM { return TOK_ENUM }
+    if h == H_TRAIT { return TOK_TRAIT }
+    if h == H_IMPL { return TOK_IMPL }
+    if h == H_FOR { return TOK_FOR }
+    if h == H_GHOST { return TOK_GHOST }
+    if h == H_INOUT { return TOK_INOUT }
+    if h == H_TAKE { return TOK_TAKE }
+    if h == H_DEFER { return TOK_DEFER }
+    if h == H_ERRDEFER { return TOK_ERRDEFER }
+    if h == H_OKDEFER { return TOK_OKDEFER }
+    if h == H_GUARD { return TOK_GUARD }
+    if h == H_WITH { return TOK_WITH }
+    if h == H_WHERE { return TOK_WHERE }
+    if h == H_REQUIRES { return TOK_REQUIRES }
+    if h == H_ENSURES { return TOK_ENSURES }
+    if h == H_DECREASES { return TOK_DECREASES }
+    if h == H_INVARIANT { return TOK_INVARIANT }
+    if h == H_IN { return TOK_IN }
+    if h == H_MATCH { return TOK_MATCH }
+    if h == H_BREAK { return TOK_BREAK }
+    if h == H_CONTINUE { return TOK_CONTINUE }
+    if h == H_HANDLE { return TOK_HANDLE }
+    if h == H_TRUE { return TOK_TRUE }
+    if h == H_FALSE { return TOK_FALSE }
+    if h == H_PUB { return TOK_PUB }
+    if h == H_LET { return TOK_LET }
+    if h == H_STATIC { return TOK_STATIC }
+    if h == H_CALC { return TOK_CALC }
+    if h == H_COND { return TOK_COND }
+    if h == H_COMPTIME { return TOK_COMPTIME }
+    if h == H_OR { return TOK_OR }
+    if h == H_ALLOW { return TOK_ALLOW }
     return TOK_IDENT
 }
 
-fn lex_bytes(inout src: ~Arena, inout kinds: ~Arena, inout vals: ~Arena) -> i64 {
+// Pure-integer IEEE-754 binary64 encoder (`mant * 10^exp10` -> 64-bit IEEE-754 `f64` bits)
+fn decimal_to_f64_bits(mant: i64, exp10_in: i64) -> i64 {
+    if mant == 0 { return 0 }
+    mut sig := mant
+    mut exp2: i64 = 0
+    mut exp10 := exp10_in
+    while sig < (1 << 60) {
+        sig = sig << 1
+        exp2 -= 1
+    }
+    while exp10 > 0 {
+        while sig >= (1 << 59) {
+            sig = (sig + 1) >> 1
+            exp2 += 1
+        }
+        sig = sig * 5
+        exp2 += 1
+        while sig < (1 << 60) {
+            sig = sig << 1
+            exp2 -= 1
+        }
+        exp10 -= 1
+    }
+    while exp10 < 0 {
+        while sig < (1 << 61) {
+            sig = sig << 1
+            exp2 -= 1
+        }
+        sig = (sig + 2) / 5
+        exp2 -= 1
+        while sig < (1 << 60) {
+            sig = sig << 1
+            exp2 -= 1
+        }
+        exp10 += 1
+    }
+    while sig >= (1 << 54) {
+        sig = (sig + 1) >> 1
+        exp2 += 1
+    }
+    sig = (sig + 1) >> 1
+    exp2 += 1
+    if sig >= (1 << 53) {
+        sig = sig >> 1
+        exp2 += 1
+    }
+    biased := exp2 + 52 + 1023
+    if biased <= 0 { return 0 }
+    if biased >= 2047 { return 0x7FF0000000000000 }
+    return ((biased & 0x7FF) << 52) | (sig & 0xFFFFFFFFFFFFF)
+}
+
+fn is_custom_literal_prefix(h: i64) -> bool {
+    return h == H_DNA || h == H_RNA || h == H_HEX || h == H_SQL || h == H_IP
+        || h == H_IPV6 || h == H_UUID || h == H_JSON || h == H_SEMVER
+        || h == H_REGEX || h == H_SMILES
+}
+
+// Compile-time `@literal` domain validator across all 10 built-in domains (`E0901` on invalid)
+fn validate_custom_literal(inout src: ~Arena, prefix_h: i64, start: i64, len: i64) -> bool {
+    end := start + len
+    if prefix_h == H_DNA {
+        if len == 0 { return false }
+        mut i := start
+        while i < end {
+            c := arena_get(src, i) & 95
+            if c != 65 && c != 67 && c != 71 && c != 84 { return false }
+            i += 1
+        }
+        return true
+    }
+    if prefix_h == H_RNA {
+        if len == 0 { return false }
+        mut i := start
+        while i < end {
+            c := arena_get(src, i) & 95
+            if c != 65 && c != 67 && c != 71 && c != 85 { return false }
+            i += 1
+        }
+        return true
+    }
+    if prefix_h == H_HEX {
+        mut hex_cnt := 0
+        mut i := start
+        while i < end {
+            c := arena_get(src, i)
+            if c == 95 || c == 32 {
+                i += 1
+            } else if is_hex_digit(c) {
+                hex_cnt += 1
+                i += 1
+            } else {
+                return false
+            }
+        }
+        return hex_cnt > 0 && (hex_cnt & 1) == 0
+    }
+    if prefix_h == H_IP {
+        mut dots := 0
+        mut cur := 0
+        mut digits := 0
+        mut i := start
+        while i < end {
+            c := arena_get(src, i)
+            if c == 46 {
+                if digits == 0 || cur > 255 { return false }
+                dots += 1
+                cur = 0
+                digits = 0
+            } else if is_digit(c) {
+                cur = cur * 10 + (c - 48)
+                digits += 1
+                if cur > 255 { return false }
+            } else {
+                return false
+            }
+            i += 1
+        }
+        return dots == 3 && digits > 0 && cur <= 255
+    }
+    if prefix_h == H_UUID {
+        if len != 36 { return false }
+        mut i := 0
+        while i < 36 {
+            c := arena_get(src, start + i)
+            if i == 8 || i == 13 || i == 18 || i == 23 {
+                if c != 45 { return false }
+            } else if !is_hex_digit(c) {
+                return false
+            }
+            i += 1
+        }
+        return true
+    }
+    if prefix_h == H_SEMVER {
+        mut dots := 0
+        mut digits := 0
+        mut i := start
+        while i < end {
+            c := arena_get(src, i)
+            if c == 45 || c == 43 { break }
+            if c == 46 {
+                if digits == 0 { return false }
+                dots += 1
+                digits = 0
+            } else if is_digit(c) {
+                digits += 1
+            } else {
+                return false
+            }
+            i += 1
+        }
+        return dots == 2 && digits > 0
+    }
+    if prefix_h == H_JSON {
+        if len == 0 { return false }
+        mut depth := 0
+        mut in_s := 0
+        mut i := start
+        while i < end {
+            c := arena_get(src, i)
+            if in_s == 1 {
+                if c == 92 { i += 1 }
+                else if c == 34 { in_s = 0 }
+            } else {
+                if c == 34 { in_s = 1 }
+                else if c == 123 || c == 91 { depth += 1 }
+                else if c == 125 || c == 93 {
+                    depth -= 1
+                    if depth < 0 { return false }
+                }
+            }
+            i += 1
+        }
+        return in_s == 0 && depth == 0
+    }
+    if prefix_h == H_REGEX || prefix_h == H_SMILES || prefix_h == H_SQL || prefix_h == H_IPV6 {
+        if len == 0 { return false }
+        mut p_depth := 0
+        mut b_depth := 0
+        mut i := start
+        while i < end {
+            c := arena_get(src, i)
+            if c == 92 && prefix_h == H_REGEX {
+                if (i + 1) >= end { return false }
+                i += 1
+            } else if c == 40 {
+                p_depth += 1
+            } else if c == 41 {
+                p_depth -= 1
+                if p_depth < 0 { return false }
+            } else if c == 91 {
+                b_depth += 1
+            } else if c == 93 {
+                b_depth -= 1
+                if b_depth < 0 { return false }
+            }
+            i += 1
+        }
+        return p_depth == 0 && b_depth == 0
+    }
+    return true
+}
+
+fn push_tok(inout toks: ~Arena, kind: i64, val: i64, sp: i64) {
+    arena_push(inout toks, kind)
+    arena_push(inout toks, val)
+    arena_push(inout toks, sp)
+}
+
+// Tokenizes `src[0..orig_len]` into 3-word-per-token `toks` (`kind, val, span`).
+// Appends unescaped string payloads into `src` past `orig_len` so all slices live in `src`.
+fn lex_tokens(inout src: ~Arena, inout toks: ~Arena) -> i64 {
     n := arena_len(src)
     arena_push(inout src, 0)
     arena_push(inout src, 0)
+    arena_push(inout src, 0)
+    arena_push(inout src, 0)
+
     mut i: i64 = 0
+    // Line-1 `#!` executable shebang
+    if n >= 2 && arena_get(src, 0) == 35 && arena_get(src, 1) == 33 {
+        while i < n && arena_get(src, i) != 10 {
+            i += 1
+        }
+    }
+
     while i < n {
         ch := arena_get(src, i)
+        c1 := arena_get(src, i + 1)
+        c2 := arena_get(src, i + 2)
+
         if is_space(ch) {
             i += 1
-        } else if ch == 47 && (i + 1) < n && arena_get(src, i + 1) == 47 {
-            // Line comment `// ...`
+        } else if ch == 47 && (i + 1) < n && c1 == 47 {
+            // `//` line comment
             i += 2
             while i < n && arena_get(src, i) != 10 {
                 i += 1
             }
-        } else if is_digit(ch) {
-            mut v: i64 = 0
-            if ch == 48 && (i + 1) < n && (arena_get(src, i + 1) == 120 || arena_get(src, i + 1) == 88) {
-                i += 2
-                while i < n && is_hex_digit(arena_get(src, i)) {
-                    v = (v << 4) | hex_val(arena_get(src, i))
-                    i += 1
-                }
-            } else {
-                while i < n && is_digit(arena_get(src, i)) {
-                    v = v * 10 + (arena_get(src, i) - 48)
+        } else if ch == 47 && (i + 1) < n && c1 == 42 {
+            // Nested `/* ... */` block comment (`E0001` if unterminated)
+            start_c := i
+            i += 2
+            mut depth: i64 = 1
+            while i < n && depth > 0 {
+                b0 := arena_get(src, i)
+                b1 := arena_get(src, i + 1)
+                if b0 == 47 && (i + 1) < n && b1 == 42 {
+                    depth += 1
+                    i += 2
+                } else if b0 == 42 && (i + 1) < n && b1 == 47 {
+                    depth -= 1
+                    i += 2
+                } else {
                     i += 1
                 }
             }
-            arena_push(inout kinds, TOK_INT)
-            arena_push(inout vals, v)
+            if depth > 0 {
+                push_tok(inout toks, TOK_ERR, 1, pack_span(start_c, i - start_c))
+            }
+        } else if is_digit(ch) {
+            start_n := i
+            mut v: i64 = 0
+            mut is_flt: i64 = 0
+            mut mant: i64 = 0
+            mut sig_digits: i64 = 0
+            mut exp10: i64 = 0
+
+            if ch == 48 && (i + 1) < n && (c1 == 120 || c1 == 88) {
+                i += 2
+                while i < n && (is_hex_digit(arena_get(src, i)) || arena_get(src, i) == 95) {
+                    hc := arena_get(src, i)
+                    if hc != 95 {
+                        v = (v << 4) | hex_val(hc)
+                    }
+                    i += 1
+                }
+            } else if ch == 48 && (i + 1) < n && (c1 == 98 || c1 == 66) {
+                i += 2
+                while i < n && (arena_get(src, i) == 48 || arena_get(src, i) == 49 || arena_get(src, i) == 95) {
+                    bc := arena_get(src, i)
+                    if bc != 95 {
+                        v = (v << 1) | (bc - 48)
+                    }
+                    i += 1
+                }
+            } else if ch == 48 && (i + 1) < n && (c1 == 111 || c1 == 79) {
+                i += 2
+                while i < n && ((arena_get(src, i) >= 48 && arena_get(src, i) <= 55) || arena_get(src, i) == 95) {
+                    oc := arena_get(src, i)
+                    if oc != 95 {
+                        v = (v << 3) | (oc - 48)
+                    }
+                    i += 1
+                }
+            } else {
+                while i < n {
+                    dc := arena_get(src, i)
+                    if is_digit(dc) {
+                        d := dc - 48
+                        v = v * 10 + d
+                        if sig_digits < 18 {
+                            if mant != 0 || d != 0 {
+                                mant = mant * 10 + d
+                                sig_digits += 1
+                            }
+                        } else {
+                            exp10 += 1
+                        }
+                        i += 1
+                    } else if dc == 95 && (i + 1) < n && is_digit(arena_get(src, i + 1)) {
+                        i += 1
+                    } else {
+                        break
+                    }
+                }
+                // Fractional `.digits` (not `..` range and not `.method`)
+                if i < n && arena_get(src, i) == 46 && (i + 1) < n && is_digit(arena_get(src, i + 1)) {
+                    is_flt = 1
+                    i += 1
+                    while i < n {
+                        fc := arena_get(src, i)
+                        if is_digit(fc) {
+                            fd := fc - 48
+                            if sig_digits < 18 {
+                                if mant != 0 || fd != 0 {
+                                    mant = mant * 10 + fd
+                                    sig_digits += 1
+                                }
+                                exp10 -= 1
+                            }
+                            i += 1
+                        } else if fc == 95 && (i + 1) < n && is_digit(arena_get(src, i + 1)) {
+                            i += 1
+                        } else {
+                            break
+                        }
+                    }
+                }
+                // Scientific exponent `e[+-]digits`
+                if i < n && (arena_get(src, i) == 101 || arena_get(src, i) == 69) {
+                    mut e_pos := i + 1
+                    mut e_sign: i64 = 1
+                    if e_pos < n && (arena_get(src, e_pos) == 43 || arena_get(src, e_pos) == 45) {
+                        if arena_get(src, e_pos) == 45 { e_sign = -1 }
+                        e_pos += 1
+                    }
+                    if e_pos < n && is_digit(arena_get(src, e_pos)) {
+                        is_flt = 1
+                        i = e_pos
+                        mut ev: i64 = 0
+                        while i < n && (is_digit(arena_get(src, i)) || arena_get(src, i) == 95) {
+                            ec := arena_get(src, i)
+                            if ec != 95 { ev = ev * 10 + (ec - 48) }
+                            i += 1
+                        }
+                        exp10 += e_sign * ev
+                    }
+                }
+            }
+
+            // Imaginary suffix `3i` / `2.5i` vs physical unit suffix `10_m`
+            if i < n && arena_get(src, i) == 105 && ((i + 1) >= n || !is_ident_cont(arena_get(src, i + 1))) {
+                i += 1
+                if is_flt == 1 {
+                    push_tok(inout toks, TOK_IMAG_FLOAT, decimal_to_f64_bits(mant, exp10), pack_span(start_n, i - start_n))
+                } else {
+                    push_tok(inout toks, TOK_IMAG_INT, v, pack_span(start_n, i - start_n))
+                }
+            } else {
+                mut unit_sp: i64 = 0
+                if i < n && arena_get(src, i) == 95 && (i + 1) < n && is_ident_start(arena_get(src, i + 1)) && arena_get(src, i + 1) != 95 {
+                    u_start := i + 1
+                    i = u_start
+                    while i < n && is_ident_cont(arena_get(src, i)) {
+                        i += 1
+                    }
+                    unit_sp = pack_span(u_start, i - u_start)
+                }
+                if is_flt == 1 {
+                    push_tok(inout toks, TOK_FLOAT, decimal_to_f64_bits(mant, exp10), unit_sp)
+                } else {
+                    push_tok(inout toks, TOK_INT, v, unit_sp)
+                }
+            }
+        } else if ch == 34 {
+            // Standard `"..."` string literal
+            start_s := i
+            i += 1
+            out_off := arena_len(src)
+            mut closed: i64 = 0
+            while i < n {
+                sc := arena_get(src, i)
+                if sc == 34 {
+                    i += 1
+                    closed = 1
+                    break
+                } else if sc == 92 && (i + 1) < n {
+                    esc := arena_get(src, i + 1)
+                    i += 2
+                    if esc == 110 { arena_push(inout src, 10) }
+                    else if esc == 114 { arena_push(inout src, 13) }
+                    else if esc == 116 { arena_push(inout src, 9) }
+                    else if esc == 48 { arena_push(inout src, 0) }
+                    else if esc == 120 && (i + 1) < n && is_hex_digit(arena_get(src, i)) && is_hex_digit(arena_get(src, i + 1)) {
+                        arena_push(inout src, (hex_val(arena_get(src, i)) << 4) | hex_val(arena_get(src, i + 1)))
+                        i += 2
+                    } else {
+                        arena_push(inout src, esc)
+                    }
+                } else {
+                    arena_push(inout src, sc)
+                    i += 1
+                }
+            }
+            out_len := arena_len(src) - out_off
+            if closed == 0 {
+                push_tok(inout toks, TOK_ERR, 1, pack_span(start_s, i - start_s))
+            } else {
+                push_tok(inout toks, TOK_STR, 0, pack_span(out_off, out_len))
+            }
+        } else if ch == 39 {
+            // Character literal `'A'` / `'\n'` / `'\u{03BB}'` OR loop label `'outer`
+            start_q := i
+            mut is_lbl: i64 = 0
+            if (i + 1) < n && is_ident_start(c1) && c1 != 92 {
+                mut scan := i + 1
+                while scan < n && is_ident_cont(arena_get(src, scan)) {
+                    scan += 1
+                }
+                if (scan - (i + 1)) > 1 && (scan >= n || arena_get(src, scan) != 39) {
+                    is_lbl = 1
+                    lh := hash_bytes(inout src, i + 1, scan)
+                    push_tok(inout toks, TOK_LABEL, lh, pack_span(i + 1, scan - (i + 1)))
+                    i = scan
+                }
+            }
+            if is_lbl == 0 {
+                i += 1
+                mut cp: i64 = 0
+                mut bad_char: i64 = 0
+                if i >= n {
+                    bad_char = 1
+                } else if arena_get(src, i) == 92 {
+                    i += 1
+                    if i >= n {
+                        bad_char = 1
+                    } else {
+                        esc := arena_get(src, i)
+                        i += 1
+                        if esc == 110 { cp = 10 }
+                        else if esc == 114 { cp = 13 }
+                        else if esc == 116 { cp = 9 }
+                        else if esc == 48 { cp = 0 }
+                        else if esc == 92 { cp = 92 }
+                        else if esc == 39 { cp = 39 }
+                        else if esc == 34 { cp = 34 }
+                        else if esc == 120 && (i + 1) < n && is_hex_digit(arena_get(src, i)) && is_hex_digit(arena_get(src, i + 1)) {
+                            cp = (hex_val(arena_get(src, i)) << 4) | hex_val(arena_get(src, i + 1))
+                            i += 2
+                        } else if esc == 117 && i < n && arena_get(src, i) == 123 {
+                            i += 1
+                            mut dcnt := 0
+                            while i < n && arena_get(src, i) != 125 {
+                                if is_hex_digit(arena_get(src, i)) {
+                                    cp = (cp << 4) | hex_val(arena_get(src, i))
+                                    dcnt += 1
+                                } else {
+                                    bad_char = 1
+                                }
+                                i += 1
+                            }
+                            if i < n && arena_get(src, i) == 125 { i += 1 } else { bad_char = 1 }
+                            if dcnt == 0 || dcnt > 6 || cp > 0x10FFFF || (cp >= 0xD800 && cp <= 0xDFFF) {
+                                bad_char = 1
+                            }
+                        } else {
+                            bad_char = 1
+                        }
+                    }
+                } else {
+                    b0 := arena_get(src, i)
+                    if b0 < 128 {
+                        cp = b0
+                        i += 1
+                    } else if (b0 & 0xE0) == 0xC0 && (i + 1) < n {
+                        cp = ((b0 & 0x1F) << 6) | (arena_get(src, i + 1) & 0x3F)
+                        i += 2
+                    } else if (b0 & 0xF0) == 0xE0 && (i + 2) < n {
+                        cp = ((b0 & 0x0F) << 12) | ((arena_get(src, i + 1) & 0x3F) << 6) | (arena_get(src, i + 2) & 0x3F)
+                        i += 3
+                    } else if (b0 & 0xF8) == 0xF0 && (i + 3) < n {
+                        cp = ((b0 & 0x07) << 18) | ((arena_get(src, i + 1) & 0x3F) << 12) | ((arena_get(src, i + 2) & 0x3F) << 6) | (arena_get(src, i + 3) & 0x3F)
+                        i += 4
+                    } else {
+                        bad_char = 1
+                        i += 1
+                    }
+                }
+                if i < n && arena_get(src, i) == 39 {
+                    i += 1
+                } else {
+                    bad_char = 1
+                }
+                if bad_char == 1 {
+                    push_tok(inout toks, TOK_ERR, 326, pack_span(start_q, i - start_q))
+                } else {
+                    push_tok(inout toks, TOK_CHAR, cp, pack_span(start_q, i - start_q))
+                }
+            }
         } else if is_ident_start(ch) {
             start := i
             while i < n && is_ident_cont(arena_get(src, i)) {
                 i += 1
             }
-            kw := classify_ident(inout src, start, i)
-            arena_push(inout kinds, kw)
-            if kw == TOK_IDENT {
-                arena_push(inout vals, hash_bytes(inout src, start, i))
+            h := hash_bytes(inout src, start, i)
+            // Custom `@literal` prefixed string `dna"..."`, `sql"..."`, `ip"..."`, etc.
+            if i < n && arena_get(src, i) == 34 {
+                i += 1
+                out_off := arena_len(src)
+                mut closed := 0
+                while i < n {
+                    sc := arena_get(src, i)
+                    if sc == 34 {
+                        i += 1
+                        closed = 1
+                        break
+                    } else if sc == 92 && (i + 1) < n {
+                        arena_push(inout src, arena_get(src, i + 1))
+                        i += 2
+                    } else {
+                        arena_push(inout src, sc)
+                        i += 1
+                    }
+                }
+                out_len := arena_len(src) - out_off
+                if closed == 0 || (is_custom_literal_prefix(h) && !validate_custom_literal(inout src, h, out_off, out_len)) {
+                    push_tok(inout toks, TOK_ERR, 901, pack_span(start, i - start))
+                } else {
+                    push_tok(inout toks, TOK_STR, h, pack_span(out_off, out_len))
+                }
             } else {
-                arena_push(inout vals, 0)
+                kw := classify_kw_hash(h)
+                push_tok(inout toks, kw, h, pack_span(start, i - start))
             }
-        } else if ch == 58 && (i + 1) < n && arena_get(src, i + 1) == 61 {
-            arena_push(inout kinds, TOK_COLONEQ)
-            arena_push(inout vals, 0)
+        } else if ch == 46 && (i + 2) < n && c1 == 46 && c2 == 61 {
+            push_tok(inout toks, TOK_DOTDOTEQ, 0, pack_span(i, 3))
+            i += 3
+        } else if ch == 60 && (i + 2) < n && c1 == 60 && c2 == 61 {
+            push_tok(inout toks, TOK_SHLEQ, 0, pack_span(i, 3))
+            i += 3
+        } else if ch == 62 && (i + 2) < n && c1 == 62 && c2 == 61 {
+            push_tok(inout toks, TOK_SHREQ, 0, pack_span(i, 3))
+            i += 3
+        } else if ch == 33 && (i + 2) < n && c1 == 105 && c2 == 110 && ((i + 3) >= n || !is_ident_cont(arena_get(src, i + 3))) {
+            push_tok(inout toks, TOK_BANGIN, 0, pack_span(i, 3))
+            i += 3
+        } else if (i + 1) < n && ch == 35 && c1 == 91 {
+            push_tok(inout toks, TOK_HASHLBRACKET, 0, pack_span(i, 2))
             i += 2
-        } else if ch == 43 && (i + 1) < n && arena_get(src, i + 1) == 61 {
-            arena_push(inout kinds, TOK_PLUSEQ)
-            arena_push(inout vals, 0)
+        } else if (i + 1) < n && ch == 58 && c1 == 61 {
+            push_tok(inout toks, TOK_COLONEQ, 0, pack_span(i, 2))
             i += 2
-        } else if ch == 45 && (i + 1) < n && arena_get(src, i + 1) == 61 {
-            arena_push(inout kinds, TOK_MINUSEQ)
-            arena_push(inout vals, 0)
+        } else if (i + 1) < n && ch == 58 && c1 == 58 {
+            push_tok(inout toks, TOK_COLONCOLON, 0, pack_span(i, 2))
             i += 2
-        } else if ch == 45 && (i + 1) < n && arena_get(src, i + 1) == 62 {
-            arena_push(inout kinds, TOK_ARROW)
-            arena_push(inout vals, 0)
+        } else if (i + 1) < n && ch == 46 && c1 == 46 {
+            push_tok(inout toks, TOK_DOTDOT, 0, pack_span(i, 2))
             i += 2
-        } else if ch == 61 && (i + 1) < n && arena_get(src, i + 1) == 61 {
-            arena_push(inout kinds, TOK_EQEQ)
-            arena_push(inout vals, 0)
+        } else if (i + 1) < n && ch == 46 && c1 == 43 {
+            push_tok(inout toks, TOK_DOTPLUS, 0, pack_span(i, 2))
             i += 2
-        } else if ch == 33 && (i + 1) < n && arena_get(src, i + 1) == 61 {
-            arena_push(inout kinds, TOK_NEQ)
-            arena_push(inout vals, 0)
+        } else if (i + 1) < n && ch == 46 && c1 == 45 {
+            push_tok(inout toks, TOK_DOTMINUS, 0, pack_span(i, 2))
             i += 2
-        } else if ch == 60 && (i + 1) < n && arena_get(src, i + 1) == 61 {
-            arena_push(inout kinds, TOK_LE)
-            arena_push(inout vals, 0)
+        } else if (i + 1) < n && ch == 46 && c1 == 42 {
+            push_tok(inout toks, TOK_DOTSTAR, 0, pack_span(i, 2))
             i += 2
-        } else if ch == 60 && (i + 1) < n && arena_get(src, i + 1) == 60 {
-            arena_push(inout kinds, TOK_SHL)
-            arena_push(inout vals, 0)
+        } else if (i + 1) < n && ch == 46 && c1 == 47 {
+            push_tok(inout toks, TOK_DOTSLASH, 0, pack_span(i, 2))
             i += 2
-        } else if ch == 62 && (i + 1) < n && arena_get(src, i + 1) == 61 {
-            arena_push(inout kinds, TOK_GE)
-            arena_push(inout vals, 0)
+        } else if (i + 1) < n && ch == 45 && c1 == 62 {
+            push_tok(inout toks, TOK_ARROW, 0, pack_span(i, 2))
             i += 2
-        } else if ch == 62 && (i + 1) < n && arena_get(src, i + 1) == 62 {
-            arena_push(inout kinds, TOK_SHR)
-            arena_push(inout vals, 0)
+        } else if (i + 1) < n && ch == 61 && c1 == 62 {
+            push_tok(inout toks, TOK_FATARROW, 0, pack_span(i, 2))
+            i += 2
+        } else if (i + 1) < n && ch == 124 && c1 == 62 {
+            push_tok(inout toks, TOK_PIPEGT, 0, pack_span(i, 2))
+            i += 2
+        } else if (i + 1) < n && ch == 43 && c1 == 61 {
+            push_tok(inout toks, TOK_PLUSEQ, 0, pack_span(i, 2))
+            i += 2
+        } else if (i + 1) < n && ch == 45 && c1 == 61 {
+            push_tok(inout toks, TOK_MINUSEQ, 0, pack_span(i, 2))
+            i += 2
+        } else if (i + 1) < n && ch == 42 && c1 == 61 {
+            push_tok(inout toks, TOK_STAREQ, 0, pack_span(i, 2))
+            i += 2
+        } else if (i + 1) < n && ch == 47 && c1 == 61 {
+            push_tok(inout toks, TOK_SLASHEQ, 0, pack_span(i, 2))
+            i += 2
+        } else if (i + 1) < n && ch == 38 && c1 == 61 {
+            push_tok(inout toks, TOK_AMPEQ, 0, pack_span(i, 2))
+            i += 2
+        } else if (i + 1) < n && ch == 124 && c1 == 61 {
+            push_tok(inout toks, TOK_PIPEEQ, 0, pack_span(i, 2))
+            i += 2
+        } else if (i + 1) < n && ch == 94 && c1 == 61 {
+            push_tok(inout toks, TOK_CARETEQ, 0, pack_span(i, 2))
+            i += 2
+        } else if (i + 1) < n && ch == 43 && c1 == 37 {
+            push_tok(inout toks, TOK_PLUSPCT, 0, pack_span(i, 2))
+            i += 2
+        } else if (i + 1) < n && ch == 45 && c1 == 37 {
+            push_tok(inout toks, TOK_MINUSPCT, 0, pack_span(i, 2))
+            i += 2
+        } else if (i + 1) < n && ch == 42 && c1 == 37 {
+            push_tok(inout toks, TOK_STARPCT, 0, pack_span(i, 2))
+            i += 2
+        } else if (i + 1) < n && ch == 43 && c1 == 124 {
+            push_tok(inout toks, TOK_PLUSPIPE, 0, pack_span(i, 2))
+            i += 2
+        } else if (i + 1) < n && ch == 45 && c1 == 124 {
+            push_tok(inout toks, TOK_MINUSPIPE, 0, pack_span(i, 2))
+            i += 2
+        } else if (i + 1) < n && ch == 42 && c1 == 124 {
+            push_tok(inout toks, TOK_STARPIPE, 0, pack_span(i, 2))
+            i += 2
+        } else if (i + 1) < n && ch == 38 && c1 == 38 {
+            push_tok(inout toks, TOK_AMPAMP, 0, pack_span(i, 2))
+            i += 2
+        } else if (i + 1) < n && ch == 124 && c1 == 124 {
+            push_tok(inout toks, TOK_PIPEPIPE, 0, pack_span(i, 2))
+            i += 2
+        } else if (i + 1) < n && ch == 61 && c1 == 61 {
+            push_tok(inout toks, TOK_EQEQ, 0, pack_span(i, 2))
+            i += 2
+        } else if (i + 1) < n && ch == 33 && c1 == 61 {
+            push_tok(inout toks, TOK_NEQ, 0, pack_span(i, 2))
+            i += 2
+        } else if (i + 1) < n && ch == 60 && c1 == 61 {
+            push_tok(inout toks, TOK_LE, 0, pack_span(i, 2))
+            i += 2
+        } else if (i + 1) < n && ch == 60 && c1 == 60 {
+            push_tok(inout toks, TOK_SHL, 0, pack_span(i, 2))
+            i += 2
+        } else if (i + 1) < n && ch == 62 && c1 == 61 {
+            push_tok(inout toks, TOK_GE, 0, pack_span(i, 2))
+            i += 2
+        } else if (i + 1) < n && ch == 62 && c1 == 62 {
+            push_tok(inout toks, TOK_SHR, 0, pack_span(i, 2))
             i += 2
         } else {
             mut tk: i64 = TOK_EOF
@@ -215,11 +1207,15 @@ fn lex_bytes(inout src: ~Arena, inout kinds: ~Arena, inout vals: ~Arena) -> i64 
             else if ch == 41 { tk = TOK_RPAREN }
             else if ch == 123 { tk = TOK_LBRACE }
             else if ch == 125 { tk = TOK_RBRACE }
+            else if ch == 91 { tk = TOK_LBRACKET }
+            else if ch == 93 { tk = TOK_RBRACKET }
             else if ch == 58 { tk = TOK_COLON }
+            else if ch == 46 { tk = TOK_DOT }
             else if ch == 43 { tk = TOK_PLUS }
             else if ch == 45 { tk = TOK_MINUS }
             else if ch == 42 { tk = TOK_STAR }
             else if ch == 47 { tk = TOK_SLASH }
+            else if ch == 37 { tk = TOK_PERCENT }
             else if ch == 61 { tk = TOK_EQ }
             else if ch == 60 { tk = TOK_LT }
             else if ch == 62 { tk = TOK_GT }
@@ -228,20 +1224,41 @@ fn lex_bytes(inout src: ~Arena, inout kinds: ~Arena, inout vals: ~Arena) -> i64 
             else if ch == 94 { tk = TOK_CARET }
             else if ch == 44 { tk = TOK_COMMA }
             else if ch == 59 { tk = TOK_SEMI }
+            else if ch == 33 { tk = TOK_BANG }
+            else if ch == 63 { tk = TOK_QUESTION }
+            else if ch == 64 { tk = TOK_AT }
+            else if ch == 126 { tk = TOK_TILDE }
+            else if ch == 36 { tk = TOK_DOLLAR }
             if tk != TOK_EOF {
-                arena_push(inout kinds, tk)
-                arena_push(inout vals, 0)
+                push_tok(inout toks, tk, 0, pack_span(i, 1))
             }
             i += 1
         }
     }
-    arena_push(inout kinds, TOK_EOF)
-    arena_push(inout vals, 0)
-    arena_push(inout kinds, TOK_EOF)
-    arena_push(inout vals, 0)
-    arena_push(inout kinds, TOK_EOF)
-    arena_push(inout vals, 0)
-    arena_push(inout kinds, TOK_EOF)
-    arena_push(inout vals, 0)
+
+    push_tok(inout toks, TOK_EOF, 0, 0)
+    push_tok(inout toks, TOK_EOF, 0, 0)
+    push_tok(inout toks, TOK_EOF, 0, 0)
+    push_tok(inout toks, TOK_EOF, 0, 0)
+    return arena_len(toks) / 3
+}
+
+// Backwards-compatible 2-arena wrapper (`kinds` + `vals`)
+fn lex_bytes(inout src: ~Arena, inout kinds: ~Arena, inout vals: ~Arena) -> i64 {
+    mut toks := arena_new(8192)
+    defer arena_free(take toks)
+    cnt := lex_tokens(inout src, inout toks)
+    mut ti: i64 = 0
+    while ti < cnt {
+        k := arena_get(toks, ti * 3)
+        v := arena_get(toks, ti * 3 + 1)
+        arena_push(inout kinds, k)
+        if k == TOK_IDENT || k == TOK_INT || k == TOK_FLOAT || k == TOK_CHAR {
+            arena_push(inout vals, v)
+        } else {
+            arena_push(inout vals, 0)
+        }
+        ti += 1
+    }
     return arena_len(kinds)
 }

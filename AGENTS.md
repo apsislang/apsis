@@ -53,6 +53,7 @@ apsis repair path/to/file.apsis --apply --json   # Auto-inserts missing `import 
   cargo fmt --all -- --check
   cargo clippy --all-targets -- -D warnings
   cargo test
-  cargo run -p apsis-cli -- check examples
+  cargo run -p apsis-cli -- check examples selfhost/compiler.apsis
   cargo run -p apsis-cli -- test examples
   ```
+- **Pure-Apsis Stage-2 Self-Hosted Compiler (`selfhost/*.apsis`):** Keep all 10 `selfhost/` modules (`lexer`, `parser`, `unifier`, `smt`, `ir`, `codegen_arm64`, `codegen_x86_rv64`, `codegen_wasm_chain`, `codegen_accel`, `compiler`) 100% pure `.apsis` (`<= 8` register parameters per function, zero shelling out to `clang`/`ld`/`codesign`/Rust) and preserve the `SHA-256(apsisc_stage2) == SHA-256(apsisc_stage3)` fixed point.

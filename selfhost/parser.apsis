@@ -1,0 +1,2814 @@
+// Stage-2 Self-Hosted Full Surface Grammar Parser (`selfhost/parser.apsis`)
+//
+// Parses the complete Apsis surface grammar (canonical + polyglot-tolerant Rust/TS/Go forms)
+// into a flat 4-word-per-node SoA AST (`BASE_AST`), child list pool (`BASE_LIST`),
+// 60-bit 15-dimension SI unit / coordinate frame / shape Type Table (`BASE_TY`),
+// struct/enum table (`BASE_STRUCT`), constant table (`BASE_CONST`), and function table (`BASE_FN`).
+
+import lexer
+
+// --- Type Descriptor Kinds (`BASE_TY + ty_id * 4`: `kind, a, b, unit_vec`) ---
+const TY_UNKNOWN: i64 = 0
+const TY_VOID: i64 = 1
+const TY_I64: i64 = 2
+const TY_F64: i64 = 3
+const TY_BOOL: i64 = 4
+const TY_CHAR: i64 = 5
+const TY_STR: i64 = 6
+const TY_NEVER: i64 = 7
+const TY_ARENA: i64 = 8
+
+const TYK_UNKNOWN: i64 = 0
+const TYK_VOID: i64 = 1
+const TYK_INT: i64 = 2
+const TYK_FLOAT: i64 = 3
+const TYK_BOOL: i64 = 4
+const TYK_CHAR: i64 = 5
+const TYK_STR: i64 = 6
+const TYK_NEVER: i64 = 7
+const TYK_LINEAR: i64 = 8
+const TYK_POSE: i64 = 9
+const TYK_SPATIAL: i64 = 10
+const TYK_TENSOR: i64 = 11
+const TYK_GRID: i64 = 12
+const TYK_ARRAY: i64 = 13
+const TYK_SLICE: i64 = 14
+const TYK_BOUNDED_VEC: i64 = 15
+const TYK_FIN: i64 = 16
+const TYK_FIXED: i64 = 17
+const TYK_SIMD: i64 = 18
+const TYK_BITSET: i64 = 19
+const TYK_COMPLEX: i64 = 20
+const TYK_CLAIM: i64 = 21
+const TYK_OPTION: i64 = 22
+const TYK_RESULT: i64 = 23
+const TYK_TUPLE: i64 = 24
+const TYK_STRUCT: i64 = 25
+const TYK_ENUM: i64 = 26
+const TYK_DISTINCT: i64 = 27
+const TYK_REFINE: i64 = 28
+
+// --- Parameter / Call Argument Modes ---
+const MODE_LET: i64 = 0
+const MODE_INOUT: i64 = 1
+const MODE_TAKE: i64 = 2
+const MODE_MUT: i64 = 3
+
+// --- Capability Effect Bitmasks ---
+const EFF_FS: i64 = 1
+const EFF_IO: i64 = 2
+const EFF_NET: i64 = 4
+const EFF_DB: i64 = 8
+const EFF_CLOCK: i64 = 16
+const EFF_SENSOR: i64 = 32
+const EFF_ACTUATOR: i64 = 64
+const EFF_INFER: i64 = 128
+const EFF_QPU: i64 = 256
+const EFF_GPU: i64 = 512
+const EFF_ALLOC: i64 = 1024
+const EFF_MMIO: i64 = 2048
+const EFF_UNSAFE: i64 = 4096
+
+// --- Function Attribute Bitmasks ---
+const ATTR_PUB: i64 = 1
+const ATTR_TOTAL: i64 = 2
+const ATTR_TEST: i64 = 4
+const ATTR_LEMMA: i64 = 8
+const ATTR_SHADER: i64 = 16
+const ATTR_CONST: i64 = 32
+const ATTR_GHOST: i64 = 64
+const ATTR_NO_AMBIENT: i64 = 128
+const ATTR_ENCLAVE: i64 = 256
+const ATTR_FREESTANDING: i64 = 512
+const ATTR_PERCEIVE: i64 = 1024
+const ATTR_ISR: i64 = 2048
+
+// --- 4-Word AST Node Tags (`BASE_AST + id * 4`: `tag, a, b, c`) ---
+const AST_NONE: i64 = 0
+const AST_IMPORT: i64 = 1
+const AST_CONST: i64 = 2
+const AST_UNIT: i64 = 3
+const AST_SPACE: i64 = 4
+const AST_STRUCT: i64 = 5
+const AST_FN: i64 = 6
+const AST_STATIC_ASSERT: i64 = 7
+
+const AST_BLOCK: i64 = 10
+const AST_LET: i64 = 11
+const AST_ASSIGN: i64 = 12
+const AST_IF: i64 = 13
+const AST_WHILE: i64 = 14
+const AST_FOR: i64 = 15
+const AST_RETURN: i64 = 16
+const AST_BREAK: i64 = 17
+const AST_CONTINUE: i64 = 18
+const AST_DEFER: i64 = 19
+const AST_GUARD: i64 = 20
+const AST_MATCH: i64 = 21
+const AST_DESTRUCT: i64 = 22
+const AST_CALC: i64 = 23
+const AST_STATIC_IF: i64 = 24
+const AST_STATIC_FOR: i64 = 25
+const AST_EXPR_STMT: i64 = 26
+const AST_GHOST_BLOCK: i64 = 27
+
+const PAT_WILD: i64 = 30
+const PAT_BIND: i64 = 31
+const PAT_LIT: i64 = 32
+const PAT_RANGE: i64 = 33
+const PAT_OR: i64 = 34
+const PAT_VARIANT: i64 = 35
+const PAT_BITS: i64 = 36
+
+const EXPR_INT: i64 = 40
+const EXPR_FLOAT: i64 = 41
+const EXPR_BOOL: i64 = 42
+const EXPR_CHAR: i64 = 43
+const EXPR_STR: i64 = 44
+const EXPR_IDENT: i64 = 45
+const EXPR_UNARY: i64 = 46
+const EXPR_BINARY: i64 = 47
+const EXPR_CALL: i64 = 48
+const EXPR_METHOD: i64 = 49
+const EXPR_FIELD: i64 = 50
+const EXPR_INDEX: i64 = 51
+const EXPR_SLICE: i64 = 52
+const EXPR_STRUCT_LIT: i64 = 53
+const EXPR_ENUM_LIT: i64 = 54
+const EXPR_ARRAY_LIT: i64 = 55
+const EXPR_TUPLE: i64 = 56
+const EXPR_BITPACK: i64 = 57
+const EXPR_RANGE: i64 = 58
+const EXPR_CLOSURE: i64 = 59
+const EXPR_IF: i64 = 60
+const EXPR_TRY: i64 = 61
+const EXPR_HOLE: i64 = 62
+const EXPR_DOLLAR: i64 = 63
+const EXPR_COMPTIME: i64 = 64
+const EXPR_CAST_INIT: i64 = 65
+const EXPR_HANDLE: i64 = 66
+
+// --- Low-Level Context Table Helpers ---
+fn ast_new(inout ctx: ~Arena, tag: i64, a: i64, b: i64, c: i64) -> i64 {
+    id := arena_get(ctx, CTX_AST_CNT)
+    if id >= 439990 { return 0 }
+    arena_set(inout ctx, CTX_AST_CNT, id + 1)
+    base := BASE_AST + id * 4
+    arena_set(inout ctx, base, tag)
+    arena_set(inout ctx, base + 1, a)
+    arena_set(inout ctx, base + 2, b)
+    arena_set(inout ctx, base + 3, c)
+    return id
+}
+
+fn ast_tag(inout ctx: ~Arena, id: i64) -> i64 {
+    if id <= 0 { return AST_NONE }
+    return arena_get(ctx, BASE_AST + id * 4)
+}
+
+fn ast_a(inout ctx: ~Arena, id: i64) -> i64 {
+    if id <= 0 { return 0 }
+    return arena_get(ctx, BASE_AST + id * 4 + 1)
+}
+
+fn ast_b(inout ctx: ~Arena, id: i64) -> i64 {
+    if id <= 0 { return 0 }
+    return arena_get(ctx, BASE_AST + id * 4 + 2)
+}
+
+fn ast_c(inout ctx: ~Arena, id: i64) -> i64 {
+    if id <= 0 { return 0 }
+    return arena_get(ctx, BASE_AST + id * 4 + 3)
+}
+
+fn ast_set_c(inout ctx: ~Arena, id: i64, val: i64) {
+    if id > 0 {
+        arena_set(inout ctx, BASE_AST + id * 4 + 3, val)
+    }
+}
+
+fn list_alloc(inout ctx: ~Arena, count: i64) -> i64 {
+    start := arena_get(ctx, CTX_LIST_CNT)
+    if (start + count) >= 499990 { return 0 }
+    arena_set(inout ctx, CTX_LIST_CNT, start + count)
+    return start
+}
+
+fn list_get(inout ctx: ~Arena, idx: i64) -> i64 {
+    return arena_get(ctx, BASE_LIST + idx)
+}
+
+fn list_set(inout ctx: ~Arena, idx: i64, val: i64) {
+    arena_set(inout ctx, BASE_LIST + idx, val)
+}
+
+fn ty_new(inout ctx: ~Arena, kind: i64, a: i64, b: i64, unit_vec: i64) -> i64 {
+    // Deduplicate identical Type descriptors
+    cnt := arena_get(ctx, CTX_TY_CNT)
+    mut i: i64 = 1
+    while i < cnt {
+        off := BASE_TY + i * 4
+        if arena_get(ctx, off) == kind
+            && arena_get(ctx, off + 1) == a
+            && arena_get(ctx, off + 2) == b
+            && arena_get(ctx, off + 3) == unit_vec
+        {
+            return i
+        }
+        i += 1
+    }
+    if cnt >= 4090 { return TY_I64 }
+    arena_set(inout ctx, CTX_TY_CNT, cnt + 1)
+    base := BASE_TY + cnt * 4
+    arena_set(inout ctx, base, kind)
+    arena_set(inout ctx, base + 1, a)
+    arena_set(inout ctx, base + 2, b)
+    arena_set(inout ctx, base + 3, unit_vec)
+    return cnt
+}
+
+fn ty_kind(inout ctx: ~Arena, ty_id: i64) -> i64 {
+    if ty_id <= 0 { return TYK_UNKNOWN }
+    return arena_get(ctx, BASE_TY + ty_id * 4)
+}
+
+fn ty_a(inout ctx: ~Arena, ty_id: i64) -> i64 {
+    if ty_id <= 0 { return 0 }
+    return arena_get(ctx, BASE_TY + ty_id * 4 + 1)
+}
+
+fn ty_b(inout ctx: ~Arena, ty_id: i64) -> i64 {
+    if ty_id <= 0 { return 0 }
+    return arena_get(ctx, BASE_TY + ty_id * 4 + 2)
+}
+
+fn ty_unit(inout ctx: ~Arena, ty_id: i64) -> i64 {
+    if ty_id <= 0 { return 0 }
+    return arena_get(ctx, BASE_TY + ty_id * 4 + 3)
+}
+
+// --- 60-Bit 15-Dimension Abelian Group SI Unit Algebra ---
+fn sext4(nib: i64) -> i64 {
+    v := nib & 15
+    if v >= 8 { return v - 16 }
+    return v
+}
+
+fn unit_vec_single(slot: i64, exp: i64) -> i64 {
+    if slot < 0 || slot >= 15 || exp == 0 { return 0 }
+    return (exp & 15) << (slot * 4)
+}
+
+fn unit_vec_combine(u1: i64, u2: i64, sign: i64) -> i64 {
+    if u2 == 0 { return u1 }
+    if u1 == 0 && sign == 1 { return u2 }
+    mut res: i64 = 0
+    mut s: i64 = 0
+    while s < 15 {
+        sh := s * 4
+        e1 := sext4(u1 >> sh)
+        e2 := sext4(u2 >> sh)
+        e := (e1 + sign * e2) & 15
+        res = res | (e << sh)
+        s += 1
+    }
+    return res
+}
+
+fn unit_vec_scale(u: i64, power: i64) -> i64 {
+    if u == 0 || power == 0 { return 0 }
+    if power == 1 { return u }
+    mut res: i64 = 0
+    mut s: i64 = 0
+    while s < 15 {
+        sh := s * 4
+        e := (sext4(u >> sh) * power) & 15
+        res = res | (e << sh)
+        s += 1
+    }
+    return res
+}
+
+fn register_unit_hash(inout ctx: ~Arena, h: i64) -> i64 {
+    cnt := arena_get(ctx, CTX_UNIT_CNT)
+    mut i: i64 = 0
+    while i < cnt {
+        if arena_get(ctx, BASE_UNIT + i) == h {
+            if i < 15 { return i }
+            return 14
+        }
+        i += 1
+    }
+    if cnt < 64 {
+        arena_set(inout ctx, BASE_UNIT + cnt, h)
+        arena_set(inout ctx, CTX_UNIT_CNT, cnt + 1)
+    }
+    if cnt < 15 { return cnt }
+    return 14
+}
+
+fn lookup_unit_slot(inout ctx: ~Arena, h: i64) -> i64 {
+    cnt := arena_get(ctx, CTX_UNIT_CNT)
+    mut i: i64 = 0
+    while i < cnt {
+        if arena_get(ctx, BASE_UNIT + i) == h {
+            if i < 15 { return i }
+            return 14
+        }
+        i += 1
+    }
+    return -1
+}
+
+fn register_space_hash(inout ctx: ~Arena, h: i64) {
+    cnt := arena_get(ctx, CTX_SPACE_CNT)
+    mut i: i64 = 0
+    while i < cnt {
+        if arena_get(ctx, BASE_SPACE + i) == h { return }
+        i += 1
+    }
+    if cnt < 64 {
+        arena_set(inout ctx, BASE_SPACE + cnt, h)
+        arena_set(inout ctx, CTX_SPACE_CNT, cnt + 1)
+    }
+}
+
+fn register_const(inout ctx: ~Arena, name_h: i64, val: i64, ty_id: i64) {
+    cnt := arena_get(ctx, CTX_CONST_CNT)
+    mut i: i64 = 0
+    while i < cnt {
+        off := BASE_CONST + i * 3
+        if arena_get(ctx, off) == name_h {
+            arena_set(inout ctx, off + 1, val)
+            arena_set(inout ctx, off + 2, ty_id)
+            return
+        }
+        i += 1
+    }
+    if cnt < 4090 {
+        off := BASE_CONST + cnt * 3
+        arena_set(inout ctx, off, name_h)
+        arena_set(inout ctx, off + 1, val)
+        arena_set(inout ctx, off + 2, ty_id)
+        arena_set(inout ctx, CTX_CONST_CNT, cnt + 1)
+    }
+}
+
+fn lookup_const_val(inout ctx: ~Arena, name_h: i64, default_val: i64) -> i64 {
+    cnt := arena_get(ctx, CTX_CONST_CNT)
+    mut i: i64 = 0
+    while i < cnt {
+        off := BASE_CONST + i * 3
+        if arena_get(ctx, off) == name_h {
+            return arena_get(ctx, off + 1)
+        }
+        i += 1
+    }
+    return default_val
+}
+
+fn has_const(inout ctx: ~Arena, name_h: i64) -> bool {
+    cnt := arena_get(ctx, CTX_CONST_CNT)
+    mut i: i64 = 0
+    while i < cnt {
+        if arena_get(ctx, BASE_CONST + i * 3) == name_h { return true }
+        i += 1
+    }
+    return false
+}
+
+fn find_struct_idx(inout ctx: ~Arena, name_h: i64) -> i64 {
+    cnt := arena_get(ctx, CTX_STRUCT_CNT)
+    mut i: i64 = 0
+    while i < cnt {
+        if arena_get(ctx, BASE_STRUCT + i * 4) == name_h {
+            return i
+        }
+        i += 1
+    }
+    return -1
+}
+
+fn init_compiler_ctx(inout ctx: ~Arena, tok_cnt: i64) {
+    while arena_len(ctx) < CTX_TOTAL_WORDS {
+        arena_push(inout ctx, 0)
+    }
+    mut i: i64 = 0
+    while i < 64 {
+        arena_set(inout ctx, i, 0)
+        i += 1
+    }
+    arena_set(inout ctx, CTX_TOK_POS, 0)
+    arena_set(inout ctx, CTX_TOK_CNT, tok_cnt)
+    arena_set(inout ctx, CTX_AST_CNT, 1) // 0 = AST_NONE
+    arena_set(inout ctx, CTX_TY_CNT, 9)  // 0..8 canonical primitives
+
+    // Populate canonical types 1..8
+    // 1: void
+    arena_set(inout ctx, BASE_TY + 1 * 4, TYK_VOID)
+    // 2: i64
+    arena_set(inout ctx, BASE_TY + 2 * 4, TYK_INT)
+    arena_set(inout ctx, BASE_TY + 2 * 4 + 1, 64)
+    arena_set(inout ctx, BASE_TY + 2 * 4 + 2, 0)
+    // 3: f64
+    arena_set(inout ctx, BASE_TY + 3 * 4, TYK_FLOAT)
+    arena_set(inout ctx, BASE_TY + 3 * 4 + 1, 64)
+    // 4: bool
+    arena_set(inout ctx, BASE_TY + 4 * 4, TYK_BOOL)
+    // 5: char
+    arena_set(inout ctx, BASE_TY + 5 * 4, TYK_CHAR)
+    // 6: Str
+    arena_set(inout ctx, BASE_TY + 6 * 4, TYK_STR)
+    // 7: never
+    arena_set(inout ctx, BASE_TY + 7 * 4, TYK_NEVER)
+    // 8: ~Arena
+    arena_set(inout ctx, BASE_TY + 8 * 4, TYK_LINEAR)
+    arena_set(inout ctx, BASE_TY + 8 * 4 + 1, H_ARENA)
+
+    // Pre-register the 14 standard SI units (`std.units`) in slots 0..13
+    _ := register_unit_hash(inout ctx, H_M)
+    _ := register_unit_hash(inout ctx, H_S)
+    _ := register_unit_hash(inout ctx, H_KG)
+    _ := register_unit_hash(inout ctx, H_A)
+    _ := register_unit_hash(inout ctx, H_K)
+    _ := register_unit_hash(inout ctx, H_V)
+    _ := register_unit_hash(inout ctx, H_W)
+    _ := register_unit_hash(inout ctx, H_J)
+    _ := register_unit_hash(inout ctx, H_N)
+    _ := register_unit_hash(inout ctx, H_HZ)
+    _ := register_unit_hash(inout ctx, H_B)
+    _ := register_unit_hash(inout ctx, H_RAD)
+    _ := register_unit_hash(inout ctx, H_MS)
+    _ := register_unit_hash(inout ctx, H_US)
+
+    // Pre-register the 5 standard 3D coordinate frames (`std.space`)
+    register_space_hash(inout ctx, H_WORLD)
+    register_space_hash(inout ctx, H_BODY)
+    register_space_hash(inout ctx, H_CAMERA)
+    register_space_hash(inout ctx, H_LIDAR)
+    register_space_hash(inout ctx, H_IMU)
+}
+
+// --- Token Stream Cursor Helpers ---
+fn p_pos(inout ctx: ~Arena) -> i64 {
+    return arena_get(ctx, CTX_TOK_POS)
+}
+
+fn p_set_pos(inout ctx: ~Arena, pos: i64) {
+    arena_set(inout ctx, CTX_TOK_POS, pos)
+}
+
+fn p_kind_at(inout toks: ~Arena, pos: i64) -> i64 {
+    if pos * 3 >= arena_len(toks) { return TOK_EOF }
+    return arena_get(toks, pos * 3)
+}
+
+fn p_val_at(inout toks: ~Arena, pos: i64) -> i64 {
+    if pos * 3 + 1 >= arena_len(toks) { return 0 }
+    return arena_get(toks, pos * 3 + 1)
+}
+
+fn p_span_at(inout toks: ~Arena, pos: i64) -> i64 {
+    if pos * 3 + 2 >= arena_len(toks) { return 0 }
+    return arena_get(toks, pos * 3 + 2)
+}
+
+fn p_peek(inout ctx: ~Arena, inout toks: ~Arena) -> i64 {
+    return p_kind_at(inout toks, arena_get(ctx, CTX_TOK_POS))
+}
+
+fn p_peek_n(inout ctx: ~Arena, inout toks: ~Arena, offset: i64) -> i64 {
+    return p_kind_at(inout toks, arena_get(ctx, CTX_TOK_POS) + offset)
+}
+
+fn p_val(inout ctx: ~Arena, inout toks: ~Arena) -> i64 {
+    return p_val_at(inout toks, arena_get(ctx, CTX_TOK_POS))
+}
+
+fn p_span(inout ctx: ~Arena, inout toks: ~Arena) -> i64 {
+    return p_span_at(inout toks, arena_get(ctx, CTX_TOK_POS))
+}
+
+fn p_bump(inout ctx: ~Arena) {
+    arena_set(inout ctx, CTX_TOK_POS, arena_get(ctx, CTX_TOK_POS) + 1)
+}
+
+fn p_eat(inout ctx: ~Arena, inout toks: ~Arena, expected: i64) -> bool {
+    if p_peek(inout ctx, inout toks) == expected {
+        p_bump(inout ctx)
+        return true
+    }
+    return false
+}
+
+fn is_ident_like_tok(tk: i64) -> bool {
+    return tk == TOK_IDENT || tk >= TOK_IMPORT || (tk >= TOK_FN && tk <= TOK_WHILE)
+}
+
+fn effect_bit_of_hash(h: i64) -> i64 {
+    if h == H_FS { return EFF_FS }
+    if h == H_IO { return EFF_IO }
+    if h == H_NET { return EFF_NET }
+    if h == H_DB { return EFF_DB }
+    if h == H_CLOCK { return EFF_CLOCK }
+    if h == H_SENSOR { return EFF_SENSOR }
+    if h == H_ACTUATOR { return EFF_ACTUATOR }
+    if h == H_INFER { return EFF_INFER }
+    if h == H_QPU { return EFF_QPU }
+    if h == H_GPU { return EFF_GPU }
+    if h == H_ALLOC { return EFF_ALLOC }
+    if h == H_MMIO { return EFF_MMIO }
+    return EFF_UNSAFE
+}
+
+// Evaluates simple compile-time integer constant expressions in type arguments & `const` initializers
+fn eval_const_ast(inout ctx: ~Arena, node: i64) -> i64 {
+    tag := ast_tag(inout ctx, node)
+    if tag == EXPR_INT || tag == EXPR_BOOL || tag == EXPR_CHAR {
+        return ast_a(inout ctx, node)
+    }
+    if tag == EXPR_IDENT {
+        return lookup_const_val(inout ctx, ast_a(inout ctx, node), 0)
+    }
+    if tag == EXPR_UNARY {
+        op := ast_a(inout ctx, node)
+        sub := eval_const_ast(inout ctx, ast_b(inout ctx, node))
+        if op == TOK_MINUS { return -sub }
+        if op == TOK_BANG {
+            if sub == 0 { return 1 }
+            return 0
+        }
+        return sub ^ -1
+    }
+    if tag == EXPR_BINARY {
+        op := ast_a(inout ctx, node)
+        b := ast_b(inout ctx, node)
+        lv := eval_const_ast(inout ctx, b >> 24)
+        rv := eval_const_ast(inout ctx, b & 0xFFFFFF)
+        if op == TOK_PLUS || op == TOK_PLUSPCT { return lv + rv }
+        if op == TOK_MINUS || op == TOK_MINUSPCT { return lv - rv }
+        if op == TOK_STAR || op == TOK_STARPCT { return lv * rv }
+        if op == TOK_SLASH && rv != 0 { return lv / rv }
+        if op == TOK_PERCENT && rv != 0 { return lv % rv }
+        if op == TOK_AMP { return lv & rv }
+        if op == TOK_PIPE { return lv | rv }
+        if op == TOK_CARET { return lv ^ rv }
+        if op == TOK_SHL { return lv << rv }
+        if op == TOK_SHR { return lv >> rv }
+        if op == TOK_EQEQ { if lv == rv { return 1 } return 0 }
+        if op == TOK_NEQ { if lv != rv { return 1 } return 0 }
+        if op == TOK_LT { if lv < rv { return 1 } return 0 }
+        if op == TOK_LE { if lv <= rv { return 1 } return 0 }
+        if op == TOK_GT { if lv > rv { return 1 } return 0 }
+        if op == TOK_GE { if lv >= rv { return 1 } return 0 }
+    }
+    if tag == EXPR_COMPTIME {
+        return eval_const_ast(inout ctx, ast_a(inout ctx, node))
+    }
+    return 0
+}
+
+// Parses an SI unit algebra expression inside `[...]` (e.g. `m / s^2`, `kg * m / s^2`, `1`)
+fn parse_unit_algebra(inout ctx: ~Arena, inout src: ~Arena, inout toks: ~Arena) -> i64 {
+    mut uvec: i64 = 0
+    mut sign: i64 = 1
+    while true {
+        tk := p_peek(inout ctx, inout toks)
+        if tk == TOK_RBRACKET || tk == TOK_COMMA || tk == TOK_EOF {
+            break
+        }
+        if tk == TOK_INT && p_val(inout ctx, inout toks) == 1 {
+            p_bump(inout ctx)
+        } else if is_ident_like_tok(tk) {
+            uh := p_val(inout ctx, inout toks)
+            p_bump(inout ctx)
+            mut slot := lookup_unit_slot(inout ctx, uh)
+            if slot < 0 {
+                // Unknown unit identifier in `[...]` -> E0201
+                ctx_emit_diag(inout ctx, 201)
+                slot = register_unit_hash(inout ctx, uh)
+            }
+            mut pwr: i64 = 1
+            if p_eat(inout ctx, inout toks, TOK_CARET) {
+                mut neg_p: i64 = 1
+                if p_eat(inout ctx, inout toks, TOK_MINUS) { neg_p = -1 }
+                if p_peek(inout ctx, inout toks) == TOK_INT {
+                    pwr = neg_p * p_val(inout ctx, inout toks)
+                    p_bump(inout ctx)
+                } else {
+                    ctx_emit_diag(inout ctx, 16) // E0016 invalid unit exponent
+                }
+            }
+            uvec = unit_vec_combine(uvec, unit_vec_single(slot, pwr), sign)
+        } else {
+            break
+        }
+        ntk := p_peek(inout ctx, inout toks)
+        if ntk == TOK_STAR {
+            sign = 1
+            p_bump(inout ctx)
+        } else if ntk == TOK_SLASH {
+            sign = -1
+            p_bump(inout ctx)
+        } else {
+            break
+        }
+    }
+    _ := arena_len(src)
+    return uvec
+}
+
+// Parses arbitrary bit-width integer names `u1..=u64`, `i1..=i64`, `u128`, `i128` from `src`
+// Returns: `-1` if not an int width name, `-2` if out-of-range int width (`E0325`), or `(is_unsigned << 16) | bits`.
+fn parse_int_width_ident(inout src: ~Arena, sp: i64) -> i64 {
+    off := span_off(sp)
+    len := span_len(sp)
+    if len < 2 || len > 5 { return -1 }
+    c0 := arena_get(src, off)
+    if c0 != 105 && c0 != 117 { return -1 } // 'i' or 'u'
+    mut bits: i64 = 0
+    mut k: i64 = 1
+    while k < len {
+        ch := arena_get(src, off + k)
+        if !is_digit(ch) { return -1 }
+        bits = bits * 10 + (ch - 48)
+        k += 1
+    }
+    if bits == 128 || (bits >= 1 && bits <= 64) {
+        mut uns: i64 = 0
+        if c0 == 117 { uns = 1 }
+        return (uns << 16) | bits
+    }
+    return -2
+}
+
+fn parse_const_int_arg(inout ctx: ~Arena, inout toks: ~Arena) -> i64 {
+    mut sign: i64 = 1
+    if p_eat(inout ctx, inout toks, TOK_MINUS) { sign = -1 }
+    tk := p_peek(inout ctx, inout toks)
+    if tk == TOK_INT {
+        v := p_val(inout ctx, inout toks)
+        p_bump(inout ctx)
+        return sign * v
+    }
+    if is_ident_like_tok(tk) {
+        h := p_val(inout ctx, inout toks)
+        p_bump(inout ctx)
+        return sign * lookup_const_val(inout ctx, h, 0)
+    }
+    return 0
+}
+
+// --- Full Type Expression Parser ---
+fn parse_type_expr(inout ctx: ~Arena, inout src: ~Arena, inout toks: ~Arena) -> i64 {
+    // Tolerate `&` and `&mut`
+    if p_eat(inout ctx, inout toks, TOK_AMP) {
+        _ := p_eat(inout ctx, inout toks, TOK_MUT)
+    }
+    mut is_lin: i64 = 0
+    if p_eat(inout ctx, inout toks, TOK_TILDE) {
+        is_lin = 1
+    }
+    _ := p_eat(inout ctx, inout toks, TOK_DYN)
+
+    tk := p_peek(inout ctx, inout toks)
+    if tk == TOK_BANG {
+        p_bump(inout ctx)
+        return TY_NEVER
+    }
+
+    // Tuple type `(T1, T2, ...)` or unit `()`
+    if tk == TOK_LPAREN {
+        p_bump(inout ctx)
+        if p_eat(inout ctx, inout toks, TOK_RPAREN) {
+            return TY_VOID
+        }
+        mut tmp := arena_new(16)
+        defer arena_free(take tmp)
+        while p_peek(inout ctx, inout toks) != TOK_RPAREN && p_peek(inout ctx, inout toks) != TOK_EOF {
+            et := parse_type_expr(inout ctx, inout src, inout toks)
+            arena_push(inout tmp, et)
+            if !p_eat(inout ctx, inout toks, TOK_COMMA) { break }
+        }
+        _ := p_eat(inout ctx, inout toks, TOK_RPAREN)
+        cnt := arena_len(tmp)
+        if cnt == 1 { return arena_get(tmp, 0) }
+        ls := list_alloc(inout ctx, cnt)
+        mut ti: i64 = 0
+        while ti < cnt {
+            list_set(inout ctx, ls + ti, arena_get(tmp, ti))
+            ti += 1
+        }
+        return ty_new(inout ctx, TYK_TUPLE, ls, cnt, 0)
+    }
+
+    // Array types `[T; N]`, `[N]T`, `[Enum]T`
+    if tk == TOK_LBRACKET {
+        p_bump(inout ctx)
+        if p_peek(inout ctx, inout toks) == TOK_INT {
+            arr_n := p_val(inout ctx, inout toks)
+            p_bump(inout ctx)
+            _ := p_eat(inout ctx, inout toks, TOK_RBRACKET)
+            elem_t := parse_type_expr(inout ctx, inout src, inout toks)
+            return ty_new(inout ctx, TYK_ARRAY, elem_t, arr_n, 0)
+        }
+        first_t := parse_type_expr(inout ctx, inout src, inout toks)
+        if p_eat(inout ctx, inout toks, TOK_SEMI) {
+            arr_n2 := parse_const_int_arg(inout ctx, inout toks)
+            _ := p_eat(inout ctx, inout toks, TOK_RBRACKET)
+            return ty_new(inout ctx, TYK_ARRAY, first_t, arr_n2, 0)
+        }
+        _ := p_eat(inout ctx, inout toks, TOK_RBRACKET)
+        // `[Enum]T` or `[ConstN]T`
+        if p_peek(inout ctx, inout toks) != TOK_EOF
+            && p_peek(inout ctx, inout toks) != TOK_EQ
+            && p_peek(inout ctx, inout toks) != TOK_LBRACE
+            && p_peek(inout ctx, inout toks) != TOK_COMMA
+            && p_peek(inout ctx, inout toks) != TOK_RPAREN
+        {
+            elem_t2 := parse_type_expr(inout ctx, inout src, inout toks)
+            return ty_new(inout ctx, TYK_ARRAY, elem_t2, 8, 0)
+        }
+        return ty_new(inout ctx, TYK_SLICE, first_t, 0, 0)
+    }
+
+    if !is_ident_like_tok(tk) {
+        return TY_I64
+    }
+
+    name_h := p_val(inout ctx, inout toks)
+    name_sp := p_span(inout ctx, inout toks)
+    p_bump(inout ctx)
+
+    // `typeof(expr)`
+    if name_h == H_TYPEOF && p_eat(inout ctx, inout toks, TOK_LPAREN) {
+        mut d: i64 = 1
+        while d > 0 && p_peek(inout ctx, inout toks) != TOK_EOF {
+            ptk := p_peek(inout ctx, inout toks)
+            if ptk == TOK_LPAREN { d += 1 }
+            else if ptk == TOK_RPAREN { d -= 1 }
+            p_bump(inout ctx)
+        }
+        return TY_I64
+    }
+
+    mut base_ty: i64 = TY_UNKNOWN
+
+    // Linear types `~Arena`, `~Lamports`, `~Tx`, `~Qubit`, `~Budget`, `~Grant`, `~T[State]`
+    if is_lin == 1 {
+        mut state_h: i64 = 0
+        if p_eat(inout ctx, inout toks, TOK_LBRACKET) {
+            if is_ident_like_tok(p_peek(inout ctx, inout toks)) {
+                state_h = p_val(inout ctx, inout toks)
+                p_bump(inout ctx)
+            }
+            _ := p_eat(inout ctx, inout toks, TOK_RBRACKET)
+        }
+        if name_h == H_ARENA && state_h == 0 { return TY_ARENA }
+        return ty_new(inout ctx, TYK_LINEAR, name_h, state_h, 0)
+    }
+
+    if name_h == H_VOID { base_ty = TY_VOID }
+    else if name_h == H_BOOL { base_ty = TY_BOOL }
+    else if name_h == H_CHAR { base_ty = TY_CHAR }
+    else if name_h == H_STR { base_ty = TY_STR }
+    else if name_h == H_NEVER { base_ty = TY_NEVER }
+    else if name_h == H_USIZE { base_ty = ty_new(inout ctx, TYK_INT, 64, 1, 0) }
+    else if name_h == H_ISIZE { base_ty = TY_I64 }
+    else if name_h == H_F64 || name_h == H_F32 {
+        arena_set(inout ctx, CTX_HAS_FLOATS, 1)
+        mut fbits: i64 = 64
+        if name_h == H_F32 { fbits = 32 }
+        mut uvec: i64 = 0
+        if p_eat(inout ctx, inout toks, TOK_LBRACKET) {
+            uvec = parse_unit_algebra(inout ctx, inout src, inout toks)
+            _ := p_eat(inout ctx, inout toks, TOK_RBRACKET)
+        }
+        base_ty = ty_new(inout ctx, TYK_FLOAT, fbits, 0, uvec)
+    } else if name_h == H_POSE && p_eat(inout ctx, inout toks, TOK_LBRACKET) {
+        from_h := p_val(inout ctx, inout toks)
+        p_bump(inout ctx)
+        _ := p_eat(inout ctx, inout toks, TOK_ARROW)
+        to_h := p_val(inout ctx, inout toks)
+        p_bump(inout ctx)
+        mut uvec: i64 = 0
+        if p_eat(inout ctx, inout toks, TOK_COMMA) {
+            uvec = parse_unit_algebra(inout ctx, inout src, inout toks)
+        }
+        _ := p_eat(inout ctx, inout toks, TOK_RBRACKET)
+        base_ty = ty_new(inout ctx, TYK_POSE, from_h, to_h, uvec)
+    } else if (name_h == H_POINT3 || name_h == H_VEC3) && p_eat(inout ctx, inout toks, TOK_LBRACKET) {
+        sp_h := p_val(inout ctx, inout toks)
+        p_bump(inout ctx)
+        mut uvec: i64 = 0
+        if p_eat(inout ctx, inout toks, TOK_COMMA) {
+            uvec = parse_unit_algebra(inout ctx, inout src, inout toks)
+        }
+        _ := p_eat(inout ctx, inout toks, TOK_RBRACKET)
+        base_ty = ty_new(inout ctx, TYK_SPATIAL, name_h, sp_h, uvec)
+    } else if name_h == H_TENSOR && p_eat(inout ctx, inout toks, TOK_LBRACKET) {
+        dt := parse_type_expr(inout ctx, inout src, inout toks)
+        _ := p_eat(inout ctx, inout toks, TOK_COMMA)
+        mut dims := arena_new(8)
+        defer arena_free(take dims)
+        has_inner_br := p_eat(inout ctx, inout toks, TOK_LBRACKET)
+        while p_peek(inout ctx, inout toks) != TOK_RBRACKET && p_peek(inout ctx, inout toks) != TOK_EOF {
+            if p_peek(inout ctx, inout toks) == TOK_INT {
+                arena_push(inout dims, -p_val(inout ctx, inout toks))
+                p_bump(inout ctx)
+            } else {
+                dh := p_val(inout ctx, inout toks)
+                p_bump(inout ctx)
+                if has_const(inout ctx, dh) {
+                    arena_push(inout dims, -lookup_const_val(inout ctx, dh, 1))
+                } else {
+                    arena_push(inout dims, dh)
+                }
+            }
+            if !p_eat(inout ctx, inout toks, TOK_COMMA) { break }
+        }
+        if has_inner_br {
+            _ := p_eat(inout ctx, inout toks, TOK_RBRACKET)
+        }
+        _ := p_eat(inout ctx, inout toks, TOK_RBRACKET)
+        rk := arena_len(dims)
+        ls := list_alloc(inout ctx, rk)
+        mut di: i64 = 0
+        while di < rk {
+            list_set(inout ctx, ls + di, arena_get(dims, di))
+            di += 1
+        }
+        base_ty = ty_new(inout ctx, TYK_TENSOR, dt, (rk << 32) | ls, 0)
+    } else if (name_h == H_GRID || name_h == H_MATRIX) && p_eat(inout ctx, inout toks, TOK_LBRACKET) {
+        et := parse_type_expr(inout ctx, inout src, inout toks)
+        _ := p_eat(inout ctx, inout toks, TOK_COMMA)
+        rows := parse_const_int_arg(inout ctx, inout toks)
+        _ := p_eat(inout ctx, inout toks, TOK_COMMA)
+        cols := parse_const_int_arg(inout ctx, inout toks)
+        _ := p_eat(inout ctx, inout toks, TOK_RBRACKET)
+        if rows < 1 || cols < 1 || (rows * cols) > 256 {
+            ctx_emit_diag(inout ctx, 333) // E0333
+        }
+        base_ty = ty_new(inout ctx, TYK_GRID, et, (rows << 20) | cols, 0)
+    } else if name_h == H_SLICE && p_eat(inout ctx, inout toks, TOK_LBRACKET) {
+        et := parse_type_expr(inout ctx, inout src, inout toks)
+        _ := p_eat(inout ctx, inout toks, TOK_RBRACKET)
+        base_ty = ty_new(inout ctx, TYK_SLICE, et, 0, 0)
+    } else if name_h == H_BOUNDEDVEC && p_eat(inout ctx, inout toks, TOK_LBRACKET) {
+        et := parse_type_expr(inout ctx, inout src, inout toks)
+        _ := p_eat(inout ctx, inout toks, TOK_COMMA)
+        cap := parse_const_int_arg(inout ctx, inout toks)
+        _ := p_eat(inout ctx, inout toks, TOK_RBRACKET)
+        if cap < 1 || cap > 64 || ty_kind(inout ctx, et) == TYK_LINEAR {
+            ctx_emit_diag(inout ctx, 330) // E0330
+        }
+        base_ty = ty_new(inout ctx, TYK_BOUNDED_VEC, et, cap, 0)
+    } else if name_h == H_FIN && p_eat(inout ctx, inout toks, TOK_LBRACKET) {
+        bn := parse_const_int_arg(inout ctx, inout toks)
+        _ := p_eat(inout ctx, inout toks, TOK_RBRACKET)
+        if bn < 1 { ctx_emit_diag(inout ctx, 331) } // E0331
+        base_ty = ty_new(inout ctx, TYK_FIN, bn, 0, 0)
+    } else if name_h == H_FIXED && p_eat(inout ctx, inout toks, TOK_LBRACKET) {
+        fb := parse_const_int_arg(inout ctx, inout toks)
+        _ := p_eat(inout ctx, inout toks, TOK_COMMA)
+        ff := parse_const_int_arg(inout ctx, inout toks)
+        mut uvec: i64 = 0
+        if p_eat(inout ctx, inout toks, TOK_COMMA) {
+            uvec = parse_unit_algebra(inout ctx, inout src, inout toks)
+        }
+        _ := p_eat(inout ctx, inout toks, TOK_RBRACKET)
+        if (fb != 16 && fb != 32 && fb != 64) || ff < 1 || ff >= fb {
+            ctx_emit_diag(inout ctx, 327) // E0327
+        }
+        base_ty = ty_new(inout ctx, TYK_FIXED, fb, ff, uvec)
+    } else if name_h == H_SIMD_TY && p_eat(inout ctx, inout toks, TOK_LBRACKET) {
+        et := parse_type_expr(inout ctx, inout src, inout toks)
+        _ := p_eat(inout ctx, inout toks, TOK_COMMA)
+        lanes := parse_const_int_arg(inout ctx, inout toks)
+        _ := p_eat(inout ctx, inout toks, TOK_RBRACKET)
+        ek := ty_kind(inout ctx, et)
+        if (lanes != 2 && lanes != 4 && lanes != 8) || (ek != TYK_INT && ek != TYK_FLOAT) {
+            ctx_emit_diag(inout ctx, 332) // E0332
+        }
+        base_ty = ty_new(inout ctx, TYK_SIMD, et, lanes, 0)
+    } else if name_h == H_BITSET && p_eat(inout ctx, inout toks, TOK_LBRACKET) {
+        eh := p_val(inout ctx, inout toks)
+        p_bump(inout ctx)
+        _ := p_eat(inout ctx, inout toks, TOK_RBRACKET)
+        sidx := find_struct_idx(inout ctx, eh)
+        if sidx < 0 || (arena_get(ctx, BASE_STRUCT + sidx * 4 + 1) & 4) == 0 {
+            ctx_emit_diag(inout ctx, 320) // E0320
+        }
+        base_ty = ty_new(inout ctx, TYK_BITSET, sidx, 0, 0)
+    } else if (name_h == H_COMPLEX || name_h == H_QUATERNION) && p_eat(inout ctx, inout toks, TOK_LBRACKET) {
+        et := parse_type_expr(inout ctx, inout src, inout toks)
+        _ := p_eat(inout ctx, inout toks, TOK_RBRACKET)
+        mut is_q: i64 = 0
+        if name_h == H_QUATERNION { is_q = 1 }
+        base_ty = ty_new(inout ctx, TYK_COMPLEX, et, is_q, 0)
+    } else if (name_h == H_CLAIM || name_h == H_UNTRUSTED || name_h == H_SECRET) && p_eat(inout ctx, inout toks, TOK_LBRACKET) {
+        it := parse_type_expr(inout ctx, inout src, inout toks)
+        _ := p_eat(inout ctx, inout toks, TOK_RBRACKET)
+        mut wk: i64 = 1
+        if name_h == H_UNTRUSTED { wk = 2 }
+        else if name_h == H_SECRET { wk = 3 }
+        base_ty = ty_new(inout ctx, TYK_CLAIM, it, wk, 0)
+    } else if name_h == H_OPTION && p_eat(inout ctx, inout toks, TOK_LBRACKET) {
+        it := parse_type_expr(inout ctx, inout src, inout toks)
+        _ := p_eat(inout ctx, inout toks, TOK_RBRACKET)
+        base_ty = ty_new(inout ctx, TYK_OPTION, it, 0, 0)
+    } else if name_h == H_RESULT_TY && p_eat(inout ctx, inout toks, TOK_LBRACKET) {
+        ot := parse_type_expr(inout ctx, inout src, inout toks)
+        mut et: i64 = TY_I64
+        if p_eat(inout ctx, inout toks, TOK_COMMA) {
+            et = parse_type_expr(inout ctx, inout src, inout toks)
+        }
+        _ := p_eat(inout ctx, inout toks, TOK_RBRACKET)
+        base_ty = ty_new(inout ctx, TYK_RESULT, ot, et, 0)
+    } else {
+        iw := parse_int_width_ident(inout src, name_sp)
+        if iw == -2 {
+            ctx_emit_diag(inout ctx, 325) // E0325 invalid integer bit width
+            base_ty = TY_I64
+        } else if iw >= 0 {
+            bits := iw & 0xFFFF
+            uns := iw >> 16
+            mut uvec: i64 = 0
+            if p_eat(inout ctx, inout toks, TOK_LBRACKET) {
+                uvec = parse_unit_algebra(inout ctx, inout src, inout toks)
+                _ := p_eat(inout ctx, inout toks, TOK_RBRACKET)
+            }
+            base_ty = ty_new(inout ctx, TYK_INT, bits, uns, uvec)
+        } else {
+            // Skip optional generic type args `Foo[T, ...]`
+            if p_eat(inout ctx, inout toks, TOK_LBRACKET) {
+                mut bd: i64 = 1
+                while bd > 0 && p_peek(inout ctx, inout toks) != TOK_EOF {
+                    bt := p_peek(inout ctx, inout toks)
+                    if bt == TOK_LBRACKET { bd += 1 }
+                    else if bt == TOK_RBRACKET { bd -= 1 }
+                    p_bump(inout ctx)
+                }
+            }
+            sidx := find_struct_idx(inout ctx, name_h)
+            if sidx >= 0 {
+                sflags := arena_get(ctx, BASE_STRUCT + sidx * 4 + 1)
+                if (sflags & 8) != 0 {
+                    // Type alias!
+                    base_ty = arena_get(ctx, BASE_STRUCT + sidx * 4 + 2)
+                } else if (sflags & 2) != 0 {
+                    // `distinct type`
+                    under_ty := arena_get(ctx, BASE_STRUCT + sidx * 4 + 2)
+                    base_ty = ty_new(inout ctx, TYK_DISTINCT, name_h, under_ty, 0)
+                } else if (sflags & 4) != 0 {
+                    base_ty = ty_new(inout ctx, TYK_ENUM, sidx, 0, 0)
+                } else if (sflags & 1) != 0 {
+                    base_ty = ty_new(inout ctx, TYK_LINEAR, name_h, 0, sidx + 1)
+                } else {
+                    base_ty = ty_new(inout ctx, TYK_STRUCT, sidx, 0, 0)
+                }
+            } else {
+                base_ty = TY_I64
+            }
+        }
+    }
+
+    // Optional refinement suffix: `T in lo..hi` or `T in lo..=hi`
+    if p_eat(inout ctx, inout toks, TOK_IN) {
+        lo_v := parse_const_int_arg(inout ctx, inout toks)
+        mut incl: i64 = 0
+        if p_eat(inout ctx, inout toks, TOK_DOTDOTEQ) {
+            incl = 1
+        } else {
+            _ := p_eat(inout ctx, inout toks, TOK_DOTDOT)
+        }
+        hi_v := parse_const_int_arg(inout ctx, inout toks)
+        lo_ast := ast_new(inout ctx, EXPR_INT, lo_v, 0, TY_I64)
+        hi_ast := ast_new(inout ctx, EXPR_INT, hi_v, 0, TY_I64)
+        return ty_new(inout ctx, TYK_REFINE, base_ty, (lo_ast << 24) | hi_ast, incl)
+    }
+
+    return base_ty
+}
+
+// --- Pratt Expression, Pattern & Statement Parser ---
+
+fn binop_prec(tk: i64) -> i64 {
+    if tk == TOK_PIPEGT { return 5 }
+    if tk == TOK_PIPEPIPE { return 10 }
+    if tk == TOK_AMPAMP { return 15 }
+    if (tk >= TOK_EQEQ && tk <= TOK_GE) || tk == TOK_IN || tk == TOK_BANGIN { return 20 }
+    if tk == TOK_PIPE { return 25 }
+    if tk == TOK_CARET { return 30 }
+    if tk == TOK_AMP { return 35 }
+    if tk == TOK_SHL || tk == TOK_SHR { return 40 }
+    if tk == TOK_PLUS || tk == TOK_MINUS || tk == TOK_PLUSPCT || tk == TOK_MINUSPCT
+        || tk == TOK_PLUSPIPE || tk == TOK_MINUSPIPE || tk == TOK_DOTPLUS || tk == TOK_DOTMINUS
+    {
+        return 50
+    }
+    if tk == TOK_STAR || tk == TOK_SLASH || tk == TOK_PERCENT || tk == TOK_STARPCT
+        || tk == TOK_STARPIPE || tk == TOK_DOTSTAR || tk == TOK_DOTSLASH
+    {
+        return 60
+    }
+    return 0
+}
+
+fn is_rel_tok(tk: i64) -> bool {
+    return tk >= TOK_EQEQ && tk <= TOK_GE
+}
+
+// Substitutes `pipe_val` into `_` (`H_UNDERSCORE`) argument slots, or prepends `pipe_val` as arg 0!
+fn desugar_pipe_call(inout ctx: ~Arena, lhs: i64, rhs: i64) -> i64 {
+    rtag := ast_tag(inout ctx, rhs)
+    if rtag == EXPR_IDENT {
+        ls := list_alloc(inout ctx, 1)
+        list_set(inout ctx, ls, lhs)
+        return ast_new(inout ctx, EXPR_CALL, ast_a(inout ctx, rhs), (ls << 16) | 1, 0)
+    }
+    if rtag == EXPR_CALL {
+        callee_h := ast_a(inout ctx, rhs)
+        packed := ast_b(inout ctx, rhs)
+        old_ls := packed >> 16
+        old_cnt := packed & 0xFFFF
+        mut has_hole: i64 = 0
+        mut i: i64 = 0
+        while i < old_cnt {
+            ae := list_get(inout ctx, old_ls + i) & 0xFFFFFFFFFFFF
+            if ast_tag(inout ctx, ae) == EXPR_IDENT && ast_a(inout ctx, ae) == H_UNDERSCORE {
+                has_hole = 1
+            }
+            i += 1
+        }
+        if has_hole == 1 {
+            new_ls := list_alloc(inout ctx, old_cnt)
+            mut j: i64 = 0
+            while j < old_cnt {
+                raw := list_get(inout ctx, old_ls + j)
+                mode := raw >> 48
+                ae := raw & 0xFFFFFFFFFFFF
+                if ast_tag(inout ctx, ae) == EXPR_IDENT && ast_a(inout ctx, ae) == H_UNDERSCORE {
+                    list_set(inout ctx, new_ls + j, (mode << 48) | lhs)
+                } else {
+                    list_set(inout ctx, new_ls + j, raw)
+                }
+                j += 1
+            }
+            return ast_new(inout ctx, EXPR_CALL, callee_h, (new_ls << 16) | old_cnt, 0)
+        }
+        new_ls2 := list_alloc(inout ctx, old_cnt + 1)
+        list_set(inout ctx, new_ls2, lhs)
+        mut k: i64 = 0
+        while k < old_cnt {
+            list_set(inout ctx, new_ls2 + 1 + k, list_get(inout ctx, old_ls + k))
+            k += 1
+        }
+        return ast_new(inout ctx, EXPR_CALL, callee_h, (new_ls2 << 16) | (old_cnt + 1), 0)
+    }
+    return ast_new(inout ctx, EXPR_BINARY, TOK_PIPEGT, (lhs << 24) | rhs, 0)
+}
+
+fn parse_pattern(inout ctx: ~Arena, inout src: ~Arena, inout toks: ~Arena) -> i64 {
+    tk := p_peek(inout ctx, inout toks)
+    mut pat: i64 = 0
+    if tk == TOK_IDENT && p_val(inout ctx, inout toks) == H_UNDERSCORE {
+        p_bump(inout ctx)
+        pat = ast_new(inout ctx, PAT_WILD, 0, 0, 0)
+    } else if tk == TOK_SHL {
+        // Bitstring pattern `<<a:4, b:12>>`
+        p_bump(inout ctx)
+        mut segs := arena_new(16)
+        defer arena_free(take segs)
+        while p_peek(inout ctx, inout toks) != TOK_SHR && p_peek(inout ctx, inout toks) != TOK_EOF {
+            sp := parse_pattern(inout ctx, inout src, inout toks)
+            mut w: i64 = 8
+            if p_eat(inout ctx, inout toks, TOK_COLON) {
+                w = parse_const_int_arg(inout ctx, inout toks)
+            }
+            arena_push(inout segs, sp)
+            arena_push(inout segs, w)
+            if !p_eat(inout ctx, inout toks, TOK_COMMA) { break }
+        }
+        _ := p_eat(inout ctx, inout toks, TOK_SHR)
+        sc := arena_len(segs) / 2
+        ls := list_alloc(inout ctx, sc * 2)
+        mut i: i64 = 0
+        while i < sc * 2 {
+            list_set(inout ctx, ls + i, arena_get(segs, i))
+            i += 1
+        }
+        pat = ast_new(inout ctx, PAT_BITS, ls, sc, 0)
+    } else if tk == TOK_DOT {
+        p_bump(inout ctx)
+        vh := p_val(inout ctx, inout toks)
+        p_bump(inout ctx)
+        mut bind_h: i64 = 0
+        if p_eat(inout ctx, inout toks, TOK_LPAREN) {
+            if is_ident_like_tok(p_peek(inout ctx, inout toks)) {
+                bind_h = p_val(inout ctx, inout toks)
+            }
+            while p_peek(inout ctx, inout toks) != TOK_RPAREN && p_peek(inout ctx, inout toks) != TOK_EOF {
+                p_bump(inout ctx)
+            }
+            _ := p_eat(inout ctx, inout toks, TOK_RPAREN)
+        } else if p_eat(inout ctx, inout toks, TOK_LBRACE) {
+            while p_peek(inout ctx, inout toks) != TOK_RBRACE && p_peek(inout ctx, inout toks) != TOK_EOF {
+                p_bump(inout ctx)
+            }
+            _ := p_eat(inout ctx, inout toks, TOK_RBRACE)
+        }
+        pat = ast_new(inout ctx, PAT_VARIANT, 0, vh, bind_h)
+    } else if tk == TOK_MINUS || tk == TOK_INT || tk == TOK_CHAR || tk == TOK_TRUE || tk == TOK_FALSE {
+        mut neg: i64 = 1
+        if p_eat(inout ctx, inout toks, TOK_MINUS) { neg = -1 }
+        mut lv: i64 = 0
+        ltk := p_peek(inout ctx, inout toks)
+        if ltk == TOK_TRUE { lv = 1 }
+        else if ltk == TOK_FALSE { lv = 0 }
+        else { lv = neg * p_val(inout ctx, inout toks) }
+        p_bump(inout ctx)
+        le := ast_new(inout ctx, EXPR_INT, lv, 0, TY_I64)
+        if p_peek(inout ctx, inout toks) == TOK_DOTDOT || p_peek(inout ctx, inout toks) == TOK_DOTDOTEQ {
+            mut incl: i64 = 0
+            if p_eat(inout ctx, inout toks, TOK_DOTDOTEQ) { incl = 1 }
+            else { p_bump(inout ctx) }
+            hv := parse_const_int_arg(inout ctx, inout toks)
+            he := ast_new(inout ctx, EXPR_INT, hv, 0, TY_I64)
+            pat = ast_new(inout ctx, PAT_RANGE, le, he, incl)
+        } else {
+            pat = ast_new(inout ctx, PAT_LIT, le, 0, 0)
+        }
+    } else if is_ident_like_tok(tk) {
+        ih := p_val(inout ctx, inout toks)
+        p_bump(inout ctx)
+        if p_eat(inout ctx, inout toks, TOK_DOT) || p_eat(inout ctx, inout toks, TOK_COLONCOLON) {
+            vh := p_val(inout ctx, inout toks)
+            p_bump(inout ctx)
+            mut bind_h: i64 = 0
+            if p_eat(inout ctx, inout toks, TOK_LPAREN) {
+                if is_ident_like_tok(p_peek(inout ctx, inout toks)) {
+                    bind_h = p_val(inout ctx, inout toks)
+                }
+                while p_peek(inout ctx, inout toks) != TOK_RPAREN && p_peek(inout ctx, inout toks) != TOK_EOF {
+                    p_bump(inout ctx)
+                }
+                _ := p_eat(inout ctx, inout toks, TOK_RPAREN)
+            } else if p_eat(inout ctx, inout toks, TOK_LBRACE) {
+                while p_peek(inout ctx, inout toks) != TOK_RBRACE && p_peek(inout ctx, inout toks) != TOK_EOF {
+                    p_bump(inout ctx)
+                }
+                _ := p_eat(inout ctx, inout toks, TOK_RBRACE)
+            }
+            pat = ast_new(inout ctx, PAT_VARIANT, ih, vh, bind_h)
+        } else if ih == H_SOME || ih == H_OK || ih == H_ERR || ih == H_NONE {
+            mut bind_h2: i64 = 0
+            if p_eat(inout ctx, inout toks, TOK_LPAREN) {
+                if is_ident_like_tok(p_peek(inout ctx, inout toks)) {
+                    bind_h2 = p_val(inout ctx, inout toks)
+                }
+                while p_peek(inout ctx, inout toks) != TOK_RPAREN && p_peek(inout ctx, inout toks) != TOK_EOF {
+                    p_bump(inout ctx)
+                }
+                _ := p_eat(inout ctx, inout toks, TOK_RPAREN)
+            }
+            pat = ast_new(inout ctx, PAT_VARIANT, 0, ih, bind_h2)
+        } else {
+            pat = ast_new(inout ctx, PAT_BIND, ih, 0, 0)
+        }
+    } else {
+        p_bump(inout ctx)
+        pat = ast_new(inout ctx, PAT_WILD, 0, 0, 0)
+    }
+
+    if p_eat(inout ctx, inout toks, TOK_PIPE) {
+        rhs_p := parse_pattern(inout ctx, inout src, inout toks)
+        return ast_new(inout ctx, PAT_OR, pat, rhs_p, 0)
+    }
+    return pat
+}
+
+fn parse_call_args_packed(inout ctx: ~Arena, inout src: ~Arena, inout toks: ~Arena) -> i64 {
+    mut args := arena_new(16)
+    defer arena_free(take args)
+    while p_peek(inout ctx, inout toks) != TOK_RPAREN && p_peek(inout ctx, inout toks) != TOK_EOF {
+        // Optional named argument label `label: ...`
+        if is_ident_like_tok(p_peek(inout ctx, inout toks)) && p_peek_n(inout ctx, inout toks, 1) == TOK_COLON {
+            p_bump(inout ctx)
+            p_bump(inout ctx)
+        }
+        mut mode: i64 = MODE_LET
+        if p_eat(inout ctx, inout toks, TOK_INOUT) {
+            mode = MODE_INOUT
+        } else if p_eat(inout ctx, inout toks, TOK_TAKE) {
+            mode = MODE_TAKE
+        }
+        ae := parse_expr_prec(inout ctx, inout src, inout toks, 1, 1)
+        arena_push(inout args, (mode << 48) | ae)
+        if !p_eat(inout ctx, inout toks, TOK_COMMA) { break }
+    }
+    _ := p_eat(inout ctx, inout toks, TOK_RPAREN)
+    cnt := arena_len(args)
+    ls := list_alloc(inout ctx, cnt)
+    mut i: i64 = 0
+    while i < cnt {
+        list_set(inout ctx, ls + i, arena_get(args, i))
+        i += 1
+    }
+    return (ls << 16) | cnt
+}
+
+fn parse_primary_expr(inout ctx: ~Arena, inout src: ~Arena, inout toks: ~Arena, allow_struct: i64) -> i64 {
+    tk := p_peek(inout ctx, inout toks)
+
+    if tk == TOK_ERR {
+        ctx_emit_diag(inout ctx, p_val(inout ctx, inout toks))
+        p_bump(inout ctx)
+        return ast_new(inout ctx, EXPR_INT, 0, 0, TY_I64)
+    }
+
+    if tk == TOK_INT {
+        v := p_val(inout ctx, inout toks)
+        usp := p_span(inout ctx, inout toks)
+        p_bump(inout ctx)
+        mut uvec: i64 = 0
+        if usp != 0 {
+            uh := hash_bytes(inout src, span_off(usp), span_off(usp) + span_len(usp))
+            uslot := lookup_unit_slot(inout ctx, uh)
+            if uslot >= 0 { uvec = unit_vec_single(uslot, 1) }
+        }
+        mut ty_id := TY_I64
+        if uvec != 0 { ty_id = ty_new(inout ctx, TYK_INT, 64, 0, uvec) }
+        return ast_new(inout ctx, EXPR_INT, v, uvec, ty_id)
+    }
+
+    if tk == TOK_FLOAT {
+        arena_set(inout ctx, CTX_HAS_FLOATS, 1)
+        fb := p_val(inout ctx, inout toks)
+        usp := p_span(inout ctx, inout toks)
+        p_bump(inout ctx)
+        mut uvec: i64 = 0
+        if usp != 0 {
+            uh := hash_bytes(inout src, span_off(usp), span_off(usp) + span_len(usp))
+            uslot := lookup_unit_slot(inout ctx, uh)
+            if uslot >= 0 { uvec = unit_vec_single(uslot, 1) }
+        }
+        ty_id := ty_new(inout ctx, TYK_FLOAT, 64, 0, uvec)
+        return ast_new(inout ctx, EXPR_FLOAT, fb, uvec, ty_id)
+    }
+
+    if tk == TOK_IMAG_INT || tk == TOK_IMAG_FLOAT {
+        v := p_val(inout ctx, inout toks)
+        p_bump(inout ctx)
+        mut et := TY_I64
+        if tk == TOK_IMAG_FLOAT {
+            arena_set(inout ctx, CTX_HAS_FLOATS, 1)
+            et = TY_F64
+        }
+        cty := ty_new(inout ctx, TYK_COMPLEX, et, 0, 0)
+        return ast_new(inout ctx, EXPR_INT, v, 0, cty)
+    }
+
+    if tk == TOK_TRUE {
+        p_bump(inout ctx)
+        return ast_new(inout ctx, EXPR_BOOL, 1, 0, TY_BOOL)
+    }
+    if tk == TOK_FALSE {
+        p_bump(inout ctx)
+        return ast_new(inout ctx, EXPR_BOOL, 0, 0, TY_BOOL)
+    }
+    if tk == TOK_CHAR {
+        cp := p_val(inout ctx, inout toks)
+        p_bump(inout ctx)
+        return ast_new(inout ctx, EXPR_CHAR, cp, 0, TY_CHAR)
+    }
+    if tk == TOK_STR {
+        ph := p_val(inout ctx, inout toks)
+        sp := p_span(inout ctx, inout toks)
+        p_bump(inout ctx)
+        return ast_new(inout ctx, EXPR_STR, ph, sp, TY_STR)
+    }
+    if tk == TOK_DOLLAR {
+        p_bump(inout ctx)
+        return ast_new(inout ctx, EXPR_DOLLAR, 0, 0, TY_I64)
+    }
+
+    // Typed expression sketch hole `?goal` / `???` (`[E0523]`)
+    if tk == TOK_QUESTION {
+        p_bump(inout ctx)
+        while p_peek(inout ctx, inout toks) == TOK_QUESTION {
+            p_bump(inout ctx)
+        }
+        mut gh: i64 = 0
+        if is_ident_like_tok(p_peek(inout ctx, inout toks)) {
+            gh = p_val(inout ctx, inout toks)
+            p_bump(inout ctx)
+        }
+        return ast_new(inout ctx, EXPR_HOLE, gh, 0, 0)
+    }
+
+    // Unary `-`, `!`, `~`
+    if tk == TOK_MINUS || tk == TOK_BANG || tk == TOK_TILDE {
+        p_bump(inout ctx)
+        sub := parse_primary_expr(inout ctx, inout src, inout toks, allow_struct)
+        return ast_new(inout ctx, EXPR_UNARY, tk, sub, 0)
+    }
+
+    // Bitstring packing `<<e0:w0, e1:w1, ...>>`
+    if tk == TOK_SHL {
+        p_bump(inout ctx)
+        mut segs := arena_new(32)
+        defer arena_free(take segs)
+        while p_peek(inout ctx, inout toks) != TOK_SHR && p_peek(inout ctx, inout toks) != TOK_EOF {
+            ve := parse_expr_prec(inout ctx, inout src, inout toks, 45, 1)
+            mut we: i64 = 0
+            if p_eat(inout ctx, inout toks, TOK_COLON) {
+                we = parse_expr_prec(inout ctx, inout src, inout toks, 45, 1)
+            } else {
+                we = ast_new(inout ctx, EXPR_INT, 8, 0, TY_I64)
+            }
+            arena_push(inout segs, ve)
+            arena_push(inout segs, we)
+            if !p_eat(inout ctx, inout toks, TOK_COMMA) { break }
+        }
+        _ := p_eat(inout ctx, inout toks, TOK_SHR)
+        sc := arena_len(segs) / 2
+        ls := list_alloc(inout ctx, sc * 2)
+        mut i: i64 = 0
+        while i < sc * 2 {
+            list_set(inout ctx, ls + i, arena_get(segs, i))
+            i += 1
+        }
+        return ast_new(inout ctx, EXPR_BITPACK, ls, sc, TY_I64)
+    }
+
+    // Inferred struct literal `.{ f: v, ..base }` or inferred enum `.Variant`
+    if tk == TOK_DOT {
+        p_bump(inout ctx)
+        if p_eat(inout ctx, inout toks, TOK_LBRACE) {
+            mut flds := arena_new(16)
+            defer arena_free(take flds)
+            mut spread_e: i64 = 0
+            while p_peek(inout ctx, inout toks) != TOK_RBRACE && p_peek(inout ctx, inout toks) != TOK_EOF {
+                if p_eat(inout ctx, inout toks, TOK_DOTDOT) {
+                    spread_e = parse_expr_prec(inout ctx, inout src, inout toks, 1, 1)
+                } else {
+                    fh := p_val(inout ctx, inout toks)
+                    fsp := p_span(inout ctx, inout toks)
+                    p_bump(inout ctx)
+                    mut fv: i64 = 0
+                    if p_eat(inout ctx, inout toks, TOK_COLON) {
+                        fv = parse_expr_prec(inout ctx, inout src, inout toks, 1, 1)
+                    } else {
+                        fv = ast_new(inout ctx, EXPR_IDENT, fh, fsp, 0)
+                    }
+                    arena_push(inout flds, fh)
+                    arena_push(inout flds, fv)
+                }
+                if !p_eat(inout ctx, inout toks, TOK_COMMA) { break }
+            }
+            _ := p_eat(inout ctx, inout toks, TOK_RBRACE)
+            fc := arena_len(flds) / 2
+            ls := list_alloc(inout ctx, fc * 2)
+            mut i: i64 = 0
+            while i < fc * 2 {
+                list_set(inout ctx, ls + i, arena_get(flds, i))
+                i += 1
+            }
+            return ast_new(inout ctx, EXPR_STRUCT_LIT, 0, (ls << 16) | fc, spread_e)
+        }
+        vh := p_val(inout ctx, inout toks)
+        p_bump(inout ctx)
+        mut payload: i64 = 0
+        if p_eat(inout ctx, inout toks, TOK_LPAREN) {
+            payload = parse_call_args_packed(inout ctx, inout src, inout toks)
+        }
+        return ast_new(inout ctx, EXPR_ENUM_LIT, 0, vh, payload)
+    }
+
+    // Parenthesized `(expr)`, range `(lo..hi)`, or tuple `(a, b)`
+    if tk == TOK_LPAREN {
+        p_bump(inout ctx)
+        if p_eat(inout ctx, inout toks, TOK_RPAREN) {
+            return ast_new(inout ctx, EXPR_INT, 0, 0, TY_VOID)
+        }
+        first := parse_expr_prec(inout ctx, inout src, inout toks, 1, 1)
+        if p_peek(inout ctx, inout toks) == TOK_DOTDOT || p_peek(inout ctx, inout toks) == TOK_DOTDOTEQ {
+            mut incl: i64 = 0
+            if p_eat(inout ctx, inout toks, TOK_DOTDOTEQ) { incl = 1 }
+            else { p_bump(inout ctx) }
+            hi := parse_expr_prec(inout ctx, inout src, inout toks, 1, 1)
+            _ := p_eat(inout ctx, inout toks, TOK_RPAREN)
+            return ast_new(inout ctx, EXPR_RANGE, first, hi, incl)
+        }
+        if p_eat(inout ctx, inout toks, TOK_COMMA) {
+            mut elems := arena_new(8)
+            defer arena_free(take elems)
+            arena_push(inout elems, first)
+            while p_peek(inout ctx, inout toks) != TOK_RPAREN && p_peek(inout ctx, inout toks) != TOK_EOF {
+                arena_push(inout elems, parse_expr_prec(inout ctx, inout src, inout toks, 1, 1))
+                if !p_eat(inout ctx, inout toks, TOK_COMMA) { break }
+            }
+            _ := p_eat(inout ctx, inout toks, TOK_RPAREN)
+            cnt := arena_len(elems)
+            ls := list_alloc(inout ctx, cnt)
+            mut i: i64 = 0
+            while i < cnt {
+                list_set(inout ctx, ls + i, arena_get(elems, i))
+                i += 1
+            }
+            return ast_new(inout ctx, EXPR_TUPLE, ls, cnt, 0)
+        }
+        _ := p_eat(inout ctx, inout toks, TOK_RPAREN)
+        return first
+    }
+
+    // Array literal `[e0, e1, ...]` or enum-indexed `[.Var: v, ...]`
+    if tk == TOK_LBRACKET {
+        p_bump(inout ctx)
+        mut elems := arena_new(256)
+        defer arena_free(take elems)
+        while p_peek(inout ctx, inout toks) != TOK_RBRACKET && p_peek(inout ctx, inout toks) != TOK_EOF {
+            if p_peek(inout ctx, inout toks) == TOK_DOT && p_peek_n(inout ctx, inout toks, 2) == TOK_COLON {
+                p_bump(inout ctx)
+                p_bump(inout ctx)
+                p_bump(inout ctx)
+            }
+            arena_push(inout elems, parse_expr_prec(inout ctx, inout src, inout toks, 1, 1))
+            if !p_eat(inout ctx, inout toks, TOK_COMMA) { break }
+        }
+        _ := p_eat(inout ctx, inout toks, TOK_RBRACKET)
+        cnt := arena_len(elems)
+        ls := list_alloc(inout ctx, cnt)
+        mut i: i64 = 0
+        while i < cnt {
+            list_set(inout ctx, ls + i, arena_get(elems, i))
+            i += 1
+        }
+        return ast_new(inout ctx, EXPR_ARRAY_LIT, ls, cnt, 0)
+    }
+
+    // Closures `|x, y| body` or `|| body`
+    if tk == TOK_PIPE || tk == TOK_PIPEPIPE {
+        mut ps := arena_new(8)
+        defer arena_free(take ps)
+        if tk == TOK_PIPEPIPE {
+            p_bump(inout ctx)
+        } else {
+            p_bump(inout ctx)
+            while p_peek(inout ctx, inout toks) != TOK_PIPE && p_peek(inout ctx, inout toks) != TOK_EOF {
+                _ := p_eat(inout ctx, inout toks, TOK_INOUT)
+                _ := p_eat(inout ctx, inout toks, TOK_MUT)
+                ph := p_val(inout ctx, inout toks)
+                p_bump(inout ctx)
+                if p_eat(inout ctx, inout toks, TOK_COLON) {
+                    _ := parse_type_expr(inout ctx, inout src, inout toks)
+                }
+                arena_push(inout ps, ph)
+                if !p_eat(inout ctx, inout toks, TOK_COMMA) { break }
+            }
+            _ := p_eat(inout ctx, inout toks, TOK_PIPE)
+        }
+        if p_eat(inout ctx, inout toks, TOK_ARROW) {
+            _ := parse_type_expr(inout ctx, inout src, inout toks)
+        }
+        mut cbody: i64 = 0
+        if p_peek(inout ctx, inout toks) == TOK_LBRACE {
+            cbody = parse_block(inout ctx, inout src, inout toks)
+        } else {
+            cbody = parse_expr_prec(inout ctx, inout src, inout toks, 1, 1)
+        }
+        pc := arena_len(ps)
+        ls := list_alloc(inout ctx, pc)
+        mut i: i64 = 0
+        while i < pc {
+            list_set(inout ctx, ls + i, arena_get(ps, i))
+            i += 1
+        }
+        return ast_new(inout ctx, EXPR_CLOSURE, (ls << 16) | pc, cbody, 0)
+    }
+
+    // `if cond { then } else { els }` expression
+    if tk == TOK_IF {
+        p_bump(inout ctx)
+        c := parse_expr_prec(inout ctx, inout src, inout toks, 1, 0)
+        tb := parse_block(inout ctx, inout src, inout toks)
+        mut eb: i64 = 0
+        if p_eat(inout ctx, inout toks, TOK_ELSE) {
+            if p_peek(inout ctx, inout toks) == TOK_IF {
+                eb = parse_primary_expr(inout ctx, inout src, inout toks, allow_struct)
+            } else {
+                eb = parse_block(inout ctx, inout src, inout toks)
+            }
+        }
+        return ast_new(inout ctx, EXPR_IF, c, (tb << 24) | eb, 0)
+    }
+
+    // `cond { c1 => e1, _ => fallback }` expression (`E0318` if missing `_`/`else`)
+    if tk == TOK_COND {
+        p_bump(inout ctx)
+        _ := p_eat(inout ctx, inout toks, TOK_LBRACE)
+        mut arms_c := arena_new(16)
+        defer arena_free(take arms_c)
+        mut arms_e := arena_new(16)
+        defer arena_free(take arms_e)
+        mut fallback: i64 = 0
+        while p_peek(inout ctx, inout toks) != TOK_RBRACE && p_peek(inout ctx, inout toks) != TOK_EOF {
+            atk := p_peek(inout ctx, inout toks)
+            if atk == TOK_ELSE || (atk == TOK_IDENT && p_val(inout ctx, inout toks) == H_UNDERSCORE) {
+                p_bump(inout ctx)
+                _ := p_eat(inout ctx, inout toks, TOK_FATARROW)
+                fallback = parse_expr_prec(inout ctx, inout src, inout toks, 1, 1)
+            } else {
+                ac := parse_expr_prec(inout ctx, inout src, inout toks, 1, 1)
+                _ := p_eat(inout ctx, inout toks, TOK_FATARROW)
+                ae := parse_expr_prec(inout ctx, inout src, inout toks, 1, 1)
+                arena_push(inout arms_c, ac)
+                arena_push(inout arms_e, ae)
+            }
+            _ := p_eat(inout ctx, inout toks, TOK_COMMA)
+            _ := p_eat(inout ctx, inout toks, TOK_SEMI)
+        }
+        _ := p_eat(inout ctx, inout toks, TOK_RBRACE)
+        if fallback == 0 {
+            ctx_emit_diag(inout ctx, 318) // E0318 cond missing `_` / `else`
+            fallback = ast_new(inout ctx, EXPR_INT, 0, 0, TY_I64)
+        }
+        mut res := fallback
+        mut idx := arena_len(arms_c) - 1
+        while idx >= 0 {
+            res = ast_new(inout ctx, EXPR_IF, arena_get(arms_c, idx), (arena_get(arms_e, idx) << 24) | res, 0)
+            idx -= 1
+        }
+        return res
+    }
+
+    // `match` expression
+    if tk == TOK_MATCH {
+        return parse_match_node(inout ctx, inout src, inout toks)
+    }
+
+    // `comptime { ... }`
+    if tk == TOK_COMPTIME {
+        p_bump(inout ctx)
+        b := parse_block(inout ctx, inout src, inout toks)
+        return ast_new(inout ctx, EXPR_COMPTIME, b, 0, 0)
+    }
+
+    // `handle expr with { !Eff => body }`
+    if tk == TOK_HANDLE {
+        p_bump(inout ctx)
+        he := parse_expr_prec(inout ctx, inout src, inout toks, 1, 0)
+        mut mask: i64 = 0
+        mut hbody: i64 = 0
+        if p_eat(inout ctx, inout toks, TOK_WITH) && p_eat(inout ctx, inout toks, TOK_LBRACE) {
+            while p_peek(inout ctx, inout toks) != TOK_RBRACE && p_peek(inout ctx, inout toks) != TOK_EOF {
+                if p_eat(inout ctx, inout toks, TOK_BANG) && is_ident_like_tok(p_peek(inout ctx, inout toks)) {
+                    mask = mask | effect_bit_of_hash(p_val(inout ctx, inout toks))
+                    p_bump(inout ctx)
+                }
+                while p_peek(inout ctx, inout toks) != TOK_FATARROW && p_peek(inout ctx, inout toks) != TOK_RBRACE && p_peek(inout ctx, inout toks) != TOK_EOF {
+                    p_bump(inout ctx)
+                }
+                if p_eat(inout ctx, inout toks, TOK_FATARROW) {
+                    if p_peek(inout ctx, inout toks) == TOK_LBRACE {
+                        hbody = parse_block(inout ctx, inout src, inout toks)
+                    } else {
+                        hbody = parse_expr_prec(inout ctx, inout src, inout toks, 1, 1)
+                    }
+                }
+                _ := p_eat(inout ctx, inout toks, TOK_COMMA)
+            }
+            _ := p_eat(inout ctx, inout toks, TOK_RBRACE)
+        }
+        return ast_new(inout ctx, EXPR_HANDLE, he, mask, hbody)
+    }
+
+    // `@embed_file("...")`
+    if tk == TOK_AT {
+        p_bump(inout ctx)
+        if is_ident_like_tok(p_peek(inout ctx, inout toks)) { p_bump(inout ctx) }
+        if p_eat(inout ctx, inout toks, TOK_LPAREN) {
+            _ := parse_call_args_packed(inout ctx, inout src, inout toks)
+        }
+        return ast_new(inout ctx, EXPR_STR, 0, 0, TY_STR)
+    }
+
+    if tk == TOK_LBRACE {
+        return parse_block(inout ctx, inout src, inout toks)
+    }
+
+    // Identifier, path `Enum::Variant`, generic call/constructor `Fin[4](x)`, struct init `Pt { x: 1 }`, or `todo(...)`
+    if is_ident_like_tok(tk) {
+        ih := p_val(inout ctx, inout toks)
+        isp := p_span(inout ctx, inout toks)
+        p_bump(inout ctx)
+
+        // `todo()` / `todo("goal")` -> typed expression hole `E0523`
+        if ih == H_TODO && p_eat(inout ctx, inout toks, TOK_LPAREN) {
+            _ := parse_call_args_packed(inout ctx, inout src, inout toks)
+            return ast_new(inout ctx, EXPR_HOLE, H_TODO, 0, 0)
+        }
+
+        // `Enum::Variant` or `specs.IsAt`
+        if p_eat(inout ctx, inout toks, TOK_COLONCOLON) {
+            vh := p_val(inout ctx, inout toks)
+            p_bump(inout ctx)
+            mut payload: i64 = 0
+            if p_eat(inout ctx, inout toks, TOK_LPAREN) {
+                payload = parse_call_args_packed(inout ctx, inout src, inout toks)
+            }
+            return ast_new(inout ctx, EXPR_ENUM_LIT, ih, vh, payload)
+        }
+
+        // Parametric type constructor `Fin[4](x)`, `Fixed[32, 16](x)`, `Simd[i64, 4](...)`, `Grid[i64, 2, 2](...)`, `BitSet[Flag]{...}`
+        if (ih == H_FIN || ih == H_FIXED || ih == H_SIMD_TY || ih == H_GRID || ih == H_MATRIX
+            || ih == H_BOUNDEDVEC || ih == H_COMPLEX || ih == H_QUATERNION || ih == H_BITSET)
+            && p_peek(inout ctx, inout toks) == TOK_LBRACKET
+        {
+            p_set_pos(inout ctx, p_pos(inout ctx) - 1)
+            cty := parse_type_expr(inout ctx, inout src, inout toks)
+            mut args_p: i64 = 0
+            if p_eat(inout ctx, inout toks, TOK_LPAREN) {
+                args_p = parse_call_args_packed(inout ctx, inout src, inout toks)
+            } else if p_eat(inout ctx, inout toks, TOK_DOT) {
+                _ := p_val(inout ctx, inout toks)
+                p_bump(inout ctx)
+                if p_eat(inout ctx, inout toks, TOK_LPAREN) {
+                    args_p = parse_call_args_packed(inout ctx, inout src, inout toks)
+                }
+            } else if p_eat(inout ctx, inout toks, TOK_LBRACE) {
+                while p_peek(inout ctx, inout toks) != TOK_RBRACE && p_peek(inout ctx, inout toks) != TOK_EOF {
+                    p_bump(inout ctx)
+                }
+                _ := p_eat(inout ctx, inout toks, TOK_RBRACE)
+            }
+            return ast_new(inout ctx, EXPR_CAST_INIT, cty, args_p, cty)
+        }
+
+        // Generic call `f[T](...)` — only when `[...]` is immediately followed by `(`!
+        if p_peek(inout ctx, inout toks) == TOK_LBRACKET {
+            saved_p := p_pos(inout ctx)
+            mut bd: i64 = 1
+            mut scan := saved_p + 1
+            while bd > 0 && p_kind_at(inout toks, scan) != TOK_EOF {
+                stk := p_kind_at(inout toks, scan)
+                if stk == TOK_LBRACKET { bd += 1 }
+                else if stk == TOK_RBRACKET { bd -= 1 }
+                scan += 1
+            }
+            if p_kind_at(inout toks, scan) == TOK_LPAREN {
+                p_set_pos(inout ctx, scan + 1)
+                ap := parse_call_args_packed(inout ctx, inout src, inout toks)
+                return ast_new(inout ctx, EXPR_CALL, ih, ap, 0)
+            }
+        }
+
+        // Function call `f(...)`
+        if p_eat(inout ctx, inout toks, TOK_LPAREN) {
+            ap := parse_call_args_packed(inout ctx, inout src, inout toks)
+            return ast_new(inout ctx, EXPR_CALL, ih, ap, 0)
+        }
+
+        // Struct literal `TypeName { f: v, ..base }` (when `allow_struct == 1` and known struct or uppercase start)
+        first_ch := arena_get(src, span_off(isp))
+        if allow_struct == 1 && p_peek(inout ctx, inout toks) == TOK_LBRACE && (find_struct_idx(inout ctx, ih) >= 0 || (first_ch >= 65 && first_ch <= 90)) {
+            p_bump(inout ctx)
+            mut flds := arena_new(16)
+            defer arena_free(take flds)
+            mut spread_e: i64 = 0
+            while p_peek(inout ctx, inout toks) != TOK_RBRACE && p_peek(inout ctx, inout toks) != TOK_EOF {
+                if p_eat(inout ctx, inout toks, TOK_DOTDOT) {
+                    spread_e = parse_expr_prec(inout ctx, inout src, inout toks, 1, 1)
+                } else {
+                    fh := p_val(inout ctx, inout toks)
+                    fsp := p_span(inout ctx, inout toks)
+                    p_bump(inout ctx)
+                    mut fv: i64 = 0
+                    if p_eat(inout ctx, inout toks, TOK_COLON) {
+                        fv = parse_expr_prec(inout ctx, inout src, inout toks, 1, 1)
+                    } else {
+                        fv = ast_new(inout ctx, EXPR_IDENT, fh, fsp, 0)
+                    }
+                    arena_push(inout flds, fh)
+                    arena_push(inout flds, fv)
+                }
+                if !p_eat(inout ctx, inout toks, TOK_COMMA) { break }
+            }
+            _ := p_eat(inout ctx, inout toks, TOK_RBRACE)
+            fc := arena_len(flds) / 2
+            ls := list_alloc(inout ctx, fc * 2)
+            mut i: i64 = 0
+            while i < fc * 2 {
+                list_set(inout ctx, ls + i, arena_get(flds, i))
+                i += 1
+            }
+            return ast_new(inout ctx, EXPR_STRUCT_LIT, ih, (ls << 16) | fc, spread_e)
+        }
+
+        return ast_new(inout ctx, EXPR_IDENT, ih, isp, 0)
+    }
+
+    p_bump(inout ctx)
+    return ast_new(inout ctx, EXPR_INT, 0, 0, TY_I64)
+}
+
+fn parse_postfix_expr(inout ctx: ~Arena, inout src: ~Arena, inout toks: ~Arena, allow_struct: i64) -> i64 {
+    mut expr := parse_primary_expr(inout ctx, inout src, inout toks, allow_struct)
+    while true {
+        tk := p_peek(inout ctx, inout toks)
+        if tk == TOK_DOT {
+            p_bump(inout ctx)
+            ntk := p_peek(inout ctx, inout toks)
+            if ntk == TOK_INT {
+                tidx := p_val(inout ctx, inout toks)
+                p_bump(inout ctx)
+                expr = ast_new(inout ctx, EXPR_FIELD, expr, -1 - tidx, 0)
+            } else if ntk == TOK_LPAREN {
+                // Reflection `pkt.(f)`
+                p_bump(inout ctx)
+                fe := parse_expr_prec(inout ctx, inout src, inout toks, 1, 1)
+                _ := p_eat(inout ctx, inout toks, TOK_RPAREN)
+                expr = ast_new(inout ctx, EXPR_FIELD, expr, ast_a(inout ctx, fe), 0)
+            } else {
+                mh := p_val(inout ctx, inout toks)
+                p_bump(inout ctx)
+                if p_eat(inout ctx, inout toks, TOK_LPAREN) {
+                    ap := parse_call_args_packed(inout ctx, inout src, inout toks)
+                    expr = ast_new(inout ctx, EXPR_METHOD, expr, mh, ap)
+                } else {
+                    // Check if `EnumName.Variant`
+                    if ast_tag(inout ctx, expr) == EXPR_IDENT {
+                        eh := ast_a(inout ctx, expr)
+                        sidx := find_struct_idx(inout ctx, eh)
+                        if sidx >= 0 && (arena_get(ctx, BASE_STRUCT + sidx * 4 + 1) & 4) != 0 {
+                            expr = ast_new(inout ctx, EXPR_ENUM_LIT, eh, mh, 0)
+                        } else {
+                            expr = ast_new(inout ctx, EXPR_FIELD, expr, mh, 0)
+                        }
+                    } else {
+                        expr = ast_new(inout ctx, EXPR_FIELD, expr, mh, 0)
+                    }
+                }
+            }
+        } else if tk == TOK_LBRACKET {
+            p_bump(inout ctx)
+            // Slice `[..hi]`, `[lo..hi]`, `[lo..=hi]`, `[lo..]`, or 1D/2D index `[i]` / `[r, c]`
+            if p_peek(inout ctx, inout toks) == TOK_DOTDOT || p_peek(inout ctx, inout toks) == TOK_DOTDOTEQ {
+                mut incl: i64 = 0
+                if p_eat(inout ctx, inout toks, TOK_DOTDOTEQ) { incl = 1 }
+                else { p_bump(inout ctx) }
+                mut hi_e: i64 = 0
+                if p_peek(inout ctx, inout toks) != TOK_RBRACKET {
+                    hi_e = parse_expr_prec(inout ctx, inout src, inout toks, 1, 1)
+                }
+                _ := p_eat(inout ctx, inout toks, TOK_RBRACKET)
+                expr = ast_new(inout ctx, EXPR_SLICE, expr, hi_e, incl << 24)
+            } else {
+                idx0 := parse_expr_prec(inout ctx, inout src, inout toks, 1, 1)
+                if p_peek(inout ctx, inout toks) == TOK_DOTDOT || p_peek(inout ctx, inout toks) == TOK_DOTDOTEQ {
+                    mut incl2: i64 = 0
+                    if p_eat(inout ctx, inout toks, TOK_DOTDOTEQ) { incl2 = 1 }
+                    else { p_bump(inout ctx) }
+                    mut hi_e2: i64 = 0
+                    if p_peek(inout ctx, inout toks) != TOK_RBRACKET {
+                        hi_e2 = parse_expr_prec(inout ctx, inout src, inout toks, 1, 1)
+                    }
+                    _ := p_eat(inout ctx, inout toks, TOK_RBRACKET)
+                    expr = ast_new(inout ctx, EXPR_SLICE, expr, (idx0 << 24) | hi_e2, incl2 << 24)
+                } else if p_eat(inout ctx, inout toks, TOK_COMMA) {
+                    idx1 := parse_expr_prec(inout ctx, inout src, inout toks, 1, 1)
+                    _ := p_eat(inout ctx, inout toks, TOK_RBRACKET)
+                    expr = ast_new(inout ctx, EXPR_INDEX, expr, (idx0 << 24) | idx1, 0)
+                } else {
+                    _ := p_eat(inout ctx, inout toks, TOK_RBRACKET)
+                    expr = ast_new(inout ctx, EXPR_INDEX, expr, idx0 << 24, 0)
+                }
+            }
+        } else if tk == TOK_QUESTION {
+            p_bump(inout ctx)
+            expr = ast_new(inout ctx, EXPR_TRY, expr, 0, 0)
+        } else if tk == TOK_OR && p_peek_n(inout ctx, inout toks, 1) == TOK_LBRACE {
+            p_bump(inout ctx)
+            ob := parse_block(inout ctx, inout src, inout toks)
+            expr = ast_new(inout ctx, EXPR_TRY, expr, ob, 0)
+        } else {
+            break
+        }
+    }
+    return expr
+}
+
+fn parse_expr_prec(inout ctx: ~Arena, inout src: ~Arena, inout toks: ~Arena, min_prec: i64, allow_struct: i64) -> i64 {
+    mut lhs := parse_postfix_expr(inout ctx, inout src, inout toks, allow_struct)
+
+    // Range expression `lo..hi` / `lo..=hi` when encountered as value
+    if min_prec <= 4 && (p_peek(inout ctx, inout toks) == TOK_DOTDOT || p_peek(inout ctx, inout toks) == TOK_DOTDOTEQ) {
+        mut incl: i64 = 0
+        if p_eat(inout ctx, inout toks, TOK_DOTDOTEQ) { incl = 1 }
+        else { p_bump(inout ctx) }
+        rhs_r := parse_expr_prec(inout ctx, inout src, inout toks, 25, allow_struct)
+        return ast_new(inout ctx, EXPR_RANGE, lhs, rhs_r, incl)
+    }
+
+    while true {
+        op := p_peek(inout ctx, inout toks)
+        prec := binop_prec(op)
+        if prec < min_prec {
+            break
+        }
+        p_bump(inout ctx)
+        rhs := parse_expr_prec(inout ctx, inout src, inout toks, prec + 1, allow_struct)
+        if op == TOK_PIPEGT {
+            lhs = desugar_pipe_call(inout ctx, lhs, rhs)
+        } else if is_rel_tok(op) && is_rel_tok(p_peek(inout ctx, inout toks)) {
+            // Chained comparison `a <= b < c` -> `(a <= b) && (b < c)`
+            cmp1 := ast_new(inout ctx, EXPR_BINARY, op, (lhs << 24) | rhs, TY_BOOL)
+            mut cur_mid := rhs
+            mut acc := cmp1
+            while is_rel_tok(p_peek(inout ctx, inout toks)) {
+                op2 := p_peek(inout ctx, inout toks)
+                p_bump(inout ctx)
+                nxt := parse_expr_prec(inout ctx, inout src, inout toks, prec + 1, allow_struct)
+                cmp2 := ast_new(inout ctx, EXPR_BINARY, op2, (cur_mid << 24) | nxt, TY_BOOL)
+                acc = ast_new(inout ctx, EXPR_BINARY, TOK_AMPAMP, (acc << 24) | cmp2, TY_BOOL)
+                cur_mid = nxt
+            }
+            lhs = acc
+        } else {
+            lhs = ast_new(inout ctx, EXPR_BINARY, op, (lhs << 24) | rhs, 0)
+        }
+    }
+    return lhs
+}
+
+fn parse_match_node(inout ctx: ~Arena, inout src: ~Arena, inout toks: ~Arena) -> i64 {
+    _ := p_eat(inout ctx, inout toks, TOK_MATCH)
+    scrut := parse_expr_prec(inout ctx, inout src, inout toks, 1, 0)
+    _ := p_eat(inout ctx, inout toks, TOK_LBRACE)
+    mut arms := arena_new(128)
+    defer arena_free(take arms)
+    while p_peek(inout ctx, inout toks) != TOK_RBRACE && p_peek(inout ctx, inout toks) != TOK_EOF {
+        pat := parse_pattern(inout ctx, inout src, inout toks)
+        mut grd: i64 = 0
+        if p_eat(inout ctx, inout toks, TOK_IF) {
+            grd = parse_expr_prec(inout ctx, inout src, inout toks, 1, 1)
+        }
+        _ := p_eat(inout ctx, inout toks, TOK_FATARROW)
+        mut body: i64 = 0
+        if p_peek(inout ctx, inout toks) == TOK_LBRACE {
+            body = parse_block(inout ctx, inout src, inout toks)
+        } else {
+            body = parse_expr_prec(inout ctx, inout src, inout toks, 1, 1)
+        }
+        arena_push(inout arms, pat)
+        arena_push(inout arms, grd)
+        arena_push(inout arms, body)
+        _ := p_eat(inout ctx, inout toks, TOK_COMMA)
+        _ := p_eat(inout ctx, inout toks, TOK_SEMI)
+    }
+    _ := p_eat(inout ctx, inout toks, TOK_RBRACE)
+    acnt := arena_len(arms) / 3
+    ls := list_alloc(inout ctx, acnt * 3)
+    mut i: i64 = 0
+    while i < acnt * 3 {
+        list_set(inout ctx, ls + i, arena_get(arms, i))
+        i += 1
+    }
+    return ast_new(inout ctx, AST_MATCH, scrut, ls, acnt)
+}
+
+fn is_assign_tok(tk: i64) -> bool {
+    return tk == TOK_EQ || tk == TOK_PLUSEQ || tk == TOK_MINUSEQ
+        || (tk >= TOK_STAREQ && tk <= TOK_SHREQ)
+}
+
+fn parse_stmt(inout ctx: ~Arena, inout src: ~Arena, inout toks: ~Arena) -> i64 {
+    // Skip optional loop/statement attributes `@simd`, `@unroll(N)` & loop label `'outer:`
+    while p_peek(inout ctx, inout toks) == TOK_AT || p_peek(inout ctx, inout toks) == TOK_HASHLBRACKET {
+        p_bump(inout ctx)
+        if is_ident_like_tok(p_peek(inout ctx, inout toks)) { p_bump(inout ctx) }
+        if p_eat(inout ctx, inout toks, TOK_LPAREN) {
+            mut d: i64 = 1
+            while d > 0 && p_peek(inout ctx, inout toks) != TOK_EOF {
+                if p_peek(inout ctx, inout toks) == TOK_LPAREN { d += 1 }
+                else if p_peek(inout ctx, inout toks) == TOK_RPAREN { d -= 1 }
+                p_bump(inout ctx)
+            }
+        }
+        _ := p_eat(inout ctx, inout toks, TOK_RBRACKET)
+    }
+
+    mut lbl_h: i64 = 0
+    if p_peek(inout ctx, inout toks) == TOK_LABEL && p_peek_n(inout ctx, inout toks, 1) == TOK_COLON {
+        lbl_h = p_val(inout ctx, inout toks)
+        p_bump(inout ctx)
+        p_bump(inout ctx)
+    }
+
+    tk := p_peek(inout ctx, inout toks)
+
+    if tk == TOK_SEMI {
+        p_bump(inout ctx)
+        return AST_NONE
+    }
+
+    if tk == TOK_RETURN {
+        p_bump(inout ctx)
+        ntk := p_peek(inout ctx, inout toks)
+        if ntk == TOK_SEMI || ntk == TOK_RBRACE || ntk == TOK_EOF {
+            _ := p_eat(inout ctx, inout toks, TOK_SEMI)
+            return ast_new(inout ctx, AST_RETURN, 0, 0, 0)
+        }
+        re := parse_expr_prec(inout ctx, inout src, inout toks, 1, 1)
+        _ := p_eat(inout ctx, inout toks, TOK_SEMI)
+        return ast_new(inout ctx, AST_RETURN, re, 0, 0)
+    }
+
+    if tk == TOK_BREAK {
+        p_bump(inout ctx)
+        mut bh: i64 = 0
+        if p_peek(inout ctx, inout toks) == TOK_LABEL {
+            bh = p_val(inout ctx, inout toks)
+            p_bump(inout ctx)
+        }
+        _ := p_eat(inout ctx, inout toks, TOK_SEMI)
+        return ast_new(inout ctx, AST_BREAK, bh, 0, 0)
+    }
+
+    if tk == TOK_CONTINUE {
+        p_bump(inout ctx)
+        mut ch: i64 = 0
+        if p_peek(inout ctx, inout toks) == TOK_LABEL {
+            ch = p_val(inout ctx, inout toks)
+            p_bump(inout ctx)
+        }
+        _ := p_eat(inout ctx, inout toks, TOK_SEMI)
+        return ast_new(inout ctx, AST_CONTINUE, ch, 0, 0)
+    }
+
+    if tk == TOK_DEFER || tk == TOK_ERRDEFER || tk == TOK_OKDEFER {
+        p_bump(inout ctx)
+        mut dk: i64 = 0
+        if tk == TOK_ERRDEFER { dk = 1 }
+        else if tk == TOK_OKDEFER { dk = 2 }
+        mut ds: i64 = 0
+        if p_peek(inout ctx, inout toks) == TOK_LBRACE {
+            ds = parse_block(inout ctx, inout src, inout toks)
+        } else {
+            de := parse_expr_prec(inout ctx, inout src, inout toks, 1, 1)
+            ds = ast_new(inout ctx, AST_EXPR_STMT, de, 0, 0)
+        }
+        _ := p_eat(inout ctx, inout toks, TOK_SEMI)
+        return ast_new(inout ctx, AST_DEFER, dk, ds, 0)
+    }
+
+    if tk == TOK_GUARD {
+        p_bump(inout ctx)
+        gc := parse_expr_prec(inout ctx, inout src, inout toks, 1, 0)
+        _ := p_eat(inout ctx, inout toks, TOK_ELSE)
+        gb := parse_block(inout ctx, inout src, inout toks)
+        return ast_new(inout ctx, AST_GUARD, gc, gb, 0)
+    }
+
+    if tk == TOK_IF {
+        p_bump(inout ctx)
+        ic := parse_expr_prec(inout ctx, inout src, inout toks, 1, 0)
+        tb := parse_block(inout ctx, inout src, inout toks)
+        mut eb: i64 = 0
+        if p_eat(inout ctx, inout toks, TOK_ELSE) {
+            if p_peek(inout ctx, inout toks) == TOK_IF {
+                eb = parse_stmt(inout ctx, inout src, inout toks)
+            } else {
+                eb = parse_block(inout ctx, inout src, inout toks)
+            }
+        }
+        return ast_new(inout ctx, AST_IF, ic, tb, eb)
+    }
+
+    if tk == TOK_WHILE {
+        p_bump(inout ctx)
+        wc := parse_expr_prec(inout ctx, inout src, inout toks, 1, 0)
+        mut inv_e: i64 = 0
+        mut dec_e: i64 = 0
+        while p_peek(inout ctx, inout toks) == TOK_INVARIANT || p_peek(inout ctx, inout toks) == TOK_DECREASES {
+            ck := p_peek(inout ctx, inout toks)
+            p_bump(inout ctx)
+            mut braced: i64 = 0
+            if p_eat(inout ctx, inout toks, TOK_LBRACE) { braced = 1 }
+            ce := parse_expr_prec(inout ctx, inout src, inout toks, 1, 0)
+            if braced == 1 { _ := p_eat(inout ctx, inout toks, TOK_RBRACE) }
+            if ck == TOK_INVARIANT { inv_e = ce }
+            else { dec_e = ce }
+        }
+        wb := parse_block(inout ctx, inout src, inout toks)
+        _ := lbl_h
+        return ast_new(inout ctx, AST_WHILE, wc, wb, (inv_e << 24) | dec_e)
+    }
+
+    if tk == TOK_FOR {
+        p_bump(inout ctx)
+        vh := p_val(inout ctx, inout toks)
+        p_bump(inout ctx)
+        _ := p_eat(inout ctx, inout toks, TOK_IN)
+        iter_e := parse_expr_prec(inout ctx, inout src, inout toks, 1, 0)
+        fb := parse_block(inout ctx, inout src, inout toks)
+        return ast_new(inout ctx, AST_FOR, vh, iter_e, fb)
+    }
+
+    if tk == TOK_MATCH {
+        return parse_match_node(inout ctx, inout src, inout toks)
+    }
+
+    if tk == TOK_STATIC {
+        p_bump(inout ctx)
+        if p_eat(inout ctx, inout toks, TOK_IF) {
+            sc := parse_expr_prec(inout ctx, inout src, inout toks, 1, 0)
+            stb := parse_block(inout ctx, inout src, inout toks)
+            mut seb: i64 = 0
+            if p_eat(inout ctx, inout toks, TOK_ELSE) {
+                if p_peek(inout ctx, inout toks) == TOK_IF || p_peek(inout ctx, inout toks) == TOK_STATIC {
+                    seb = parse_stmt(inout ctx, inout src, inout toks)
+                } else {
+                    seb = parse_block(inout ctx, inout src, inout toks)
+                }
+            }
+            return ast_new(inout ctx, AST_STATIC_IF, sc, stb, seb)
+        }
+        if p_eat(inout ctx, inout toks, TOK_FOR) {
+            svh := p_val(inout ctx, inout toks)
+            p_bump(inout ctx)
+            _ := p_eat(inout ctx, inout toks, TOK_IN)
+            sit := parse_expr_prec(inout ctx, inout src, inout toks, 1, 0)
+            sfb := parse_block(inout ctx, inout src, inout toks)
+            return ast_new(inout ctx, AST_STATIC_FOR, svh, sit, sfb)
+        }
+    }
+
+    // `ghost { ... }`, `ghost calc { ... }`, `ghost x := ...`, or `calc { ... }`
+    if tk == TOK_GHOST && p_peek_n(inout ctx, inout toks, 1) == TOK_LBRACE {
+        p_bump(inout ctx)
+        gb := parse_block(inout ctx, inout src, inout toks)
+        return ast_new(inout ctx, AST_GHOST_BLOCK, gb, 0, 0)
+    }
+    if tk == TOK_CALC || (tk == TOK_GHOST && p_peek_n(inout ctx, inout toks, 1) == TOK_CALC) {
+        if tk == TOK_GHOST { p_bump(inout ctx) }
+        p_bump(inout ctx)
+        _ := p_eat(inout ctx, inout toks, TOK_LBRACE)
+        mut steps := arena_new(16)
+        defer arena_free(take steps)
+        e0 := parse_expr_prec(inout ctx, inout src, inout toks, 25, 0)
+        arena_push(inout steps, TOK_EQEQ)
+        arena_push(inout steps, e0)
+        _ := p_eat(inout ctx, inout toks, TOK_SEMI)
+        while p_peek(inout ctx, inout toks) != TOK_RBRACE && p_peek(inout ctx, inout toks) != TOK_EOF {
+            rtk := p_peek(inout ctx, inout toks)
+            if is_rel_tok(rtk) {
+                p_bump(inout ctx)
+                if p_eat(inout ctx, inout toks, TOK_LBRACE) {
+                    mut jd: i64 = 1
+                    while jd > 0 && p_peek(inout ctx, inout toks) != TOK_EOF {
+                        if p_peek(inout ctx, inout toks) == TOK_LBRACE { jd += 1 }
+                        else if p_peek(inout ctx, inout toks) == TOK_RBRACE { jd -= 1 }
+                        p_bump(inout ctx)
+                    }
+                }
+                se := parse_expr_prec(inout ctx, inout src, inout toks, 25, 0)
+                arena_push(inout steps, rtk)
+                arena_push(inout steps, se)
+                _ := p_eat(inout ctx, inout toks, TOK_SEMI)
+            } else {
+                p_bump(inout ctx)
+            }
+        }
+        _ := p_eat(inout ctx, inout toks, TOK_RBRACE)
+        sc := arena_len(steps) / 2
+        ls := list_alloc(inout ctx, sc * 2)
+        mut i: i64 = 0
+        while i < sc * 2 {
+            list_set(inout ctx, ls + i, arena_get(steps, i))
+            i += 1
+        }
+        return ast_new(inout ctx, AST_CALC, ls, sc, 0)
+    }
+
+    // Bindings: `[let] [ghost] [mut] x [: T] (:= | =) expr` AND destructuring `(a,b) :=`, `[a,b,..] :=`, `{x,y} :=`, `<<a:4,b:4>> :=`
+    if tk == TOK_LET || tk == TOK_MUT || tk == TOK_GHOST {
+        mut is_mut: i64 = 0
+        mut is_gh: i64 = 0
+        while p_peek(inout ctx, inout toks) == TOK_LET || p_peek(inout ctx, inout toks) == TOK_MUT || p_peek(inout ctx, inout toks) == TOK_GHOST {
+            mt := p_peek(inout ctx, inout toks)
+            if mt == TOK_MUT { is_mut = 1 }
+            if mt == TOK_GHOST { is_gh = 1 }
+            p_bump(inout ctx)
+        }
+        dtk := p_peek(inout ctx, inout toks)
+        if dtk == TOK_LPAREN || dtk == TOK_LBRACKET || dtk == TOK_LBRACE || dtk == TOK_SHL {
+            return parse_destructuring_let(inout ctx, inout src, inout toks, dtk)
+        }
+        vh := p_val(inout ctx, inout toks)
+        p_bump(inout ctx)
+        mut ty_id: i64 = TY_UNKNOWN
+        if p_eat(inout ctx, inout toks, TOK_COLON) {
+            ty_id = parse_type_expr(inout ctx, inout src, inout toks)
+        }
+        _ := p_eat(inout ctx, inout toks, TOK_COLONEQ)
+        _ := p_eat(inout ctx, inout toks, TOK_EQ)
+        init_e := parse_expr_prec(inout ctx, inout src, inout toks, 1, 1)
+        _ := p_eat(inout ctx, inout toks, TOK_SEMI)
+        return ast_new(inout ctx, AST_LET, vh, (is_gh << 25) | (is_mut << 24) | ty_id, init_e)
+    }
+
+    // Destructuring without `let`/`mut`: `(a, b) := ...`, `[a, b, ..] := ...`, `{ x, y } := ...`, `<<a:4, b:12>> := ...`
+    if tk == TOK_LPAREN || tk == TOK_LBRACKET || tk == TOK_LBRACE || tk == TOK_SHL {
+        saved := p_pos(inout ctx)
+        mut close_tk := TOK_RPAREN
+        if tk == TOK_LBRACKET { close_tk = TOK_RBRACKET }
+        else if tk == TOK_LBRACE { close_tk = TOK_RBRACE }
+        else if tk == TOK_SHL { close_tk = TOK_SHR }
+        mut d: i64 = 1
+        mut sc := saved + 1
+        while d > 0 && p_kind_at(inout toks, sc) != TOK_EOF {
+            stk := p_kind_at(inout toks, sc)
+            if stk == tk { d += 1 }
+            else if stk == close_tk { d -= 1 }
+            sc += 1
+        }
+        if p_kind_at(inout toks, sc) == TOK_COLONEQ {
+            return parse_destructuring_let(inout ctx, inout src, inout toks, tk)
+        }
+    }
+
+    // Short binding `x := expr` or typed binding `x: T = expr` / `x: T := expr`
+    if is_ident_like_tok(tk) {
+        n1 := p_peek_n(inout ctx, inout toks, 1)
+        if n1 == TOK_COLONEQ {
+            vh := p_val(inout ctx, inout toks)
+            p_bump(inout ctx)
+            p_bump(inout ctx)
+            init_e := parse_expr_prec(inout ctx, inout src, inout toks, 1, 1)
+            _ := p_eat(inout ctx, inout toks, TOK_SEMI)
+            return ast_new(inout ctx, AST_LET, vh, 0, init_e)
+        }
+        if n1 == TOK_COLON {
+            vh := p_val(inout ctx, inout toks)
+            p_bump(inout ctx)
+            p_bump(inout ctx)
+            ty_id := parse_type_expr(inout ctx, inout src, inout toks)
+            _ := p_eat(inout ctx, inout toks, TOK_COLONEQ)
+            _ := p_eat(inout ctx, inout toks, TOK_EQ)
+            init_e := parse_expr_prec(inout ctx, inout src, inout toks, 1, 1)
+            _ := p_eat(inout ctx, inout toks, TOK_SEMI)
+            return ast_new(inout ctx, AST_LET, vh, ty_id, init_e)
+        }
+    }
+
+    // Expression or Assignment (`lhs op= rhs`)
+    lhs := parse_expr_prec(inout ctx, inout src, inout toks, 1, 1)
+    atk := p_peek(inout ctx, inout toks)
+    if is_assign_tok(atk) {
+        p_bump(inout ctx)
+        rhs := parse_expr_prec(inout ctx, inout src, inout toks, 1, 1)
+        _ := p_eat(inout ctx, inout toks, TOK_SEMI)
+        return ast_new(inout ctx, AST_ASSIGN, lhs, atk, rhs)
+    }
+    has_semi := p_eat(inout ctx, inout toks, TOK_SEMI)
+    mut semi_flag: i64 = 0
+    if has_semi { semi_flag = 1 }
+    return ast_new(inout ctx, AST_EXPR_STMT, lhs, semi_flag, 0)
+}
+
+fn parse_destructuring_let(inout ctx: ~Arena, inout src: ~Arena, inout toks: ~Arena, open_tk: i64) -> i64 {
+    p_bump(inout ctx)
+    mut close_tk := TOK_RPAREN
+    mut dkind: i64 = 0
+    if open_tk == TOK_LBRACKET { close_tk = TOK_RBRACKET; dkind = 1 }
+    else if open_tk == TOK_LBRACE { close_tk = TOK_RBRACE; dkind = 2 }
+    else if open_tk == TOK_SHL { close_tk = TOK_SHR; dkind = 3 }
+
+    mut vars := arena_new(16)
+    defer arena_free(take vars)
+    mut has_rest: i64 = 0
+    while p_peek(inout ctx, inout toks) != close_tk && p_peek(inout ctx, inout toks) != TOK_EOF {
+        if p_eat(inout ctx, inout toks, TOK_DOTDOT) {
+            has_rest = 1
+        } else if is_ident_like_tok(p_peek(inout ctx, inout toks)) {
+            mut vh := p_val(inout ctx, inout toks)
+            p_bump(inout ctx)
+            mut aux: i64 = 8
+            if dkind == 2 && p_eat(inout ctx, inout toks, TOK_COLON) {
+                aux = vh // original field hash
+                vh = p_val(inout ctx, inout toks)
+                p_bump(inout ctx)
+            } else if dkind == 3 && p_eat(inout ctx, inout toks, TOK_COLON) {
+                aux = parse_const_int_arg(inout ctx, inout toks)
+            } else if dkind == 2 {
+                aux = vh
+            }
+            arena_push(inout vars, vh)
+            arena_push(inout vars, aux)
+        } else {
+            p_bump(inout ctx)
+        }
+        _ := p_eat(inout ctx, inout toks, TOK_COMMA)
+    }
+    _ := p_eat(inout ctx, inout toks, close_tk)
+    _ := p_eat(inout ctx, inout toks, TOK_COLONEQ)
+    _ := p_eat(inout ctx, inout toks, TOK_EQ)
+    init_e := parse_expr_prec(inout ctx, inout src, inout toks, 1, 1)
+    _ := p_eat(inout ctx, inout toks, TOK_SEMI)
+    vc := arena_len(vars) / 2
+    ls := list_alloc(inout ctx, vc * 2)
+    mut i: i64 = 0
+    while i < vc * 2 {
+        list_set(inout ctx, ls + i, arena_get(vars, i))
+        i += 1
+    }
+    return ast_new(inout ctx, AST_DESTRUCT, (has_rest << 8) | dkind, (ls << 16) | vc, init_e)
+}
+
+fn parse_block(inout ctx: ~Arena, inout src: ~Arena, inout toks: ~Arena) -> i64 {
+    _ := p_eat(inout ctx, inout toks, TOK_LBRACE)
+    mut stmts := arena_new(2048)
+    defer arena_free(take stmts)
+    while p_peek(inout ctx, inout toks) != TOK_RBRACE && p_peek(inout ctx, inout toks) != TOK_EOF {
+        st := parse_stmt(inout ctx, inout src, inout toks)
+        if st != AST_NONE {
+            arena_push(inout stmts, st)
+        }
+    }
+    _ := p_eat(inout ctx, inout toks, TOK_RBRACE)
+    cnt := arena_len(stmts)
+    ls := list_alloc(inout ctx, cnt)
+    mut i: i64 = 0
+    while i < cnt {
+        list_set(inout ctx, ls + i, arena_get(stmts, i))
+        i += 1
+    }
+    mut tail_e: i64 = 0
+    if cnt > 0 {
+        last_s := arena_get(stmts, cnt - 1)
+        if ast_tag(inout ctx, last_s) == AST_EXPR_STMT && ast_b(inout ctx, last_s) == 0 {
+            tail_e = ast_a(inout ctx, last_s)
+        }
+    }
+    return ast_new(inout ctx, AST_BLOCK, ls, cnt, tail_e)
+}
+
+// --- Top-Level Declaration & Attribute Parser ---
+
+fn parse_attr_one(inout ctx: ~Arena, inout src: ~Arena, inout toks: ~Arena, inout max_stk_out: ~Arena) -> i64 {
+    mut flags: i64 = 0
+    if !is_ident_like_tok(p_peek(inout ctx, inout toks)) { return 0 }
+    ah := p_val(inout ctx, inout toks)
+    p_bump(inout ctx)
+    if ah == H_TOTAL { flags = flags | ATTR_TOTAL }
+    else if ah == H_TEST { flags = flags | ATTR_TEST }
+    else if ah == H_LEMMA { flags = flags | ATTR_LEMMA }
+    else if ah == H_SHADER || ah == H_KERNEL { flags = flags | ATTR_SHADER }
+    else if ah == H_CONST { flags = flags | ATTR_CONST }
+    else if ah == H_NO_AMBIENT_EFFECTS { flags = flags | ATTR_NO_AMBIENT }
+    else if ah == H_ENCLAVE { flags = flags | ATTR_ENCLAVE }
+    else if ah == H_PERCEIVE { flags = flags | ATTR_PERCEIVE }
+    else if ah == H_ISR { flags = flags | ATTR_ISR }
+
+    if p_eat(inout ctx, inout toks, TOK_LPAREN) {
+        if ah == H_STATIC_ASSERT {
+            ce := parse_expr_prec(inout ctx, inout src, inout toks, 1, 1)
+            _ := p_eat(inout ctx, inout toks, TOK_RPAREN)
+            if eval_const_ast(inout ctx, ce) == 0 {
+                ctx_emit_diag(inout ctx, 516) // E0516 @static_assert failed
+            }
+            return flags
+        }
+        mut d: i64 = 1
+        while d > 0 && p_peek(inout ctx, inout toks) != TOK_EOF {
+            ptk := p_peek(inout ctx, inout toks)
+            if ptk == TOK_LPAREN { d += 1; p_bump(inout ctx) }
+            else if ptk == TOK_RPAREN { d -= 1; p_bump(inout ctx) }
+            else if ah == H_PROFILE && is_ident_like_tok(ptk) {
+                // `freestanding` profile
+                ph := p_val(inout ctx, inout toks)
+                // "freestanding" starts with 'f','r','e','e'
+                sp := p_span(inout ctx, inout toks)
+                if span_len(sp) == 12 && arena_get(src, span_off(sp)) == 102 && arena_get(src, span_off(sp) + 1) == 114 {
+                    flags = flags | ATTR_FREESTANDING
+                }
+                _ := ph
+                p_bump(inout ctx)
+            } else if ah == H_ENVELOPE && is_ident_like_tok(ptk) {
+                // Check `max_stack: N_B`
+                sp := p_span(inout ctx, inout toks)
+                p_bump(inout ctx)
+                if span_len(sp) == 9 && arena_get(src, span_off(sp) + 4) == 115 && p_eat(inout ctx, inout toks, TOK_COLON) {
+                    if p_peek(inout ctx, inout toks) == TOK_INT {
+                        arena_set(inout max_stk_out, 0, p_val(inout ctx, inout toks))
+                        p_bump(inout ctx)
+                    }
+                }
+            } else {
+                p_bump(inout ctx)
+            }
+        }
+    }
+    return flags
+}
+
+fn parse_fn_decl(
+    inout ctx: ~Arena,
+    inout src: ~Arena,
+    inout toks: ~Arena,
+    attr_flags_in: i64,
+    impl_self_ty: i64,
+    impl_type_hash: i64,
+    max_stack_lim: i64,
+) -> i64 {
+    mut flags := attr_flags_in
+    if p_eat(inout ctx, inout toks, TOK_PUB) { flags = flags | ATTR_PUB }
+    if p_eat(inout ctx, inout toks, TOK_GHOST) { flags = flags | ATTR_GHOST }
+    if p_eat(inout ctx, inout toks, TOK_CONST) { flags = flags | ATTR_CONST }
+    _ := p_eat(inout ctx, inout toks, TOK_FN)
+
+    raw_name_h := p_val(inout ctx, inout toks)
+    name_sp := p_span(inout ctx, inout toks)
+    p_bump(inout ctx)
+
+    mut fn_h := raw_name_h
+    if impl_type_hash != 0 {
+        // Mangle `ImplType::method` deterministically while also registering method hash
+        fn_h = ((impl_type_hash ^ raw_name_h) * 16777619) & 9223372036854775807
+    }
+
+    // Optional generic parameters `fn foo[T: Bound, !E]`
+    if p_eat(inout ctx, inout toks, TOK_LBRACKET) {
+        mut bd: i64 = 1
+        while bd > 0 && p_peek(inout ctx, inout toks) != TOK_EOF {
+            if p_peek(inout ctx, inout toks) == TOK_LBRACKET { bd += 1 }
+            else if p_peek(inout ctx, inout toks) == TOK_RBRACKET { bd -= 1 }
+            p_bump(inout ctx)
+        }
+    }
+
+    _ := p_eat(inout ctx, inout toks, TOK_LPAREN)
+    mut params := arena_new(32)
+    defer arena_free(take params)
+    while p_peek(inout ctx, inout toks) != TOK_RPAREN && p_peek(inout ctx, inout toks) != TOK_EOF {
+        mut pmode: i64 = MODE_LET
+        if p_eat(inout ctx, inout toks, TOK_INOUT) { pmode = MODE_INOUT }
+        else if p_eat(inout ctx, inout toks, TOK_TAKE) { pmode = MODE_TAKE }
+        else if p_eat(inout ctx, inout toks, TOK_MUT) { pmode = MODE_MUT }
+        else if p_eat(inout ctx, inout toks, TOK_LET) { pmode = MODE_LET }
+        else if p_eat(inout ctx, inout toks, TOK_AMP) {
+            if p_eat(inout ctx, inout toks, TOK_MUT) { pmode = MODE_INOUT }
+        }
+
+        ph := p_val(inout ctx, inout toks)
+        psp := p_span(inout ctx, inout toks)
+        p_bump(inout ctx)
+
+        mut pty := TY_I64
+        if ph == H_SELF && !p_eat(inout ctx, inout toks, TOK_COLON) {
+            if impl_self_ty != 0 { pty = impl_self_ty }
+        } else {
+            _ := p_eat(inout ctx, inout toks, TOK_COLON)
+            if p_peek(inout ctx, inout toks) == TOK_IDENT && p_val(inout ctx, inout toks) == H_SELF_TY && impl_self_ty != 0 {
+                p_bump(inout ctx)
+                pty = impl_self_ty
+            } else {
+                pty = parse_type_expr(inout ctx, inout src, inout toks)
+            }
+        }
+        if p_eat(inout ctx, inout toks, TOK_EQ) {
+            _ := parse_expr_prec(inout ctx, inout src, inout toks, 1, 1)
+        }
+        arena_push(inout params, ph)
+        arena_push(inout params, pty)
+        arena_push(inout params, (pmode << 48) | psp)
+        if !p_eat(inout ctx, inout toks, TOK_COMMA) { break }
+    }
+    _ := p_eat(inout ctx, inout toks, TOK_RPAREN)
+
+    mut ret_ty := TY_VOID
+    if p_eat(inout ctx, inout toks, TOK_ARROW) {
+        if p_peek(inout ctx, inout toks) == TOK_IDENT && p_val(inout ctx, inout toks) == H_SELF_TY && impl_self_ty != 0 {
+            p_bump(inout ctx)
+            ret_ty = impl_self_ty
+        } else {
+            ret_ty = parse_type_expr(inout ctx, inout src, inout toks)
+        }
+    }
+
+    mut eff_mask: i64 = 0
+    if p_eat(inout ctx, inout toks, TOK_WITH) {
+        while true {
+            _ := p_eat(inout ctx, inout toks, TOK_BANG)
+            if is_ident_like_tok(p_peek(inout ctx, inout toks)) {
+                eff_mask = eff_mask | effect_bit_of_hash(p_val(inout ctx, inout toks))
+                p_bump(inout ctx)
+            }
+            if !p_eat(inout ctx, inout toks, TOK_COMMA) { break }
+        }
+    }
+
+    if p_eat(inout ctx, inout toks, TOK_WHERE) {
+        while p_peek(inout ctx, inout toks) != TOK_LBRACE
+            && p_peek(inout ctx, inout toks) != TOK_REQUIRES
+            && p_peek(inout ctx, inout toks) != TOK_ENSURES
+            && p_peek(inout ctx, inout toks) != TOK_EOF
+        {
+            p_bump(inout ctx)
+        }
+    }
+
+    mut reqs := arena_new(8)
+    defer arena_free(take reqs)
+    mut enss := arena_new(16)
+    defer arena_free(take enss)
+
+    while p_peek(inout ctx, inout toks) == TOK_REQUIRES || p_peek(inout ctx, inout toks) == TOK_ENSURES {
+        ck := p_peek(inout ctx, inout toks)
+        p_bump(inout ctx)
+        mut braced: i64 = 0
+        if p_eat(inout ctx, inout toks, TOK_LBRACE) { braced = 1 }
+        if ck == TOK_REQUIRES {
+            re := parse_expr_prec(inout ctx, inout src, inout toks, 1, 0)
+            arena_push(inout reqs, re)
+        } else {
+            mut binder_h := H_RESULT
+            if p_eat(inout ctx, inout toks, TOK_PIPE) {
+                if is_ident_like_tok(p_peek(inout ctx, inout toks)) {
+                    binder_h = p_val(inout ctx, inout toks)
+                    p_bump(inout ctx)
+                }
+                _ := p_eat(inout ctx, inout toks, TOK_PIPE)
+            }
+            ee := parse_expr_prec(inout ctx, inout src, inout toks, 1, 0)
+            arena_push(inout enss, binder_h)
+            arena_push(inout enss, ee)
+        }
+        if braced == 1 { _ := p_eat(inout ctx, inout toks, TOK_RBRACE) }
+    }
+
+    body_ast := parse_block(inout ctx, inout src, inout toks)
+    // Auto-promote trailing expression to `AST_RETURN` when `ret_ty != TY_VOID && ret_ty != TY_NEVER`
+    if ret_ty != TY_VOID && ret_ty != TY_NEVER {
+        tail_e := ast_c(inout ctx, body_ast)
+        if tail_e != 0 {
+            sls := ast_a(inout ctx, body_ast)
+            scnt := ast_b(inout ctx, body_ast)
+            if scnt > 0 {
+                ret_s := ast_new(inout ctx, AST_RETURN, tail_e, 0, 0)
+                list_set(inout ctx, sls + scnt - 1, ret_s)
+            }
+        }
+    }
+
+    pcnt := arena_len(params) / 3
+    pls := list_alloc(inout ctx, pcnt * 3)
+    mut pi: i64 = 0
+    while pi < pcnt * 3 {
+        list_set(inout ctx, pls + pi, arena_get(params, pi))
+        pi += 1
+    }
+
+    rcnt := arena_len(reqs)
+    rls := list_alloc(inout ctx, rcnt)
+    mut ri: i64 = 0
+    while ri < rcnt {
+        list_set(inout ctx, rls + ri, arena_get(reqs, ri))
+        ri += 1
+    }
+
+    ecnt := arena_len(enss) / 2
+    els := list_alloc(inout ctx, ecnt * 2)
+    mut ei: i64 = 0
+    while ei < ecnt * 2 {
+        list_set(inout ctx, els + ei, arena_get(enss, ei))
+        ei += 1
+    }
+
+    fn_idx := arena_get(ctx, CTX_FN_CNT)
+    if fn_idx < 1020 {
+        arena_set(inout ctx, CTX_FN_CNT, fn_idx + 1)
+        fbase := BASE_FN + fn_idx * 10
+        arena_set(inout ctx, fbase + 0, fn_h)
+        arena_set(inout ctx, fbase + 1, name_sp)
+        arena_set(inout ctx, fbase + 2, ret_ty)
+        arena_set(inout ctx, fbase + 3, pls)
+        arena_set(inout ctx, fbase + 4, pcnt)
+        arena_set(inout ctx, fbase + 5, eff_mask)
+        arena_set(inout ctx, fbase + 6, (max_stack_lim << 16) | flags)
+        arena_set(inout ctx, fbase + 7, (rls << 16) | rcnt)
+        arena_set(inout ctx, fbase + 8, (els << 16) | ecnt)
+        arena_set(inout ctx, fbase + 9, body_ast)
+
+        if (flags & ATTR_LEMMA) != 0 && ecnt > 0 {
+            lcnt := arena_get(ctx, CTX_LEMMA_CNT)
+            if lcnt < 120 {
+                arena_set(inout ctx, BASE_LEMMA + lcnt * 2, fn_h)
+                arena_set(inout ctx, BASE_LEMMA + lcnt * 2 + 1, fn_idx)
+                arena_set(inout ctx, CTX_LEMMA_CNT, lcnt + 1)
+            }
+        }
+    }
+
+    return ast_new(inout ctx, AST_FN, fn_idx, raw_name_h, impl_type_hash)
+}
+
+fn parse_module(inout ctx: ~Arena, inout src: ~Arena, inout toks: ~Arena) -> i64 {
+    mut items := arena_new(8192)
+    defer arena_free(take items)
+    mut max_stk_box := arena_new(2)
+    defer arena_free(take max_stk_box)
+    arena_push(inout max_stk_box, 0)
+
+    while p_peek(inout ctx, inout toks) != TOK_EOF {
+        arena_set(inout max_stk_box, 0, 0)
+        mut aflags: i64 = 0
+        while p_peek(inout ctx, inout toks) == TOK_AT || p_peek(inout ctx, inout toks) == TOK_HASHLBRACKET {
+            if p_eat(inout ctx, inout toks, TOK_AT) {
+                aflags = aflags | parse_attr_one(inout ctx, inout src, inout toks, inout max_stk_box)
+            } else if p_eat(inout ctx, inout toks, TOK_HASHLBRACKET) {
+                while p_peek(inout ctx, inout toks) != TOK_RBRACKET && p_peek(inout ctx, inout toks) != TOK_EOF {
+                    aflags = aflags | parse_attr_one(inout ctx, inout src, inout toks, inout max_stk_box)
+                    _ := p_eat(inout ctx, inout toks, TOK_COMMA)
+                }
+                _ := p_eat(inout ctx, inout toks, TOK_RBRACKET)
+            }
+        }
+
+        if p_eat(inout ctx, inout toks, TOK_PUB) {
+            aflags = aflags | ATTR_PUB
+        }
+
+        tk := p_peek(inout ctx, inout toks)
+
+        if tk == TOK_ERR {
+            ctx_emit_diag(inout ctx, p_val(inout ctx, inout toks))
+            p_bump(inout ctx)
+        } else if tk == TOK_SEMI {
+            p_bump(inout ctx)
+        } else if tk == TOK_IMPORT {
+            p_bump(inout ctx)
+            mut last_h: i64 = 0
+            while is_ident_like_tok(p_peek(inout ctx, inout toks)) {
+                last_h = p_val(inout ctx, inout toks)
+                p_bump(inout ctx)
+                if !p_eat(inout ctx, inout toks, TOK_DOT) && !p_eat(inout ctx, inout toks, TOK_COLONCOLON) {
+                    break
+                }
+                if p_eat(inout ctx, inout toks, TOK_LBRACE) {
+                    while p_peek(inout ctx, inout toks) != TOK_RBRACE && p_peek(inout ctx, inout toks) != TOK_EOF {
+                        p_bump(inout ctx)
+                    }
+                    _ := p_eat(inout ctx, inout toks, TOK_RBRACE)
+                    break
+                }
+                _ := p_eat(inout ctx, inout toks, TOK_STAR)
+            }
+            mut allow_m: i64 = -1
+            if p_eat(inout ctx, inout toks, TOK_ALLOW) {
+                allow_m = 0
+                while true {
+                    _ := p_eat(inout ctx, inout toks, TOK_BANG)
+                    if is_ident_like_tok(p_peek(inout ctx, inout toks)) {
+                        eh := p_val(inout ctx, inout toks)
+                        if eh != H_PURE { allow_m = allow_m | effect_bit_of_hash(eh) }
+                        p_bump(inout ctx)
+                    }
+                    if !p_eat(inout ctx, inout toks, TOK_COMMA) { break }
+                }
+            }
+            _ := p_eat(inout ctx, inout toks, TOK_SEMI)
+            arena_push(inout items, ast_new(inout ctx, AST_IMPORT, last_h, allow_m, 0))
+        } else if tk == TOK_UNIT {
+            p_bump(inout ctx)
+            uh := p_val(inout ctx, inout toks)
+            p_bump(inout ctx)
+            _ := register_unit_hash(inout ctx, uh)
+            _ := p_eat(inout ctx, inout toks, TOK_SEMI)
+            arena_push(inout items, ast_new(inout ctx, AST_UNIT, uh, 0, 0))
+        } else if tk == TOK_SPACE {
+            p_bump(inout ctx)
+            sh := p_val(inout ctx, inout toks)
+            p_bump(inout ctx)
+            register_space_hash(inout ctx, sh)
+            _ := p_eat(inout ctx, inout toks, TOK_SEMI)
+            arena_push(inout items, ast_new(inout ctx, AST_SPACE, sh, 0, 0))
+        } else if tk == TOK_CONST && p_peek_n(inout ctx, inout toks, 1) != TOK_FN {
+            p_bump(inout ctx)
+            ch := p_val(inout ctx, inout toks)
+            p_bump(inout ctx)
+            mut cty := TY_I64
+            if p_eat(inout ctx, inout toks, TOK_COLON) {
+                cty = parse_type_expr(inout ctx, inout src, inout toks)
+            }
+            _ := p_eat(inout ctx, inout toks, TOK_EQ)
+            ce := parse_expr_prec(inout ctx, inout src, inout toks, 1, 1)
+            _ := p_eat(inout ctx, inout toks, TOK_SEMI)
+            cval := eval_const_ast(inout ctx, ce)
+            register_const(inout ctx, ch, cval, cty)
+            arena_push(inout items, ast_new(inout ctx, AST_CONST, ch, cty, ce))
+        } else if tk == TOK_DISTINCT || tk == TOK_LINEAR || tk == TOK_TYPE {
+            mut sflags: i64 = 0
+            if p_eat(inout ctx, inout toks, TOK_DISTINCT) { sflags = sflags | 2 }
+            if p_eat(inout ctx, inout toks, TOK_LINEAR) { sflags = sflags | 1 }
+            _ := p_eat(inout ctx, inout toks, TOK_TYPE)
+            th := p_val(inout ctx, inout toks)
+            p_bump(inout ctx)
+            if p_eat(inout ctx, inout toks, TOK_LBRACKET) {
+                mut bd: i64 = 1
+                while bd > 0 && p_peek(inout ctx, inout toks) != TOK_EOF {
+                    if p_peek(inout ctx, inout toks) == TOK_LBRACKET { bd += 1 }
+                    else if p_peek(inout ctx, inout toks) == TOK_RBRACKET { bd -= 1 }
+                    p_bump(inout ctx)
+                }
+            }
+            _ := p_eat(inout ctx, inout toks, TOK_EQ)
+            sidx := arena_get(ctx, CTX_STRUCT_CNT)
+            if sidx < 1020 { arena_set(inout ctx, CTX_STRUCT_CNT, sidx + 1) }
+
+            if p_eat(inout ctx, inout toks, TOK_LBRACE) {
+                fstart := arena_get(ctx, CTX_FIELD_CNT)
+                mut fcnt: i64 = 0
+                while p_peek(inout ctx, inout toks) != TOK_RBRACE && p_peek(inout ctx, inout toks) != TOK_EOF {
+                    fh := p_val(inout ctx, inout toks)
+                    p_bump(inout ctx)
+                    _ := p_eat(inout ctx, inout toks, TOK_COLON)
+                    fty := parse_type_expr(inout ctx, inout src, inout toks)
+                    if p_eat(inout ctx, inout toks, TOK_AT) {
+                        _ := parse_const_int_arg(inout ctx, inout toks)
+                        _ := p_eat(inout ctx, inout toks, TOK_DOTDOT)
+                        _ := p_eat(inout ctx, inout toks, TOK_DOTDOTEQ)
+                        _ := parse_const_int_arg(inout ctx, inout toks)
+                    }
+                    mut fdef: i64 = 0
+                    if p_eat(inout ctx, inout toks, TOK_EQ) {
+                        fdef = parse_expr_prec(inout ctx, inout src, inout toks, 1, 1)
+                    }
+                    fidx := arena_get(ctx, CTX_FIELD_CNT)
+                    if fidx < 4090 {
+                        arena_set(inout ctx, CTX_FIELD_CNT, fidx + 1)
+                        foff := BASE_FIELD + fidx * 4
+                        arena_set(inout ctx, foff + 0, fh)
+                        arena_set(inout ctx, foff + 1, fty)
+                        arena_set(inout ctx, foff + 2, fcnt)
+                        arena_set(inout ctx, foff + 3, fdef)
+                    }
+                    fcnt += 1
+                    _ := p_eat(inout ctx, inout toks, TOK_COMMA)
+                    _ := p_eat(inout ctx, inout toks, TOK_SEMI)
+                }
+                _ := p_eat(inout ctx, inout toks, TOK_RBRACE)
+                mut inv_ast: i64 = 0
+                if p_eat(inout ctx, inout toks, TOK_INVARIANT) {
+                    _ := p_eat(inout ctx, inout toks, TOK_LBRACE)
+                    inv_ast = parse_expr_prec(inout ctx, inout src, inout toks, 1, 1)
+                    while p_peek(inout ctx, inout toks) != TOK_RBRACE && p_peek(inout ctx, inout toks) != TOK_EOF {
+                        p_bump(inout ctx)
+                    }
+                    _ := p_eat(inout ctx, inout toks, TOK_RBRACE)
+                }
+                soff := BASE_STRUCT + sidx * 4
+                arena_set(inout ctx, soff + 0, th)
+                arena_set(inout ctx, soff + 1, sflags)
+                arena_set(inout ctx, soff + 2, fstart)
+                arena_set(inout ctx, soff + 3, (fcnt << 24) | inv_ast)
+            } else {
+                under_ty := parse_type_expr(inout ctx, inout src, inout toks)
+                if (sflags & 2) == 0 { sflags = sflags | 8 } // type alias
+                soff := BASE_STRUCT + sidx * 4
+                arena_set(inout ctx, soff + 0, th)
+                arena_set(inout ctx, soff + 1, sflags)
+                arena_set(inout ctx, soff + 2, under_ty)
+                arena_set(inout ctx, soff + 3, 0)
+            }
+            _ := p_eat(inout ctx, inout toks, TOK_SEMI)
+            arena_push(inout items, ast_new(inout ctx, AST_STRUCT, sidx, 0, 0))
+        } else if tk == TOK_ENUM {
+            p_bump(inout ctx)
+            eh := p_val(inout ctx, inout toks)
+            p_bump(inout ctx)
+            if p_eat(inout ctx, inout toks, TOK_LBRACKET) {
+                mut bd: i64 = 1
+                while bd > 0 && p_peek(inout ctx, inout toks) != TOK_EOF {
+                    if p_peek(inout ctx, inout toks) == TOK_LBRACKET { bd += 1 }
+                    else if p_peek(inout ctx, inout toks) == TOK_RBRACKET { bd -= 1 }
+                    p_bump(inout ctx)
+                }
+            }
+            _ := p_eat(inout ctx, inout toks, TOK_LBRACE)
+            sidx := arena_get(ctx, CTX_STRUCT_CNT)
+            if sidx < 1020 { arena_set(inout ctx, CTX_STRUCT_CNT, sidx + 1) }
+            vstart := arena_get(ctx, CTX_FIELD_CNT)
+            mut vcnt: i64 = 0
+            while p_peek(inout ctx, inout toks) != TOK_RBRACE && p_peek(inout ctx, inout toks) != TOK_EOF {
+                vh := p_val(inout ctx, inout toks)
+                p_bump(inout ctx)
+                mut pay_ty := TY_VOID
+                if p_eat(inout ctx, inout toks, TOK_LPAREN) {
+                    pay_ty = parse_type_expr(inout ctx, inout src, inout toks)
+                    while p_peek(inout ctx, inout toks) != TOK_RPAREN && p_peek(inout ctx, inout toks) != TOK_EOF {
+                        p_bump(inout ctx)
+                    }
+                    _ := p_eat(inout ctx, inout toks, TOK_RPAREN)
+                } else if p_eat(inout ctx, inout toks, TOK_LBRACE) {
+                    while p_peek(inout ctx, inout toks) != TOK_RBRACE && p_peek(inout ctx, inout toks) != TOK_EOF {
+                        p_bump(inout ctx)
+                    }
+                    _ := p_eat(inout ctx, inout toks, TOK_RBRACE)
+                }
+                if p_eat(inout ctx, inout toks, TOK_EQ) {
+                    _ := parse_const_int_arg(inout ctx, inout toks)
+                }
+                fidx := arena_get(ctx, CTX_FIELD_CNT)
+                if fidx < 4090 {
+                    arena_set(inout ctx, CTX_FIELD_CNT, fidx + 1)
+                    foff := BASE_FIELD + fidx * 4
+                    arena_set(inout ctx, foff + 0, vh)
+                    arena_set(inout ctx, foff + 1, pay_ty)
+                    arena_set(inout ctx, foff + 2, vcnt)
+                    arena_set(inout ctx, foff + 3, 0)
+                }
+                register_const(inout ctx, vh, vcnt, TY_I64)
+                vcnt += 1
+                _ := p_eat(inout ctx, inout toks, TOK_COMMA)
+            }
+            _ := p_eat(inout ctx, inout toks, TOK_RBRACE)
+            soff := BASE_STRUCT + sidx * 4
+            arena_set(inout ctx, soff + 0, eh)
+            arena_set(inout ctx, soff + 1, 4) // enum flag
+            arena_set(inout ctx, soff + 2, vstart)
+            arena_set(inout ctx, soff + 3, vcnt << 24)
+            arena_push(inout items, ast_new(inout ctx, AST_STRUCT, sidx, 0, 0))
+        } else if tk == TOK_TRAIT {
+            p_bump(inout ctx)
+            while p_peek(inout ctx, inout toks) != TOK_LBRACE && p_peek(inout ctx, inout toks) != TOK_EOF {
+                p_bump(inout ctx)
+            }
+            if p_eat(inout ctx, inout toks, TOK_LBRACE) {
+                mut d: i64 = 1
+                while d > 0 && p_peek(inout ctx, inout toks) != TOK_EOF {
+                    if p_peek(inout ctx, inout toks) == TOK_LBRACE { d += 1 }
+                    else if p_peek(inout ctx, inout toks) == TOK_RBRACE { d -= 1 }
+                    p_bump(inout ctx)
+                }
+            }
+        } else if tk == TOK_IMPL {
+            p_bump(inout ctx)
+            if p_eat(inout ctx, inout toks, TOK_LBRACKET) {
+                mut bd: i64 = 1
+                while bd > 0 && p_peek(inout ctx, inout toks) != TOK_EOF {
+                    if p_peek(inout ctx, inout toks) == TOK_LBRACKET { bd += 1 }
+                    else if p_peek(inout ctx, inout toks) == TOK_RBRACKET { bd -= 1 }
+                    p_bump(inout ctx)
+                }
+            }
+            mut target_h := p_val(inout ctx, inout toks)
+            mut self_ty := parse_type_expr(inout ctx, inout src, inout toks)
+            if p_eat(inout ctx, inout toks, TOK_FOR) {
+                target_h = p_val(inout ctx, inout toks)
+                self_ty = parse_type_expr(inout ctx, inout src, inout toks)
+            }
+            _ := p_eat(inout ctx, inout toks, TOK_LBRACE)
+            while p_peek(inout ctx, inout toks) != TOK_RBRACE && p_peek(inout ctx, inout toks) != TOK_EOF {
+                mut mflags: i64 = 0
+                while p_peek(inout ctx, inout toks) == TOK_AT || p_peek(inout ctx, inout toks) == TOK_HASHLBRACKET {
+                    if p_eat(inout ctx, inout toks, TOK_AT) {
+                        mflags = mflags | parse_attr_one(inout ctx, inout src, inout toks, inout max_stk_box)
+                    } else if p_eat(inout ctx, inout toks, TOK_HASHLBRACKET) {
+                        while p_peek(inout ctx, inout toks) != TOK_RBRACKET && p_peek(inout ctx, inout toks) != TOK_EOF {
+                            mflags = mflags | parse_attr_one(inout ctx, inout src, inout toks, inout max_stk_box)
+                            _ := p_eat(inout ctx, inout toks, TOK_COMMA)
+                        }
+                        _ := p_eat(inout ctx, inout toks, TOK_RBRACKET)
+                    }
+                }
+                if p_eat(inout ctx, inout toks, TOK_PUB) { mflags = mflags | ATTR_PUB }
+                if p_peek(inout ctx, inout toks) == TOK_FN || p_peek(inout ctx, inout toks) == TOK_CONST || p_peek(inout ctx, inout toks) == TOK_GHOST {
+                    m_ast := parse_fn_decl(inout ctx, inout src, inout toks, mflags, self_ty, target_h, 0)
+                    arena_push(inout items, m_ast)
+                } else {
+                    p_bump(inout ctx)
+                }
+            }
+            _ := p_eat(inout ctx, inout toks, TOK_RBRACE)
+        } else if tk == TOK_FN || tk == TOK_GHOST || (tk == TOK_CONST && p_peek_n(inout ctx, inout toks, 1) == TOK_FN) {
+            f_ast := parse_fn_decl(inout ctx, inout src, inout toks, aflags, 0, 0, arena_get(max_stk_box, 0))
+            arena_push(inout items, f_ast)
+        } else {
+            p_bump(inout ctx)
+        }
+    }
+
+    icnt := arena_len(items)
+    ils := list_alloc(inout ctx, icnt)
+    mut i: i64 = 0
+    while i < icnt {
+        list_set(inout ctx, ils + i, arena_get(items, i))
+        i += 1
+    }
+    arena_set(inout ctx, CTX_ROOT_START, ils)
+    arena_set(inout ctx, CTX_ROOT_LEN, icnt)
+    return icnt
+}

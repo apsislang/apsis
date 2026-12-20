@@ -53,8 +53,14 @@ pub fn emit_linux_arm64_elf(module: &IrModule) -> Result<Vec<u8>, String> {
     elf.extend_from_slice(&0u16.to_le_bytes()); // e_shstrndx
 
     // Program Header PT_LOAD (56 bytes)
+    let needs_rw = module.functions.iter().any(|f| {
+        f.calls
+            .iter()
+            .any(|c| matches!(c.callee.as_str(), "cli_argc" | "cli_arg_arena_u8"))
+    });
+    let pt_flags: u32 = if needs_rw { 7 } else { 5 }; // PF_R | PF_W | PF_X when saving argc/argv
     elf.extend_from_slice(&1u32.to_le_bytes()); // p_type = PT_LOAD
-    elf.extend_from_slice(&5u32.to_le_bytes()); // p_flags = PF_R | PF_X
+    elf.extend_from_slice(&pt_flags.to_le_bytes()); // p_flags
     elf.extend_from_slice(&0u64.to_le_bytes()); // p_offset
     elf.extend_from_slice(&base_vaddr.to_le_bytes()); // p_vaddr
     elf.extend_from_slice(&base_vaddr.to_le_bytes()); // p_paddr

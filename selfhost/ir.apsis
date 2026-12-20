@@ -1,0 +1,1878 @@
+// Stage-2 Self-Hosted 16-Byte `ApsisIR` Lowerer, LIFO `defer` Expander & Cryptographic Primitives
+// (`selfhost/ir.apsis`)
+//
+// Lowers verified AST modules into flat 16-byte `ApsisIR` instructions (`BASE_IR_OP`, 2 x 64-bit
+// words per op: `(opcode | (ir_ty << 16) | (flags << 32), (a & 0xFFFFFFFF) | (b << 32))`), plus
+// pure-Apsis FIPS 180-4 `SHA-256` (Mach-O `LC_CODE_SIGNATURE`) and FIPS 202 `Keccak-f[1600]`
+// (`Keccak-256` for EVM 4-byte ABI selectors and `SHA3-256` for `wasm-contract` `contractmetav0`).
+
+import smt
+
+// --- `IrType` Tags ---
+const IR_VOID: i64 = 0
+const IR_I64: i64 = 1
+const IR_F64: i64 = 2
+const IR_BOOL: i64 = 3
+const IR_STR: i64 = 4
+
+// --- 16-Byte `ApsisIR` Opcodes (`0..35`) ---
+const OP_NOP: i64 = 0
+const OP_PARAM: i64 = 1
+const OP_CONST_INT: i64 = 2
+const OP_CONST_FLOAT: i64 = 3
+const OP_CONST_BOOL: i64 = 4
+const OP_CONST_STR: i64 = 5
+const OP_STORE_SLOT: i64 = 6
+const OP_LOAD_SLOT: i64 = 7
+const OP_NEG: i64 = 8
+const OP_NOT: i64 = 9
+const OP_ADD: i64 = 10
+const OP_SUB: i64 = 11
+const OP_MUL: i64 = 12
+const OP_DIV: i64 = 13
+const OP_REM: i64 = 14
+const OP_EQ: i64 = 15
+const OP_NEQ: i64 = 16
+const OP_LT: i64 = 17
+const OP_LE: i64 = 18
+const OP_GT: i64 = 19
+const OP_GE: i64 = 20
+const OP_BITAND: i64 = 21
+const OP_BITOR: i64 = 22
+const OP_BITXOR: i64 = 23
+const OP_SHL: i64 = 24
+const OP_SHR: i64 = 25
+const OP_CALL: i64 = 26
+const OP_LABEL: i64 = 27
+const OP_JUMP: i64 = 28
+const OP_BRZ: i64 = 29
+const OP_RET: i64 = 30
+const OP_RET_VOID: i64 = 31
+const OP_ARENA_NEW: i64 = 32
+const OP_ARRAY_ADDR: i64 = 33
+const OP_MEM_LOAD: i64 = 34
+const OP_MEM_STORE: i64 = 35
+
+// Active IR lowering scratch indices in `ctx` header (`31..39`)
+const CTX_IR_NEXT_SLOT: i64 = 31
+const CTX_IR_NEXT_LBL: i64 = 32
+const CTX_IR_ARENA_QWORDS: i64 = 33
+
+fn ir_ty_of(inout ctx: ~Arena, ty_id: i64) -> i64 {
+    t := unwrap_refine_ty(inout ctx, ty_id)
+    k := ty_kind(inout ctx, t)
+    if k == TYK_VOID { return IR_VOID }
+    if k == TYK_FLOAT { return IR_F64 }
+    if k == TYK_BOOL { return IR_BOOL }
+    if k == TYK_STR { return IR_STR }
+    if k == TYK_CLAIM { return ir_ty_of(inout ctx, ty_a(inout ctx, t)) }
+    if k == TYK_DISTINCT { return ir_ty_of(inout ctx, ty_b(inout ctx, t)) }
+    return IR_I64
+}
+
+fn ir_extra_push(inout ctx: ~Arena, val: i64) -> i64 {
+    idx := arena_get(ctx, CTX_IR_EXTRA_CNT)
+    if idx >= 547100 { return 0 }
+    arena_set(inout ctx, BASE_IR_EXTRA + idx, val)
+    arena_set(inout ctx, CTX_IR_EXTRA_CNT, idx + 1)
+    return idx
+}
+
+fn ir_extra_alloc(inout ctx: ~Arena, count: i64) -> i64 {
+    idx := arena_get(ctx, CTX_IR_EXTRA_CNT)
+    if (idx + count) >= 547100 { return 0 }
+    arena_set(inout ctx, CTX_IR_EXTRA_CNT, idx + count)
+    return idx
+}
+
+fn ir_extra_get(inout ctx: ~Arena, idx: i64) -> i64 {
+    return arena_get(ctx, BASE_IR_EXTRA + idx)
+}
+
+fn ir_extra_set(inout ctx: ~Arena, idx: i64, val: i64) {
+    arena_set(inout ctx, BASE_IR_EXTRA + idx, val)
+}
+
+fn ir_emit(inout ctx: ~Arena, opcode: i64, ir_ty: i64, flags: i64, a: i64, b: i64) -> i64 {
+    idx := arena_get(ctx, CTX_IR_OP_CNT)
+    if idx >= 449990 { return 0 }
+    arena_set(inout ctx, CTX_IR_OP_CNT, idx + 1)
+    w0 := (opcode & 0xFFFF) | ((ir_ty & 0xFFFF) << 16) | ((flags & 0x7FFFFFFF) << 32)
+    w1 := (a & 0xFFFFFFFF) | ((b & 0x7FFFFFFF) << 32)
+    arena_set(inout ctx, BASE_IR_OP + idx * 2, w0)
+    arena_set(inout ctx, BASE_IR_OP + idx * 2 + 1, w1)
+    return idx
+}
+
+fn ir_op_code(inout ctx: ~Arena, op_idx: i64) -> i64 {
+    return arena_get(ctx, BASE_IR_OP + op_idx * 2) & 0xFFFF
+}
+
+fn ir_op_ty(inout ctx: ~Arena, op_idx: i64) -> i64 {
+    return (arena_get(ctx, BASE_IR_OP + op_idx * 2) >> 16) & 0xFFFF
+}
+
+fn ir_op_flags(inout ctx: ~Arena, op_idx: i64) -> i64 {
+    return (arena_get(ctx, BASE_IR_OP + op_idx * 2) >> 32) & 0x7FFFFFFF
+}
+
+fn ir_op_a(inout ctx: ~Arena, op_idx: i64) -> i64 {
+    return arena_get(ctx, BASE_IR_OP + op_idx * 2 + 1) & 0xFFFFFFFF
+}
+
+fn ir_op_b(inout ctx: ~Arena, op_idx: i64) -> i64 {
+    return (arena_get(ctx, BASE_IR_OP + op_idx * 2 + 1) >> 32) & 0x7FFFFFFF
+}
+
+fn ir_const_i64(inout ctx: ~Arena, val: i64) -> i64 {
+    ei := ir_extra_push(inout ctx, val)
+    return ir_emit(inout ctx, OP_CONST_INT, IR_I64, 0, ei, 0)
+}
+
+fn ir_const_f64(inout ctx: ~Arena, bits: i64) -> i64 {
+    ei := ir_extra_push(inout ctx, bits)
+    return ir_emit(inout ctx, OP_CONST_FLOAT, IR_F64, 0, ei, 0)
+}
+
+fn ir_alloc_slot(inout ctx: ~Arena) -> i64 {
+    s := arena_get(ctx, CTX_IR_NEXT_SLOT)
+    arena_set(inout ctx, CTX_IR_NEXT_SLOT, s + 1)
+    return s
+}
+
+fn ir_alloc_lbl(inout ctx: ~Arena) -> i64 {
+    l := arena_get(ctx, CTX_IR_NEXT_LBL)
+    arena_set(inout ctx, CTX_IR_NEXT_LBL, l + 1)
+    return l
+}
+
+fn ir_alloc_region_qwords(inout ctx: ~Arena, qwords: i64) -> i64 {
+    cur := arena_get(ctx, CTX_IR_ARENA_QWORDS)
+    arena_set(inout ctx, CTX_IR_ARENA_QWORDS, cur + qwords)
+    return cur
+}
+
+fn ir_bind_local(inout ctx: ~Arena, name_h: i64, ty_id: i64, slot: i64, depth: i64) {
+    cnt := arena_get(ctx, CTX_LOCAL_CNT)
+    if cnt >= 1020 { return }
+    base := BASE_LOCAL + cnt * 6
+    arena_set(inout ctx, base + 0, name_h)
+    arena_set(inout ctx, base + 1, ty_id)
+    arena_set(inout ctx, base + 2, ir_ty_of(inout ctx, ty_id))
+    arena_set(inout ctx, base + 3, depth)
+    arena_set(inout ctx, base + 4, 0)
+    arena_set(inout ctx, base + 5, slot)
+    arena_set(inout ctx, CTX_LOCAL_CNT, cnt + 1)
+}
+
+fn ir_pop_locals(inout ctx: ~Arena, min_depth: i64) {
+    mut cnt := arena_get(ctx, CTX_LOCAL_CNT)
+    while cnt > 0 {
+        if arena_get(ctx, BASE_LOCAL + (cnt - 1) * 6 + 3) < min_depth {
+            break
+        }
+        cnt -= 1
+    }
+    arena_set(inout ctx, CTX_LOCAL_CNT, cnt)
+}
+
+fn ir_struct_field_index(inout ctx: ~Arena, struct_ty: i64, field_h: i64) -> i64 {
+    if field_h < 0 {
+        return -1 - field_h
+    }
+    t := unwrap_refine_ty(inout ctx, struct_ty)
+    k := ty_kind(inout ctx, t)
+    mut sidx := -1
+    if k == TYK_STRUCT { sidx = ty_a(inout ctx, t) }
+    else if k == TYK_LINEAR && ty_unit(inout ctx, t) > 0 { sidx = ty_unit(inout ctx, t) - 1 }
+    if sidx >= 0 {
+        fstart := arena_get(ctx, BASE_STRUCT + sidx * 4 + 2)
+        nfields := arena_get(ctx, BASE_STRUCT + sidx * 4 + 3) >> 24
+        mut i: i64 = 0
+        while i < nfields {
+            if arena_get(ctx, BASE_FIELD + (fstart + i) * 4) == field_h {
+                return i
+            }
+            i += 1
+        }
+    }
+    return 0
+}
+
+fn ir_emit_active_defers(inout ctx: ~Arena, min_depth: i64, pop_them: i64) {
+    dcnt := arena_get(ctx, CTX_DEFER_CNT)
+    mut i := dcnt - 1
+    mut new_cnt := dcnt
+    while i >= 0 {
+        d_depth := arena_get(ctx, BASE_DEFER + i * 2)
+        d_stmt := arena_get(ctx, BASE_DEFER + i * 2 + 1)
+        if d_depth < min_depth {
+            break
+        }
+        // Temporarily lower defer count so nested statements inside `d_stmt` don't re-trigger `i`
+        saved_dcnt := arena_get(ctx, CTX_DEFER_CNT)
+        arena_set(inout ctx, CTX_DEFER_CNT, i)
+        _ := ir_lower_stmt(inout ctx, d_stmt, d_depth)
+        arena_set(inout ctx, CTX_DEFER_CNT, saved_dcnt)
+        if pop_them == 1 { new_cnt = i }
+        i -= 1
+    }
+    if pop_them == 1 {
+        arena_set(inout ctx, CTX_DEFER_CNT, new_cnt)
+    }
+}
+
+fn ir_binop_opcode(tok: i64) -> i64 {
+    if tok == TOK_PLUS || tok == TOK_PLUSPCT || tok == TOK_PLUSPIPE || tok == TOK_DOTPLUS { return OP_ADD }
+    if tok == TOK_MINUS || tok == TOK_MINUSPCT || tok == TOK_MINUSPIPE || tok == TOK_DOTMINUS { return OP_SUB }
+    if tok == TOK_STAR || tok == TOK_STARPCT || tok == TOK_STARPIPE || tok == TOK_DOTSTAR { return OP_MUL }
+    if tok == TOK_SLASH || tok == TOK_DOTSLASH { return OP_DIV }
+    if tok == TOK_PERCENT { return OP_REM }
+    if tok == TOK_EQEQ { return OP_EQ }
+    if tok == TOK_NEQ { return OP_NEQ }
+    if tok == TOK_LT { return OP_LT }
+    if tok == TOK_LE { return OP_LE }
+    if tok == TOK_GT { return OP_GT }
+    if tok == TOK_GE { return OP_GE }
+    if tok == TOK_AMP { return OP_BITAND }
+    if tok == TOK_PIPE { return OP_BITOR }
+    if tok == TOK_CARET { return OP_BITXOR }
+    if tok == TOK_SHL { return OP_SHL }
+    if tok == TOK_SHR { return OP_SHR }
+    return OP_ADD
+}
+
+fn ir_assign_binop(atok: i64) -> i64 {
+    if atok == TOK_PLUSEQ { return OP_ADD }
+    if atok == TOK_MINUSEQ { return OP_SUB }
+    if atok == TOK_STAREQ { return OP_MUL }
+    if atok == TOK_SLASHEQ { return OP_DIV }
+    if atok == TOK_AMPEQ { return OP_BITAND }
+    if atok == TOK_PIPEEQ { return OP_BITOR }
+    if atok == TOK_CARETEQ { return OP_BITXOR }
+    if atok == TOK_SHLEQ { return OP_SHL }
+    if atok == TOK_SHREQ { return OP_SHR }
+    return OP_NOP
+}
+
+fn ir_lower_expr(inout ctx: ~Arena, expr: i64, cur_len_hint: i64) -> i64 {
+    if expr <= 0 { return ir_const_i64(inout ctx, 0) }
+    tag := ast_tag(inout ctx, expr)
+    ity := ir_ty_of(inout ctx, ast_c(inout ctx, expr))
+
+    if tag == EXPR_INT || tag == EXPR_CHAR {
+        return ir_const_i64(inout ctx, ast_a(inout ctx, expr))
+    }
+    if tag == EXPR_FLOAT {
+        return ir_const_f64(inout ctx, ast_a(inout ctx, expr))
+    }
+    if tag == EXPR_BOOL {
+        return ir_emit(inout ctx, OP_CONST_BOOL, IR_BOOL, 0, ast_a(inout ctx, expr), 0)
+    }
+    if tag == EXPR_STR {
+        ei := ir_extra_push(inout ctx, ast_b(inout ctx, expr))
+        return ir_emit(inout ctx, OP_CONST_STR, IR_STR, 0, ei, 0)
+    }
+    if tag == EXPR_DOLLAR {
+        return ir_const_i64(inout ctx, cur_len_hint)
+    }
+
+    if tag == EXPR_IDENT {
+        ih := ast_a(inout ctx, expr)
+        lidx := find_local(inout ctx, ih)
+        if lidx >= 0 {
+            lbase := BASE_LOCAL + lidx * 6
+            lty := arena_get(ctx, lbase + 2)
+            slot := arena_get(ctx, lbase + 5)
+            return ir_emit(inout ctx, OP_LOAD_SLOT, lty, 0, slot, 0)
+        }
+        if has_const(inout ctx, ih) {
+            // Check if const is float or int
+            mut cty := TY_I64
+            cnt := arena_get(ctx, CTX_CONST_CNT)
+            mut ci: i64 = 0
+            while ci < cnt {
+                if arena_get(ctx, BASE_CONST + ci * 3) == ih {
+                    cty = arena_get(ctx, BASE_CONST + ci * 3 + 2)
+                    break
+                }
+                ci += 1
+            }
+            cval := lookup_const_val(inout ctx, ih, 0)
+            if ir_ty_of(inout ctx, cty) == IR_F64 {
+                return ir_const_f64(inout ctx, cval)
+            }
+            return ir_const_i64(inout ctx, cval)
+        }
+        return ir_const_i64(inout ctx, 0)
+    }
+
+    if tag == EXPR_UNARY {
+        op := ast_a(inout ctx, expr)
+        sub := ir_lower_expr(inout ctx, ast_b(inout ctx, expr), cur_len_hint)
+        sub_t := ir_op_ty(inout ctx, sub)
+        if op == TOK_MINUS {
+            return ir_emit(inout ctx, OP_NEG, sub_t, 0, sub, 0)
+        }
+        if op == TOK_BANG {
+            return ir_emit(inout ctx, OP_NOT, IR_BOOL, 0, sub, 0)
+        }
+        m1 := ir_const_i64(inout ctx, -1)
+        return ir_emit(inout ctx, OP_BITXOR, IR_I64, 0, sub, m1)
+    }
+
+    if tag == EXPR_BINARY {
+        op := ast_a(inout ctx, expr)
+        b := ast_b(inout ctx, expr)
+        le := b >> 24
+        re := b & 0xFFFFFF
+
+        // Short-circuit `&&` (`a && b`)
+        if op == TOK_AMPAMP {
+            res_slot := ir_alloc_slot(inout ctx)
+            f_val := ir_emit(inout ctx, OP_CONST_BOOL, IR_BOOL, 0, 0, 0)
+            _ := ir_emit(inout ctx, OP_STORE_SLOT, IR_BOOL, 0, res_slot, f_val)
+            lv := ir_lower_expr(inout ctx, le, cur_len_hint)
+            end_lbl := ir_alloc_lbl(inout ctx)
+            _ := ir_emit(inout ctx, OP_BRZ, IR_VOID, 0, lv, end_lbl)
+            rv := ir_lower_expr(inout ctx, re, cur_len_hint)
+            _ := ir_emit(inout ctx, OP_STORE_SLOT, IR_BOOL, 0, res_slot, rv)
+            _ := ir_emit(inout ctx, OP_LABEL, IR_VOID, 0, end_lbl, 0)
+            return ir_emit(inout ctx, OP_LOAD_SLOT, IR_BOOL, 0, res_slot, 0)
+        }
+
+        // Short-circuit `||` (`a || b`)
+        if op == TOK_PIPEPIPE {
+            res_slot := ir_alloc_slot(inout ctx)
+            t_val := ir_emit(inout ctx, OP_CONST_BOOL, IR_BOOL, 0, 1, 0)
+            _ := ir_emit(inout ctx, OP_STORE_SLOT, IR_BOOL, 0, res_slot, t_val)
+            lv := ir_lower_expr(inout ctx, le, cur_len_hint)
+            eval_r_lbl := ir_alloc_lbl(inout ctx)
+            end_lbl := ir_alloc_lbl(inout ctx)
+            _ := ir_emit(inout ctx, OP_BRZ, IR_VOID, 0, lv, eval_r_lbl)
+            _ := ir_emit(inout ctx, OP_JUMP, IR_VOID, 0, end_lbl, 0)
+            _ := ir_emit(inout ctx, OP_LABEL, IR_VOID, 0, eval_r_lbl, 0)
+            rv := ir_lower_expr(inout ctx, re, cur_len_hint)
+            _ := ir_emit(inout ctx, OP_STORE_SLOT, IR_BOOL, 0, res_slot, rv)
+            _ := ir_emit(inout ctx, OP_LABEL, IR_VOID, 0, end_lbl, 0)
+            return ir_emit(inout ctx, OP_LOAD_SLOT, IR_BOOL, 0, res_slot, 0)
+        }
+
+        // Range membership `x in lo..hi` / `x !in lo..=hi`
+        if (op == TOK_IN || op == TOK_BANGIN) && ast_tag(inout ctx, re) == EXPR_RANGE {
+            xv := ir_lower_expr(inout ctx, le, cur_len_hint)
+            lov := ir_lower_expr(inout ctx, ast_a(inout ctx, re), cur_len_hint)
+            hiv := ir_lower_expr(inout ctx, ast_b(inout ctx, re), cur_len_hint)
+            c1 := ir_emit(inout ctx, OP_GE, IR_BOOL, 0, xv, lov)
+            mut hi_op := OP_LT
+            if ast_c(inout ctx, re) == 1 { hi_op = OP_LE }
+            c2 := ir_emit(inout ctx, hi_op, IR_BOOL, 0, xv, hiv)
+            both := ir_emit(inout ctx, OP_BITAND, IR_BOOL, 0, c1, c2)
+            if op == TOK_BANGIN {
+                return ir_emit(inout ctx, OP_NOT, IR_BOOL, 0, both, 0)
+            }
+            return both
+        }
+
+        lv := ir_lower_expr(inout ctx, le, cur_len_hint)
+        rv := ir_lower_expr(inout ctx, re, cur_len_hint)
+        mut out_t := ity
+        if is_rel_tok(op) {
+            out_t = IR_BOOL
+        } else if ir_op_ty(inout ctx, lv) == IR_F64 || ir_op_ty(inout ctx, rv) == IR_F64 {
+            out_t = IR_F64
+        }
+        return ir_emit(inout ctx, ir_binop_opcode(op), out_t, 0, lv, rv)
+    }
+
+    if tag == EXPR_BITPACK {
+        // Erlang-style MSB-first bitstring packing `<<v0:w0, v1:w1, ...>>`
+        ls := ast_a(inout ctx, expr)
+        sc := ast_b(inout ctx, expr)
+        mut acc := ir_const_i64(inout ctx, 0)
+        mut i: i64 = 0
+        while i < sc {
+            ve := list_get(inout ctx, ls + i * 2)
+            we := list_get(inout ctx, ls + i * 2 + 1)
+            vv := ir_lower_expr(inout ctx, ve, cur_len_hint)
+            if ast_tag(inout ctx, we) == EXPR_INT {
+                wv := ast_a(inout ctx, we)
+                mut mask: i64 = -1
+                if wv < 63 { mask = (1 << wv) - 1 }
+                mv := ir_const_i64(inout ctx, mask)
+                wv_op := ir_const_i64(inout ctx, wv)
+                masked := ir_emit(inout ctx, OP_BITAND, IR_I64, 0, vv, mv)
+                shifted := ir_emit(inout ctx, OP_SHL, IR_I64, 0, acc, wv_op)
+                acc = ir_emit(inout ctx, OP_BITOR, IR_I64, 0, shifted, masked)
+            } else {
+                wv_op := ir_lower_expr(inout ctx, we, cur_len_hint)
+                one := ir_const_i64(inout ctx, 1)
+                sh1 := ir_emit(inout ctx, OP_SHL, IR_I64, 0, one, wv_op)
+                mv := ir_emit(inout ctx, OP_SUB, IR_I64, 0, sh1, one)
+                masked := ir_emit(inout ctx, OP_BITAND, IR_I64, 0, vv, mv)
+                shifted := ir_emit(inout ctx, OP_SHL, IR_I64, 0, acc, wv_op)
+                acc = ir_emit(inout ctx, OP_BITOR, IR_I64, 0, shifted, masked)
+            }
+            i += 1
+        }
+        return acc
+    }
+
+    if tag == EXPR_ARRAY_LIT || tag == EXPR_TUPLE {
+        ls := ast_a(inout ctx, expr)
+        cnt := ast_b(inout ctx, expr)
+        mut cap := cnt
+        if cap < 1 { cap = 1 }
+        qoff := ir_alloc_region_qwords(inout ctx, cap)
+        base_ptr := ir_emit(inout ctx, OP_ARRAY_ADDR, IR_I64, 0, cap, qoff * 8)
+        mut i: i64 = 0
+        while i < cnt {
+            ev := ir_lower_expr(inout ctx, list_get(inout ctx, ls + i), cur_len_hint)
+            idx_op := ir_const_i64(inout ctx, i)
+            ex := ir_extra_alloc(inout ctx, 2)
+            ir_extra_set(inout ctx, ex, idx_op)
+            ir_extra_set(inout ctx, ex + 1, ev)
+            _ := ir_emit(inout ctx, OP_MEM_STORE, IR_VOID, 0, base_ptr, ex)
+            i += 1
+        }
+        return base_ptr
+    }
+
+    if tag == EXPR_STRUCT_LIT {
+        sh := ast_a(inout ctx, expr)
+        packed := ast_b(inout ctx, expr)
+        fls := packed >> 16
+        fcnt := packed & 0xFFFF
+        spread_e := ast_c(inout ctx, expr)
+        sidx := find_struct_idx(inout ctx, sh)
+        mut nfields := fcnt
+        if sidx >= 0 {
+            nf := arena_get(ctx, BASE_STRUCT + sidx * 4 + 3) >> 24
+            if nf > nfields { nfields = nf }
+        }
+        if nfields < 1 { nfields = 1 }
+        qoff := ir_alloc_region_qwords(inout ctx, nfields)
+        base_ptr := ir_emit(inout ctx, OP_ARRAY_ADDR, IR_I64, 0, nfields, qoff * 8)
+
+        if spread_e != 0 {
+            sp_ptr := ir_lower_expr(inout ctx, spread_e, cur_len_hint)
+            mut k: i64 = 0
+            while k < nfields {
+                k_op := ir_const_i64(inout ctx, k)
+                old_v := ir_emit(inout ctx, OP_MEM_LOAD, IR_I64, 0, sp_ptr, k_op)
+                ex := ir_extra_alloc(inout ctx, 2)
+                ir_extra_set(inout ctx, ex, k_op)
+                ir_extra_set(inout ctx, ex + 1, old_v)
+                _ := ir_emit(inout ctx, OP_MEM_STORE, IR_VOID, 0, base_ptr, ex)
+                k += 1
+            }
+        }
+
+        mut sty := TY_UNKNOWN
+        if sidx >= 0 { sty = ty_new(inout ctx, TYK_STRUCT, sidx, 0, 0) }
+        mut i: i64 = 0
+        while i < fcnt {
+            fh := list_get(inout ctx, fls + i * 2)
+            fe := list_get(inout ctx, fls + i * 2 + 1)
+            mut fpos := i
+            if sty != TY_UNKNOWN { fpos = ir_struct_field_index(inout ctx, sty, fh) }
+            fv := ir_lower_expr(inout ctx, fe, cur_len_hint)
+            idx_op := ir_const_i64(inout ctx, fpos)
+            ex := ir_extra_alloc(inout ctx, 2)
+            ir_extra_set(inout ctx, ex, idx_op)
+            ir_extra_set(inout ctx, ex + 1, fv)
+            _ := ir_emit(inout ctx, OP_MEM_STORE, IR_VOID, 0, base_ptr, ex)
+            i += 1
+        }
+        return base_ptr
+    }
+
+    if tag == EXPR_ENUM_LIT {
+        vh := ast_b(inout ctx, expr)
+        payload := ast_c(inout ctx, expr)
+        tag_val := lookup_const_val(inout ctx, vh, 0)
+        if payload == 0 {
+            return ir_const_i64(inout ctx, tag_val)
+        }
+        // Pack `(tag, payload0)` or return payload for `Some(x)` / `Ok(x)`
+        pls := payload >> 16
+        pcnt := payload & 0xFFFF
+        if (vh == H_SOME || vh == H_OK) && pcnt == 1 {
+            return ir_lower_expr(inout ctx, list_get(inout ctx, pls) & 0xFFFFFFFFFFFF, cur_len_hint)
+        }
+        return ir_const_i64(inout ctx, tag_val)
+    }
+
+    if tag == EXPR_FIELD {
+        base_e := ast_a(inout ctx, expr)
+        fh := ast_b(inout ctx, expr)
+        bty := unwrap_refine_ty(inout ctx, ast_c(inout ctx, base_e))
+        base_v := ir_lower_expr(inout ctx, base_e, cur_len_hint)
+        if fh == H_LEN && ty_kind(inout ctx, bty) == TYK_ARRAY {
+            return ir_const_i64(inout ctx, ty_b(inout ctx, bty))
+        }
+        fpos := ir_struct_field_index(inout ctx, bty, fh)
+        idx_op := ir_const_i64(inout ctx, fpos)
+        return ir_emit(inout ctx, OP_MEM_LOAD, ity, 0, base_v, idx_op)
+    }
+
+    if tag == EXPR_INDEX {
+        base_e := ast_a(inout ctx, expr)
+        b := ast_b(inout ctx, expr)
+        idx0 := b >> 24
+        idx1 := b & 0xFFFFFF
+        bty := unwrap_refine_ty(inout ctx, ast_c(inout ctx, base_e))
+        mut alen: i64 = 0
+        if ty_kind(inout ctx, bty) == TYK_ARRAY { alen = ty_b(inout ctx, bty) }
+        else if ty_kind(inout ctx, bty) == TYK_GRID { alen = ty_b(inout ctx, bty) >> 20 }
+        base_v := ir_lower_expr(inout ctx, base_e, cur_len_hint)
+        iv0 := ir_lower_expr(inout ctx, idx0, alen)
+        if idx1 != 0 && ty_kind(inout ctx, bty) == TYK_GRID {
+            cols := ty_b(inout ctx, bty) & 0xFFFFF
+            iv1 := ir_lower_expr(inout ctx, idx1, cols)
+            cols_op := ir_const_i64(inout ctx, cols)
+            row_off := ir_emit(inout ctx, OP_MUL, IR_I64, 0, iv0, cols_op)
+            flat_idx := ir_emit(inout ctx, OP_ADD, IR_I64, 0, row_off, iv1)
+            return ir_emit(inout ctx, OP_MEM_LOAD, ity, 0, base_v, flat_idx)
+        }
+        return ir_emit(inout ctx, OP_MEM_LOAD, ity, 0, base_v, iv0)
+    }
+
+    if tag == EXPR_CAST_INIT {
+        packed := ast_b(inout ctx, expr)
+        ls := packed >> 16
+        cnt := packed & 0xFFFF
+        if cnt == 1 {
+            return ir_lower_expr(inout ctx, list_get(inout ctx, ls) & 0xFFFFFFFFFFFF, cur_len_hint)
+        }
+        if cnt > 1 {
+            qoff := ir_alloc_region_qwords(inout ctx, cnt)
+            base_ptr := ir_emit(inout ctx, OP_ARRAY_ADDR, IR_I64, 0, cnt, qoff * 8)
+            mut i: i64 = 0
+            while i < cnt {
+                ev := ir_lower_expr(inout ctx, list_get(inout ctx, ls + i) & 0xFFFFFFFFFFFF, cur_len_hint)
+                idx_op := ir_const_i64(inout ctx, i)
+                ex := ir_extra_alloc(inout ctx, 2)
+                ir_extra_set(inout ctx, ex, idx_op)
+                ir_extra_set(inout ctx, ex + 1, ev)
+                _ := ir_emit(inout ctx, OP_MEM_STORE, IR_VOID, 0, base_ptr, ex)
+                i += 1
+            }
+            return base_ptr
+        }
+        return ir_const_i64(inout ctx, 0)
+    }
+
+    if tag == EXPR_METHOD {
+        recv := ast_a(inout ctx, expr)
+        mh := ast_b(inout ctx, expr)
+        packed := ast_c(inout ctx, expr)
+        als := packed >> 16
+        acnt := packed & 0xFFFF
+        rty := unwrap_refine_ty(inout ctx, ast_c(inout ctx, recv))
+        rv := ir_lower_expr(inout ctx, recv, cur_len_hint)
+
+        if mh == H_DECLASSIFY || mh == H_NOW {
+            return rv
+        }
+        if mh == H_LEN && ty_kind(inout ctx, rty) == TYK_ARRAY {
+            return ir_const_i64(inout ctx, ty_b(inout ctx, rty))
+        }
+        if mh == H_AT && acnt >= 1 {
+            iv0 := ir_lower_expr(inout ctx, list_get(inout ctx, als) & 0xFFFFFFFFFFFF, cur_len_hint)
+            if acnt == 2 && ty_kind(inout ctx, rty) == TYK_GRID {
+                cols := ty_b(inout ctx, rty) & 0xFFFFF
+                iv1 := ir_lower_expr(inout ctx, list_get(inout ctx, als + 1) & 0xFFFFFFFFFFFF, cols)
+                cols_op := ir_const_i64(inout ctx, cols)
+                row_off := ir_emit(inout ctx, OP_MUL, IR_I64, 0, iv0, cols_op)
+                flat_idx := ir_emit(inout ctx, OP_ADD, IR_I64, 0, row_off, iv1)
+                return ir_emit(inout ctx, OP_MEM_LOAD, ir_ty_of(inout ctx, ty_a(inout ctx, rty)), 0, rv, flat_idx)
+            }
+            return ir_emit(inout ctx, OP_MEM_LOAD, ir_ty_of(inout ctx, ty_a(inout ctx, rty)), 0, rv, iv0)
+        }
+        // Epistemic `.verify_or(|v| pred, fallback)` / `.sanitize(|v| pred, fallback)`
+        if (mh == H_VERIFY_OR || mh == H_SANITIZE) && acnt == 2 {
+            clos := list_get(inout ctx, als) & 0xFFFFFFFFFFFF
+            fb_e := list_get(inout ctx, als + 1) & 0xFFFFFFFFFFFF
+            val_ty := ir_op_ty(inout ctx, rv)
+            res_slot := ir_alloc_slot(inout ctx)
+            _ := ir_emit(inout ctx, OP_STORE_SLOT, val_ty, 0, res_slot, rv)
+            if ast_tag(inout ctx, clos) == EXPR_CLOSURE {
+                cp := ast_a(inout ctx, clos)
+                cls := cp >> 16
+                ccnt := cp & 0xFFFF
+                saved_l := arena_get(ctx, CTX_LOCAL_CNT)
+                if ccnt >= 1 {
+                    v_slot := ir_alloc_slot(inout ctx)
+                    _ := ir_emit(inout ctx, OP_STORE_SLOT, val_ty, 0, v_slot, rv)
+                    ir_bind_local(inout ctx, list_get(inout ctx, cls), ty_a(inout ctx, rty), v_slot, 99)
+                }
+                pred_v := ir_lower_expr(inout ctx, ast_b(inout ctx, clos), cur_len_hint)
+                arena_set(inout ctx, CTX_LOCAL_CNT, saved_l)
+                fb_lbl := ir_alloc_lbl(inout ctx)
+                done_lbl := ir_alloc_lbl(inout ctx)
+                _ := ir_emit(inout ctx, OP_BRZ, IR_VOID, 0, pred_v, fb_lbl)
+                _ := ir_emit(inout ctx, OP_JUMP, IR_VOID, 0, done_lbl, 0)
+                _ := ir_emit(inout ctx, OP_LABEL, IR_VOID, 0, fb_lbl, 0)
+                fb_v := ir_lower_expr(inout ctx, fb_e, cur_len_hint)
+                _ := ir_emit(inout ctx, OP_STORE_SLOT, val_ty, 0, res_slot, fb_v)
+                _ := ir_emit(inout ctx, OP_LABEL, IR_VOID, 0, done_lbl, 0)
+            }
+            return ir_emit(inout ctx, OP_LOAD_SLOT, val_ty, 0, res_slot, 0)
+        }
+
+        // `impl` method or UFCS free function call `fn(recv, a0, ...)`
+        mut target_h := mh
+        mut ret_irt := IR_I64
+        if ty_kind(inout ctx, rty) == TYK_STRUCT {
+            sidx := ty_a(inout ctx, rty)
+            th := arena_get(ctx, BASE_STRUCT + sidx * 4)
+            mangled := ((th ^ mh) * 16777619) & 9223372036854775807
+            fidx := find_fn_idx(inout ctx, mangled)
+            if fidx >= 0 {
+                target_h = mangled
+                ret_irt = ir_ty_of(inout ctx, arena_get(ctx, BASE_FN + fidx * 10 + 2))
+            }
+        } else {
+            fidx2 := find_fn_idx(inout ctx, mh)
+            if fidx2 >= 0 {
+                ret_irt = ir_ty_of(inout ctx, arena_get(ctx, BASE_FN + fidx2 * 10 + 2))
+            }
+        }
+        mut arg_ops := arena_new(16)
+        defer arena_free(take arg_ops)
+        arena_push(inout arg_ops, rv)
+        mut i: i64 = 0
+        while i < acnt {
+            arena_push(inout arg_ops, ir_lower_expr(inout ctx, list_get(inout ctx, als + i) & 0xFFFFFFFFFFFF, cur_len_hint))
+            i += 1
+        }
+        ex := ir_extra_alloc(inout ctx, 1 + arena_len(arg_ops))
+        ir_extra_set(inout ctx, ex, target_h)
+        mut j: i64 = 0
+        while j < arena_len(arg_ops) {
+            ir_extra_set(inout ctx, ex + 1 + j, arena_get(arg_ops, j))
+            j += 1
+        }
+        return ir_emit(inout ctx, OP_CALL, ret_irt, 0, ex, arena_len(arg_ops))
+    }
+
+    if tag == EXPR_CALL {
+        ch := ast_a(inout ctx, expr)
+        packed := ast_b(inout ctx, expr)
+        als := packed >> 16
+        acnt := packed & 0xFFFF
+
+        // Ghost / assertion / consume_linear / arena_free erase cleanly at IR level
+        if ch == H_ASSERT || ch == H_GHOST_ASSERT || ch == H_CONSUME_LINEAR || ch == H_ARENA_FREE {
+            mut i: i64 = 0
+            while i < acnt {
+                _ := ir_lower_expr(inout ctx, list_get(inout ctx, als + i) & 0xFFFFFFFFFFFF, cur_len_hint)
+                i += 1
+            }
+            return ir_const_i64(inout ctx, 0)
+        }
+        if (ch == H_CLAIM || ch == H_UNTRUSTED || ch == H_SECRET) && acnt == 1 {
+            return ir_lower_expr(inout ctx, list_get(inout ctx, als) & 0xFFFFFFFFFFFF, cur_len_hint)
+        }
+
+        // `arena_new(CAP)` -> stack-inline region `(2 + CAP)` qwords (`[-16]=len`, `[-8]=cap`, `[0..]=data`)!
+        if ch == H_ARENA_NEW && acnt == 1 {
+            cap_e := list_get(inout ctx, als) & 0xFFFFFFFFFFFF
+            mut cap := eval_const_ast(inout ctx, cap_e)
+            if cap < 1 { cap = 16 }
+            qoff := ir_alloc_region_qwords(inout ctx, 2 + cap)
+            return ir_emit(inout ctx, OP_ARENA_NEW, IR_I64, 0, cap, qoff * 8)
+        }
+
+        // Distinct type constructor `DistinctT(val)` -> transparent underlying scalar
+        sidx := find_struct_idx(inout ctx, ch)
+        if sidx >= 0 && (arena_get(ctx, BASE_STRUCT + sidx * 4 + 1) & 2) != 0 && acnt == 1 {
+            return ir_lower_expr(inout ctx, list_get(inout ctx, als) & 0xFFFFFFFFFFFF, cur_len_hint)
+        }
+
+        // Clojure Transducer Reduction (`range |> sum()`, `range |> filter(...) |> map(...) |> sum()`)
+        if (ch == H_SUM || ch == H_COUNT || ch == H_FOLD || ch == H_ANY || ch == H_ALL) && acnt >= 1 {
+            src_e := list_get(inout ctx, als) & 0xFFFFFFFFFFFF
+            if ast_tag(inout ctx, src_e) == EXPR_RANGE {
+                return ir_lower_range_transducer(inout ctx, ch, src_e, 0, 0, als, acnt, cur_len_hint)
+            }
+            if ast_tag(inout ctx, src_e) == EXPR_CALL {
+                sh1 := ast_a(inout ctx, src_e)
+                sp1 := ast_b(inout ctx, src_e)
+                if (sh1 == H_MAP || sh1 == H_FILTER) && (sp1 & 0xFFFF) == 2 {
+                    inner_e := list_get(inout ctx, sp1 >> 16) & 0xFFFFFFFFFFFF
+                    clos1 := list_get(inout ctx, (sp1 >> 16) + 1) & 0xFFFFFFFFFFFF
+                    if ast_tag(inout ctx, inner_e) == EXPR_RANGE {
+                        return ir_lower_range_transducer(inout ctx, ch, inner_e, sh1, clos1, als, acnt, cur_len_hint)
+                    }
+                }
+            }
+        }
+
+        // General function or builtin call
+        mut arg_ops := arena_new(16)
+        defer arena_free(take arg_ops)
+        mut i: i64 = 0
+        while i < acnt {
+            ae := list_get(inout ctx, als + i) & 0xFFFFFFFFFFFF
+            arena_push(inout arg_ops, ir_lower_expr(inout ctx, ae, cur_len_hint))
+            i += 1
+        }
+        ex := ir_extra_alloc(inout ctx, 1 + acnt)
+        ir_extra_set(inout ctx, ex, ch)
+        mut j: i64 = 0
+        while j < acnt {
+            ir_extra_set(inout ctx, ex + 1 + j, arena_get(arg_ops, j))
+            j += 1
+        }
+        return ir_emit(inout ctx, OP_CALL, ity, 0, ex, acnt)
+    }
+
+    if tag == EXPR_IF {
+        cv := ir_lower_expr(inout ctx, ast_a(inout ctx, expr), cur_len_hint)
+        b := ast_b(inout ctx, expr)
+        res_slot := ir_alloc_slot(inout ctx)
+        else_lbl := ir_alloc_lbl(inout ctx)
+        end_lbl := ir_alloc_lbl(inout ctx)
+        _ := ir_emit(inout ctx, OP_BRZ, IR_VOID, 0, cv, else_lbl)
+        tv := ir_lower_expr(inout ctx, b >> 24, cur_len_hint)
+        res_t := ir_op_ty(inout ctx, tv)
+        _ := ir_emit(inout ctx, OP_STORE_SLOT, res_t, 0, res_slot, tv)
+        _ := ir_emit(inout ctx, OP_JUMP, IR_VOID, 0, end_lbl, 0)
+        _ := ir_emit(inout ctx, OP_LABEL, IR_VOID, 0, else_lbl, 0)
+        if (b & 0xFFFFFF) != 0 {
+            ev := ir_lower_expr(inout ctx, b & 0xFFFFFF, cur_len_hint)
+            _ := ir_emit(inout ctx, OP_STORE_SLOT, res_t, 0, res_slot, ev)
+        }
+        _ := ir_emit(inout ctx, OP_LABEL, IR_VOID, 0, end_lbl, 0)
+        return ir_emit(inout ctx, OP_LOAD_SLOT, res_t, 0, res_slot, 0)
+    }
+
+    if tag == EXPR_COMPTIME {
+        // Evaluate compile-time block or expression
+        inner := ast_a(inout ctx, expr)
+        if ast_tag(inout ctx, inner) == AST_BLOCK && ast_c(inout ctx, inner) != 0 {
+            te := ast_c(inout ctx, inner)
+            if ast_tag(inout ctx, te) == EXPR_CALL {
+                // `comptime { const_fn() }` -> call directly or evaluate if constant
+                return ir_lower_expr(inout ctx, te, cur_len_hint)
+            }
+            return ir_const_i64(inout ctx, eval_const_ast(inout ctx, te))
+        }
+        return ir_const_i64(inout ctx, eval_const_ast(inout ctx, inner))
+    }
+
+    if tag == EXPR_TRY || tag == EXPR_HANDLE {
+        return ir_lower_expr(inout ctx, ast_a(inout ctx, expr), cur_len_hint)
+    }
+
+    if tag == AST_BLOCK {
+        return ir_lower_block_val(inout ctx, expr, 2)
+    }
+
+    if tag == AST_MATCH {
+        return ir_lower_match(inout ctx, expr, cur_len_hint)
+    }
+
+    return ir_const_i64(inout ctx, 0)
+}
+
+fn ir_lower_range_transducer(
+    inout ctx: ~Arena,
+    term_h: i64,
+    rng_e: i64,
+    stage_h: i64,
+    clos_e: i64,
+    als: i64,
+    acnt: i64,
+    cur_len_hint: i64,
+) -> i64 {
+    lo_v := ir_lower_expr(inout ctx, ast_a(inout ctx, rng_e), cur_len_hint)
+    hi_v := ir_lower_expr(inout ctx, ast_b(inout ctx, rng_e), cur_len_hint)
+    incl := ast_c(inout ctx, rng_e)
+
+    i_slot := ir_alloc_slot(inout ctx)
+    acc_slot := ir_alloc_slot(inout ctx)
+    _ := ir_emit(inout ctx, OP_STORE_SLOT, IR_I64, 0, i_slot, lo_v)
+
+    mut init_v := ir_const_i64(inout ctx, 0)
+    if term_h == H_ALL { init_v = ir_const_i64(inout ctx, 1) }
+    else if term_h == H_FOLD && acnt >= 2 {
+        init_v = ir_lower_expr(inout ctx, list_get(inout ctx, als + 1) & 0xFFFFFFFFFFFF, cur_len_hint)
+    }
+    _ := ir_emit(inout ctx, OP_STORE_SLOT, IR_I64, 0, acc_slot, init_v)
+
+    hdr_lbl := ir_alloc_lbl(inout ctx)
+    step_lbl := ir_alloc_lbl(inout ctx)
+    end_lbl := ir_alloc_lbl(inout ctx)
+
+    _ := ir_emit(inout ctx, OP_LABEL, IR_VOID, 0, hdr_lbl, 0)
+    cur_i := ir_emit(inout ctx, OP_LOAD_SLOT, IR_I64, 0, i_slot, 0)
+    mut cmp_op := OP_LT
+    if incl == 1 { cmp_op = OP_LE }
+    cond_v := ir_emit(inout ctx, cmp_op, IR_BOOL, 0, cur_i, hi_v)
+    _ := ir_emit(inout ctx, OP_BRZ, IR_VOID, 0, cond_v, end_lbl)
+
+    mut elem_v := cur_i
+    if stage_h != 0 && ast_tag(inout ctx, clos_e) == EXPR_CLOSURE {
+        saved_l := arena_get(ctx, CTX_LOCAL_CNT)
+        cp := ast_a(inout ctx, clos_e)
+        if (cp & 0xFFFF) >= 1 {
+            ir_bind_local(inout ctx, list_get(inout ctx, cp >> 16), TY_I64, i_slot, 99)
+        }
+        cv := ir_lower_expr(inout ctx, ast_b(inout ctx, clos_e), cur_len_hint)
+        arena_set(inout ctx, CTX_LOCAL_CNT, saved_l)
+        if stage_h == H_FILTER {
+            _ := ir_emit(inout ctx, OP_BRZ, IR_VOID, 0, cv, step_lbl)
+        } else {
+            elem_v = cv
+        }
+    }
+
+    cur_acc := ir_emit(inout ctx, OP_LOAD_SLOT, IR_I64, 0, acc_slot, 0)
+    mut next_acc := cur_acc
+    if term_h == H_SUM {
+        next_acc = ir_emit(inout ctx, OP_ADD, IR_I64, 0, cur_acc, elem_v)
+    } else if term_h == H_COUNT {
+        one := ir_const_i64(inout ctx, 1)
+        next_acc = ir_emit(inout ctx, OP_ADD, IR_I64, 0, cur_acc, one)
+    } else if term_h == H_FOLD && acnt >= 3 {
+        fclos := list_get(inout ctx, als + 2) & 0xFFFFFFFFFFFF
+        if ast_tag(inout ctx, fclos) == EXPR_CLOSURE {
+            saved_l := arena_get(ctx, CTX_LOCAL_CNT)
+            cp := ast_a(inout ctx, fclos)
+            if (cp & 0xFFFF) >= 2 {
+                eslot := ir_alloc_slot(inout ctx)
+                _ := ir_emit(inout ctx, OP_STORE_SLOT, IR_I64, 0, eslot, elem_v)
+                ir_bind_local(inout ctx, list_get(inout ctx, cp >> 16), TY_I64, acc_slot, 99)
+                ir_bind_local(inout ctx, list_get(inout ctx, (cp >> 16) + 1), TY_I64, eslot, 99)
+            }
+            next_acc = ir_lower_expr(inout ctx, ast_b(inout ctx, fclos), cur_len_hint)
+            arena_set(inout ctx, CTX_LOCAL_CNT, saved_l)
+        }
+    }
+    _ := ir_emit(inout ctx, OP_STORE_SLOT, IR_I64, 0, acc_slot, next_acc)
+
+    _ := ir_emit(inout ctx, OP_LABEL, IR_VOID, 0, step_lbl, 0)
+    cur_i2 := ir_emit(inout ctx, OP_LOAD_SLOT, IR_I64, 0, i_slot, 0)
+    one := ir_const_i64(inout ctx, 1)
+    nxt_i := ir_emit(inout ctx, OP_ADD, IR_I64, 0, cur_i2, one)
+    _ := ir_emit(inout ctx, OP_STORE_SLOT, IR_I64, 0, i_slot, nxt_i)
+    _ := ir_emit(inout ctx, OP_JUMP, IR_VOID, 0, hdr_lbl, 0)
+
+    _ := ir_emit(inout ctx, OP_LABEL, IR_VOID, 0, end_lbl, 0)
+    return ir_emit(inout ctx, OP_LOAD_SLOT, IR_I64, 0, acc_slot, 0)
+}
+
+fn ir_emit_pat_cond(inout ctx: ~Arena, scrut_v: i64, pat: i64, depth: i64) -> i64 {
+    ptag := ast_tag(inout ctx, pat)
+    if ptag == PAT_WILD {
+        return ir_emit(inout ctx, OP_CONST_BOOL, IR_BOOL, 0, 1, 0)
+    }
+    if ptag == PAT_BIND {
+        bslot := ir_alloc_slot(inout ctx)
+        _ := ir_emit(inout ctx, OP_STORE_SLOT, IR_I64, 0, bslot, scrut_v)
+        ir_bind_local(inout ctx, ast_a(inout ctx, pat), TY_I64, bslot, depth)
+        return ir_emit(inout ctx, OP_CONST_BOOL, IR_BOOL, 0, 1, 0)
+    }
+    if ptag == PAT_LIT {
+        lv := ir_lower_expr(inout ctx, ast_a(inout ctx, pat), 0)
+        return ir_emit(inout ctx, OP_EQ, IR_BOOL, 0, scrut_v, lv)
+    }
+    if ptag == PAT_RANGE {
+        lov := ir_lower_expr(inout ctx, ast_a(inout ctx, pat), 0)
+        hiv := ir_lower_expr(inout ctx, ast_b(inout ctx, pat), 0)
+        c1 := ir_emit(inout ctx, OP_GE, IR_BOOL, 0, scrut_v, lov)
+        mut hop := OP_LT
+        if ast_c(inout ctx, pat) == 1 { hop = OP_LE }
+        c2 := ir_emit(inout ctx, hop, IR_BOOL, 0, scrut_v, hiv)
+        return ir_emit(inout ctx, OP_BITAND, IR_BOOL, 0, c1, c2)
+    }
+    if ptag == PAT_OR {
+        c1 := ir_emit_pat_cond(inout ctx, scrut_v, ast_a(inout ctx, pat), depth)
+        c2 := ir_emit_pat_cond(inout ctx, scrut_v, ast_b(inout ctx, pat), depth)
+        return ir_emit(inout ctx, OP_BITOR, IR_BOOL, 0, c1, c2)
+    }
+    if ptag == PAT_VARIANT {
+        vh := ast_b(inout ctx, pat)
+        bh := ast_c(inout ctx, pat)
+        if bh != 0 {
+            bslot := ir_alloc_slot(inout ctx)
+            _ := ir_emit(inout ctx, OP_STORE_SLOT, IR_I64, 0, bslot, scrut_v)
+            ir_bind_local(inout ctx, bh, TY_I64, bslot, depth)
+        }
+        if vh == H_SOME || vh == H_OK {
+            return ir_emit(inout ctx, OP_CONST_BOOL, IR_BOOL, 0, 1, 0)
+        }
+        tv := ir_const_i64(inout ctx, lookup_const_val(inout ctx, vh, 0))
+        return ir_emit(inout ctx, OP_EQ, IR_BOOL, 0, scrut_v, tv)
+    }
+    return ir_emit(inout ctx, OP_CONST_BOOL, IR_BOOL, 0, 1, 0)
+}
+
+fn ir_lower_match(inout ctx: ~Arena, node: i64, cur_len_hint: i64) -> i64 {
+    scrut_v := ir_lower_expr(inout ctx, ast_a(inout ctx, node), cur_len_hint)
+    als := ast_b(inout ctx, node)
+    acnt := ast_c(inout ctx, node)
+    res_slot := ir_alloc_slot(inout ctx)
+    zero := ir_const_i64(inout ctx, 0)
+    _ := ir_emit(inout ctx, OP_STORE_SLOT, IR_I64, 0, res_slot, zero)
+    end_lbl := ir_alloc_lbl(inout ctx)
+
+    mut i: i64 = 0
+    while i < acnt {
+        pat := list_get(inout ctx, als + i * 3)
+        grd := list_get(inout ctx, als + i * 3 + 1)
+        body := list_get(inout ctx, als + i * 3 + 2)
+        next_arm_lbl := ir_alloc_lbl(inout ctx)
+        saved_l := arena_get(ctx, CTX_LOCAL_CNT)
+        pc := ir_emit_pat_cond(inout ctx, scrut_v, pat, 90)
+        _ := ir_emit(inout ctx, OP_BRZ, IR_VOID, 0, pc, next_arm_lbl)
+        if grd != 0 {
+            gc := ir_lower_expr(inout ctx, grd, cur_len_hint)
+            _ := ir_emit(inout ctx, OP_BRZ, IR_VOID, 0, gc, next_arm_lbl)
+        }
+        av := ir_lower_expr(inout ctx, body, cur_len_hint)
+        if ir_op_ty(inout ctx, av) != IR_VOID {
+            _ := ir_emit(inout ctx, OP_STORE_SLOT, ir_op_ty(inout ctx, av), 0, res_slot, av)
+        }
+        arena_set(inout ctx, CTX_LOCAL_CNT, saved_l)
+        _ := ir_emit(inout ctx, OP_JUMP, IR_VOID, 0, end_lbl, 0)
+        _ := ir_emit(inout ctx, OP_LABEL, IR_VOID, 0, next_arm_lbl, 0)
+        i += 1
+    }
+    _ := ir_emit(inout ctx, OP_LABEL, IR_VOID, 0, end_lbl, 0)
+    return ir_emit(inout ctx, OP_LOAD_SLOT, IR_I64, 0, res_slot, 0)
+}
+
+// Returns `1` if statement ended with `OP_RET` / `OP_RET_VOID` / `OP_JUMP`, else `0`
+fn ir_lower_stmt(inout ctx: ~Arena, stmt: i64, depth: i64) -> i64 {
+    if stmt <= 0 { return 0 }
+    tag := ast_tag(inout ctx, stmt)
+
+    if tag == AST_GHOST_BLOCK || tag == AST_CALC {
+        return 0
+    }
+
+    if tag == AST_LET {
+        vh := ast_a(inout ctx, stmt)
+        b := ast_b(inout ctx, stmt)
+        is_gh := (b >> 25) & 1
+        if is_gh == 1 { return 0 }
+        ann_ty := b & 0xFFFFFF
+        init_e := ast_c(inout ctx, stmt)
+        iv := ir_lower_expr(inout ctx, init_e, 0)
+        mut lty := ann_ty
+        if lty == TY_UNKNOWN { lty = ast_c(inout ctx, init_e) }
+        slot := ir_alloc_slot(inout ctx)
+        _ := ir_emit(inout ctx, OP_STORE_SLOT, ir_op_ty(inout ctx, iv), 0, slot, iv)
+        ir_bind_local(inout ctx, vh, lty, slot, depth)
+        return 0
+    }
+
+    if tag == AST_DESTRUCT {
+        dk := ast_a(inout ctx, stmt) & 0xFF
+        packed := ast_b(inout ctx, stmt)
+        ls := packed >> 16
+        vcnt := packed & 0xFFFF
+        init_e := ast_c(inout ctx, stmt)
+        iv := ir_lower_expr(inout ctx, init_e, 0)
+        ity := unwrap_refine_ty(inout ctx, ast_c(inout ctx, init_e))
+
+        if dk == 3 {
+            // Bitstring destructuring `<<a:4, b:12>> := iv` (MSB-first!)
+            mut total_w: i64 = 0
+            mut i: i64 = 0
+            while i < vcnt {
+                total_w += list_get(inout ctx, ls + i * 2 + 1)
+                i += 1
+            }
+            mut rem_w := total_w
+            i = 0
+            while i < vcnt {
+                vh := list_get(inout ctx, ls + i * 2)
+                w := list_get(inout ctx, ls + i * 2 + 1)
+                rem_w -= w
+                sh_op := ir_const_i64(inout ctx, rem_w)
+                shifted := ir_emit(inout ctx, OP_SHR, IR_I64, 0, iv, sh_op)
+                mut mask: i64 = -1
+                if w < 63 { mask = (1 << w) - 1 }
+                mv := ir_const_i64(inout ctx, mask)
+                fv := ir_emit(inout ctx, OP_BITAND, IR_I64, 0, shifted, mv)
+                slot := ir_alloc_slot(inout ctx)
+                _ := ir_emit(inout ctx, OP_STORE_SLOT, IR_I64, 0, slot, fv)
+                ir_bind_local(inout ctx, vh, TY_I64, slot, depth)
+                i += 1
+            }
+            return 0
+        }
+
+        mut i: i64 = 0
+        while i < vcnt {
+            vh := list_get(inout ctx, ls + i * 2)
+            aux := list_get(inout ctx, ls + i * 2 + 1)
+            mut fpos := i
+            if dk == 2 { fpos = ir_struct_field_index(inout ctx, ity, aux) }
+            idx_op := ir_const_i64(inout ctx, fpos)
+            fv := ir_emit(inout ctx, OP_MEM_LOAD, IR_I64, 0, iv, idx_op)
+            slot := ir_alloc_slot(inout ctx)
+            _ := ir_emit(inout ctx, OP_STORE_SLOT, IR_I64, 0, slot, fv)
+            ir_bind_local(inout ctx, vh, TY_I64, slot, depth)
+            i += 1
+        }
+        return 0
+    }
+
+    if tag == AST_ASSIGN {
+        lhs := ast_a(inout ctx, stmt)
+        atok := ast_b(inout ctx, stmt)
+        rhs := ast_c(inout ctx, stmt)
+        ltag := ast_tag(inout ctx, lhs)
+
+        if ltag == EXPR_IDENT {
+            lidx := find_local(inout ctx, ast_a(inout ctx, lhs))
+            if lidx >= 0 {
+                lbase := BASE_LOCAL + lidx * 6
+                lty := arena_get(ctx, lbase + 2)
+                slot := arena_get(ctx, lbase + 5)
+                rv := ir_lower_expr(inout ctx, rhs, 0)
+                if atok == TOK_EQ {
+                    _ := ir_emit(inout ctx, OP_STORE_SLOT, lty, 0, slot, rv)
+                } else {
+                    cur := ir_emit(inout ctx, OP_LOAD_SLOT, lty, 0, slot, 0)
+                    nv := ir_emit(inout ctx, ir_assign_binop(atok), lty, 0, cur, rv)
+                    _ := ir_emit(inout ctx, OP_STORE_SLOT, lty, 0, slot, nv)
+                }
+            }
+            return 0
+        }
+
+        if ltag == EXPR_FIELD {
+            base_e := ast_a(inout ctx, lhs)
+            fh := ast_b(inout ctx, lhs)
+            bty := unwrap_refine_ty(inout ctx, ast_c(inout ctx, base_e))
+            base_v := ir_lower_expr(inout ctx, base_e, 0)
+            fpos := ir_struct_field_index(inout ctx, bty, fh)
+            idx_op := ir_const_i64(inout ctx, fpos)
+            rv := ir_lower_expr(inout ctx, rhs, 0)
+            mut nv := rv
+            if atok != TOK_EQ {
+                cur := ir_emit(inout ctx, OP_MEM_LOAD, ir_op_ty(inout ctx, rv), 0, base_v, idx_op)
+                nv = ir_emit(inout ctx, ir_assign_binop(atok), ir_op_ty(inout ctx, rv), 0, cur, rv)
+            }
+            ex := ir_extra_alloc(inout ctx, 2)
+            ir_extra_set(inout ctx, ex, idx_op)
+            ir_extra_set(inout ctx, ex + 1, nv)
+            _ := ir_emit(inout ctx, OP_MEM_STORE, IR_VOID, 0, base_v, ex)
+            return 0
+        }
+
+        if ltag == EXPR_INDEX {
+            base_e := ast_a(inout ctx, lhs)
+            b := ast_b(inout ctx, lhs)
+            idx0 := b >> 24
+            idx1 := b & 0xFFFFFF
+            bty := unwrap_refine_ty(inout ctx, ast_c(inout ctx, base_e))
+            base_v := ir_lower_expr(inout ctx, base_e, 0)
+            mut flat_idx := ir_lower_expr(inout ctx, idx0, 0)
+            if idx1 != 0 && ty_kind(inout ctx, bty) == TYK_GRID {
+                cols := ty_b(inout ctx, bty) & 0xFFFFF
+                iv1 := ir_lower_expr(inout ctx, idx1, cols)
+                cols_op := ir_const_i64(inout ctx, cols)
+                roff := ir_emit(inout ctx, OP_MUL, IR_I64, 0, flat_idx, cols_op)
+                flat_idx = ir_emit(inout ctx, OP_ADD, IR_I64, 0, roff, iv1)
+            }
+            rv := ir_lower_expr(inout ctx, rhs, 0)
+            mut nv := rv
+            if atok != TOK_EQ {
+                cur := ir_emit(inout ctx, OP_MEM_LOAD, ir_op_ty(inout ctx, rv), 0, base_v, flat_idx)
+                nv = ir_emit(inout ctx, ir_assign_binop(atok), ir_op_ty(inout ctx, rv), 0, cur, rv)
+            }
+            ex := ir_extra_alloc(inout ctx, 2)
+            ir_extra_set(inout ctx, ex, flat_idx)
+            ir_extra_set(inout ctx, ex + 1, nv)
+            _ := ir_emit(inout ctx, OP_MEM_STORE, IR_VOID, 0, base_v, ex)
+            return 0
+        }
+        return 0
+    }
+
+    if tag == AST_DEFER {
+        dk := ast_a(inout ctx, stmt)
+        // Normal `defer` (0) and `okdefer` (2) execute on normal return & scope exit
+        if dk == 0 || dk == 2 {
+            dc := arena_get(ctx, CTX_DEFER_CNT)
+            if dc < 120 {
+                arena_set(inout ctx, BASE_DEFER + dc * 2, depth)
+                arena_set(inout ctx, BASE_DEFER + dc * 2 + 1, ast_b(inout ctx, stmt))
+                arena_set(inout ctx, CTX_DEFER_CNT, dc + 1)
+            }
+        }
+        return 0
+    }
+
+    if tag == AST_RETURN {
+        re := ast_a(inout ctx, stmt)
+        if re == 0 {
+            ir_emit_active_defers(inout ctx, 0, 0)
+            _ := ir_emit(inout ctx, OP_RET_VOID, IR_VOID, 0, 0, 0)
+            return 1
+        }
+        rv := ir_lower_expr(inout ctx, re, 0)
+        rty := ir_op_ty(inout ctx, rv)
+        if arena_get(ctx, CTX_DEFER_CNT) > 0 {
+            tmp_s := ir_alloc_slot(inout ctx)
+            _ := ir_emit(inout ctx, OP_STORE_SLOT, rty, 0, tmp_s, rv)
+            ir_emit_active_defers(inout ctx, 0, 0)
+            rv_after := ir_emit(inout ctx, OP_LOAD_SLOT, rty, 0, tmp_s, 0)
+            _ := ir_emit(inout ctx, OP_RET, rty, 0, rv_after, 0)
+        } else {
+            _ := ir_emit(inout ctx, OP_RET, rty, 0, rv, 0)
+        }
+        return 1
+    }
+
+    if tag == AST_GUARD {
+        cv := ir_lower_expr(inout ctx, ast_a(inout ctx, stmt), 0)
+        else_lbl := ir_alloc_lbl(inout ctx)
+        cont_lbl := ir_alloc_lbl(inout ctx)
+        _ := ir_emit(inout ctx, OP_BRZ, IR_VOID, 0, cv, else_lbl)
+        _ := ir_emit(inout ctx, OP_JUMP, IR_VOID, 0, cont_lbl, 0)
+        _ := ir_emit(inout ctx, OP_LABEL, IR_VOID, 0, else_lbl, 0)
+        _ := ir_lower_block(inout ctx, ast_b(inout ctx, stmt), depth + 1)
+        _ := ir_emit(inout ctx, OP_LABEL, IR_VOID, 0, cont_lbl, 0)
+        return 0
+    }
+
+    if tag == AST_IF {
+        cv := ir_lower_expr(inout ctx, ast_a(inout ctx, stmt), 0)
+        tb := ast_b(inout ctx, stmt)
+        eb := ast_c(inout ctx, stmt)
+        if eb == 0 {
+            end_lbl := ir_alloc_lbl(inout ctx)
+            _ := ir_emit(inout ctx, OP_BRZ, IR_VOID, 0, cv, end_lbl)
+            _ := ir_lower_block(inout ctx, tb, depth + 1)
+            _ := ir_emit(inout ctx, OP_LABEL, IR_VOID, 0, end_lbl, 0)
+            return 0
+        }
+        else_lbl := ir_alloc_lbl(inout ctx)
+        end_lbl := ir_alloc_lbl(inout ctx)
+        _ := ir_emit(inout ctx, OP_BRZ, IR_VOID, 0, cv, else_lbl)
+        t_ret := ir_lower_block(inout ctx, tb, depth + 1)
+        if t_ret == 0 { _ := ir_emit(inout ctx, OP_JUMP, IR_VOID, 0, end_lbl, 0) }
+        _ := ir_emit(inout ctx, OP_LABEL, IR_VOID, 0, else_lbl, 0)
+        mut e_ret: i64 = 0
+        if ast_tag(inout ctx, eb) == AST_IF {
+            e_ret = ir_lower_stmt(inout ctx, eb, depth + 1)
+        } else {
+            e_ret = ir_lower_block(inout ctx, eb, depth + 1)
+        }
+        _ := ir_emit(inout ctx, OP_LABEL, IR_VOID, 0, end_lbl, 0)
+        if t_ret == 1 && e_ret == 1 { return 1 }
+        return 0
+    }
+
+    if tag == AST_WHILE {
+        hdr_lbl := ir_alloc_lbl(inout ctx)
+        exit_lbl := ir_alloc_lbl(inout ctx)
+        ld := arena_get(ctx, CTX_LOOP_DEPTH)
+        arena_set(inout ctx, BASE_LOOP + ld * 4 + 0, hdr_lbl)
+        arena_set(inout ctx, BASE_LOOP + ld * 4 + 1, exit_lbl)
+        arena_set(inout ctx, BASE_LOOP + ld * 4 + 2, depth + 1)
+        arena_set(inout ctx, CTX_LOOP_DEPTH, ld + 1)
+
+        _ := ir_emit(inout ctx, OP_LABEL, IR_VOID, 0, hdr_lbl, 0)
+        cv := ir_lower_expr(inout ctx, ast_a(inout ctx, stmt), 0)
+        _ := ir_emit(inout ctx, OP_BRZ, IR_VOID, 0, cv, exit_lbl)
+        _ := ir_lower_block(inout ctx, ast_b(inout ctx, stmt), depth + 1)
+        _ := ir_emit(inout ctx, OP_JUMP, IR_VOID, 0, hdr_lbl, 0)
+        _ := ir_emit(inout ctx, OP_LABEL, IR_VOID, 0, exit_lbl, 0)
+
+        arena_set(inout ctx, CTX_LOOP_DEPTH, ld)
+        return 0
+    }
+
+    if tag == AST_FOR {
+        vh := ast_a(inout ctx, stmt)
+        iter_e := ast_b(inout ctx, stmt)
+        fb := ast_c(inout ctx, stmt)
+
+        mut lo_v := ir_const_i64(inout ctx, 0)
+        mut hi_v := ir_const_i64(inout ctx, 0)
+        mut incl: i64 = 0
+        mut arr_ptr: i64 = -1
+        if ast_tag(inout ctx, iter_e) == EXPR_RANGE {
+            lo_v = ir_lower_expr(inout ctx, ast_a(inout ctx, iter_e), 0)
+            hi_v = ir_lower_expr(inout ctx, ast_b(inout ctx, iter_e), 0)
+            incl = ast_c(inout ctx, iter_e)
+        } else {
+            arr_ptr = ir_lower_expr(inout ctx, iter_e, 0)
+            ity := unwrap_refine_ty(inout ctx, ast_c(inout ctx, iter_e))
+            if ty_kind(inout ctx, ity) == TYK_ARRAY {
+                hi_v = ir_const_i64(inout ctx, ty_b(inout ctx, ity))
+            }
+        }
+
+        idx_slot := ir_alloc_slot(inout ctx)
+        _ := ir_emit(inout ctx, OP_STORE_SLOT, IR_I64, 0, idx_slot, lo_v)
+        hdr_lbl := ir_alloc_lbl(inout ctx)
+        step_lbl := ir_alloc_lbl(inout ctx)
+        exit_lbl := ir_alloc_lbl(inout ctx)
+
+        ld := arena_get(ctx, CTX_LOOP_DEPTH)
+        arena_set(inout ctx, BASE_LOOP + ld * 4 + 0, step_lbl)
+        arena_set(inout ctx, BASE_LOOP + ld * 4 + 1, exit_lbl)
+        arena_set(inout ctx, BASE_LOOP + ld * 4 + 2, depth + 1)
+        arena_set(inout ctx, CTX_LOOP_DEPTH, ld + 1)
+
+        _ := ir_emit(inout ctx, OP_LABEL, IR_VOID, 0, hdr_lbl, 0)
+        cur_i := ir_emit(inout ctx, OP_LOAD_SLOT, IR_I64, 0, idx_slot, 0)
+        mut cmp_op := OP_LT
+        if incl == 1 { cmp_op = OP_LE }
+        cv := ir_emit(inout ctx, cmp_op, IR_BOOL, 0, cur_i, hi_v)
+        _ := ir_emit(inout ctx, OP_BRZ, IR_VOID, 0, cv, exit_lbl)
+
+        saved_l := arena_get(ctx, CTX_LOCAL_CNT)
+        if arr_ptr >= 0 {
+            ev := ir_emit(inout ctx, OP_MEM_LOAD, IR_I64, 0, arr_ptr, cur_i)
+            vslot := ir_alloc_slot(inout ctx)
+            _ := ir_emit(inout ctx, OP_STORE_SLOT, IR_I64, 0, vslot, ev)
+            ir_bind_local(inout ctx, vh, TY_I64, vslot, depth + 1)
+        } else {
+            ir_bind_local(inout ctx, vh, TY_I64, idx_slot, depth + 1)
+        }
+        _ := ir_lower_block(inout ctx, fb, depth + 1)
+        arena_set(inout ctx, CTX_LOCAL_CNT, saved_l)
+
+        _ := ir_emit(inout ctx, OP_LABEL, IR_VOID, 0, step_lbl, 0)
+        cur_i2 := ir_emit(inout ctx, OP_LOAD_SLOT, IR_I64, 0, idx_slot, 0)
+        one := ir_const_i64(inout ctx, 1)
+        nxt_i := ir_emit(inout ctx, OP_ADD, IR_I64, 0, cur_i2, one)
+        _ := ir_emit(inout ctx, OP_STORE_SLOT, IR_I64, 0, idx_slot, nxt_i)
+        _ := ir_emit(inout ctx, OP_JUMP, IR_VOID, 0, hdr_lbl, 0)
+        _ := ir_emit(inout ctx, OP_LABEL, IR_VOID, 0, exit_lbl, 0)
+
+        arena_set(inout ctx, CTX_LOOP_DEPTH, ld)
+        return 0
+    }
+
+    if tag == AST_STATIC_IF {
+        if eval_const_ast(inout ctx, ast_a(inout ctx, stmt)) != 0 {
+            return ir_lower_block(inout ctx, ast_b(inout ctx, stmt), depth + 1)
+        } else if ast_c(inout ctx, stmt) != 0 {
+            return ir_lower_stmt(inout ctx, ast_c(inout ctx, stmt), depth + 1)
+        }
+        return 0
+    }
+
+    if tag == AST_STATIC_FOR {
+        vh := ast_a(inout ctx, stmt)
+        iter_e := ast_b(inout ctx, stmt)
+        fb := ast_c(inout ctx, stmt)
+        if ast_tag(inout ctx, iter_e) == EXPR_RANGE {
+            lo := eval_const_ast(inout ctx, ast_a(inout ctx, iter_e))
+            mut hi := eval_const_ast(inout ctx, ast_b(inout ctx, iter_e))
+            if ast_c(inout ctx, iter_e) == 1 { hi += 1 }
+            mut k := lo
+            while k < hi && (k - lo) < 64 {
+                register_const(inout ctx, vh, k, TY_I64)
+                _ := ir_lower_block(inout ctx, fb, depth + 1)
+                k += 1
+            }
+        }
+        return 0
+    }
+
+    if tag == AST_BREAK {
+        ld := arena_get(ctx, CTX_LOOP_DEPTH)
+        if ld > 0 {
+            l_depth := arena_get(ctx, BASE_LOOP + (ld - 1) * 4 + 2)
+            exit_lbl := arena_get(ctx, BASE_LOOP + (ld - 1) * 4 + 1)
+            ir_emit_active_defers(inout ctx, l_depth, 0)
+            _ := ir_emit(inout ctx, OP_JUMP, IR_VOID, 0, exit_lbl, 0)
+        }
+        return 1
+    }
+
+    if tag == AST_CONTINUE {
+        ld := arena_get(ctx, CTX_LOOP_DEPTH)
+        if ld > 0 {
+            l_depth := arena_get(ctx, BASE_LOOP + (ld - 1) * 4 + 2)
+            hdr_lbl := arena_get(ctx, BASE_LOOP + (ld - 1) * 4 + 0)
+            ir_emit_active_defers(inout ctx, l_depth, 0)
+            _ := ir_emit(inout ctx, OP_JUMP, IR_VOID, 0, hdr_lbl, 0)
+        }
+        return 1
+    }
+
+    if tag == AST_MATCH {
+        _ := ir_lower_match(inout ctx, stmt, 0)
+        return 0
+    }
+
+    if tag == AST_EXPR_STMT {
+        _ := ir_lower_expr(inout ctx, ast_a(inout ctx, stmt), 0)
+        return 0
+    }
+
+    return 0
+}
+
+fn ir_lower_block(inout ctx: ~Arena, blk: i64, depth: i64) -> i64 {
+    if blk <= 0 { return 0 }
+    ls := ast_a(inout ctx, blk)
+    cnt := ast_b(inout ctx, blk)
+    mut ended: i64 = 0
+    mut i: i64 = 0
+    while i < cnt {
+        d := ir_lower_stmt(inout ctx, list_get(inout ctx, ls + i), depth)
+        if d == 1 {
+            ended = 1
+            break
+        }
+        i += 1
+    }
+    if ended == 0 {
+        ir_emit_active_defers(inout ctx, depth, 1)
+    } else {
+        // Pop block-local defers from stack without re-emitting after `return`/`break`
+        mut dc := arena_get(ctx, CTX_DEFER_CNT)
+        while dc > 0 && arena_get(ctx, BASE_DEFER + (dc - 1) * 2) >= depth {
+            dc -= 1
+        }
+        arena_set(inout ctx, CTX_DEFER_CNT, dc)
+    }
+    ir_pop_locals(inout ctx, depth)
+    return ended
+}
+
+fn ir_lower_block_val(inout ctx: ~Arena, blk: i64, depth: i64) -> i64 {
+    if blk <= 0 { return ir_const_i64(inout ctx, 0) }
+    ls := ast_a(inout ctx, blk)
+    cnt := ast_b(inout ctx, blk)
+    tail := ast_c(inout ctx, blk)
+    mut limit := cnt
+    if tail != 0 && cnt > 0 { limit = cnt - 1 }
+    mut i: i64 = 0
+    while i < limit {
+        _ := ir_lower_stmt(inout ctx, list_get(inout ctx, ls + i), depth)
+        i += 1
+    }
+    mut res := ir_const_i64(inout ctx, 0)
+    if tail != 0 {
+        res = ir_lower_expr(inout ctx, tail, 0)
+    }
+    ir_emit_active_defers(inout ctx, depth, 1)
+    ir_pop_locals(inout ctx, depth)
+    return res
+}
+
+fn lower_module_ir(inout ctx: ~Arena) -> i64 {
+    arena_set(inout ctx, CTX_IR_FN_CNT, 0)
+    arena_set(inout ctx, CTX_IR_OP_CNT, 0)
+    arena_set(inout ctx, CTX_IR_EXTRA_CNT, 0)
+
+    fn_cnt := arena_get(ctx, CTX_FN_CNT)
+    mut fi: i64 = 0
+    while fi < fn_cnt {
+        fbase := BASE_FN + fi * 10
+        fn_h := arena_get(ctx, fbase + 0)
+        name_sp := arena_get(ctx, fbase + 1)
+        ret_ty := arena_get(ctx, fbase + 2)
+        pls := arena_get(ctx, fbase + 3)
+        pcnt := arena_get(ctx, fbase + 4)
+        packed_fl := arena_get(ctx, fbase + 6)
+        flags := packed_fl & 0xFFFF
+        body := arena_get(ctx, fbase + 9)
+
+        if (flags & (ATTR_GHOST | ATTR_LEMMA)) == 0 {
+            arena_set(inout ctx, CTX_LOCAL_CNT, 0)
+            arena_set(inout ctx, CTX_DEFER_CNT, 0)
+            arena_set(inout ctx, CTX_LOOP_DEPTH, 0)
+            arena_set(inout ctx, CTX_IR_NEXT_SLOT, pcnt)
+            arena_set(inout ctx, CTX_IR_NEXT_LBL, 0)
+            arena_set(inout ctx, CTX_IR_ARENA_QWORDS, 0)
+
+            op_start := arena_get(ctx, CTX_IR_OP_CNT)
+            mut f64_param_mask: i64 = 0
+
+            mut pi: i64 = 0
+            while pi < pcnt {
+                ph := list_get(inout ctx, pls + pi * 3)
+                pty := list_get(inout ctx, pls + pi * 3 + 1)
+                pirt := ir_ty_of(inout ctx, pty)
+                if pirt == IR_F64 { f64_param_mask = f64_param_mask | (1 << pi) }
+                p_op := ir_emit(inout ctx, OP_PARAM, pirt, 0, pi, 0)
+                _ := ir_emit(inout ctx, OP_STORE_SLOT, pirt, 0, pi, p_op)
+                ir_bind_local(inout ctx, ph, pty, pi, 1)
+                pi += 1
+            }
+
+            ended := ir_lower_block(inout ctx, body, 1)
+            ret_irt := ir_ty_of(inout ctx, ret_ty)
+            if ended == 0 {
+                if ret_irt == IR_VOID {
+                    _ := ir_emit(inout ctx, OP_RET_VOID, IR_VOID, 0, 0, 0)
+                } else {
+                    z := ir_const_i64(inout ctx, 0)
+                    _ := ir_emit(inout ctx, OP_RET, ret_irt, 0, z, 0)
+                }
+            }
+
+            op_end := arena_get(ctx, CTX_IR_OP_CNT)
+            num_slots := arena_get(ctx, CTX_IR_NEXT_SLOT)
+            num_lbls := arena_get(ctx, CTX_IR_NEXT_LBL)
+            arena_qw := arena_get(ctx, CTX_IR_ARENA_QWORDS)
+
+            ir_fi := arena_get(ctx, CTX_IR_FN_CNT)
+            if ir_fi < 1020 {
+                arena_set(inout ctx, CTX_IR_FN_CNT, ir_fi + 1)
+                ibase := BASE_IR_FN + ir_fi * 8
+                arena_set(inout ctx, ibase + 0, fn_h)
+                arena_set(inout ctx, ibase + 1, name_sp)
+                arena_set(inout ctx, ibase + 2, ret_irt)
+                arena_set(inout ctx, ibase + 3, (pcnt << 16) | num_slots)
+                arena_set(inout ctx, ibase + 4, op_start)
+                arena_set(inout ctx, ibase + 5, op_end)
+                arena_set(inout ctx, ibase + 6, (num_lbls << 32) | arena_qw)
+                arena_set(inout ctx, ibase + 7, (f64_param_mask << 48) | packed_fl)
+            }
+        }
+        fi += 1
+    }
+    return arena_get(ctx, CTX_IR_FN_CNT)
+}
+
+fn find_ir_fn(inout ctx: ~Arena, name_h: i64) -> i64 {
+    cnt := arena_get(ctx, CTX_IR_FN_CNT)
+    mut i: i64 = 0
+    while i < cnt {
+        if arena_get(ctx, BASE_IR_FN + i * 8) == name_h {
+            return i
+        }
+        i += 1
+    }
+    return -1
+}
+
+// --- Shared Binary & Text Output Byte Stream Helpers (`out: ~Arena` of `u8` bytes) ---
+
+fn out_push_u8(inout out: ~Arena, b: i64) {
+    arena_push(inout out, b & 0xFF)
+}
+
+fn out_push_zeros(inout out: ~Arena, count: i64) {
+    mut i: i64 = 0
+    while i < count {
+        arena_push(inout out, 0)
+        i += 1
+    }
+}
+
+fn out_pad_to(inout out: ~Arena, target_len: i64) {
+    while arena_len(out) < target_len {
+        arena_push(inout out, 0)
+    }
+}
+
+fn out_align(inout out: ~Arena, align_pow2: i64) {
+    mask := align_pow2 - 1
+    while (arena_len(out) & mask) != 0 {
+        arena_push(inout out, 0)
+    }
+}
+
+fn out_push_u16_le(inout out: ~Arena, v: i64) {
+    arena_push(inout out, v & 0xFF)
+    arena_push(inout out, (v >> 8) & 0xFF)
+}
+
+fn out_push_u32_le(inout out: ~Arena, v: i64) {
+    arena_push(inout out, v & 0xFF)
+    arena_push(inout out, (v >> 8) & 0xFF)
+    arena_push(inout out, (v >> 16) & 0xFF)
+    arena_push(inout out, (v >> 24) & 0xFF)
+}
+
+fn out_push_u64_le(inout out: ~Arena, v: i64) {
+    out_push_u32_le(inout out, v)
+    out_push_u32_le(inout out, v >> 32)
+}
+
+fn out_push_u32_be(inout out: ~Arena, v: i64) {
+    arena_push(inout out, (v >> 24) & 0xFF)
+    arena_push(inout out, (v >> 16) & 0xFF)
+    arena_push(inout out, (v >> 8) & 0xFF)
+    arena_push(inout out, v & 0xFF)
+}
+
+fn out_push_u64_be(inout out: ~Arena, v: i64) {
+    out_push_u32_be(inout out, v >> 32)
+    out_push_u32_be(inout out, v)
+}
+
+fn out_set_u32_le(inout out: ~Arena, off: i64, v: i64) {
+    arena_set(inout out, off + 0, v & 0xFF)
+    arena_set(inout out, off + 1, (v >> 8) & 0xFF)
+    arena_set(inout out, off + 2, (v >> 16) & 0xFF)
+    arena_set(inout out, off + 3, (v >> 24) & 0xFF)
+}
+
+fn out_patch_u32_le(inout out: ~Arena, off: i64, v: i64) {
+    out_set_u32_le(inout out, off, v)
+}
+
+fn out_set_u16_be(inout out: ~Arena, off: i64, v: i64) {
+    arena_set(inout out, off + 0, (v >> 8) & 0xFF)
+    arena_set(inout out, off + 1, v & 0xFF)
+}
+
+fn out_push_leb_u32(inout out: ~Arena, val_in: i64) {
+    mut v := val_in & 0xFFFFFFFF
+    while true {
+        b := v & 0x7F
+        v = v >> 7
+        if v == 0 {
+            arena_push(inout out, b)
+            break
+        }
+        arena_push(inout out, b | 0x80)
+    }
+}
+
+fn out_push_uleb128(inout out: ~Arena, val_in: i64) {
+    out_push_leb_u32(inout out, val_in)
+}
+
+fn out_push_sleb_i64(inout out: ~Arena, val_in: i64) {
+    mut v := val_in
+    while true {
+        b := v & 0x7F
+        // Arithmetic shift right by 7 in 64-bit two's complement!
+        if v < 0 {
+            v = (v >> 7) | ((-1) << 57)
+        } else {
+            v = v >> 7
+        }
+        sign_bit := (b & 0x40) != 0
+        if (v == 0 && !sign_bit) || (v == -1 && sign_bit) {
+            arena_push(inout out, b)
+            break
+        }
+        arena_push(inout out, b | 0x80)
+    }
+}
+
+fn out_push_sleb128(inout out: ~Arena, val_in: i64) {
+    out_push_sleb_i64(inout out, val_in)
+}
+
+fn out_push_src_span(inout out: ~Arena, inout src: ~Arena, sp: i64) {
+    off := span_off(sp)
+    len := span_len(sp)
+    mut i: i64 = 0
+    while i < len {
+        arena_push(inout out, arena_get(src, off + i) & 0xFF)
+        i += 1
+    }
+}
+
+fn out_push_str_lit(inout out: ~Arena, s: Str) {
+    n := str_len(s)
+    mut i: i64 = 0
+    while i < n {
+        arena_push(inout out, str_byte_at(s, i) & 0xFF)
+        i += 1
+    }
+}
+
+fn out_push_i64_dec(inout out: ~Arena, val_in: i64) {
+    if val_in == 0 {
+        arena_push(inout out, 48)
+        return
+    }
+    mut v := val_in
+    if v < 0 {
+        arena_push(inout out, 45) // '-'
+        v = -v
+    }
+    mut digs := arena_new(24)
+    defer arena_free(take digs)
+    while v > 0 {
+        d := v % 10
+        arena_push(inout digs, 48 + d)
+        v = v / 10
+    }
+    mut i := arena_len(digs) - 1
+    while i >= 0 {
+        arena_push(inout out, arena_get(digs, i))
+        i -= 1
+    }
+}
+
+fn out_push_hex_byte(inout out: ~Arena, b: i64) {
+    hi := (b >> 4) & 15
+    lo := b & 15
+    if hi < 10 { arena_push(inout out, 48 + hi) } else { arena_push(inout out, 87 + hi) }
+    if lo < 10 { arena_push(inout out, 48 + lo) } else { arena_push(inout out, 87 + lo) }
+}
+
+// --- Pure-Apsis FIPS 180-4 `SHA-256` (`sha256_range` -> 32-byte digest) ---
+
+fn rotr32(x: i64, n: i64) -> i64 {
+    u := x & 0xFFFFFFFF
+    return ((u >> n) | (u << (32 - n))) & 0xFFFFFFFF
+}
+
+fn fill_sha256_k(inout k: ~Arena) {
+    arena_push(inout k, 0x428a2f98); arena_push(inout k, 0x71374491); arena_push(inout k, 0xb5c0fbcf); arena_push(inout k, 0xe9b5dba5)
+    arena_push(inout k, 0x3956c25b); arena_push(inout k, 0x59f111f1); arena_push(inout k, 0x923f82a4); arena_push(inout k, 0xab1c5ed5)
+    arena_push(inout k, 0xd807aa98); arena_push(inout k, 0x12835b01); arena_push(inout k, 0x243185be); arena_push(inout k, 0x550c7dc3)
+    arena_push(inout k, 0x72be5d74); arena_push(inout k, 0x80deb1fe); arena_push(inout k, 0x9bdc06a7); arena_push(inout k, 0xc19bf174)
+    arena_push(inout k, 0xe49b69c1); arena_push(inout k, 0xefbe4786); arena_push(inout k, 0x0fc19dc6); arena_push(inout k, 0x240ca1cc)
+    arena_push(inout k, 0x2de92c6f); arena_push(inout k, 0x4a7484aa); arena_push(inout k, 0x5cb0a9dc); arena_push(inout k, 0x76f988da)
+    arena_push(inout k, 0x983e5152); arena_push(inout k, 0xa831c66d); arena_push(inout k, 0xb00327c8); arena_push(inout k, 0xbf597fc7)
+    arena_push(inout k, 0xc6e00bf3); arena_push(inout k, 0xd5a79147); arena_push(inout k, 0x06ca6351); arena_push(inout k, 0x14292967)
+    arena_push(inout k, 0x27b70a85); arena_push(inout k, 0x2e1b2138); arena_push(inout k, 0x4d2c6dfc); arena_push(inout k, 0x53380d13)
+    arena_push(inout k, 0x650a7354); arena_push(inout k, 0x766a0abb); arena_push(inout k, 0x81c2c92e); arena_push(inout k, 0x92722c85)
+    arena_push(inout k, 0xa2bfe8a1); arena_push(inout k, 0xa81a664b); arena_push(inout k, 0xc24b8b70); arena_push(inout k, 0xc76c51a3)
+    arena_push(inout k, 0xd192e819); arena_push(inout k, 0xd6990624); arena_push(inout k, 0xf40e3585); arena_push(inout k, 0x106aa070)
+    arena_push(inout k, 0x19a4c116); arena_push(inout k, 0x1e376c08); arena_push(inout k, 0x2748774c); arena_push(inout k, 0x34b0bcb5)
+    arena_push(inout k, 0x391c0cb3); arena_push(inout k, 0x4ed8aa4a); arena_push(inout k, 0x5b9cca4f); arena_push(inout k, 0x682e6ff3)
+    arena_push(inout k, 0x748f82ee); arena_push(inout k, 0x78a5636f); arena_push(inout k, 0x84c87814); arena_push(inout k, 0x8cc70208)
+    arena_push(inout k, 0x90befffa); arena_push(inout k, 0xa4506ceb); arena_push(inout k, 0xbef9a3f7); arena_push(inout k, 0xc67178f2)
+}
+
+fn sha256_range(inout data: ~Arena, start: i64, end: i64, inout digest: ~Arena) {
+    mut k := arena_new(64)
+    defer arena_free(take k)
+    fill_sha256_k(inout k)
+    mut w := arena_new(64)
+    defer arena_free(take w)
+    mut wi: i64 = 0
+    while wi < 64 { arena_push(inout w, 0); wi += 1 }
+
+    mut h0: i64 = 0x6a09e667
+    mut h1: i64 = 0xbb67ae85
+    mut h2: i64 = 0x3c6ef372
+    mut h3: i64 = 0xa54ff53a
+    mut h4: i64 = 0x510e527f
+    mut h5: i64 = 0x9b05688c
+    mut h6: i64 = 0x1f83d9ab
+    mut h7: i64 = 0x5be0cd19
+
+    msg_len := end - start
+    bit_len := msg_len * 8
+    total_padded := ((msg_len + 9 + 63) / 64) * 64
+    n_blocks := total_padded / 64
+
+    mut bi: i64 = 0
+    while bi < n_blocks {
+        blk_off := bi * 64
+        mut t: i64 = 0
+        while t < 16 {
+            mut word: i64 = 0
+            mut bj: i64 = 0
+            while bj < 4 {
+                pos := blk_off + t * 4 + bj
+                mut byte_v: i64 = 0
+                if pos < msg_len {
+                    byte_v = arena_get(data, start + pos) & 0xFF
+                } else if pos == msg_len {
+                    byte_v = 0x80
+                } else if pos >= (total_padded - 8) {
+                    sh := (total_padded - 1 - pos) * 8
+                    byte_v = (bit_len >> sh) & 0xFF
+                }
+                word = (word << 8) | byte_v
+                bj += 1
+            }
+            arena_set(inout w, t, word & 0xFFFFFFFF)
+            t += 1
+        }
+        while t < 64 {
+            w15 := arena_get(w, t - 15)
+            w2 := arena_get(w, t - 2)
+            s0 := rotr32(w15, 7) ^ rotr32(w15, 18) ^ (w15 >> 3)
+            s1 := rotr32(w2, 17) ^ rotr32(w2, 19) ^ (w2 >> 10)
+            arena_set(inout w, t, (arena_get(w, t - 16) + s0 + arena_get(w, t - 7) + s1) & 0xFFFFFFFF)
+            t += 1
+        }
+
+        mut a := h0; mut b := h1; mut c := h2; mut d := h3
+        mut e := h4; mut f := h5; mut g := h6; mut h := h7
+        t = 0
+        while t < 64 {
+            s1 := rotr32(e, 6) ^ rotr32(e, 11) ^ rotr32(e, 25)
+            ch := (e & f) ^ ((e ^ 0xFFFFFFFF) & g)
+            temp1 := (h + s1 + ch + arena_get(k, t) + arena_get(w, t)) & 0xFFFFFFFF
+            s0 := rotr32(a, 2) ^ rotr32(a, 13) ^ rotr32(a, 22)
+            maj := (a & b) ^ (a & c) ^ (b & c)
+            temp2 := (s0 + maj) & 0xFFFFFFFF
+            h = g; g = f; f = e
+            e = (d + temp1) & 0xFFFFFFFF
+            d = c; c = b; b = a
+            a = (temp1 + temp2) & 0xFFFFFFFF
+            t += 1
+        }
+        h0 = (h0 + a) & 0xFFFFFFFF; h1 = (h1 + b) & 0xFFFFFFFF
+        h2 = (h2 + c) & 0xFFFFFFFF; h3 = (h3 + d) & 0xFFFFFFFF
+        h4 = (h4 + e) & 0xFFFFFFFF; h5 = (h5 + f) & 0xFFFFFFFF
+        h6 = (h6 + g) & 0xFFFFFFFF; h7 = (h7 + h) & 0xFFFFFFFF
+        bi += 1
+    }
+
+    arena_reset(inout digest)
+    out_push_u32_be(inout digest, h0); out_push_u32_be(inout digest, h1)
+    out_push_u32_be(inout digest, h2); out_push_u32_be(inout digest, h3)
+    out_push_u32_be(inout digest, h4); out_push_u32_be(inout digest, h5)
+    out_push_u32_be(inout digest, h6); out_push_u32_be(inout digest, h7)
+}
+
+// --- Pure-Apsis FIPS 202 `Keccak-f[1600]` (`delim = 0x01` -> Ethereum Keccak-256; `delim = 0x06` -> SHA3-256) ---
+
+fn rotl64(x: i64, r: i64) -> i64 {
+    if r == 0 { return x }
+    return (x << r) | (x >> (64 - r))
+}
+
+fn fill_keccak_tables(inout rc: ~Arena, inout rot: ~Arena, inout pi_t: ~Arena) {
+    msb := 1 << 63
+    arena_push(inout rc, 0x0000000000000001); arena_push(inout rc, 0x0000000000008082)
+    arena_push(inout rc, msb | 0x000000000000808a); arena_push(inout rc, msb | 0x0000000080008000)
+    arena_push(inout rc, 0x000000000000808b); arena_push(inout rc, 0x0000000080000001)
+    arena_push(inout rc, msb | 0x0000000080008081); arena_push(inout rc, msb | 0x0000000000008009)
+    arena_push(inout rc, 0x000000000000008a); arena_push(inout rc, 0x0000000000000088)
+    arena_push(inout rc, 0x0000000080008009); arena_push(inout rc, 0x000000008000000a)
+    arena_push(inout rc, 0x000000008000808b); arena_push(inout rc, msb | 0x000000000000008b)
+    arena_push(inout rc, msb | 0x0000000000008089); arena_push(inout rc, msb | 0x0000000000008003)
+    arena_push(inout rc, msb | 0x0000000000008002); arena_push(inout rc, msb | 0x0000000000000080)
+    arena_push(inout rc, 0x000000000000800a); arena_push(inout rc, msb | 0x000000008000000a)
+    arena_push(inout rc, msb | 0x0000000080008081); arena_push(inout rc, msb | 0x0000000000008080)
+    arena_push(inout rc, 0x0000000080000001); arena_push(inout rc, msb | 0x0000000080008008)
+
+    // 24 rho offsets & pi lane indices in exact Keccak-f[1600] walk order
+    arena_push(inout rot, 1);  arena_push(inout pi_t, 10)
+    arena_push(inout rot, 3);  arena_push(inout pi_t, 7)
+    arena_push(inout rot, 6);  arena_push(inout pi_t, 11)
+    arena_push(inout rot, 10); arena_push(inout pi_t, 17)
+    arena_push(inout rot, 15); arena_push(inout pi_t, 18)
+    arena_push(inout rot, 21); arena_push(inout pi_t, 3)
+    arena_push(inout rot, 28); arena_push(inout pi_t, 5)
+    arena_push(inout rot, 36); arena_push(inout pi_t, 16)
+    arena_push(inout rot, 45); arena_push(inout pi_t, 8)
+    arena_push(inout rot, 55); arena_push(inout pi_t, 21)
+    arena_push(inout rot, 2);  arena_push(inout pi_t, 24)
+    arena_push(inout rot, 14); arena_push(inout pi_t, 4)
+    arena_push(inout rot, 27); arena_push(inout pi_t, 15)
+    arena_push(inout rot, 41); arena_push(inout pi_t, 23)
+    arena_push(inout rot, 56); arena_push(inout pi_t, 19)
+    arena_push(inout rot, 8);  arena_push(inout pi_t, 13)
+    arena_push(inout rot, 25); arena_push(inout pi_t, 12)
+    arena_push(inout rot, 43); arena_push(inout pi_t, 2)
+    arena_push(inout rot, 62); arena_push(inout pi_t, 20)
+    arena_push(inout rot, 18); arena_push(inout pi_t, 14)
+    arena_push(inout rot, 39); arena_push(inout pi_t, 22)
+    arena_push(inout rot, 61); arena_push(inout pi_t, 9)
+    arena_push(inout rot, 20); arena_push(inout pi_t, 6)
+    arena_push(inout rot, 44); arena_push(inout pi_t, 1)
+}
+
+fn keccak256_sponge(inout data: ~Arena, start: i64, end: i64, delim: i64, inout digest: ~Arena) {
+    mut rc := arena_new(24); defer arena_free(take rc)
+    mut rot := arena_new(24); defer arena_free(take rot)
+    mut pi_t := arena_new(24); defer arena_free(take pi_t)
+    fill_keccak_tables(inout rc, inout rot, inout pi_t)
+
+    mut st := arena_new(25); defer arena_free(take st)
+    mut bc := arena_new(5); defer arena_free(take bc)
+    mut si: i64 = 0
+    while si < 25 { arena_push(inout st, 0); si += 1 }
+    si = 0
+    while si < 5 { arena_push(inout bc, 0); si += 1 }
+
+    // Rate = 136 bytes (17 lanes x 8 bytes)
+    msg_len := end - start
+    n_blocks := (msg_len / 136) + 1
+    mut blk := arena_new(136); defer arena_free(take blk)
+    si = 0
+    while si < 136 { arena_push(inout blk, 0); si += 1 }
+
+    mut bi: i64 = 0
+    while bi < n_blocks {
+        mut j: i64 = 0
+        while j < 136 {
+            pos := bi * 136 + j
+            mut bv: i64 = 0
+            if pos < msg_len { bv = arena_get(data, start + pos) & 0xFF }
+            else if pos == msg_len { bv = delim }
+            if bi == (n_blocks - 1) && j == 135 { bv = bv ^ 0x80 }
+            arena_set(inout blk, j, bv)
+            j += 1
+        }
+        mut lane: i64 = 0
+        while lane < 17 {
+            mut w: i64 = 0
+            mut k: i64 = 0
+            while k < 8 {
+                w = w | ((arena_get(blk, lane * 8 + k) & 0xFF) << (k * 8))
+                k += 1
+            }
+            arena_set(inout st, lane, arena_get(st, lane) ^ w)
+            lane += 1
+        }
+
+        // 24-round Keccak-f[1600] permutation
+        mut rnd: i64 = 0
+        while rnd < 24 {
+            mut x: i64 = 0
+            while x < 5 {
+                arena_set(inout bc, x, arena_get(st, x) ^ arena_get(st, x + 5) ^ arena_get(st, x + 10) ^ arena_get(st, x + 15) ^ arena_get(st, x + 20))
+                x += 1
+            }
+            x = 0
+            while x < 5 {
+                t := arena_get(bc, (x + 4) % 5) ^ rotl64(arena_get(bc, (x + 1) % 5), 1)
+                mut y: i64 = 0
+                while y < 25 {
+                    arena_set(inout st, x + y, arena_get(st, x + y) ^ t)
+                    y += 5
+                }
+                x += 1
+            }
+            mut cur_t := arena_get(st, 1)
+            mut s: i64 = 0
+            while s < 24 {
+                pidx := arena_get(pi_t, s)
+                nxt := arena_get(st, pidx)
+                arena_set(inout st, pidx, rotl64(cur_t, arena_get(rot, s)))
+                cur_t = nxt
+                s += 1
+            }
+            mut y: i64 = 0
+            while y < 25 {
+                mut c: i64 = 0
+                while c < 5 { arena_set(inout bc, c, arena_get(st, y + c)); c += 1 }
+                c = 0
+                while c < 5 {
+                    not_n1 := arena_get(bc, (c + 1) % 5) ^ (-1)
+                    arena_set(inout st, y + c, arena_get(bc, c) ^ (not_n1 & arena_get(bc, (c + 2) % 5)))
+                    c += 1
+                }
+                y += 5
+            }
+            arena_set(inout st, 0, arena_get(st, 0) ^ arena_get(rc, rnd))
+            rnd += 1
+        }
+        bi += 1
+    }
+
+    arena_reset(inout digest)
+    mut dl: i64 = 0
+    while dl < 4 {
+        w := arena_get(st, dl)
+        out_push_u64_le(inout digest, w)
+        dl += 1
+    }
+}

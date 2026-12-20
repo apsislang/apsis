@@ -279,6 +279,7 @@ pub struct Vm<'a> {
     pub timeline: Timeline,
     pub crystal: CrystallizeTable,
     pub qsim: QuantumSimulator,
+    pub cli_args: Vec<String>,
     handler_stack: Vec<Vec<ActiveHandlerArm>>,
     arenas: Vec<Option<RegionArena>>,
     budgets: Vec<Option<i64>>,
@@ -290,6 +291,10 @@ pub struct Vm<'a> {
 impl<'a> Vm<'a> {
     pub fn new(module: &'a IrModule, timeline: Timeline) -> Self {
         Self::with_channels(module, timeline, Arc::new(Mutex::new(Vec::new())))
+    }
+
+    pub fn set_cli_args(&mut self, args: Vec<String>) {
+        self.cli_args = args;
     }
 
     fn with_channels(module: &'a IrModule, timeline: Timeline, channels: SharedChannels) -> Self {
@@ -304,6 +309,7 @@ impl<'a> Vm<'a> {
             timeline,
             crystal,
             qsim: QuantumSimulator::new(),
+            cli_args: Vec::new(),
             handler_stack: Vec::new(),
             arenas: Vec::new(),
             budgets: Vec::new(),
@@ -342,7 +348,7 @@ impl<'a> Vm<'a> {
 
             for &vid in &bb.insts {
                 self.step_counter += 1;
-                if self.step_counter > 5_000_000 {
+                if self.step_counter > 200_000_000 {
                     return Err("VM execution step budget exceeded".to_string());
                 }
 
@@ -1219,6 +1225,94 @@ impl<'a> Vm<'a> {
                     } else {
                         -1
                     };
+                Ok(Some(Val::Int(res)))
+            }
+            "fs_write_arena_u8" if args.len() >= 2 => {
+                let id = args[1].as_i64() as usize;
+                let res =
+                    if let (Val::Str(path), Some(Some(arena))) = (&args[0], self.arenas.get(id)) {
+                        let bytes: Vec<u8> = arena.data[..arena.len]
+                            .iter()
+                            .map(|&w| (w & 0xFF) as u8)
+                            .collect();
+                        match std::fs::write(path, &bytes) {
+                            Ok(()) => bytes.len() as i64,
+                            Err(_) => -1,
+                        }
+                    } else {
+                        -1
+                    };
+                Ok(Some(Val::Int(res)))
+            }
+            "fs_read_path_arena_u8" if args.len() >= 2 => {
+                let path_id = args[0].as_i64() as usize;
+                let dst_id = args[1].as_i64() as usize;
+                let path_opt = self.arenas.get(path_id).and_then(|slot| {
+                    let a = slot.as_ref()?;
+                    let raw: Vec<u8> = a.data[..a.len].iter().map(|&w| (w & 0xFF) as u8).collect();
+                    String::from_utf8(raw).ok()
+                });
+                let res = if let (Some(path), Some(Some(dst))) =
+                    (path_opt, self.arenas.get_mut(dst_id))
+                {
+                    match std::fs::read(&path) {
+                        Ok(bytes) => {
+                            let take_n = bytes.len().min(dst.cap);
+                            for (i, &b) in bytes[..take_n].iter().enumerate() {
+                                dst.data[i] = b as i64;
+                            }
+                            dst.len = take_n;
+                            take_n as i64
+                        }
+                        Err(_) => -1,
+                    }
+                } else {
+                    -1
+                };
+                Ok(Some(Val::Int(res)))
+            }
+            "fs_write_path_arena_u8" if args.len() >= 2 => {
+                let path_id = args[0].as_i64() as usize;
+                let src_id = args[1].as_i64() as usize;
+                let path_opt = self.arenas.get(path_id).and_then(|slot| {
+                    let a = slot.as_ref()?;
+                    let raw: Vec<u8> = a.data[..a.len].iter().map(|&w| (w & 0xFF) as u8).collect();
+                    String::from_utf8(raw).ok()
+                });
+                let res = if let (Some(path), Some(Some(src))) = (path_opt, self.arenas.get(src_id))
+                {
+                    let bytes: Vec<u8> = src.data[..src.len]
+                        .iter()
+                        .map(|&w| (w & 0xFF) as u8)
+                        .collect();
+                    match std::fs::write(&path, &bytes) {
+                        Ok(()) => bytes.len() as i64,
+                        Err(_) => -1,
+                    }
+                } else {
+                    -1
+                };
+                Ok(Some(Val::Int(res)))
+            }
+            "cli_argc" => Ok(Some(Val::Int(self.cli_args.len() as i64))),
+            "cli_arg_arena_u8" if args.len() >= 2 => {
+                let idx = args[0].as_i64();
+                let dst_id = args[1].as_i64() as usize;
+                let res = if idx >= 0
+                    && (idx as usize) < self.cli_args.len()
+                    && self.arenas.get(dst_id).and_then(Option::as_ref).is_some()
+                {
+                    let bytes = self.cli_args[idx as usize].as_bytes().to_vec();
+                    let dst = self.arenas[dst_id].as_mut().unwrap();
+                    let take_n = bytes.len().min(dst.cap);
+                    for (i, &b) in bytes[..take_n].iter().enumerate() {
+                        dst.data[i] = b as i64;
+                    }
+                    dst.len = take_n;
+                    take_n as i64
+                } else {
+                    -1
+                };
                 Ok(Some(Val::Int(res)))
             }
             "clock_now_us" => {

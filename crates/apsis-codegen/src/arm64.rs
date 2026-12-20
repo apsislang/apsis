@@ -42,6 +42,22 @@ struct StrAdrPatch {
     rodata_off: usize,
 }
 
+fn emit_rodata_adr(
+    words: &mut Vec<u32>,
+    str_patches: &mut Vec<StrAdrPatch>,
+    rd: u8,
+    rodata_off: usize,
+) {
+    let adr_idx = words.len();
+    words.push(0x1000_0000 | u32::from(rd & 0x1F)); // ADR Xd, #0 (or #delta if < 1 MB)
+    words.push(0xD503_201F); // NOP (patched to ADD Xd, Xd, #hi12, LSL #12 if >= 1 MB)
+    words.push(0xD503_201F); // NOP (patched to ADD Xd, Xd, #lo12 if >= 1 MB)
+    str_patches.push(StrAdrPatch {
+        inst_idx: adr_idx,
+        rodata_off,
+    });
+}
+
 pub fn compile_module_arm64(module: &IrModule, abi: Arm64Abi) -> Result<CompiledArm64, String> {
     let mut pruned;
     let module = if module.functions.iter().any(|f| f.name == "main") {
@@ -67,11 +83,29 @@ pub fn compile_module_arm64(module: &IrModule, abi: Arm64Abi) -> Result<Compiled
         emit_print_i64_helper(&mut words, abi);
     }
 
+    let needs_cli = module.functions.iter().any(|f| {
+        f.calls
+            .iter()
+            .any(|c| matches!(c.callee.as_str(), "cli_argc" | "cli_arg_arena_u8"))
+    });
+    let cli_rodata_off: Option<usize> = if needs_cli && matches!(abi, Arm64Abi::Linux) {
+        while !rodata.len().is_multiple_of(8) {
+            rodata.push(0);
+        }
+        let off = rodata.len();
+        rodata.extend_from_slice(&[0u8; 16]);
+        Some(off)
+    } else {
+        None
+    };
+
     for f in &module.functions {
         fn_word_offsets.insert(f.name.clone(), words.len());
         compile_fn_arm64(
             f,
             abi,
+            needs_cli,
+            cli_rodata_off,
             &mut words,
             &mut call_patches,
             &mut str_patches,
@@ -94,10 +128,18 @@ pub fn compile_module_arm64(module: &IrModule, abi: Arm64Abi) -> Result<Compiled
         let target_byte = (rodata_base_byte + sp.rodata_off) as i64;
         let pc_byte = (sp.inst_idx * 4) as i64;
         let delta = target_byte - pc_byte;
-        let immlo = ((delta as u32) & 0x3) << 29;
-        let immhi = (((delta as u32) >> 2) & 0x7FFFF) << 5;
         let rd = words[sp.inst_idx] & 0x1F;
-        words[sp.inst_idx] = 0x1000_0000 | immlo | immhi | rd; // ADR Xd, #delta
+        if (0..1_048_576).contains(&delta) {
+            let immlo = ((delta as u32) & 0x3) << 29;
+            let immhi = (((delta as u32) >> 2) & 0x7FFFF) << 5;
+            words[sp.inst_idx] = 0x1000_0000 | immlo | immhi | rd; // ADR Xd, #delta
+        } else {
+            let hi12 = ((delta as u32) >> 12) & 0xFFF;
+            let lo12 = (delta as u32) & 0xFFF;
+            words[sp.inst_idx] = 0x1000_0000 | rd; // ADR Xd, #0
+            words[sp.inst_idx + 1] = 0x9140_0000 | (hi12 << 10) | (rd << 5) | rd;
+            words[sp.inst_idx + 2] = 0x9100_0000 | (lo12 << 10) | (rd << 5) | rd;
+        }
     }
 
     let mut code = Vec::with_capacity(words.len() * 4 + rodata.len());
@@ -137,6 +179,8 @@ pub fn emit_freestanding_arm64(module: &IrModule) -> Result<Vec<u8>, String> {
 fn compile_fn_arm64(
     f: &IrFunction,
     abi: Arm64Abi,
+    needs_cli: bool,
+    cli_rodata_off: Option<usize>,
     words: &mut Vec<u32>,
     call_patches: &mut Vec<CallPatch>,
     str_patches: &mut Vec<StrAdrPatch>,
@@ -191,6 +235,8 @@ fn compile_fn_arm64(
                     | "budget_close"
                     | "i64_to_f64"
                     | "f64_to_i64"
+                    | "str_len"
+                    | "str_byte_at"
             )
         }
         OpCode::EffectCall | OpCode::VerifyOr | OpCode::PushHandler => true,
@@ -830,6 +876,32 @@ fn compile_fn_arm64(
         commit_val(words, rs, v);
     };
 
+    if needs_cli && f.name == "main" && f.params.is_empty() {
+        match abi {
+            Arm64Abi::Macos {
+                text_offset,
+                got_vaddr_off,
+            } => {
+                let pc_byte = text_offset + words.len() * 4;
+                let rel_pages = ((got_vaddr_off >> 12) as i32) - ((pc_byte >> 12) as i32);
+                let immlo = ((rel_pages as u32) & 0x3) << 29;
+                let immhi = (((rel_pages as u32) >> 2) & 0x7FFFF) << 5;
+                words.push(0x9000_0010 | immlo | immhi); // adrp x16, __DATA@PAGE
+                words.push(0xF900_0A00); // str x0, [x16, #16]
+                words.push(0xF900_0E01); // str x1, [x16, #24]
+            }
+            Arm64Abi::Linux => {
+                if let Some(coff) = cli_rodata_off {
+                    words.push(0xF940_03E9); // ldr x9, [sp, #0]
+                    words.push(0x9100_23EA); // add x10, sp, #8
+                    emit_rodata_adr(words, str_patches, 16, coff);
+                    words.push(0xF900_0209); // str x9, [x16, #0]
+                    words.push(0xF900_060A); // str x10, [x16, #8]
+                }
+            }
+        }
+    }
+
     emit_sub_sp_any(words, frame_bytes as u64);
     words.push(0xA900_7BFD); // stp x29, x30, [sp]
     words.push(0x9100_03FD); // mov x29, sp
@@ -1276,12 +1348,7 @@ fn compile_fn_arm64(
                     let cstr_off = rodata.len();
                     rodata.extend_from_slice(s.as_bytes());
                     rodata.push(0);
-                    let adr_idx = words.len();
-                    words.push(0x1000_0009); // ADR x9, cstr_off
-                    str_patches.push(StrAdrPatch {
-                        inst_idx: adr_idx,
-                        rodata_off: cstr_off,
-                    });
+                    emit_rodata_adr(words, str_patches, 9, cstr_off);
                     store_val(words, 9, vid);
                 }
                 OpCode::ConstInt => {
@@ -1996,6 +2063,21 @@ fn compile_fn_arm64(
                         words.push(0x9E67_0129); // fmov d9, x9
                         words.push(0x9E78_0129); // fcvtzs x9, d9
                         store_val(words, 9, vid);
+                    } else if c.callee == "str_len" && c.args.len() == 1 {
+                        load_val(words, 10, c.args[0]);
+                        emit_mov_imm64(words, 9, 0);
+                        let sl_hdr = words.len();
+                        words.push(0x3869_694B); // ldrb w11, [x10, x9]
+                        words.push(0x3400_006B); // cbz w11, +3
+                        words.push(enc_add_imm(9, 9, 1));
+                        let back = (sl_hdr as i64) - (words.len() as i64);
+                        words.push(0x1400_0000 | ((back as u32) & 0x03FF_FFFF));
+                        store_val(words, 9, vid);
+                    } else if c.callee == "str_byte_at" && c.args.len() == 2 {
+                        load_val(words, 10, c.args[0]);
+                        load_val(words, 11, c.args[1]);
+                        words.push(0x386B_6949); // ldrb w9, [x10, x11]
+                        store_val(words, 9, vid);
                     } else if c.callee == "print_i64" && c.args.len() == 1 {
                         load_val(words, 0, c.args[0]);
                         let call_idx = words.len();
@@ -2007,23 +2089,152 @@ fn compile_fn_arm64(
                     } else if c.callee == "print_str" && c.args.len() == 1 {
                         if let Some(&(roff, rlen)) = str_vals.get(&c.args[0]) {
                             emit_mov_imm64(words, 0, 1); // fd = 1 (stdout)
-                            let adr_idx = words.len();
-                            words.push(0x1000_0001); // patched ADR x1, rodata_str
-                            str_patches.push(StrAdrPatch {
-                                inst_idx: adr_idx,
-                                rodata_off: roff,
-                            });
+                            emit_rodata_adr(words, str_patches, 1, roff);
                             emit_mov_imm64(words, 2, rlen as u64);
                             emit_os_write_call(words, abi);
                         }
+                    } else if matches!(c.callee.as_str(), "cli_argc" | "cli_arg_arena_u8") {
+                        let emit_cli_base =
+                            |words: &mut Vec<u32>, str_patches: &mut Vec<StrAdrPatch>| match abi {
+                                Arm64Abi::Macos {
+                                    text_offset,
+                                    got_vaddr_off,
+                                } => {
+                                    let pc_byte = text_offset + words.len() * 4;
+                                    let rel_pages =
+                                        ((got_vaddr_off >> 12) as i32) - ((pc_byte >> 12) as i32);
+                                    let immlo = ((rel_pages as u32) & 0x3) << 29;
+                                    let immhi = (((rel_pages as u32) >> 2) & 0x7FFFF) << 5;
+                                    words.push(0x9000_0010 | immlo | immhi);
+                                    words.push(enc_add_imm(16, 16, 16));
+                                }
+                                Arm64Abi::Linux => {
+                                    if let Some(coff) = cli_rodata_off {
+                                        emit_rodata_adr(words, str_patches, 16, coff);
+                                    }
+                                }
+                            };
+                        if c.callee == "cli_argc" {
+                            emit_cli_base(words, str_patches);
+                            words.push(0xF940_0209); // ldr x9, [x16, #0]
+                            store_val(words, 9, vid);
+                        } else if c.args.len() == 2 {
+                            load_val(words, 12, c.args[0]); // x12 = idx
+                            load_val(words, 13, c.args[1]); // x13 = dst arena data ptr
+                            emit_cli_base(words, str_patches);
+                            words.push(0xF940_020E); // ldr x14, [x16, #0] (argc)
+                            words.push(0xF940_060B); // ldr x11, [x16, #8] (argv)
+                            words.push(0xF100_019F); // cmp x12, #0
+                            let blt_err = words.len();
+                            words.push(0x5400_000B); // b.lt err
+                            words.push(0xEB0E_019F); // cmp x12, x14
+                            let bge_err = words.len();
+                            words.push(0x5400_000A); // b.ge err
+                            words.push(0xF86C_796A); // ldr x10, [x11, x12, lsl #3]
+                            let cbz_err = words.len();
+                            words.push(0xB400_000A); // cbz x10, err
+                            words.push(0xF85F_81AE); // ldur x14, [x13, #-8] (cap)
+                            emit_mov_imm64(words, 15, 0); // i = 0
+                            let loop_hdr = words.len();
+                            words.push(0xEB0E_01FF); // cmp x15, x14
+                            let bge_end = words.len();
+                            words.push(0x5400_000A); // b.ge loop_end
+                            words.push(0x386F_6949); // ldrb w9, [x10, x15]
+                            let cbz_end = words.len();
+                            words.push(0x3400_0009); // cbz w9, loop_end
+                            words.push(0xF82F_79A9); // str x9, [x13, x15, lsl #3]
+                            words.push(enc_add_imm(15, 15, 1));
+                            let back = (loop_hdr as i64) - (words.len() as i64);
+                            words.push(0x1400_0000 | ((back as u32) & 0x03FF_FFFF));
+                            let loop_end = words.len();
+                            words[bge_end] =
+                                0x5400_000A | ((((loop_end - bge_end) as u32) & 0x7FFFF) << 5);
+                            words[cbz_end] =
+                                0x3400_0009 | ((((loop_end - cbz_end) as u32) & 0x7FFFF) << 5);
+                            words.push(0xF81F_01AF); // stur x15, [x13, #-16] (dst.len = i)
+                            words.push(0xAA0F_03E9); // mov x9, x15
+                            let b_done = words.len();
+                            words.push(0x1400_0000);
+                            let err_pos = words.len();
+                            words[blt_err] =
+                                0x5400_000B | ((((err_pos - blt_err) as u32) & 0x7FFFF) << 5);
+                            words[bge_err] =
+                                0x5400_000A | ((((err_pos - bge_err) as u32) & 0x7FFFF) << 5);
+                            words[cbz_err] =
+                                0xB400_000A | ((((err_pos - cbz_err) as u32) & 0x7FFFF) << 5);
+                            emit_mov_imm64(words, 9, (-1i64) as u64);
+                            let done_pos = words.len();
+                            words[b_done] =
+                                0x1400_0000 | (((done_pos - b_done) as u32) & 0x03FF_FFFF);
+                            store_val(words, 9, vid);
+                        }
                     } else if matches!(
                         c.callee.as_str(),
-                        "fs_exists"
-                            | "fs_write_str"
-                            | "fs_read_len"
-                            | "fs_read_byte"
-                            | "fs_read_arena_u8"
+                        "fs_read_arena_u8"
                             | "fs_write_arena_u32"
+                            | "fs_write_arena_u8"
+                            | "fs_read_path_arena_u8"
+                            | "fs_write_path_arena_u8"
+                    ) {
+                        let resolve_str = |v: ValueId| -> Option<String> {
+                            if let Some(s) = raw_str_vals.get(&v) {
+                                return Some(s.clone());
+                            }
+                            let sop = f.ops[v as usize];
+                            if sop.opcode == OpCode::ConstStr {
+                                return Some(f.str_pool[sop.a as usize].clone());
+                            }
+                            if sop.opcode == OpCode::Move && sop.flags == 1 {
+                                return slot_raw_strs.get(&sop.a).cloned();
+                            }
+                            None
+                        };
+                        let is_path_arena = matches!(
+                            c.callee.as_str(),
+                            "fs_read_path_arena_u8" | "fs_write_path_arena_u8"
+                        );
+                        let for_write = !matches!(
+                            c.callee.as_str(),
+                            "fs_read_arena_u8" | "fs_read_path_arena_u8"
+                        );
+                        let is_u32 = c.callee == "fs_write_arena_u32";
+                        if c.args.len() == 2 {
+                            load_val(words, 13, c.args[1]); // x13 = data arena ptr
+                            let berr_open = if is_path_arena {
+                                load_val(words, 12, c.args[0]); // x12 = path arena ptr
+                                emit_arm64_open_path_arena(words, abi, for_write)
+                            } else {
+                                if let Some(s) = resolve_str(c.args[0]) {
+                                    let poff = rodata.len();
+                                    rodata.extend_from_slice(s.as_bytes());
+                                    rodata.push(0);
+                                    emit_rodata_adr(words, str_patches, 0, poff);
+                                } else {
+                                    load_val(words, 0, c.args[0]);
+                                }
+                                emit_arm64_open_cstr_x0(words, abi, for_write)
+                            };
+                            if for_write {
+                                emit_arm64_write_arena_to_fd(words, abi, is_u32);
+                            } else {
+                                emit_arm64_read_fd_to_arena(words, abi);
+                            }
+                            let b_done = words.len();
+                            words.push(0x1400_0000);
+                            let err_pos = words.len();
+                            let cond_low = words[berr_open] & 0xF;
+                            words[berr_open] = 0x5400_0000
+                                | ((((err_pos - berr_open) as u32) & 0x7FFFF) << 5)
+                                | cond_low;
+                            emit_mov_imm64(words, 9, (-1i64) as u64);
+                            let done_pos = words.len();
+                            words[b_done] =
+                                0x1400_0000 | (((done_pos - b_done) as u32) & 0x03FF_FFFF);
+                            store_val(words, 9, vid);
+                        }
+                    } else if matches!(
+                        c.callee.as_str(),
+                        "fs_exists" | "fs_write_str" | "fs_read_len" | "fs_read_byte"
                     ) && matches!(abi, Arm64Abi::Macos { .. })
                     {
                         // Native macOS ARM64 POSIX `!FS` syscalls via `SVC #0x80` (zero libc!)
@@ -2054,12 +2265,7 @@ fn compile_fn_arm64(
                              arg_v: ValueId| {
                                 if let Some(s) = resolve_str(arg_v) {
                                     let (poff, _) = intern_cstr(rodata, &s);
-                                    let adr_idx = words.len();
-                                    words.push(0x1000_0000 | u32::from(dst_reg & 0x1F));
-                                    str_patches.push(StrAdrPatch {
-                                        inst_idx: adr_idx,
-                                        rodata_off: poff,
-                                    });
+                                    emit_rodata_adr(words, str_patches, dst_reg, poff);
                                 } else {
                                     load_val(words, dst_reg, arg_v);
                                 }
@@ -2087,12 +2293,7 @@ fn compile_fn_arm64(
                                 words.push(0xAA00_03EB); // mov x11, x0 (fd)
                                 if let Some(content) = resolve_str(c.args[1]) {
                                     let (coff, clen) = intern_cstr(rodata, &content);
-                                    let adr_c = words.len();
-                                    words.push(0x1000_0001); // ADR x1, content
-                                    str_patches.push(StrAdrPatch {
-                                        inst_idx: adr_c,
-                                        rodata_off: coff,
-                                    });
+                                    emit_rodata_adr(words, str_patches, 1, coff);
                                     emit_mov_imm64(words, 2, clen as u64);
                                 } else {
                                     words.push(0xAA0D_03E1); // mov x1, x13
@@ -3010,9 +3211,242 @@ fn emit_os_write_call(words: &mut Vec<u32>, abi: Arm64Abi) {
 fn emit_sub_sp_any(words: &mut Vec<u32>, frame_bytes: u64) {
     if frame_bytes < 4096 {
         words.push(enc_sub_sp(frame_bytes as u32));
-    } else {
+    } else if frame_bytes < 16384 {
         emit_mov_imm64(words, 16, frame_bytes);
         words.push(0xCB30_63FF); // sub sp, sp, x16 (extended register)
+    } else {
+        // 16 KB guard-page probe loop for large stack `~Arena` regions on macOS/iOS/Linux ARM64
+        emit_mov_imm64(words, 16, frame_bytes);
+        words.push(0xF140_121F); // cmp x16, #16384
+        words.push(0x5400_00AD); // b.le +5 (done)
+        words.push(0xD140_13FF); // sub sp, sp, #16384
+        words.push(0xF940_03FF); // ldr xzr, [sp, #0]
+        words.push(0xD140_1210); // sub x16, x16, #16384
+        words.push(0x17FF_FFFB); // b -5
+        words.push(0xCB30_63FF); // sub sp, sp, x16
+    }
+}
+
+fn emit_arm64_open_cstr_x0(words: &mut Vec<u32>, abi: Arm64Abi, for_write: bool) -> usize {
+    match abi {
+        Arm64Abi::Macos { .. } => {
+            emit_mov_imm64(words, 1, if for_write { 0x0601 } else { 0 });
+            emit_mov_imm64(words, 2, if for_write { 0o644 } else { 0 });
+            emit_mov_imm64(words, 16, 5); // SYS_open
+            words.push(0xD400_1001); // svc #0x80
+            let berr = words.len();
+            words.push(0x5400_0002); // b.cs err
+            words.push(0xAA00_03EB); // mov x11, x0
+            berr
+        }
+        Arm64Abi::Linux => {
+            words.push(0xAA00_03E1); // mov x1, x0
+            emit_mov_imm64(words, 0, (-100i64) as u64); // AT_FDCWD
+            emit_mov_imm64(words, 2, if for_write { 0x0241 } else { 0 });
+            emit_mov_imm64(words, 3, if for_write { 0o644 } else { 0 });
+            emit_mov_imm64(words, 8, 56); // SYS_openat
+            words.push(0xD400_0001); // svc #0
+            words.push(0xF100_001F); // cmp x0, #0
+            let berr = words.len();
+            words.push(0x5400_000B); // b.lt err
+            words.push(0xAA00_03EB); // mov x11, x0
+            berr
+        }
+    }
+}
+
+fn emit_arm64_open_path_arena(words: &mut Vec<u32>, abi: Arm64Abi, for_write: bool) -> usize {
+    // x12 = path arena data[0] ptr; copies up to 1023 bytes onto stack + NUL terminator.
+    words.push(enc_sub_sp(1024));
+    words.push(0xF85F_018E); // ldur x14, [x12, #-16] (path.len)
+    emit_mov_imm64(words, 9, 1023);
+    words.push(0xEB09_01DF); // cmp x14, x9
+    words.push(0x9A89_B1CE); // csel x14, x14, x9, lt
+    words.push(0x9100_03EA); // mov x10, sp
+    emit_mov_imm64(words, 15, 0);
+    let lp = words.len();
+    words.push(0xEB0E_01FF); // cmp x15, x14
+    let bge = words.len();
+    words.push(0x5400_000A); // b.ge lp_end
+    words.push(0xF86F_7989); // ldr x9, [x12, x15, lsl #3]
+    words.push(0x382F_6949); // strb w9, [x10, x15]
+    words.push(enc_add_imm(15, 15, 1));
+    let back = (lp as i64) - (words.len() as i64);
+    words.push(0x1400_0000 | ((back as u32) & 0x03FF_FFFF));
+    let lp_end = words.len();
+    words[bge] = 0x5400_000A | ((((lp_end - bge) as u32) & 0x7FFFF) << 5);
+    words.push(0x382F_695F); // strb wzr, [x10, x15]
+    words.push(0x9100_03E0); // mov x0, sp
+    match abi {
+        Arm64Abi::Macos { .. } => {
+            emit_mov_imm64(words, 1, if for_write { 0x0601 } else { 0 });
+            emit_mov_imm64(words, 2, if for_write { 0o644 } else { 0 });
+            emit_mov_imm64(words, 16, 5); // SYS_open
+            words.push(0xD400_1001); // svc #0x80
+            words.push(enc_add_sp(1024)); // does not touch NZCV carry!
+            let berr = words.len();
+            words.push(0x5400_0002); // b.cs err
+            words.push(0xAA00_03EB); // mov x11, x0
+            berr
+        }
+        Arm64Abi::Linux => {
+            words.push(0xAA00_03E1); // mov x1, x0
+            emit_mov_imm64(words, 0, (-100i64) as u64);
+            emit_mov_imm64(words, 2, if for_write { 0x0241 } else { 0 });
+            emit_mov_imm64(words, 3, if for_write { 0o644 } else { 0 });
+            emit_mov_imm64(words, 8, 56); // SYS_openat
+            words.push(0xD400_0001); // svc #0
+            words.push(enc_add_sp(1024)); // does not touch x0!
+            words.push(0xF100_001F); // cmp x0, #0
+            let berr = words.len();
+            words.push(0x5400_000B); // b.lt err
+            words.push(0xAA00_03EB); // mov x11, x0
+            berr
+        }
+    }
+}
+
+fn emit_arm64_read_fd_to_arena(words: &mut Vec<u32>, abi: Arm64Abi) {
+    // x11 = fd, x13 = dst arena data[0] ptr -> returns total bytes read in x9
+    words.push(0xD140_07FF); // sub sp, sp, #4096
+    words.push(0xF85F_81AE); // ldur x14, [x13, #-8] (cap)
+    emit_mov_imm64(words, 12, 0); // total_read = 0
+    let rd_loop = words.len();
+    words.push(0xCB0C_01C2); // sub x2, x14, x12
+    words.push(0xF100_005F); // cmp x2, #0
+    let ble_done = words.len();
+    words.push(0x5400_000D); // b.le rd_done
+    emit_mov_imm64(words, 9, 4096);
+    words.push(0xEB09_005F); // cmp x2, x9
+    words.push(0x9A89_B042); // csel x2, x2, x9, lt
+    words.push(0xAA0B_03E0); // mov x0, x11
+    words.push(0x9100_03E1); // mov x1, sp
+    let berr_r = match abi {
+        Arm64Abi::Macos { .. } => {
+            emit_mov_imm64(words, 16, 3); // SYS_read
+            words.push(0xD400_1001);
+            let b = words.len();
+            words.push(0x5400_0002); // b.cs rd_done
+            b
+        }
+        Arm64Abi::Linux => {
+            emit_mov_imm64(words, 8, 63); // SYS_read
+            words.push(0xD400_0001);
+            words.push(0xF100_001F);
+            let b = words.len();
+            words.push(0x5400_000B); // b.lt rd_done
+            b
+        }
+    };
+    let cbz_eof = words.len();
+    words.push(0xB400_0000); // cbz x0, rd_done
+    words.push(0x9100_03EA); // mov x10, sp
+    emit_mov_imm64(words, 15, 0);
+    let cp_hdr = words.len();
+    words.push(0xEB00_01FF); // cmp x15, x0
+    let bge_cp = words.len();
+    words.push(0x5400_000A); // b.ge cp_end
+    words.push(0x386F_6949); // ldrb w9, [x10, x15]
+    words.push(0x8B0F_0191); // add x17, x12, x15
+    words.push(0xF831_79A9); // str x9, [x13, x17, lsl #3]
+    words.push(enc_add_imm(15, 15, 1));
+    let back_cp = (cp_hdr as i64) - (words.len() as i64);
+    words.push(0x1400_0000 | ((back_cp as u32) & 0x03FF_FFFF));
+    let cp_end = words.len();
+    words[bge_cp] = 0x5400_000A | ((((cp_end - bge_cp) as u32) & 0x7FFFF) << 5);
+    words.push(0x8B00_018C); // add x12, x12, x0
+    let back_rd = (rd_loop as i64) - (words.len() as i64);
+    words.push(0x1400_0000 | ((back_rd as u32) & 0x03FF_FFFF));
+    let rd_done = words.len();
+    words[ble_done] = 0x5400_000D | ((((rd_done - ble_done) as u32) & 0x7FFFF) << 5);
+    let cond_r = words[berr_r] & 0xF;
+    words[berr_r] = 0x5400_0000 | ((((rd_done - berr_r) as u32) & 0x7FFFF) << 5) | cond_r;
+    words[cbz_eof] = 0xB400_0000 | ((((rd_done - cbz_eof) as u32) & 0x7FFFF) << 5);
+    words.push(0xF81F_01AC); // stur x12, [x13, #-16]
+    words.push(0x9140_07FF); // add sp, sp, #4096
+    words.push(0xAA0B_03E0); // mov x0, x11
+    match abi {
+        Arm64Abi::Macos { .. } => {
+            emit_mov_imm64(words, 16, 6);
+            words.push(0xD400_1001);
+        }
+        Arm64Abi::Linux => {
+            emit_mov_imm64(words, 8, 57);
+            words.push(0xD400_0001);
+        }
+    }
+    words.push(0xAA0C_03E9); // mov x9, x12
+}
+
+fn emit_arm64_write_arena_to_fd(words: &mut Vec<u32>, abi: Arm64Abi, is_u32: bool) {
+    // x11 = fd, x13 = src arena data[0] ptr -> returns total bytes written in x9
+    words.push(0xD140_07FF); // sub sp, sp, #4096
+    words.push(0xF85F_01AE); // ldur x14, [x13, #-16] (src.len)
+    emit_mov_imm64(words, 12, 0); // cursor = 0
+    let wr_loop = words.len();
+    words.push(0xCB0C_01CF); // sub x15, x14, x12
+    words.push(0xF100_01FF); // cmp x15, #0
+    let ble_done = words.len();
+    words.push(0x5400_000D); // b.le wr_done
+    emit_mov_imm64(words, 9, if is_u32 { 1024 } else { 4096 });
+    words.push(0xEB09_01FF); // cmp x15, x9
+    words.push(0x9A89_B1EF); // csel x15, x15, x9, lt
+    words.push(0x9100_03EA); // mov x10, sp
+    emit_mov_imm64(words, 17, 0); // j = 0
+    let pk_hdr = words.len();
+    words.push(0xEB0F_023F); // cmp x17, x15
+    let bge_pk = words.len();
+    words.push(0x5400_000A); // b.ge pk_end
+    words.push(0x8B11_0189); // add x9, x12, x17
+    words.push(0xF869_79A9); // ldr x9, [x13, x9, lsl #3]
+    if is_u32 {
+        words.push(0xB831_7949); // str w9, [x10, x17, lsl #2]
+    } else {
+        words.push(0x3831_6949); // strb w9, [x10, x17]
+    }
+    words.push(enc_add_imm(17, 17, 1));
+    let back_pk = (pk_hdr as i64) - (words.len() as i64);
+    words.push(0x1400_0000 | ((back_pk as u32) & 0x03FF_FFFF));
+    let pk_end = words.len();
+    words[bge_pk] = 0x5400_000A | ((((pk_end - bge_pk) as u32) & 0x7FFFF) << 5);
+    words.push(0xAA0B_03E0); // mov x0, x11
+    words.push(0x9100_03E1); // mov x1, sp
+    if is_u32 {
+        words.push(0xD37E_F5E2); // lsl x2, x15, #2
+    } else {
+        words.push(0xAA0F_03E2); // mov x2, x15
+    }
+    match abi {
+        Arm64Abi::Macos { .. } => {
+            emit_mov_imm64(words, 16, 4); // SYS_write
+            words.push(0xD400_1001);
+        }
+        Arm64Abi::Linux => {
+            emit_mov_imm64(words, 8, 64); // SYS_write
+            words.push(0xD400_0001);
+        }
+    }
+    words.push(0x8B0F_018C); // add x12, x12, x15
+    let back_wr = (wr_loop as i64) - (words.len() as i64);
+    words.push(0x1400_0000 | ((back_wr as u32) & 0x03FF_FFFF));
+    let wr_done = words.len();
+    words[ble_done] = 0x5400_000D | ((((wr_done - ble_done) as u32) & 0x7FFFF) << 5);
+    words.push(0x9140_07FF); // add sp, sp, #4096
+    words.push(0xAA0B_03E0); // mov x0, x11
+    match abi {
+        Arm64Abi::Macos { .. } => {
+            emit_mov_imm64(words, 16, 6);
+            words.push(0xD400_1001);
+        }
+        Arm64Abi::Linux => {
+            emit_mov_imm64(words, 8, 57);
+            words.push(0xD400_0001);
+        }
+    }
+    if is_u32 {
+        words.push(0xD37E_F589); // lsl x9, x12, #2
+    } else {
+        words.push(0xAA0C_03E9); // mov x9, x12
     }
 }
 

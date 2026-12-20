@@ -5736,9 +5736,18 @@ impl Checker {
                             name: "Arena".to_string(),
                         };
                     }
-                    // Native `!FS` file I/O (capability-gated, blocked by @no_ambient_effects / @enclave / freestanding)
-                    "fs_write_str" | "fs_read_len" | "fs_read_byte" | "fs_exists"
-                    | "fs_read_arena_u8" | "fs_write_arena_u32" => {
+                    // Native `!FS` file I/O & process CLI args (capability-gated, blocked by @no_ambient_effects / @enclave / freestanding)
+                    "fs_write_str"
+                    | "fs_read_len"
+                    | "fs_read_byte"
+                    | "fs_exists"
+                    | "fs_read_arena_u8"
+                    | "fs_write_arena_u32"
+                    | "fs_write_arena_u8"
+                    | "fs_read_path_arena_u8"
+                    | "fs_write_path_arena_u8"
+                    | "cli_argc"
+                    | "cli_arg_arena_u8" => {
                         if !ctx.caller_effects.contains("FS") {
                             self.diagnostics.push(Diagnostic::error(
                                 "E0401",

@@ -196,9 +196,13 @@ cargo build --release -p apsis-cli
 
 ### Stage-2 Self-Hosted Fixed Point (`selfhost/`)
 
-Unlike toy self-hosting demos that shell out to C or LLVM, [`selfhost/lexer.apsis`](selfhost/lexer.apsis) + [`selfhost/compiler.apsis`](selfhost/compiler.apsis) implement a native Apsis-to-ARM64 ELF64 compiler in pure `.apsis` (tokenizing, Shunting-Yard expression precedence, `if/else`, `while`, local variables, multi-function recursion with `BL` backpatching, and `<<...>>` ARMv8-A instruction encoding).
+Unlike toy self-hosting demos that shell out to C, `ld`, `codesign`, or LLVM, the 10-module pure-Apsis self-hosted toolchain in [`selfhost/`](selfhost/compiler.apsis) (~15,700 lines, 309 functions, zero external dependencies) implements the full `apsisc` compiler and formal verifier in 100% pure `.apsis`:
 
-In CI (`executes_stage1_selfhost_compiler`), Stage-0 compiles `selfhost/compiler.apsis` into a standalone Zero-LLVM Mach-O ARM64 binary (`apsisc`), runs both the Stage-1 VM compiler and the native Stage-2 `apsisc` binary on multi-function recursive `.apsis` programs, verifies **byte-identical `SHA-256` ELF64 output**, and executes the resulting ARM64 binaries to verified exit codes.
+- **Frontend & Multi-File Driver:** [`selfhost/lexer.apsis`](selfhost/lexer.apsis) (10 `@literal` domain validators), [`selfhost/parser.apsis`](selfhost/parser.apsis) (full LL(k) + Pratt surface grammar & 60-bit 15-dimension SI unit group), and [`selfhost/compiler.apsis`](selfhost/compiler.apsis) (topological `.apsis` `import` resolver & standalone `apsisc check|smt|build` CLI).
+- **Tier-1 Unifier & `omega`/`cc`/`grind` Prover:** [`selfhost/unifier.apsis`](selfhost/unifier.apsis) (SI units `E0204`, `Pose[A -> B]` frames `E0205`, `Tensor` `matmul` shapes `E0211`, MVS `inout` `E0304`, linear `~T` `E0302`, effects `E0401`/`E0433`, `Claim`/`Secret`) and [`selfhost/smt.apsis`](selfhost/smt.apsis) (weighted-DBM `omega` + congruence closure `cc` + `grind` + `@lemma` + `ghost calc` `E0519` + `@total` `decreases` `E0512` + SPARK AoRTE `E0501`–`E0509`).
+- **16-Byte `ApsisIR`, Crypto & All 23 Backends:** [`selfhost/ir.apsis`](selfhost/ir.apsis) (IR lowerer + pure-Apsis `SHA-256` & `Keccak-256`/`SHA3-256`), [`selfhost/codegen_arm64.apsis`](selfhost/codegen_arm64.apsis), [`selfhost/codegen_x86_rv64.apsis`](selfhost/codegen_x86_rv64.apsis), [`selfhost/codegen_wasm_chain.apsis`](selfhost/codegen_wasm_chain.apsis), and [`selfhost/codegen_accel.apsis`](selfhost/codegen_accel.apsis).
+
+In CI (`proves_stage2_stage3_selfhost_fixed_point_all_23_targets_and_prover`), Stage-0 builds `apsisc_stage1`, `apsisc_stage1` compiles all 10 `selfhost/*.apsis` modules into pure-Apsis `apsisc_stage2`, `apsisc_stage2` compiles itself into `apsisc_stage3` with **byte-identical `SHA-256(apsisc_stage2) == SHA-256(apsisc_stage3)`**, and `apsisc_stage2` emits and verifies artifacts across **all 23 compilation targets** plus positive and negative formal proof suites.
 
 ---
 
@@ -281,7 +285,7 @@ apsis/
 │   ├── apsis-codegen/  # Zero-LLVM ARM64/x86_64/RV64/Wasm/GPU/QPU/R1CS emitters, emulators & lifter
 │   ├── apsis-wasm/     # Zero-dependency WebAssembly compiler + 6-tab codegen/prover inspector bridge
 │   └── apsis-cli/      # Unified `apsis` CLI binary, project templates & Language Server (`apsis lsp`)
-├── selfhost/           # Self-hosted Apsis lexer & ARM64 ELF64 compiler (`Stage-1 == Stage-2` SHA-256)
+├── selfhost/           # 10-module pure-Apsis `apsisc` compiler, prover & 23 backends (`Stage-2 == Stage-3` SHA-256)
 ├── examples/           # 70 verified golden `.apsis` programs across every target domain (`01`..`70`)
 ├── skills/             # Official AI Agent Skills (`apsis-lang`, `apsis-proofs`)
 ├── Formula/            # Official Homebrew formula (`Formula/apsis.rb`) + root GitHub Action (`action.yml`)

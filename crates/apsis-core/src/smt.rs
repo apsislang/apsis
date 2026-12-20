@@ -3249,10 +3249,66 @@ fn omega_proves_from_rel_env(expr: &Expr, env: &BTreeMap<String, Interval>) -> b
         }
     };
 
+    fn collect_expr_idents(e: &Expr, out: &mut std::collections::BTreeSet<String>) {
+        match e {
+            Expr::Path { segments, .. } => {
+                out.insert(segments.join("."));
+                if let Some(first) = segments.first() {
+                    out.insert(first.clone());
+                }
+            }
+            Expr::FieldAccess {
+                receiver, field, ..
+            } => {
+                if let Expr::Path { segments, .. } = receiver.as_ref() {
+                    let mut p = segments.join(".");
+                    p.push('.');
+                    p.push_str(field);
+                    out.insert(p);
+                }
+                collect_expr_idents(receiver, out);
+            }
+            Expr::UnaryNeg { inner, .. } | Expr::UnaryNot { inner, .. } => {
+                collect_expr_idents(inner, out);
+            }
+            Expr::Binary { lhs, rhs, .. } => {
+                collect_expr_idents(lhs, out);
+                collect_expr_idents(rhs, out);
+            }
+            Expr::Call { callee, args, .. } => {
+                collect_expr_idents(callee, out);
+                for a in args {
+                    collect_expr_idents(&a.expr, out);
+                }
+            }
+            Expr::MethodCall { receiver, args, .. } => {
+                collect_expr_idents(receiver, out);
+                for a in args {
+                    collect_expr_idents(&a.expr, out);
+                }
+            }
+            Expr::Index {
+                receiver, index, ..
+            } => {
+                collect_expr_idents(receiver, out);
+                collect_expr_idents(index, out);
+            }
+            _ => {}
+        }
+    }
+
+    let mut relevant = std::collections::BTreeSet::new();
+    collect_expr_idents(expr, &mut relevant);
+
     for (k, iv) in env {
+        if !k.starts_with("__") && iv.lo > iv.hi {
+            return true; // Infeasible interval state vacuously proves any obligation
+        }
         if let Some(rest) = k.strip_prefix("__rel__") {
             if let Some((u_s, v_s)) = rest.split_once("__") {
                 if iv.lo.is_finite() {
+                    relevant.insert(u_s.to_string());
+                    relevant.insert(v_s.to_string());
                     let u = map_rel_name(u_s, &mut vars, &mut call_terms);
                     let v = map_rel_name(v_s, &mut vars, &mut call_terms);
                     edges.push((u, v, iv.lo.round() as i64));
@@ -3262,6 +3318,7 @@ fn omega_proves_from_rel_env(expr: &Expr, env: &BTreeMap<String, Interval>) -> b
             .strip_prefix("__arr_len__")
             .or_else(|| k.strip_prefix("__bvec_len__"))
         {
+            relevant.insert(arr_s.to_string());
             let lv = map_rel_name(&format!("$len:{arr_s}"), &mut vars, &mut call_terms);
             if iv.lo.is_finite() {
                 edges.push((lv, 0, iv.lo.ceil() as i64));
@@ -3269,7 +3326,11 @@ fn omega_proves_from_rel_env(expr: &Expr, env: &BTreeMap<String, Interval>) -> b
             if iv.hi.is_finite() {
                 edges.push((0, lv, -(iv.hi.floor() as i64)));
             }
-        } else if !k.starts_with("__") {
+        }
+    }
+
+    for k in &relevant {
+        if let Some(iv) = env.get(k) {
             let u = omega_var_idx(k, &mut vars);
             if iv.lo.is_finite() {
                 edges.push((u, 0, iv.lo.ceil() as i64));

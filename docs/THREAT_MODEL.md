@@ -34,7 +34,7 @@ Like any verified systems toolchain, Apsis relies on an explicit, auditable Trus
 
 | Layer | Status | Trust Boundary & Mitigation |
 | :--- | :--- | :--- |
-| **Stage-0 Seed Compiler (`crates/*`)** | Trusted Rust (`0` external crates) | Zero third-party crates.io dependencies (`Cargo.lock` contains only workspace crates); Stage-1/Stage-2 `selfhost/` verifies a `SHA-256` fixed point on ARM64 ELF64 emission. |
+| **Stage-0 Rust Seed (`crates/*`) & Stage-2 Pure-Apsis `apsisc` (`selfhost/*`)** | Trusted Seed + Self-Hosted Fixed Point (`0` external crates) | Zero third-party crates.io dependencies (`Cargo.lock` contains only workspace crates); the 10-module pure-Apsis `selfhost/` compiler, Tier-1 unifier, `omega`/`cc`/`grind` prover, and 23 target emitters compile themselves to a byte-identical `SHA-256(apsisc_stage2) == SHA-256(apsisc_stage3)` Mach-O ARM64 fixed point in CI. |
 | **Surface AST -> `ApsisIR` Lowering** | Trusted Frontend | Mitigated by end-to-end `@test` / `@fuzz` execution parity across `ApsisVM` and 4 independent native CPU ISAs in `apsis verify-codegen`. |
 | **Tier-1 / Tier-2 Prover (`apsis-core::smt`)** | Trusted Proof Kernel | Small, deterministic `omega` + `grind` + `cc` + interval abstract interpreter; optional `apsis smt` exports standard SMT-LIB2 obligations for independent checking by Z3 or CVC5. |
 | **Foreign C Declarations (`@import_c`)** | Unverified Axiom Boundary | External C functions imported via `@import_c` are trusted to satisfy their declared Apsis signatures and effects. Enumerated by `apsis audit --tcb`. |

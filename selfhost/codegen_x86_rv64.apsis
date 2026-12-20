@@ -1,0 +1,1318 @@
+// Stage-2 Self-Hosted AMD64 (`x86_64` + SSE2) & RISC-V 64 (`RV64IMFD`) Backends & Linkers
+// (`selfhost/codegen_x86_rv64.apsis`)
+//
+// Targets 5..9 (5 of 23):
+//   5: `linux-x86_64`         — Static AMD64 ELF64 (`EM_X86_64 = 62`, `_start` + Linux syscalls)
+//   6: `windows-x86_64`       — Native Windows x64 PE32+ `.exe` (`MZ` + `PE\0\0` + `0x8664` + `0x020B`)
+//   7: `linux-riscv64`        — Static 64-bit RISC-V `RV64IMFD` ELF64 (`EM_RISCV = 243`, `e_flags = 0x4`)
+//   8: `freestanding-riscv64` — Bare-metal `RV64IMFD` firmware (`jal ra, main; ebreak 0x00100073`)
+//   9: `zkvm-rv64`            — Deterministic float-free `RV64IM` zkVM ELF64 (`e_flags = 0x0`, `E0433`)
+
+import codegen_arm64
+
+// =============================================================================
+// PART 1: AMD64 (`x86_64` + SSE2) Machine Code Emitter & ELF64 / PE32+ Linkers
+// =============================================================================
+
+fn x64_arg_reg(idx: i64) -> i64 {
+    if idx == 0 { return 7 } // rdi
+    if idx == 1 { return 6 } // rsi
+    if idx == 2 { return 2 } // rdx
+    if idx == 3 { return 1 } // rcx
+    if idx == 4 { return 8 } // r8
+    return 9                 // r9
+}
+
+fn x64_emit_mov_imm64(inout code: ~Arena, reg: i64, val: i64) {
+    if val == 0 && reg < 8 {
+        // `mov r32, 0` (5 bytes, zero-extends to 64 bits without touching flags!)
+        out_push_u8(inout code, 0xB8 + (reg & 7))
+        out_push_u32_le(inout code, 0)
+        return
+    }
+    rex := 0x48 | ((reg >> 3) & 1)
+    out_push_u8(inout code, rex)
+    out_push_u8(inout code, 0xB8 + (reg & 7))
+    out_push_u64_le(inout code, val)
+}
+
+fn x64_emit_load_rbp(inout code: ~Arena, reg: i64, disp: i64) {
+    rex := 0x48 | (((reg >> 3) & 1) << 2)
+    out_push_u8(inout code, rex)
+    out_push_u8(inout code, 0x8B)
+    out_push_u8(inout code, 0x85 | ((reg & 7) << 3))
+    out_push_u32_le(inout code, disp)
+}
+
+fn x64_emit_store_rbp(inout code: ~Arena, reg: i64, disp: i64) {
+    rex := 0x48 | (((reg >> 3) & 1) << 2)
+    out_push_u8(inout code, rex)
+    out_push_u8(inout code, 0x89)
+    out_push_u8(inout code, 0x85 | ((reg & 7) << 3))
+    out_push_u32_le(inout code, disp)
+}
+
+fn x64_emit_lea_rbp(inout code: ~Arena, reg: i64, disp: i64) {
+    rex := 0x48 | (((reg >> 3) & 1) << 2)
+    out_push_u8(inout code, rex)
+    out_push_u8(inout code, 0x8D)
+    out_push_u8(inout code, 0x85 | ((reg & 7) << 3))
+    out_push_u32_le(inout code, disp)
+}
+
+fn x64_emit_mov_rr(inout code: ~Arena, dst: i64, src: i64) {
+    if dst == src { return }
+    rex := 0x48 | (((src >> 3) & 1) << 2) | ((dst >> 3) & 1)
+    out_push_u8(inout code, rex)
+    out_push_u8(inout code, 0x89)
+    out_push_u8(inout code, 0xC0 | ((src & 7) << 3) | (dst & 7))
+}
+
+fn x64_emit_print_i64_helper(inout code: ~Arena) {
+    // `__apsis_print_i64(val: rdi)`: formats signed 64-bit decimal + '\n' on stack & Linux `SYS_write(1, buf, len)`
+    out_push_u8(inout code, 0x55) // push rbp
+    out_push_u8(inout code, 0x48); out_push_u8(inout code, 0x89); out_push_u8(inout code, 0xE5) // mov rbp, rsp
+    out_push_u8(inout code, 0x48); out_push_u8(inout code, 0x83); out_push_u8(inout code, 0xEC); out_push_u8(inout code, 48) // sub rsp, 48
+    // r8 = rsp + 47; byte [r8] = 10 ('\n')
+    out_push_u8(inout code, 0x4C); out_push_u8(inout code, 0x8D); out_push_u8(inout code, 0x44); out_push_u8(inout code, 0x24); out_push_u8(inout code, 47)
+    out_push_u8(inout code, 0x41); out_push_u8(inout code, 0xC6); out_push_u8(inout code, 0x00); out_push_u8(inout code, 10)
+    // rax = rdi; r9 = 0 (is_neg)
+    x64_emit_mov_rr(inout code, 0, 7)
+    x64_emit_mov_imm64(inout code, 9, 0)
+    // cmp rax, 0; jge +7
+    out_push_u8(inout code, 0x48); out_push_u8(inout code, 0x83); out_push_u8(inout code, 0xF8); out_push_u8(inout code, 0)
+    out_push_u8(inout code, 0x7D); out_push_u8(inout code, 13)
+    // neg rax; mov r9, 1
+    out_push_u8(inout code, 0x48); out_push_u8(inout code, 0xF7); out_push_u8(inout code, 0xD8)
+    x64_emit_mov_imm64(inout code, 9, 1)
+    // rcx = 10
+    x64_emit_mov_imm64(inout code, 1, 10)
+    lp_top := arena_len(code)
+    // dec r8 (`49 FF C8`)
+    out_push_u8(inout code, 0x49); out_push_u8(inout code, 0xFF); out_push_u8(inout code, 0xC8)
+    // xor edx, edx (`31 D2`); div rcx (`48 F7 F1`)
+    out_push_u8(inout code, 0x31); out_push_u8(inout code, 0xD2)
+    out_push_u8(inout code, 0x48); out_push_u8(inout code, 0xF7); out_push_u8(inout code, 0xF1)
+    // add dl, 48 (`80 C2 30`); mov [r8], dl (`41 88 10`)
+    out_push_u8(inout code, 0x80); out_push_u8(inout code, 0xC2); out_push_u8(inout code, 48)
+    out_push_u8(inout code, 0x41); out_push_u8(inout code, 0x88); out_push_u8(inout code, 0x10)
+    // test rax, rax (`48 85 C0`); jne lp_top (`0F 85 rel32`)
+    out_push_u8(inout code, 0x48); out_push_u8(inout code, 0x85); out_push_u8(inout code, 0xC0)
+    out_push_u8(inout code, 0x0F); out_push_u8(inout code, 0x85)
+    next_after_jne := arena_len(code) + 4
+    out_push_u32_le(inout code, lp_top - next_after_jne)
+    // test r9, r9 (`4D 85 C9`); je +7 (`74 07`)
+    out_push_u8(inout code, 0x4D); out_push_u8(inout code, 0x85); out_push_u8(inout code, 0xC9)
+    out_push_u8(inout code, 0x74); out_push_u8(inout code, 7)
+    // dec r8 (`49 FF C8`); mov byte [r8], 45 ('-') (`41 C6 00 2D`)
+    out_push_u8(inout code, 0x49); out_push_u8(inout code, 0xFF); out_push_u8(inout code, 0xC8)
+    out_push_u8(inout code, 0x41); out_push_u8(inout code, 0xC6); out_push_u8(inout code, 0x00); out_push_u8(inout code, 45)
+    // rdx = (rsp + 48) - r8; rsi = r8; rdi = 1; rax = 1 (SYS_write); syscall
+    out_push_u8(inout code, 0x48); out_push_u8(inout code, 0x8D); out_push_u8(inout code, 0x54); out_push_u8(inout code, 0x24); out_push_u8(inout code, 48)
+    out_push_u8(inout code, 0x4C); out_push_u8(inout code, 0x29); out_push_u8(inout code, 0xC2) // sub rdx, r8
+    x64_emit_mov_rr(inout code, 6, 8) // mov rsi, r8
+    x64_emit_mov_imm64(inout code, 7, 1) // mov edi, 1
+    x64_emit_mov_imm64(inout code, 0, 1) // mov eax, 1
+    out_push_u8(inout code, 0x0F); out_push_u8(inout code, 0x05) // syscall
+    out_push_u8(inout code, 0xC9) // leave
+    out_push_u8(inout code, 0xC3) // ret
+}
+
+fn compile_ir_to_x86_64(inout ctx: ~Arena, inout src: ~Arena, is_pe: i64, inout code: ~Arena) -> i64 {
+    arena_reset(inout code)
+    mut rodata := arena_new(32768); defer arena_free(take rodata)
+    mut fn_hashes := arena_new(1024); defer arena_free(take fn_hashes)
+    mut fn_offs := arena_new(1024); defer arena_free(take fn_offs)
+    mut call_disp_offs := arena_new(32768); defer arena_free(take call_disp_offs)
+    mut call_targets := arena_new(32768); defer arena_free(take call_targets)
+    mut ro_disp_offs := arena_new(8192); defer arena_free(take ro_disp_offs)
+    mut ro_targets := arena_new(8192); defer arena_free(take ro_targets)
+
+    // Entry stub at offset 0
+    if is_pe == 1 {
+        // Windows x64 entry: `sub rsp, 40; call main; add rsp, 40; ret`
+        out_push_u8(inout code, 0x48); out_push_u8(inout code, 0x83); out_push_u8(inout code, 0xEC); out_push_u8(inout code, 40)
+        out_push_u8(inout code, 0xE8)
+        arena_push(inout call_disp_offs, arena_len(code))
+        arena_push(inout call_targets, H_MAIN)
+        out_push_u32_le(inout code, 0)
+        out_push_u8(inout code, 0x48); out_push_u8(inout code, 0x83); out_push_u8(inout code, 0xC4); out_push_u8(inout code, 40)
+        out_push_u8(inout code, 0xC3)
+    } else {
+        // Linux x86_64 `_start`: `call main; mov rdi, rax; mov eax, 60; syscall`
+        out_push_u8(inout code, 0xE8)
+        arena_push(inout call_disp_offs, arena_len(code))
+        arena_push(inout call_targets, H_MAIN)
+        out_push_u32_le(inout code, 0)
+        out_push_u8(inout code, 0x48); out_push_u8(inout code, 0x89); out_push_u8(inout code, 0xC7)
+        out_push_u8(inout code, 0xB8); out_push_u32_le(inout code, 60)
+        out_push_u8(inout code, 0x0F); out_push_u8(inout code, 0x05)
+    }
+
+    // Check if `print_i64` helper is needed
+    mut has_print_i64: i64 = 0
+    total_ops := arena_get(ctx, CTX_IR_OP_CNT)
+    mut so: i64 = 0
+    while so < total_ops {
+        if ir_op_code(inout ctx, so) == OP_CALL {
+            if ir_extra_get(inout ctx, ir_op_a(inout ctx, so)) == H_PRINT_I64 {
+                has_print_i64 = 1
+            }
+        }
+        so += 1
+    }
+    if has_print_i64 == 1 && is_pe == 0 {
+        arena_push(inout fn_hashes, H_PRINT_I64_HELPER)
+        arena_push(inout fn_offs, arena_len(code))
+        x64_emit_print_i64_helper(inout code)
+    }
+
+    mut lbl_offs := arena_new(4096); defer arena_free(take lbl_offs)
+    mut br_disp_offs := arena_new(8192); defer arena_free(take br_disp_offs)
+    mut br_lbls := arena_new(8192); defer arena_free(take br_lbls)
+
+    mut has_main: i64 = 0
+    ir_fn_cnt := arena_get(ctx, CTX_IR_FN_CNT)
+    mut fi: i64 = 0
+    while fi < ir_fn_cnt {
+        ibase := BASE_IR_FN + fi * 8
+        fn_h := arena_get(ctx, ibase + 0)
+        ret_irt := arena_get(ctx, ibase + 2)
+        ps_pack := arena_get(ctx, ibase + 3)
+        num_slots := ps_pack & 0xFFFF
+        op_start := arena_get(ctx, ibase + 4)
+        op_end := arena_get(ctx, ibase + 5)
+        la_pack := arena_get(ctx, ibase + 6)
+        num_lbls := la_pack >> 32
+        arena_qw := la_pack & 0xFFFFFFFF
+        fl_pack := arena_get(ctx, ibase + 7)
+        max_stk_lim := (fl_pack >> 16) & 0xFFFFFFFF
+        flags := fl_pack & 0xFFFF
+
+        if (flags & ATTR_SHADER) == 0 {
+            arena_push(inout fn_hashes, fn_h)
+            arena_push(inout fn_offs, arena_len(code))
+            if fn_h == H_MAIN { has_main = 1 }
+
+            num_ops := op_end - op_start
+            total_qw := num_slots + num_ops + arena_qw
+            frame_bytes := ((total_qw + 1) / 2) * 16
+            if max_stk_lim > 0 && (frame_bytes + 16) > max_stk_lim {
+                ctx_emit_diag(inout ctx, 414)
+            }
+            region_base_neg := -(total_qw * 8)
+
+            // Prologue: `push rbp; mov rbp, rsp; sub rsp, frame_bytes`
+            out_push_u8(inout code, 0x55)
+            out_push_u8(inout code, 0x48); out_push_u8(inout code, 0x89); out_push_u8(inout code, 0xE5)
+            if frame_bytes > 0 {
+                out_push_u8(inout code, 0x48); out_push_u8(inout code, 0x81); out_push_u8(inout code, 0xEC)
+                out_push_u32_le(inout code, frame_bytes)
+            }
+
+            arena_reset(inout lbl_offs)
+            mut li: i64 = 0
+            while li <= num_lbls { arena_push(inout lbl_offs, 0); li += 1 }
+            arena_reset(inout br_disp_offs)
+            arena_reset(inout br_lbls)
+
+            mut oi := op_start
+            while oi < op_end {
+                v_rel := oi - op_start
+                v_disp := -((1 + num_slots + v_rel) * 8)
+                opc := ir_op_code(inout ctx, oi)
+                oty := ir_op_ty(inout ctx, oi)
+                oa := ir_op_a(inout ctx, oi)
+                ob := ir_op_b(inout ctx, oi)
+
+                if opc == OP_PARAM {
+                    if oa < 6 {
+                        x64_emit_store_rbp(inout code, x64_arg_reg(oa), v_disp)
+                    } else if oa < 8 {
+                        // Stack args 6, 7 at `[rbp + 16]`, `[rbp + 24]`
+                        x64_emit_load_rbp(inout code, 0, 16 + (oa - 6) * 8)
+                        x64_emit_store_rbp(inout code, 0, v_disp)
+                    }
+                } else if opc == OP_CONST_INT || opc == OP_CONST_FLOAT {
+                    x64_emit_mov_imm64(inout code, 0, ir_extra_get(inout ctx, oa))
+                    x64_emit_store_rbp(inout code, 0, v_disp)
+                } else if opc == OP_CONST_BOOL {
+                    x64_emit_mov_imm64(inout code, 0, oa)
+                    x64_emit_store_rbp(inout code, 0, v_disp)
+                } else if opc == OP_CONST_STR {
+                    roff := arena_len(rodata)
+                    out_push_src_span(inout rodata, inout src, ir_extra_get(inout ctx, oa))
+                    out_push_u8(inout rodata, 0)
+                    // `lea rax, [rip + disp32]` (`48 8D 05 <disp32>`)
+                    out_push_u8(inout code, 0x48); out_push_u8(inout code, 0x8D); out_push_u8(inout code, 0x05)
+                    arena_push(inout ro_disp_offs, arena_len(code))
+                    arena_push(inout ro_targets, roff)
+                    out_push_u32_le(inout code, 0)
+                    x64_emit_store_rbp(inout code, 0, v_disp)
+                } else if opc == OP_STORE_SLOT {
+                    b_disp := -((1 + num_slots + (ob - op_start)) * 8)
+                    s_disp := -((1 + oa) * 8)
+                    x64_emit_load_rbp(inout code, 0, b_disp)
+                    x64_emit_store_rbp(inout code, 0, s_disp)
+                } else if opc == OP_LOAD_SLOT {
+                    s_disp := -((1 + oa) * 8)
+                    x64_emit_load_rbp(inout code, 0, s_disp)
+                    x64_emit_store_rbp(inout code, 0, v_disp)
+                } else if opc == OP_NEG {
+                    x64_emit_load_rbp(inout code, 0, -((1 + num_slots + (oa - op_start)) * 8))
+                    if oty == IR_F64 {
+                        x64_emit_mov_imm64(inout code, 1, 1 << 63)
+                        out_push_u8(inout code, 0x48); out_push_u8(inout code, 0x31); out_push_u8(inout code, 0xC8) // xor rax, rcx
+                    } else {
+                        out_push_u8(inout code, 0x48); out_push_u8(inout code, 0xF7); out_push_u8(inout code, 0xD8) // neg rax
+                    }
+                    x64_emit_store_rbp(inout code, 0, v_disp)
+                } else if opc == OP_NOT {
+                    x64_emit_load_rbp(inout code, 0, -((1 + num_slots + (oa - op_start)) * 8))
+                    x64_emit_mov_imm64(inout code, 2, 0) // mov edx, 0
+                    out_push_u8(inout code, 0x48); out_push_u8(inout code, 0x85); out_push_u8(inout code, 0xC0) // test rax, rax
+                    out_push_u8(inout code, 0x0F); out_push_u8(inout code, 0x94); out_push_u8(inout code, 0xC2) // sete dl
+                    x64_emit_mov_rr(inout code, 0, 2)
+                    x64_emit_store_rbp(inout code, 0, v_disp)
+                } else if opc >= OP_ADD && opc <= OP_SHR {
+                    x64_emit_load_rbp(inout code, 0, -((1 + num_slots + (oa - op_start)) * 8))
+                    x64_emit_load_rbp(inout code, 1, -((1 + num_slots + (ob - op_start)) * 8))
+                    is_f := ir_op_ty(inout ctx, oa) == IR_F64 || ir_op_ty(inout ctx, ob) == IR_F64
+                    if is_f {
+                        // movq xmm0, rax (`66 48 0F 6E C0`); movq xmm1, rcx (`66 48 0F 6E C9`)
+                        out_push_u8(inout code, 0x66); out_push_u8(inout code, 0x48); out_push_u8(inout code, 0x0F); out_push_u8(inout code, 0x6E); out_push_u8(inout code, 0xC0)
+                        out_push_u8(inout code, 0x66); out_push_u8(inout code, 0x48); out_push_u8(inout code, 0x0F); out_push_u8(inout code, 0x6E); out_push_u8(inout code, 0xC9)
+                        if opc >= OP_ADD && opc <= OP_DIV {
+                            mut sse_op: i64 = 0x58
+                            if opc == OP_SUB { sse_op = 0x5C }
+                            else if opc == OP_MUL { sse_op = 0x59 }
+                            else if opc == OP_DIV { sse_op = 0x5E }
+                            out_push_u8(inout code, 0xF2); out_push_u8(inout code, 0x0F); out_push_u8(inout code, sse_op); out_push_u8(inout code, 0xC1)
+                            out_push_u8(inout code, 0x66); out_push_u8(inout code, 0x48); out_push_u8(inout code, 0x0F); out_push_u8(inout code, 0x7E); out_push_u8(inout code, 0xC0)
+                        } else {
+                            x64_emit_mov_imm64(inout code, 2, 0) // rdx = 0
+                            x64_emit_mov_imm64(inout code, 1, 0) // rcx = 0
+                            if opc == OP_EQ {
+                                out_push_u8(inout code, 0x66); out_push_u8(inout code, 0x0F); out_push_u8(inout code, 0x2E); out_push_u8(inout code, 0xC1)
+                                out_push_u8(inout code, 0x0F); out_push_u8(inout code, 0x94); out_push_u8(inout code, 0xC2) // sete dl
+                                out_push_u8(inout code, 0x0F); out_push_u8(inout code, 0x9B); out_push_u8(inout code, 0xC1) // setnp cl
+                                out_push_u8(inout code, 0x20); out_push_u8(inout code, 0xCA)                                 // and dl, cl
+                            } else if opc == OP_NEQ {
+                                out_push_u8(inout code, 0x66); out_push_u8(inout code, 0x0F); out_push_u8(inout code, 0x2E); out_push_u8(inout code, 0xC1)
+                                out_push_u8(inout code, 0x0F); out_push_u8(inout code, 0x95); out_push_u8(inout code, 0xC2) // setne dl
+                                out_push_u8(inout code, 0x0F); out_push_u8(inout code, 0x9A); out_push_u8(inout code, 0xC1) // setp cl
+                                out_push_u8(inout code, 0x08); out_push_u8(inout code, 0xCA)                                 // or dl, cl
+                            } else if opc == OP_GT {
+                                out_push_u8(inout code, 0x66); out_push_u8(inout code, 0x0F); out_push_u8(inout code, 0x2E); out_push_u8(inout code, 0xC1)
+                                out_push_u8(inout code, 0x0F); out_push_u8(inout code, 0x97); out_push_u8(inout code, 0xC2) // seta dl
+                            } else if opc == OP_GE {
+                                out_push_u8(inout code, 0x66); out_push_u8(inout code, 0x0F); out_push_u8(inout code, 0x2E); out_push_u8(inout code, 0xC1)
+                                out_push_u8(inout code, 0x0F); out_push_u8(inout code, 0x93); out_push_u8(inout code, 0xC2) // setae dl
+                            } else if opc == OP_LT {
+                                out_push_u8(inout code, 0x66); out_push_u8(inout code, 0x0F); out_push_u8(inout code, 0x2E); out_push_u8(inout code, 0xC8) // ucomisd xmm1, xmm0
+                                out_push_u8(inout code, 0x0F); out_push_u8(inout code, 0x97); out_push_u8(inout code, 0xC2) // seta dl
+                            } else {
+                                out_push_u8(inout code, 0x66); out_push_u8(inout code, 0x0F); out_push_u8(inout code, 0x2E); out_push_u8(inout code, 0xC8) // ucomisd xmm1, xmm0
+                                out_push_u8(inout code, 0x0F); out_push_u8(inout code, 0x93); out_push_u8(inout code, 0xC2) // setae dl
+                            }
+                            x64_emit_mov_rr(inout code, 0, 2)
+                        }
+                    } else if opc == OP_ADD {
+                        out_push_u8(inout code, 0x48); out_push_u8(inout code, 0x01); out_push_u8(inout code, 0xC8)
+                    } else if opc == OP_SUB {
+                        out_push_u8(inout code, 0x48); out_push_u8(inout code, 0x29); out_push_u8(inout code, 0xC8)
+                    } else if opc == OP_MUL {
+                        out_push_u8(inout code, 0x48); out_push_u8(inout code, 0x0F); out_push_u8(inout code, 0xAF); out_push_u8(inout code, 0xC1)
+                    } else if opc == OP_DIV || opc == OP_REM {
+                        out_push_u8(inout code, 0x48); out_push_u8(inout code, 0x99) // cqo
+                        out_push_u8(inout code, 0x48); out_push_u8(inout code, 0xF7); out_push_u8(inout code, 0xF9) // idiv rcx
+                        if opc == OP_REM { x64_emit_mov_rr(inout code, 0, 2) }
+                    } else if opc == OP_BITAND {
+                        out_push_u8(inout code, 0x48); out_push_u8(inout code, 0x21); out_push_u8(inout code, 0xC8)
+                    } else if opc == OP_BITOR {
+                        out_push_u8(inout code, 0x48); out_push_u8(inout code, 0x09); out_push_u8(inout code, 0xC8)
+                    } else if opc == OP_BITXOR {
+                        out_push_u8(inout code, 0x48); out_push_u8(inout code, 0x31); out_push_u8(inout code, 0xC8)
+                    } else if opc == OP_SHL {
+                        out_push_u8(inout code, 0x48); out_push_u8(inout code, 0xD3); out_push_u8(inout code, 0xE0)
+                    } else if opc == OP_SHR {
+                        out_push_u8(inout code, 0x48); out_push_u8(inout code, 0xD3); out_push_u8(inout code, 0xE8)
+                    } else {
+                        x64_emit_mov_imm64(inout code, 2, 0) // mov edx, 0 (before cmp!)
+                        out_push_u8(inout code, 0x48); out_push_u8(inout code, 0x39); out_push_u8(inout code, 0xC8) // cmp rax, rcx
+                        mut cc: i64 = 0x4
+                        if opc == OP_NEQ { cc = 0x5 }
+                        else if opc == OP_LT { cc = 0xC }
+                        else if opc == OP_GE { cc = 0xD }
+                        else if opc == OP_LE { cc = 0xE }
+                        else if opc == OP_GT { cc = 0xF }
+                        out_push_u8(inout code, 0x0F); out_push_u8(inout code, 0x90 | cc); out_push_u8(inout code, 0xC2)
+                        x64_emit_mov_rr(inout code, 0, 2)
+                    }
+                    x64_emit_store_rbp(inout code, 0, v_disp)
+                } else if opc == OP_ARENA_NEW {
+                    data_disp := region_base_neg + (ob + 2) * 8
+                    x64_emit_lea_rbp(inout code, 0, data_disp)
+                    x64_emit_mov_imm64(inout code, 1, 0)
+                    out_push_u8(inout code, 0x48); out_push_u8(inout code, 0x89); out_push_u8(inout code, 0x48); out_push_u8(inout code, 0xF0) // mov [rax-16], rcx
+                    x64_emit_mov_imm64(inout code, 1, oa)
+                    out_push_u8(inout code, 0x48); out_push_u8(inout code, 0x89); out_push_u8(inout code, 0x48); out_push_u8(inout code, 0xF8) // mov [rax-8], rcx
+                    x64_emit_store_rbp(inout code, 0, v_disp)
+                } else if opc == OP_ARRAY_ADDR {
+                    arr_disp := region_base_neg + ob * 8
+                    x64_emit_lea_rbp(inout code, 0, arr_disp)
+                    x64_emit_store_rbp(inout code, 0, v_disp)
+                } else if opc == OP_MEM_LOAD {
+                    x64_emit_load_rbp(inout code, 0, -((1 + num_slots + (oa - op_start)) * 8))
+                    x64_emit_load_rbp(inout code, 1, -((1 + num_slots + (ob - op_start)) * 8))
+                    out_push_u8(inout code, 0x48); out_push_u8(inout code, 0x8B); out_push_u8(inout code, 0x04); out_push_u8(inout code, 0xC8) // mov rax, [rax + rcx*8]
+                    x64_emit_store_rbp(inout code, 0, v_disp)
+                } else if opc == OP_MEM_STORE {
+                    idx_op := ir_extra_get(inout ctx, ob)
+                    val_op := ir_extra_get(inout ctx, ob + 1)
+                    x64_emit_load_rbp(inout code, 0, -((1 + num_slots + (oa - op_start)) * 8))
+                    x64_emit_load_rbp(inout code, 1, -((1 + num_slots + (idx_op - op_start)) * 8))
+                    x64_emit_load_rbp(inout code, 2, -((1 + num_slots + (val_op - op_start)) * 8))
+                    out_push_u8(inout code, 0x48); out_push_u8(inout code, 0x89); out_push_u8(inout code, 0x14); out_push_u8(inout code, 0xC8) // mov [rax + rcx*8], rdx
+                } else if opc == OP_LABEL {
+                    if oa < arena_len(lbl_offs) {
+                        arena_set(inout lbl_offs, oa, arena_len(code))
+                    }
+                } else if opc == OP_JUMP {
+                    out_push_u8(inout code, 0xE9)
+                    arena_push(inout br_disp_offs, arena_len(code))
+                    arena_push(inout br_lbls, oa)
+                    out_push_u32_le(inout code, 0)
+                } else if opc == OP_BRZ {
+                    x64_emit_load_rbp(inout code, 0, -((1 + num_slots + (oa - op_start)) * 8))
+                    out_push_u8(inout code, 0x48); out_push_u8(inout code, 0x85); out_push_u8(inout code, 0xC0) // test rax, rax
+                    out_push_u8(inout code, 0x0F); out_push_u8(inout code, 0x84) // je rel32
+                    arena_push(inout br_disp_offs, arena_len(code))
+                    arena_push(inout br_lbls, ob)
+                    out_push_u32_le(inout code, 0)
+                } else if opc == OP_RET {
+                    x64_emit_load_rbp(inout code, 0, -((1 + num_slots + (oa - op_start)) * 8))
+                    if ret_irt == IR_F64 {
+                        out_push_u8(inout code, 0x66); out_push_u8(inout code, 0x48); out_push_u8(inout code, 0x0F); out_push_u8(inout code, 0x6E); out_push_u8(inout code, 0xC0)
+                    }
+                    out_push_u8(inout code, 0xC9) // leave
+                    out_push_u8(inout code, 0xC3) // ret
+                } else if opc == OP_RET_VOID {
+                    x64_emit_mov_imm64(inout code, 0, 0)
+                    out_push_u8(inout code, 0xC9)
+                    out_push_u8(inout code, 0xC3)
+                } else if opc == OP_CALL {
+                    ch := ir_extra_get(inout ctx, oa)
+                    acnt := ob
+
+                    if ch == H_ARENA_PUSH && acnt == 2 {
+                        a0 := ir_extra_get(inout ctx, oa + 1)
+                        a1 := ir_extra_get(inout ctx, oa + 2)
+                        x64_emit_load_rbp(inout code, 0, -((1 + num_slots + (a0 - op_start)) * 8))
+                        x64_emit_load_rbp(inout code, 2, -((1 + num_slots + (a1 - op_start)) * 8))
+                        out_push_u8(inout code, 0x48); out_push_u8(inout code, 0x8B); out_push_u8(inout code, 0x48); out_push_u8(inout code, 0xF0) // mov rcx, [rax-16]
+                        out_push_u8(inout code, 0x48); out_push_u8(inout code, 0x89); out_push_u8(inout code, 0x14); out_push_u8(inout code, 0xC8) // mov [rax+rcx*8], rdx
+                        x64_emit_mov_rr(inout code, 2, 1) // rdx = old len
+                        out_push_u8(inout code, 0x48); out_push_u8(inout code, 0x83); out_push_u8(inout code, 0xC1); out_push_u8(inout code, 1)    // add rcx, 1
+                        out_push_u8(inout code, 0x48); out_push_u8(inout code, 0x89); out_push_u8(inout code, 0x48); out_push_u8(inout code, 0xF0) // mov [rax-16], rcx
+                        x64_emit_store_rbp(inout code, 2, v_disp)
+                    } else if ch == H_ARENA_GET && acnt == 2 {
+                        a0 := ir_extra_get(inout ctx, oa + 1)
+                        a1 := ir_extra_get(inout ctx, oa + 2)
+                        x64_emit_load_rbp(inout code, 0, -((1 + num_slots + (a0 - op_start)) * 8))
+                        x64_emit_load_rbp(inout code, 1, -((1 + num_slots + (a1 - op_start)) * 8))
+                        out_push_u8(inout code, 0x48); out_push_u8(inout code, 0x8B); out_push_u8(inout code, 0x04); out_push_u8(inout code, 0xC8)
+                        x64_emit_store_rbp(inout code, 0, v_disp)
+                    } else if ch == H_ARENA_SET && acnt == 3 {
+                        a0 := ir_extra_get(inout ctx, oa + 1)
+                        a1 := ir_extra_get(inout ctx, oa + 2)
+                        a2 := ir_extra_get(inout ctx, oa + 3)
+                        x64_emit_load_rbp(inout code, 0, -((1 + num_slots + (a0 - op_start)) * 8))
+                        x64_emit_load_rbp(inout code, 1, -((1 + num_slots + (a1 - op_start)) * 8))
+                        x64_emit_load_rbp(inout code, 2, -((1 + num_slots + (a2 - op_start)) * 8))
+                        out_push_u8(inout code, 0x48); out_push_u8(inout code, 0x89); out_push_u8(inout code, 0x14); out_push_u8(inout code, 0xC8)
+                    } else if ch == H_ARENA_LEN && acnt == 1 {
+                        a0 := ir_extra_get(inout ctx, oa + 1)
+                        x64_emit_load_rbp(inout code, 0, -((1 + num_slots + (a0 - op_start)) * 8))
+                        out_push_u8(inout code, 0x48); out_push_u8(inout code, 0x8B); out_push_u8(inout code, 0x40); out_push_u8(inout code, 0xF0) // mov rax, [rax-16]
+                        x64_emit_store_rbp(inout code, 0, v_disp)
+                    } else if ch == H_ARENA_CAP && acnt == 1 {
+                        a0 := ir_extra_get(inout ctx, oa + 1)
+                        x64_emit_load_rbp(inout code, 0, -((1 + num_slots + (a0 - op_start)) * 8))
+                        out_push_u8(inout code, 0x48); out_push_u8(inout code, 0x8B); out_push_u8(inout code, 0x40); out_push_u8(inout code, 0xF8) // mov rax, [rax-8]
+                        x64_emit_store_rbp(inout code, 0, v_disp)
+                    } else if ch == H_ARENA_RESET && acnt == 1 {
+                        a0 := ir_extra_get(inout ctx, oa + 1)
+                        x64_emit_load_rbp(inout code, 0, -((1 + num_slots + (a0 - op_start)) * 8))
+                        x64_emit_mov_imm64(inout code, 1, 0)
+                        out_push_u8(inout code, 0x48); out_push_u8(inout code, 0x89); out_push_u8(inout code, 0x48); out_push_u8(inout code, 0xF0)
+                    } else if ch == H_I64_TO_F64 && acnt == 1 {
+                        a0 := ir_extra_get(inout ctx, oa + 1)
+                        x64_emit_load_rbp(inout code, 0, -((1 + num_slots + (a0 - op_start)) * 8))
+                        out_push_u8(inout code, 0xF2); out_push_u8(inout code, 0x48); out_push_u8(inout code, 0x0F); out_push_u8(inout code, 0x2A); out_push_u8(inout code, 0xC0)
+                        out_push_u8(inout code, 0x66); out_push_u8(inout code, 0x48); out_push_u8(inout code, 0x0F); out_push_u8(inout code, 0x7E); out_push_u8(inout code, 0xC0)
+                        x64_emit_store_rbp(inout code, 0, v_disp)
+                    } else if ch == H_F64_TO_I64 && acnt == 1 {
+                        a0 := ir_extra_get(inout ctx, oa + 1)
+                        x64_emit_load_rbp(inout code, 0, -((1 + num_slots + (a0 - op_start)) * 8))
+                        out_push_u8(inout code, 0x66); out_push_u8(inout code, 0x48); out_push_u8(inout code, 0x0F); out_push_u8(inout code, 0x6E); out_push_u8(inout code, 0xC0)
+                        out_push_u8(inout code, 0xF2); out_push_u8(inout code, 0x48); out_push_u8(inout code, 0x0F); out_push_u8(inout code, 0x2C); out_push_u8(inout code, 0xC0)
+                        x64_emit_store_rbp(inout code, 0, v_disp)
+                    } else if ch == H_CLAMP_I64 && acnt == 3 {
+                        a0 := ir_extra_get(inout ctx, oa + 1)
+                        a1 := ir_extra_get(inout ctx, oa + 2)
+                        a2 := ir_extra_get(inout ctx, oa + 3)
+                        x64_emit_load_rbp(inout code, 0, -((1 + num_slots + (a0 - op_start)) * 8))
+                        x64_emit_load_rbp(inout code, 1, -((1 + num_slots + (a1 - op_start)) * 8))
+                        x64_emit_load_rbp(inout code, 2, -((1 + num_slots + (a2 - op_start)) * 8))
+                        out_push_u8(inout code, 0x48); out_push_u8(inout code, 0x39); out_push_u8(inout code, 0xC8) // cmp rax, rcx
+                        out_push_u8(inout code, 0x48); out_push_u8(inout code, 0x0F); out_push_u8(inout code, 0x4C); out_push_u8(inout code, 0xC1) // cmovl rax, rcx
+                        out_push_u8(inout code, 0x48); out_push_u8(inout code, 0x39); out_push_u8(inout code, 0xD0) // cmp rax, rdx
+                        out_push_u8(inout code, 0x48); out_push_u8(inout code, 0x0F); out_push_u8(inout code, 0x4F); out_push_u8(inout code, 0xC2) // cmovg rax, rdx
+                        x64_emit_store_rbp(inout code, 0, v_disp)
+                    } else if ch == H_PRINT_I64 && acnt == 1 && is_pe == 0 {
+                        a0 := ir_extra_get(inout ctx, oa + 1)
+                        x64_emit_load_rbp(inout code, 7, -((1 + num_slots + (a0 - op_start)) * 8))
+                        out_push_u8(inout code, 0xE8)
+                        arena_push(inout call_disp_offs, arena_len(code))
+                        arena_push(inout call_targets, H_PRINT_I64_HELPER)
+                        out_push_u32_le(inout code, 0)
+                    } else if ch == H_PRINT_STR && acnt == 1 && is_pe == 0 {
+                        a0 := ir_extra_get(inout ctx, oa + 1)
+                        x64_emit_load_rbp(inout code, 6, -((1 + num_slots + (a0 - op_start)) * 8)) // rsi = str
+                        x64_emit_mov_imm64(inout code, 2, 0) // rdx = len = 0
+                        sl_top := arena_len(code)
+                        // movzx eax, byte [rsi + rdx] (`48 0F B6 04 16`)
+                        out_push_u8(inout code, 0x48); out_push_u8(inout code, 0x0F); out_push_u8(inout code, 0xB6); out_push_u8(inout code, 0x04); out_push_u8(inout code, 0x16)
+                        out_push_u8(inout code, 0x48); out_push_u8(inout code, 0x85); out_push_u8(inout code, 0xC0) // test rax, rax
+                        out_push_u8(inout code, 0x74); out_push_u8(inout code, 6) // je +6
+                        out_push_u8(inout code, 0x48); out_push_u8(inout code, 0x83); out_push_u8(inout code, 0xC2); out_push_u8(inout code, 1) // add rdx, 1
+                        out_push_u8(inout code, 0x75); out_push_u8(inout code, (sl_top - (arena_len(code) + 2)) & 0xFF)
+                        x64_emit_mov_imm64(inout code, 7, 1) // rdi = 1
+                        x64_emit_mov_imm64(inout code, 0, 1) // rax = 1 (SYS_write)
+                        out_push_u8(inout code, 0x0F); out_push_u8(inout code, 0x05)
+                        // Write '\n'
+                        out_push_u8(inout code, 0x48); out_push_u8(inout code, 0x83); out_push_u8(inout code, 0xEC); out_push_u8(inout code, 16)
+                        out_push_u8(inout code, 0xC6); out_push_u8(inout code, 0x04); out_push_u8(inout code, 0x24); out_push_u8(inout code, 10)
+                        x64_emit_mov_imm64(inout code, 7, 1)
+                        x64_emit_mov_rr(inout code, 6, 4) // mov rsi, rsp
+                        x64_emit_mov_imm64(inout code, 2, 1)
+                        x64_emit_mov_imm64(inout code, 0, 1)
+                        out_push_u8(inout code, 0x0F); out_push_u8(inout code, 0x05)
+                        out_push_u8(inout code, 0x48); out_push_u8(inout code, 0x83); out_push_u8(inout code, 0xC4); out_push_u8(inout code, 16)
+                    } else {
+                        // Inter-procedural call: up to 6 args in rdi, rsi, rdx, rcx, r8, r9 (+ args 6,7 pushed on stack!)
+                        mut stk_pushed: i64 = 0
+                        if acnt > 6 {
+                            out_push_u8(inout code, 0x48); out_push_u8(inout code, 0x83); out_push_u8(inout code, 0xEC); out_push_u8(inout code, 16)
+                            stk_pushed = 16
+                            if acnt >= 7 {
+                                a6 := ir_extra_get(inout ctx, oa + 7)
+                                x64_emit_load_rbp(inout code, 0, -((1 + num_slots + (a6 - op_start)) * 8))
+                                out_push_u8(inout code, 0x48); out_push_u8(inout code, 0x89); out_push_u8(inout code, 0x04); out_push_u8(inout code, 0x24)
+                            }
+                            if acnt >= 8 {
+                                a7 := ir_extra_get(inout ctx, oa + 8)
+                                x64_emit_load_rbp(inout code, 0, -((1 + num_slots + (a7 - op_start)) * 8))
+                                out_push_u8(inout code, 0x48); out_push_u8(inout code, 0x89); out_push_u8(inout code, 0x44); out_push_u8(inout code, 0x24); out_push_u8(inout code, 8)
+                            }
+                        }
+                        mut ai: i64 = 0
+                        while ai < acnt && ai < 6 {
+                            arg_op := ir_extra_get(inout ctx, oa + 1 + ai)
+                            x64_emit_load_rbp(inout code, x64_arg_reg(ai), -((1 + num_slots + (arg_op - op_start)) * 8))
+                            ai += 1
+                        }
+                        out_push_u8(inout code, 0xE8)
+                        arena_push(inout call_disp_offs, arena_len(code))
+                        arena_push(inout call_targets, ch)
+                        out_push_u32_le(inout code, 0)
+                        if stk_pushed > 0 {
+                            out_push_u8(inout code, 0x48); out_push_u8(inout code, 0x83); out_push_u8(inout code, 0xC4); out_push_u8(inout code, 16)
+                        }
+                        x64_emit_store_rbp(inout code, 0, v_disp)
+                    }
+                }
+                oi += 1
+            }
+
+            // Backpatch intra-function rel32 branches
+            mut bi: i64 = 0
+            while bi < arena_len(br_disp_offs) {
+                doff := arena_get(br_disp_offs, bi)
+                tlbl := arena_get(br_lbls, bi)
+                toff := arena_get(lbl_offs, tlbl)
+                out_patch_u32_le(inout code, doff, toff - (doff + 4))
+                bi += 1
+            }
+        }
+        fi += 1
+    }
+
+    if has_main == 0 { return -1 }
+
+    rodata_base := arena_len(code)
+    mut ri: i64 = 0
+    while ri < arena_len(rodata) {
+        out_push_u8(inout code, arena_get(rodata, ri))
+        ri += 1
+    }
+
+    // Backpatch `call rel32`
+    mut ci: i64 = 0
+    while ci < arena_len(call_disp_offs) {
+        doff := arena_get(call_disp_offs, ci)
+        th := arena_get(call_targets, ci)
+        mut toff: i64 = -1
+        mut fk: i64 = 0
+        while fk < arena_len(fn_hashes) {
+            if arena_get(fn_hashes, fk) == th {
+                toff = arena_get(fn_offs, fk)
+                break
+            }
+            fk += 1
+        }
+        if toff >= 0 {
+            out_patch_u32_le(inout code, doff, toff - (doff + 4))
+        }
+        ci += 1
+    }
+
+    // Backpatch `lea rax, [rip + disp32]` rodata references
+    mut si: i64 = 0
+    while si < arena_len(ro_disp_offs) {
+        doff := arena_get(ro_disp_offs, si)
+        roff := arena_get(ro_targets, si)
+        out_patch_u32_le(inout code, doff, (rodata_base + roff) - (doff + 4))
+        si += 1
+    }
+
+    return arena_len(code)
+}
+
+fn emit_linux_x86_64_elf_out(inout ctx: ~Arena, inout src: ~Arena, inout out: ~Arena) -> i64 {
+    mut text := arena_new(262144); defer arena_free(take text)
+    tlen := compile_ir_to_x86_64(inout ctx, inout src, 0, inout text)
+    if tlen < 0 || arena_get(ctx, CTX_DIAG_CODE) != 0 { return -1 }
+
+    total_sz := 120 + tlen
+    arena_reset(inout out)
+    // ELF64 Header (64 bytes, `EM_X86_64 = 62`, `e_entry = 0x400078`)
+    out_push_u32_le(inout out, 0x464C457F)
+    out_push_u32_le(inout out, 0x00010102)
+    out_push_u64_le(inout out, 0)
+    out_push_u16_le(inout out, 2)  // ET_EXEC
+    out_push_u16_le(inout out, 62) // EM_X86_64
+    out_push_u32_le(inout out, 1)
+    out_push_u64_le(inout out, 0x00400078)
+    out_push_u64_le(inout out, 64)
+    out_push_u64_le(inout out, 0)
+    out_push_u32_le(inout out, 0)
+    out_push_u16_le(inout out, 64)
+    out_push_u16_le(inout out, 56)
+    out_push_u16_le(inout out, 1)
+    out_push_u16_le(inout out, 0)
+    out_push_u16_le(inout out, 0)
+    out_push_u16_le(inout out, 0)
+
+    // PT_LOAD (56 bytes)
+    out_push_u32_le(inout out, 1)
+    out_push_u32_le(inout out, 5) // PF_R | PF_X
+    out_push_u64_le(inout out, 0)
+    out_push_u64_le(inout out, 0x00400000)
+    out_push_u64_le(inout out, 0x00400000)
+    out_push_u64_le(inout out, total_sz)
+    out_push_u64_le(inout out, total_sz)
+    out_push_u64_le(inout out, 0x1000)
+
+    mut i: i64 = 0
+    while i < tlen {
+        out_push_u8(inout out, arena_get(text, i))
+        i += 1
+    }
+    return arena_len(out)
+}
+
+fn emit_windows_x86_64_pe_out(inout ctx: ~Arena, inout src: ~Arena, inout out: ~Arena) -> i64 {
+    mut text := arena_new(262144); defer arena_free(take text)
+    tlen := compile_ir_to_x86_64(inout ctx, inout src, 1, inout text)
+    if tlen < 0 || arena_get(ctx, CTX_DIAG_CODE) != 0 { return -1 }
+
+    file_align: i64 = 0x200
+    sect_align: i64 = 0x1000
+    mut raw_code_sz := ((tlen + file_align - 1) / file_align) * file_align
+    if raw_code_sz < file_align { raw_code_sz = file_align }
+    mut virt_aligned := ((tlen + sect_align - 1) / sect_align) * sect_align
+    if virt_aligned < sect_align { virt_aligned = sect_align }
+    image_sz := sect_align + virt_aligned
+
+    arena_reset(inout out)
+    out_push_zeros(inout out, file_align)
+    // 1. DOS Header ("MZ", e_lfanew = 0x80)
+    arena_set(inout out, 0, 77) // 'M'
+    arena_set(inout out, 1, 90) // 'Z'
+    out_patch_u32_le(inout out, 0x3C, 0x80)
+
+    // 2. PE\0\0 + COFF File Header at 0x80 (24 bytes)
+    arena_set(inout out, 0x80, 80) // 'P'
+    arena_set(inout out, 0x81, 69) // 'E'
+    out_patch_u32_le(inout out, 0x84, 0x00018664) // Machine=0x8664, NumberOfSections=1
+    out_patch_u32_le(inout out, 0x94, 0x002200F0) // SizeOfOptionalHeader=240 (0xF0), Characteristics=0x0022
+
+    // 3. PE32+ Optional Header at 0x98 (240 bytes)
+    opt := 0x98
+    arena_set(inout out, opt + 0, 0x0B); arena_set(inout out, opt + 1, 0x02) // Magic = 0x020B (PE32+)
+    out_patch_u32_le(inout out, opt + 4, raw_code_sz)
+    out_patch_u32_le(inout out, opt + 16, sect_align) // AddressOfEntryPoint = 0x1000
+    out_patch_u32_le(inout out, opt + 20, sect_align) // BaseOfCode = 0x1000
+    out_patch_u32_le(inout out, opt + 24, 0x40000000) // ImageBase = 0x1_4000_0000
+    out_patch_u32_le(inout out, opt + 28, 1)
+    out_patch_u32_le(inout out, opt + 32, sect_align)
+    out_patch_u32_le(inout out, opt + 36, file_align)
+    arena_set(inout out, opt + 40, 6) // MajorOSVersion
+    arena_set(inout out, opt + 48, 6) // MajorSubsystemVersion
+    out_patch_u32_le(inout out, opt + 56, image_sz)
+    out_patch_u32_le(inout out, opt + 60, file_align) // SizeOfHeaders = 0x200
+    arena_set(inout out, opt + 68, 3)                 // Subsystem = WINDOWS_CUI (3)
+    out_patch_u32_le(inout out, opt + 72, 0x00100000) // SizeOfStackReserve = 1 MB
+    out_patch_u32_le(inout out, opt + 80, 0x1000)     // SizeOfStackCommit
+    out_patch_u32_le(inout out, opt + 88, 0x00100000) // SizeOfHeapReserve
+    out_patch_u32_le(inout out, opt + 96, 0x1000)     // SizeOfHeapCommit
+    out_patch_u32_le(inout out, opt + 108, 16)        // NumberOfRvaAndSizes = 16
+
+    // 4. `.text` Section Header at `opt + 240` (`0x188`, 40 bytes)
+    sh := opt + 240
+    arena_set(inout out, sh + 0, 46)  // '.'
+    arena_set(inout out, sh + 1, 116) // 't'
+    arena_set(inout out, sh + 2, 101) // 'e'
+    arena_set(inout out, sh + 3, 120) // 'x'
+    arena_set(inout out, sh + 4, 116) // 't'
+    out_patch_u32_le(inout out, sh + 8, tlen)
+    out_patch_u32_le(inout out, sh + 12, sect_align)
+    out_patch_u32_le(inout out, sh + 16, raw_code_sz)
+    out_patch_u32_le(inout out, sh + 20, file_align)
+    out_patch_u32_le(inout out, sh + 36, 0x60000020)
+
+    // 5. `.text` raw bytes at file offset `0x200`, padded to `raw_code_sz`
+    mut ti: i64 = 0
+    while ti < tlen {
+        out_push_u8(inout out, arena_get(text, ti))
+        ti += 1
+    }
+    out_pad_to(inout out, file_align + raw_code_sz)
+    return arena_len(out)
+}
+
+// =============================================================================
+// PART 2: 64-Bit RISC-V (`RV64IMFD`) Machine Code Emitter & ELF64 / Bare-Metal
+// =============================================================================
+
+fn rv_r(funct7: i64, rs2: i64, rs1: i64, funct3: i64, rd: i64, opc: i64) -> i64 {
+    return <<funct7:7, rs2:5, rs1:5, funct3:3, rd:5, opc:7>>
+}
+
+fn rv_i(imm12: i64, rs1: i64, funct3: i64, rd: i64, opc: i64) -> i64 {
+    return <<imm12:12, rs1:5, funct3:3, rd:5, opc:7>>
+}
+
+fn rv_addi(rd: i64, rs1: i64, imm12: i64) -> i64 {
+    return rv_i(imm12, rs1, 0, rd, 0x13)
+}
+
+fn rv_slli(rd: i64, rs1: i64, sh6: i64) -> i64 {
+    return rv_i(sh6 & 63, rs1, 1, rd, 0x13)
+}
+
+fn rv_sltiu(rd: i64, rs1: i64, imm12: i64) -> i64 {
+    return rv_i(imm12, rs1, 3, rd, 0x13)
+}
+
+fn rv_xori(rd: i64, rs1: i64, imm12: i64) -> i64 {
+    return rv_i(imm12, rs1, 4, rd, 0x13)
+}
+
+fn rv_ld(rd: i64, rs1: i64, imm12: i64) -> i64 {
+    return rv_i(imm12, rs1, 3, rd, 0x03)
+}
+
+fn rv_sd(rs2: i64, rs1: i64, imm12: i64) -> i64 {
+    u := imm12 & 0xFFF
+    return <<(u >> 5):7, rs2:5, rs1:5, 3:3, (u & 31):5, 0x23:7>>
+}
+
+fn rv_sb(rs2: i64, rs1: i64, imm12: i64) -> i64 {
+    u := imm12 & 0xFFF
+    return <<(u >> 5):7, rs2:5, rs1:5, 0:3, (u & 31):5, 0x23:7>>
+}
+
+fn rv_bne(rs1: i64, rs2: i64, off: i64) -> i64 {
+    b12 := (off >> 12) & 1
+    b11 := (off >> 11) & 1
+    b10_5 := (off >> 5) & 0x3F
+    b4_1 := (off >> 1) & 0xF
+    return <<b12:1, b10_5:6, rs2:5, rs1:5, 1:3, b4_1:4, b11:1, 0x63:7>>
+}
+
+fn rv_jal(rd: i64, off: i64) -> i64 {
+    b20 := (off >> 20) & 1
+    b19_12 := (off >> 12) & 0xFF
+    b11 := (off >> 11) & 1
+    b10_1 := (off >> 1) & 0x3FF
+    return <<b20:1, b10_1:10, b11:1, b19_12:8, rd:5, 0x6F:7>>
+}
+
+fn rv_emit_li_t6(inout words: ~Arena, off: i64) {
+    hi20 := ((off + 0x800) >> 12) & 0xFFFFF
+    mut hi_sext := hi20
+    if (hi20 & 0x80000) != 0 { hi_sext = hi20 - 0x100000 }
+    lo12 := off - (hi_sext << 12)
+    arena_push(inout words, (hi20 << 12) | (31 << 7) | 0x37) // lui t6, hi20
+    if lo12 != 0 {
+        arena_push(inout words, rv_addi(31, 31, lo12))
+    }
+}
+
+fn rv_emit_addi_sp(inout words: ~Arena, rd: i64, off: i64) {
+    if off >= -2048 && off <= 2047 {
+        arena_push(inout words, rv_addi(rd, 2, off))
+    } else {
+        rv_emit_li_t6(inout words, off)
+        arena_push(inout words, rv_r(0, 31, 2, 0, rd, 0x33)) // add rd, sp, t6
+    }
+}
+
+fn rv_emit_ld_sp(inout words: ~Arena, rd: i64, off: i64) {
+    if off >= -2048 && off <= 2047 {
+        arena_push(inout words, rv_ld(rd, 2, off))
+    } else {
+        rv_emit_li_t6(inout words, off)
+        arena_push(inout words, rv_r(0, 31, 2, 0, 31, 0x33)) // add t6, sp, t6
+        arena_push(inout words, rv_ld(rd, 31, 0))
+    }
+}
+
+fn rv_emit_sd_sp(inout words: ~Arena, rs: i64, off: i64) {
+    if off >= -2048 && off <= 2047 {
+        arena_push(inout words, rv_sd(rs, 2, off))
+    } else {
+        rv_emit_li_t6(inout words, off)
+        arena_push(inout words, rv_r(0, 31, 2, 0, 31, 0x33))
+        arena_push(inout words, rv_sd(rs, 31, 0))
+    }
+}
+
+fn rv_emit_li(inout words: ~Arena, rd: i64, val: i64) {
+    if val >= -2048 && val <= 2047 {
+        arena_push(inout words, rv_addi(rd, 0, val))
+        return
+    }
+    arena_push(inout words, rv_addi(rd, 0, 0))
+    mut sh: i64 = 55
+    while sh >= 0 {
+        chunk := (val >> sh) & 0x7FF
+        if sh < 55 {
+            arena_push(inout words, rv_slli(rd, rd, 11))
+        }
+        if chunk != 0 {
+            arena_push(inout words, rv_addi(rd, rd, chunk))
+        }
+        sh -= 11
+    }
+}
+
+fn rv_emit_epilogue(inout words: ~Arena, frame_bytes: i64) {
+    arena_push(inout words, rv_ld(1, 2, 0)) // ld ra, 0(sp)
+    arena_push(inout words, rv_ld(8, 2, 8)) // ld s0, 8(sp)
+    rv_emit_addi_sp(inout words, 2, frame_bytes)
+    arena_push(inout words, 0x00008067) // jalr x0, 0(ra)
+}
+
+fn rv_emit_print_i64_helper(inout words: ~Arena) {
+    // `__apsis_print_i64(val: a0/x10)` using Linux RV64 `SYS_write = 64`
+    arena_push(inout words, rv_addi(2, 2, -48))
+    arena_push(inout words, rv_sd(1, 2, 0))
+    arena_push(inout words, rv_addi(6, 2, 47)) // t1(x6) = sp + 47
+    arena_push(inout words, rv_addi(7, 0, 10)) // t2(x7) = '\n'
+    arena_push(inout words, rv_sb(7, 6, 0))
+    arena_push(inout words, rv_addi(28, 0, 0)) // t3(x28) = is_neg = 0
+    // slt t2, a0, x0; beq t2, x0, +12 (3 words)
+    arena_push(inout words, rv_r(0, 0, 10, 2, 7, 0x33))
+    arena_push(inout words, rv_bne(7, 0, 8))
+    arena_push(inout words, rv_jal(0, 12))
+    arena_push(inout words, rv_r(0x20, 10, 0, 0, 10, 0x33)) // sub a0, x0, a0
+    arena_push(inout words, rv_addi(28, 0, 1))
+    arena_push(inout words, rv_addi(29, 0, 10)) // t4(x29) = 10
+    lp_top := arena_len(words)
+    arena_push(inout words, rv_addi(6, 6, -1))
+    arena_push(inout words, rv_r(0x01, 29, 10, 7, 7, 0x33))  // remu t2, a0, t4
+    arena_push(inout words, rv_r(0x01, 29, 10, 5, 10, 0x33)) // divu a0, a0, t4
+    arena_push(inout words, rv_addi(7, 7, 48))
+    arena_push(inout words, rv_sb(7, 6, 0))
+    arena_push(inout words, rv_bne(10, 0, (lp_top - arena_len(words)) * 4))
+    // if is_neg != 0: store '-'
+    arena_push(inout words, rv_bne(28, 0, 8))
+    arena_push(inout words, rv_jal(0, 16))
+    arena_push(inout words, rv_addi(6, 6, -1))
+    arena_push(inout words, rv_addi(7, 0, 45))
+    arena_push(inout words, rv_sb(7, 6, 0))
+    // a2(x12) = (sp + 48) - t1; a1(x11) = t1; a0(x10) = 1; a7(x17) = 64; ecall
+    arena_push(inout words, rv_addi(12, 2, 48))
+    arena_push(inout words, rv_r(0x20, 6, 12, 0, 12, 0x33))
+    arena_push(inout words, rv_addi(11, 6, 0))
+    arena_push(inout words, rv_addi(10, 0, 1))
+    arena_push(inout words, rv_addi(17, 0, 64))
+    arena_push(inout words, 0x00000073) // ecall
+    arena_push(inout words, rv_ld(1, 2, 0))
+    arena_push(inout words, rv_addi(2, 2, 48))
+    arena_push(inout words, 0x00008067) // ret
+}
+
+fn compile_ir_to_rv64(inout ctx: ~Arena, inout src: ~Arena, inout words: ~Arena) -> i64 {
+    arena_reset(inout words)
+    mut fn_hashes := arena_new(1024); defer arena_free(take fn_hashes)
+    mut fn_words := arena_new(1024); defer arena_free(take fn_words)
+    mut call_sites := arena_new(32768); defer arena_free(take call_sites)
+    mut call_targets := arena_new(32768); defer arena_free(take call_targets)
+
+    mut has_print_i64: i64 = 0
+    total_ops := arena_get(ctx, CTX_IR_OP_CNT)
+    mut so: i64 = 0
+    while so < total_ops {
+        if ir_op_code(inout ctx, so) == OP_CALL {
+            if ir_extra_get(inout ctx, ir_op_a(inout ctx, so)) == H_PRINT_I64 {
+                has_print_i64 = 1
+            }
+        }
+        so += 1
+    }
+    if has_print_i64 == 1 {
+        arena_push(inout fn_hashes, H_PRINT_I64_HELPER)
+        arena_push(inout fn_words, arena_len(words))
+        rv_emit_print_i64_helper(inout words)
+    }
+
+    mut lbl_words := arena_new(4096); defer arena_free(take lbl_words)
+    mut br_sites := arena_new(8192); defer arena_free(take br_sites)
+    mut br_lbls := arena_new(8192); defer arena_free(take br_lbls)
+
+    mut main_w: i64 = -1
+    ir_fn_cnt := arena_get(ctx, CTX_IR_FN_CNT)
+    mut fi: i64 = 0
+    while fi < ir_fn_cnt {
+        ibase := BASE_IR_FN + fi * 8
+        fn_h := arena_get(ctx, ibase + 0)
+        ps_pack := arena_get(ctx, ibase + 3)
+        num_slots := ps_pack & 0xFFFF
+        op_start := arena_get(ctx, ibase + 4)
+        op_end := arena_get(ctx, ibase + 5)
+        la_pack := arena_get(ctx, ibase + 6)
+        num_lbls := la_pack >> 32
+        arena_qw := la_pack & 0xFFFFFFFF
+        fl_pack := arena_get(ctx, ibase + 7)
+        max_stk_lim := (fl_pack >> 16) & 0xFFFFFFFF
+        flags := fl_pack & 0xFFFF
+
+        if (flags & ATTR_SHADER) == 0 {
+            cur_w := arena_len(words)
+            arena_push(inout fn_hashes, fn_h)
+            arena_push(inout fn_words, cur_w)
+            if fn_h == H_MAIN { main_w = cur_w }
+
+            num_ops := op_end - op_start
+            total_qw := 2 + num_slots + num_ops + arena_qw
+            frame_bytes := ((total_qw + 1) / 2) * 16
+            if max_stk_lim > 0 && frame_bytes > max_stk_lim {
+                ctx_emit_diag(inout ctx, 414)
+            }
+
+            slots_base := 16
+            vals_base := 16 + num_slots * 8
+            regions_base := vals_base + num_ops * 8
+
+            rv_emit_addi_sp(inout words, 2, -frame_bytes)
+            arena_push(inout words, rv_sd(1, 2, 0))
+            arena_push(inout words, rv_sd(8, 2, 8))
+
+            arena_reset(inout lbl_words)
+            mut li: i64 = 0
+            while li <= num_lbls { arena_push(inout lbl_words, 0); li += 1 }
+            arena_reset(inout br_sites)
+            arena_reset(inout br_lbls)
+
+            mut oi := op_start
+            while oi < op_end {
+                v_off := vals_base + (oi - op_start) * 8
+                opc := ir_op_code(inout ctx, oi)
+                oty := ir_op_ty(inout ctx, oi)
+                oa := ir_op_a(inout ctx, oi)
+                ob := ir_op_b(inout ctx, oi)
+
+                if opc == OP_PARAM {
+                    if oa < 8 {
+                        rv_emit_sd_sp(inout words, 10 + oa, v_off)
+                    }
+                } else if opc == OP_CONST_INT || opc == OP_CONST_FLOAT {
+                    rv_emit_li(inout words, 5, ir_extra_get(inout ctx, oa))
+                    rv_emit_sd_sp(inout words, 5, v_off)
+                } else if opc == OP_CONST_BOOL {
+                    rv_emit_li(inout words, 5, oa)
+                    rv_emit_sd_sp(inout words, 5, v_off)
+                } else if opc == OP_CONST_STR {
+                    // Store span directly for `print_str` inline stack writer
+                    rv_emit_li(inout words, 5, ir_extra_get(inout ctx, oa))
+                    rv_emit_sd_sp(inout words, 5, v_off)
+                } else if opc == OP_STORE_SLOT {
+                    rv_emit_ld_sp(inout words, 5, vals_base + (ob - op_start) * 8)
+                    rv_emit_sd_sp(inout words, 5, slots_base + oa * 8)
+                } else if opc == OP_LOAD_SLOT {
+                    rv_emit_ld_sp(inout words, 5, slots_base + oa * 8)
+                    rv_emit_sd_sp(inout words, 5, v_off)
+                } else if opc == OP_NEG {
+                    rv_emit_ld_sp(inout words, 5, vals_base + (oa - op_start) * 8)
+                    if oty == IR_F64 {
+                        arena_push(inout words, rv_r(0x79, 0, 5, 0, 0, 0x53)) // fmv.d.x ft0, t0
+                        arena_push(inout words, rv_r(0x11, 0, 0, 1, 0, 0x53)) // fsgnjn.d ft0, ft0, ft0
+                        arena_push(inout words, rv_r(0x71, 0, 0, 0, 5, 0x53)) // fmv.x.d t0, ft0
+                    } else {
+                        arena_push(inout words, rv_r(0x20, 5, 0, 0, 5, 0x33)) // sub t0, x0, t0
+                    }
+                    rv_emit_sd_sp(inout words, 5, v_off)
+                } else if opc == OP_NOT {
+                    rv_emit_ld_sp(inout words, 5, vals_base + (oa - op_start) * 8)
+                    arena_push(inout words, rv_sltiu(5, 5, 1))
+                    rv_emit_sd_sp(inout words, 5, v_off)
+                } else if opc >= OP_ADD && opc <= OP_SHR {
+                    rv_emit_ld_sp(inout words, 5, vals_base + (oa - op_start) * 8)
+                    rv_emit_ld_sp(inout words, 6, vals_base + (ob - op_start) * 8)
+                    is_f := ir_op_ty(inout ctx, oa) == IR_F64 || ir_op_ty(inout ctx, ob) == IR_F64
+                    if is_f {
+                        arena_push(inout words, rv_r(0x79, 0, 5, 0, 0, 0x53)) // fmv.d.x f0, t0
+                        arena_push(inout words, rv_r(0x79, 0, 6, 0, 1, 0x53)) // fmv.d.x f1, t1
+                        if opc == OP_ADD {
+                            arena_push(inout words, rv_r(0x01, 1, 0, 0, 0, 0x53))
+                            arena_push(inout words, rv_r(0x71, 0, 0, 0, 5, 0x53))
+                        } else if opc == OP_SUB {
+                            arena_push(inout words, rv_r(0x05, 1, 0, 0, 0, 0x53))
+                            arena_push(inout words, rv_r(0x71, 0, 0, 0, 5, 0x53))
+                        } else if opc == OP_MUL {
+                            arena_push(inout words, rv_r(0x09, 1, 0, 0, 0, 0x53))
+                            arena_push(inout words, rv_r(0x71, 0, 0, 0, 5, 0x53))
+                        } else if opc == OP_DIV {
+                            arena_push(inout words, rv_r(0x0D, 1, 0, 0, 0, 0x53))
+                            arena_push(inout words, rv_r(0x71, 0, 0, 0, 5, 0x53))
+                        } else if opc == OP_EQ {
+                            arena_push(inout words, rv_r(0x51, 1, 0, 2, 5, 0x53)) // feq.d t0, f0, f1
+                        } else if opc == OP_NEQ {
+                            arena_push(inout words, rv_r(0x51, 1, 0, 2, 5, 0x53))
+                            arena_push(inout words, rv_xori(5, 5, 1))
+                        } else if opc == OP_LT {
+                            arena_push(inout words, rv_r(0x51, 1, 0, 1, 5, 0x53)) // flt.d t0, f0, f1
+                        } else if opc == OP_LE {
+                            arena_push(inout words, rv_r(0x51, 1, 0, 0, 5, 0x53)) // fle.d t0, f0, f1
+                        } else if opc == OP_GT {
+                            arena_push(inout words, rv_r(0x51, 0, 1, 1, 5, 0x53)) // flt.d t0, f1, f0
+                        } else {
+                            arena_push(inout words, rv_r(0x51, 0, 1, 0, 5, 0x53)) // fle.d t0, f1, f0
+                        }
+                    } else if opc == OP_ADD { arena_push(inout words, rv_r(0x00, 6, 5, 0, 5, 0x33)) }
+                    else if opc == OP_SUB { arena_push(inout words, rv_r(0x20, 6, 5, 0, 5, 0x33)) }
+                    else if opc == OP_MUL { arena_push(inout words, rv_r(0x01, 6, 5, 0, 5, 0x33)) }
+                    else if opc == OP_DIV { arena_push(inout words, rv_r(0x01, 6, 5, 4, 5, 0x33)) }
+                    else if opc == OP_REM { arena_push(inout words, rv_r(0x01, 6, 5, 6, 5, 0x33)) }
+                    else if opc == OP_BITAND { arena_push(inout words, rv_r(0x00, 6, 5, 7, 5, 0x33)) }
+                    else if opc == OP_BITOR { arena_push(inout words, rv_r(0x00, 6, 5, 6, 5, 0x33)) }
+                    else if opc == OP_BITXOR { arena_push(inout words, rv_r(0x00, 6, 5, 4, 5, 0x33)) }
+                    else if opc == OP_SHL { arena_push(inout words, rv_r(0x00, 6, 5, 1, 5, 0x33)) }
+                    else if opc == OP_SHR { arena_push(inout words, rv_r(0x00, 6, 5, 5, 5, 0x33)) }
+                    else if opc == OP_EQ {
+                        arena_push(inout words, rv_r(0x20, 6, 5, 0, 5, 0x33))
+                        arena_push(inout words, rv_sltiu(5, 5, 1))
+                    } else if opc == OP_NEQ {
+                        arena_push(inout words, rv_r(0x20, 6, 5, 0, 5, 0x33))
+                        arena_push(inout words, rv_r(0x00, 5, 0, 3, 5, 0x33)) // sltu t0, x0, t0
+                    } else if opc == OP_LT {
+                        arena_push(inout words, rv_r(0x00, 6, 5, 2, 5, 0x33)) // slt t0, t0, t1
+                    } else if opc == OP_GT {
+                        arena_push(inout words, rv_r(0x00, 5, 6, 2, 5, 0x33)) // slt t0, t1, t0
+                    } else if opc == OP_LE {
+                        arena_push(inout words, rv_r(0x00, 5, 6, 2, 5, 0x33))
+                        arena_push(inout words, rv_xori(5, 5, 1))
+                    } else {
+                        arena_push(inout words, rv_r(0x00, 6, 5, 2, 5, 0x33))
+                        arena_push(inout words, rv_xori(5, 5, 1))
+                    }
+                    rv_emit_sd_sp(inout words, 5, v_off)
+                } else if opc == OP_ARENA_NEW {
+                    data_off := regions_base + (ob + 2) * 8
+                    rv_emit_addi_sp(inout words, 5, data_off)
+                    arena_push(inout words, rv_sd(0, 5, -16)) // len = 0
+                    rv_emit_li(inout words, 6, oa)
+                    arena_push(inout words, rv_sd(6, 5, -8))  // cap = oa
+                    rv_emit_sd_sp(inout words, 5, v_off)
+                } else if opc == OP_ARRAY_ADDR {
+                    rv_emit_addi_sp(inout words, 5, regions_base + ob * 8)
+                    rv_emit_sd_sp(inout words, 5, v_off)
+                } else if opc == OP_MEM_LOAD {
+                    rv_emit_ld_sp(inout words, 5, vals_base + (oa - op_start) * 8)
+                    rv_emit_ld_sp(inout words, 6, vals_base + (ob - op_start) * 8)
+                    arena_push(inout words, rv_slli(6, 6, 3))
+                    arena_push(inout words, rv_r(0, 6, 5, 0, 5, 0x33))
+                    arena_push(inout words, rv_ld(5, 5, 0))
+                    rv_emit_sd_sp(inout words, 5, v_off)
+                } else if opc == OP_MEM_STORE {
+                    idx_op := ir_extra_get(inout ctx, ob)
+                    val_op := ir_extra_get(inout ctx, ob + 1)
+                    rv_emit_ld_sp(inout words, 5, vals_base + (oa - op_start) * 8)
+                    rv_emit_ld_sp(inout words, 6, vals_base + (idx_op - op_start) * 8)
+                    rv_emit_ld_sp(inout words, 7, vals_base + (val_op - op_start) * 8)
+                    arena_push(inout words, rv_slli(6, 6, 3))
+                    arena_push(inout words, rv_r(0, 6, 5, 0, 5, 0x33))
+                    arena_push(inout words, rv_sd(7, 5, 0))
+                } else if opc == OP_LABEL {
+                    if oa < arena_len(lbl_words) {
+                        arena_set(inout lbl_words, oa, arena_len(words))
+                    }
+                } else if opc == OP_JUMP {
+                    arena_push(inout br_sites, arena_len(words))
+                    arena_push(inout br_lbls, oa)
+                    arena_push(inout words, 0x0000006F)
+                } else if opc == OP_BRZ {
+                    rv_emit_ld_sp(inout words, 5, vals_base + (oa - op_start) * 8)
+                    arena_push(inout words, rv_bne(5, 0, 8)) // skip over jal if non-zero!
+                    arena_push(inout br_sites, arena_len(words))
+                    arena_push(inout br_lbls, ob)
+                    arena_push(inout words, 0x0000006F)
+                } else if opc == OP_RET {
+                    rv_emit_ld_sp(inout words, 10, vals_base + (oa - op_start) * 8)
+                    rv_emit_epilogue(inout words, frame_bytes)
+                } else if opc == OP_RET_VOID {
+                    arena_push(inout words, rv_addi(10, 0, 0))
+                    rv_emit_epilogue(inout words, frame_bytes)
+                } else if opc == OP_CALL {
+                    ch := ir_extra_get(inout ctx, oa)
+                    acnt := ob
+
+                    if ch == H_ARENA_PUSH && acnt == 2 {
+                        a0 := ir_extra_get(inout ctx, oa + 1)
+                        a1 := ir_extra_get(inout ctx, oa + 2)
+                        rv_emit_ld_sp(inout words, 5, vals_base + (a0 - op_start) * 8)
+                        rv_emit_ld_sp(inout words, 6, vals_base + (a1 - op_start) * 8)
+                        arena_push(inout words, rv_ld(7, 5, -16)) // t2 = len
+                        arena_push(inout words, rv_slli(28, 7, 3))
+                        arena_push(inout words, rv_r(0, 28, 5, 0, 28, 0x33))
+                        arena_push(inout words, rv_sd(6, 28, 0))
+                        arena_push(inout words, rv_addi(28, 7, 1))
+                        arena_push(inout words, rv_sd(28, 5, -16))
+                        rv_emit_sd_sp(inout words, 7, v_off)
+                    } else if ch == H_ARENA_GET && acnt == 2 {
+                        a0 := ir_extra_get(inout ctx, oa + 1)
+                        a1 := ir_extra_get(inout ctx, oa + 2)
+                        rv_emit_ld_sp(inout words, 5, vals_base + (a0 - op_start) * 8)
+                        rv_emit_ld_sp(inout words, 6, vals_base + (a1 - op_start) * 8)
+                        arena_push(inout words, rv_slli(6, 6, 3))
+                        arena_push(inout words, rv_r(0, 6, 5, 0, 5, 0x33))
+                        arena_push(inout words, rv_ld(5, 5, 0))
+                        rv_emit_sd_sp(inout words, 5, v_off)
+                    } else if ch == H_ARENA_SET && acnt == 3 {
+                        a0 := ir_extra_get(inout ctx, oa + 1)
+                        a1 := ir_extra_get(inout ctx, oa + 2)
+                        a2 := ir_extra_get(inout ctx, oa + 3)
+                        rv_emit_ld_sp(inout words, 5, vals_base + (a0 - op_start) * 8)
+                        rv_emit_ld_sp(inout words, 6, vals_base + (a1 - op_start) * 8)
+                        rv_emit_ld_sp(inout words, 7, vals_base + (a2 - op_start) * 8)
+                        arena_push(inout words, rv_slli(6, 6, 3))
+                        arena_push(inout words, rv_r(0, 6, 5, 0, 5, 0x33))
+                        arena_push(inout words, rv_sd(7, 5, 0))
+                    } else if ch == H_ARENA_LEN && acnt == 1 {
+                        a0 := ir_extra_get(inout ctx, oa + 1)
+                        rv_emit_ld_sp(inout words, 5, vals_base + (a0 - op_start) * 8)
+                        arena_push(inout words, rv_ld(5, 5, -16))
+                        rv_emit_sd_sp(inout words, 5, v_off)
+                    } else if ch == H_ARENA_CAP && acnt == 1 {
+                        a0 := ir_extra_get(inout ctx, oa + 1)
+                        rv_emit_ld_sp(inout words, 5, vals_base + (a0 - op_start) * 8)
+                        arena_push(inout words, rv_ld(5, 5, -8))
+                        rv_emit_sd_sp(inout words, 5, v_off)
+                    } else if ch == H_ARENA_RESET && acnt == 1 {
+                        a0 := ir_extra_get(inout ctx, oa + 1)
+                        rv_emit_ld_sp(inout words, 5, vals_base + (a0 - op_start) * 8)
+                        arena_push(inout words, rv_sd(0, 5, -16))
+                    } else if ch == H_I64_TO_F64 && acnt == 1 {
+                        a0 := ir_extra_get(inout ctx, oa + 1)
+                        rv_emit_ld_sp(inout words, 5, vals_base + (a0 - op_start) * 8)
+                        arena_push(inout words, rv_r(0x69, 2, 5, 0, 0, 0x53)) // fcvt.d.l f0, t0
+                        arena_push(inout words, rv_r(0x71, 0, 0, 0, 5, 0x53)) // fmv.x.d t0, f0
+                        rv_emit_sd_sp(inout words, 5, v_off)
+                    } else if ch == H_F64_TO_I64 && acnt == 1 {
+                        a0 := ir_extra_get(inout ctx, oa + 1)
+                        rv_emit_ld_sp(inout words, 5, vals_base + (a0 - op_start) * 8)
+                        arena_push(inout words, rv_r(0x79, 0, 5, 0, 0, 0x53)) // fmv.d.x f0, t0
+                        arena_push(inout words, rv_r(0x61, 2, 0, 1, 5, 0x53)) // fcvt.l.d t0, f0, rtz
+                        rv_emit_sd_sp(inout words, 5, v_off)
+                    } else if ch == H_CLAMP_I64 && acnt == 3 {
+                        a0 := ir_extra_get(inout ctx, oa + 1)
+                        a1 := ir_extra_get(inout ctx, oa + 2)
+                        a2 := ir_extra_get(inout ctx, oa + 3)
+                        rv_emit_ld_sp(inout words, 5, vals_base + (a0 - op_start) * 8)
+                        rv_emit_ld_sp(inout words, 6, vals_base + (a1 - op_start) * 8)
+                        rv_emit_ld_sp(inout words, 7, vals_base + (a2 - op_start) * 8)
+                        // if t0 < t1: t0 = t1
+                        arena_push(inout words, rv_r(0, 6, 5, 2, 28, 0x33))
+                        arena_push(inout words, rv_bne(28, 0, 8))
+                        arena_push(inout words, rv_jal(0, 8))
+                        arena_push(inout words, rv_addi(5, 6, 0))
+                        // if t2 < t0: t0 = t2
+                        arena_push(inout words, rv_r(0, 5, 7, 2, 28, 0x33))
+                        arena_push(inout words, rv_bne(28, 0, 8))
+                        arena_push(inout words, rv_jal(0, 8))
+                        arena_push(inout words, rv_addi(5, 7, 0))
+                        rv_emit_sd_sp(inout words, 5, v_off)
+                    } else if ch == H_PRINT_I64 && acnt == 1 {
+                        a0 := ir_extra_get(inout ctx, oa + 1)
+                        rv_emit_ld_sp(inout words, 10, vals_base + (a0 - op_start) * 8)
+                        arena_push(inout call_sites, arena_len(words))
+                        arena_push(inout call_targets, H_PRINT_I64_HELPER)
+                        arena_push(inout words, 0x000000EF)
+                    } else if ch == H_PRINT_STR && acnt == 1 {
+                        a0 := ir_extra_get(inout ctx, oa + 1)
+                        // If argument is a compile-time `OP_CONST_STR`, push decoded bytes onto stack + `SYS_write`!
+                        if ir_op_code(inout ctx, a0) == OP_CONST_STR {
+                            mut tmp_s := arena_new(256); defer arena_free(take tmp_s)
+                            out_push_src_span(inout tmp_s, inout src, ir_extra_get(inout ctx, ir_op_a(inout ctx, a0)))
+                            out_push_u8(inout tmp_s, 10) // '\n'
+                            slen := arena_len(tmp_s)
+                            stk_sz := ((slen + 15) / 16) * 16
+                            rv_emit_addi_sp(inout words, 2, -stk_sz)
+                            mut bi: i64 = 0
+                            while bi < slen {
+                                arena_push(inout words, rv_addi(5, 0, arena_get(tmp_s, bi)))
+                                arena_push(inout words, rv_sb(5, 2, bi))
+                                bi += 1
+                            }
+                            arena_push(inout words, rv_addi(10, 0, 1))
+                            arena_push(inout words, rv_addi(11, 2, 0))
+                            rv_emit_li(inout words, 12, slen)
+                            arena_push(inout words, rv_addi(17, 0, 64))
+                            arena_push(inout words, 0x00000073)
+                            rv_emit_addi_sp(inout words, 2, stk_sz)
+                        }
+                    } else {
+                        mut ai: i64 = 0
+                        while ai < acnt && ai < 8 {
+                            arg_op := ir_extra_get(inout ctx, oa + 1 + ai)
+                            rv_emit_ld_sp(inout words, 10 + ai, vals_base + (arg_op - op_start) * 8)
+                            ai += 1
+                        }
+                        arena_push(inout call_sites, arena_len(words))
+                        arena_push(inout call_targets, ch)
+                        arena_push(inout words, 0x000000EF)
+                        rv_emit_sd_sp(inout words, 10, v_off)
+                    }
+                }
+                oi += 1
+            }
+
+            mut bi: i64 = 0
+            while bi < arena_len(br_sites) {
+                site := arena_get(br_sites, bi)
+                tlbl := arena_get(br_lbls, bi)
+                tw := arena_get(lbl_words, tlbl)
+                arena_set(inout words, site, rv_jal(0, (tw - site) * 4))
+                bi += 1
+            }
+        }
+        fi += 1
+    }
+
+    mut ci: i64 = 0
+    while ci < arena_len(call_sites) {
+        site := arena_get(call_sites, ci)
+        th := arena_get(call_targets, ci)
+        mut tw: i64 = -1
+        mut fk: i64 = 0
+        while fk < arena_len(fn_hashes) {
+            if arena_get(fn_hashes, fk) == th {
+                tw = arena_get(fn_words, fk)
+                break
+            }
+            fk += 1
+        }
+        if tw >= 0 {
+            arena_set(inout words, site, rv_jal(1, (tw - site) * 4))
+        }
+        ci += 1
+    }
+
+    return main_w
+}
+
+fn emit_freestanding_riscv64_out(inout ctx: ~Arena, inout src: ~Arena, inout out: ~Arena) -> i64 {
+    mut words := arena_new(131072); defer arena_free(take words)
+    main_w := compile_ir_to_rv64(inout ctx, inout src, inout words)
+    if main_w < 0 || arena_get(ctx, CTX_DIAG_CODE) != 0 { return -1 }
+
+    arena_reset(inout out)
+    out_push_u32_le(inout out, rv_jal(1, (2 + main_w) * 4))
+    out_push_u32_le(inout out, 0x00100073) // ebreak
+    mut i: i64 = 0
+    while i < arena_len(words) {
+        out_push_u32_le(inout out, arena_get(words, i))
+        i += 1
+    }
+    return arena_len(out)
+}
+
+fn emit_riscv64_elf_common(inout ctx: ~Arena, inout src: ~Arena, is_zkvm: i64, inout out: ~Arena) -> i64 {
+    if is_zkvm == 1 && arena_get(ctx, CTX_HAS_FLOATS) == 1 {
+        ctx_emit_diag(inout ctx, 433) // E0433 float forbidden on zkvm-rv64!
+        return -1
+    }
+    mut words := arena_new(131072); defer arena_free(take words)
+    main_w := compile_ir_to_rv64(inout ctx, inout src, inout words)
+    if main_w < 0 || arena_get(ctx, CTX_DIAG_CODE) != 0 { return -1 }
+
+    text_len := (3 + arena_len(words)) * 4
+    total_sz := 120 + text_len
+    mut e_flags: i64 = 4 // EF_RISCV_FLOAT_ABI_DOUBLE
+    if is_zkvm == 1 { e_flags = 0 }
+
+    arena_reset(inout out)
+    // ELF64 Header (`EM_RISCV = 243`, `base_vaddr = 0x10000`, `e_entry = 0x10078`)
+    out_push_u32_le(inout out, 0x464C457F)
+    out_push_u32_le(inout out, 0x00010102)
+    out_push_u64_le(inout out, 0)
+    out_push_u16_le(inout out, 2)   // ET_EXEC
+    out_push_u16_le(inout out, 243) // EM_RISCV
+    out_push_u32_le(inout out, 1)
+    out_push_u64_le(inout out, 0x00010078)
+    out_push_u64_le(inout out, 64)
+    out_push_u64_le(inout out, 0)
+    out_push_u32_le(inout out, e_flags)
+    out_push_u16_le(inout out, 64)
+    out_push_u16_le(inout out, 56)
+    out_push_u16_le(inout out, 1)
+    out_push_u16_le(inout out, 0)
+    out_push_u16_le(inout out, 0)
+    out_push_u16_le(inout out, 0)
+
+    // PT_LOAD (56 bytes)
+    out_push_u32_le(inout out, 1)
+    out_push_u32_le(inout out, 5)
+    out_push_u64_le(inout out, 0)
+    out_push_u64_le(inout out, 0x00010000)
+    out_push_u64_le(inout out, 0x00010000)
+    out_push_u64_le(inout out, total_sz)
+    out_push_u64_le(inout out, total_sz)
+    out_push_u64_le(inout out, 0x1000)
+
+    // `_start`: `jal ra, main; addi a7, x0, 93; ecall`
+    out_push_u32_le(inout out, rv_jal(1, (3 + main_w) * 4))
+    out_push_u32_le(inout out, rv_addi(17, 0, 93))
+    out_push_u32_le(inout out, 0x00000073)
+    mut i: i64 = 0
+    while i < arena_len(words) {
+        out_push_u32_le(inout out, arena_get(words, i))
+        i += 1
+    }
+    return arena_len(out)
+}

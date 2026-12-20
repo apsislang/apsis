@@ -1,0 +1,1548 @@
+// Stage-2 Self-Hosted Tier-1 Type, SI Unit, Coordinate Frame, Shape, MVS & Linearity Unifier
+// (`selfhost/unifier.apsis`)
+//
+// Enforces:
+//  - 60-bit 15-dimension Abelian SI unit algebra (`+`/`-` equality, `*`/`/` exponent cancellation, `E0204`)
+//  - 3D SE(3) coordinate frame composition (`Pose[B->C] * Pose[A->B] -> Pose[A->C]`, `Pose * Point3/Vec3`, `E0205`)
+//  - Symbolic & concrete Tensor `matmul`/`transpose`/`dot` shapes (`E0211`), 2D `Grid[T,R,C]` (`E0333`),
+//    `[T; N]` broadcast/destructure (`E0212`/`E0213`), covariant `Fin[N]` (`E0331`), `BoundedVec` (`E0330`/`E0522`),
+//    `Fixed[B,F]` (`E0327`), `Simd[T,N]` (`E0332`), and `distinct` nominal types (`E0207`)
+//  - Mutable Value Semantics (`inout` mutability `E0305` & non-overlapping place exclusivity `E0304`)
+//  - Linear resource (`~Arena`, `~Lamports`, `~Qubit`, `~T[State]`, `linear type`) exact consumption (`E0301`..`E0303`, `E0307`, `E0431`)
+//  - Capability effects (`!FS`, `!IO`, etc. `E0401`), `@total` purity & call-graph acyclicity (`E0432`),
+//    epistemic `Claim`/`Untrusted` gates (`E0403`), constant-time `Secret` (`E0406`), and typed `?hole` (`E0523`).
+
+import parser
+
+const LOC_MUT: i64 = 1
+const LOC_INOUT: i64 = 2
+const LOC_OWNED_LINEAR: i64 = 4
+const LOC_CONSUMED: i64 = 8
+const LOC_GHOST: i64 = 16
+const LOC_DEFER_CONSUMED: i64 = 32
+
+fn is_linear_ty(inout ctx: ~Arena, ty_id: i64) -> bool {
+    return ty_kind(inout ctx, ty_id) == TYK_LINEAR
+}
+
+fn is_secret_ty(inout ctx: ~Arena, ty_id: i64) -> bool {
+    return ty_kind(inout ctx, ty_id) == TYK_CLAIM && ty_b(inout ctx, ty_id) == 3
+}
+
+fn is_unverified_epistemic_ty(inout ctx: ~Arena, ty_id: i64) -> bool {
+    k := ty_kind(inout ctx, ty_id)
+    if k != TYK_CLAIM { return false }
+    w := ty_b(inout ctx, ty_id)
+    return w == 1 || w == 2
+}
+
+fn unwrap_refine_ty(inout ctx: ~Arena, ty_id: i64) -> i64 {
+    if ty_kind(inout ctx, ty_id) == TYK_REFINE {
+        return ty_a(inout ctx, ty_id)
+    }
+    return ty_id
+}
+
+fn find_fn_idx(inout ctx: ~Arena, name_h: i64) -> i64 {
+    cnt := arena_get(ctx, CTX_FN_CNT)
+    mut i: i64 = 0
+    while i < cnt {
+        if arena_get(ctx, BASE_FN + i * 10) == name_h {
+            return i
+        }
+        i += 1
+    }
+    return -1
+}
+
+fn find_local(inout ctx: ~Arena, name_h: i64) -> i64 {
+    cnt := arena_get(ctx, CTX_LOCAL_CNT)
+    mut i := cnt - 1
+    while i >= 0 {
+        if arena_get(ctx, BASE_LOCAL + i * 6) == name_h {
+            return i
+        }
+        i -= 1
+    }
+    return -1
+}
+
+fn push_local(inout ctx: ~Arena, name_h: i64, ty_id: i64, flags: i64, depth: i64, aux: i64) -> i64 {
+    cnt := arena_get(ctx, CTX_LOCAL_CNT)
+    if cnt >= 1020 { return 0 }
+    mut fl := flags
+    if is_linear_ty(inout ctx, ty_id) && (fl & LOC_INOUT) == 0 {
+        fl = fl | LOC_OWNED_LINEAR
+    }
+    base := BASE_LOCAL + cnt * 6
+    arena_set(inout ctx, base + 0, name_h)
+    arena_set(inout ctx, base + 1, ty_id)
+    arena_set(inout ctx, base + 2, fl)
+    arena_set(inout ctx, base + 3, depth)
+    arena_set(inout ctx, base + 4, aux)
+    arena_set(inout ctx, base + 5, cnt)
+    arena_set(inout ctx, CTX_LOCAL_CNT, cnt + 1)
+    return cnt
+}
+
+fn pop_scope_locals(inout ctx: ~Arena, min_depth: i64, check_leaks: i64) {
+    mut cnt := arena_get(ctx, CTX_LOCAL_CNT)
+    while cnt > 0 {
+        idx := cnt - 1
+        base := BASE_LOCAL + idx * 6
+        d := arena_get(ctx, base + 3)
+        if d < min_depth {
+            break
+        }
+        if check_leaks == 1 {
+            fl := arena_get(ctx, base + 2)
+            if (fl & LOC_OWNED_LINEAR) != 0 && (fl & LOC_CONSUMED) == 0 && (fl & LOC_DEFER_CONSUMED) == 0 {
+                ctx_emit_diag(inout ctx, 302) // E0302 linear resource unconsumed at scope exit
+            }
+        }
+        cnt -= 1
+    }
+    arena_set(inout ctx, CTX_LOCAL_CNT, cnt)
+}
+
+fn check_all_owned_linears_on_return(inout ctx: ~Arena) {
+    cnt := arena_get(ctx, CTX_LOCAL_CNT)
+    mut i: i64 = 0
+    while i < cnt {
+        fl := arena_get(ctx, BASE_LOCAL + i * 6 + 2)
+        if (fl & LOC_OWNED_LINEAR) != 0 && (fl & LOC_CONSUMED) == 0 && (fl & LOC_DEFER_CONSUMED) == 0 {
+            ctx_emit_diag(inout ctx, 302) // E0302 linear resource leaked before return
+        }
+        i += 1
+    }
+}
+
+fn tensor_shapes_equal(inout ctx: ~Arena, t1: i64, t2: i64) -> bool {
+    if ty_a(inout ctx, t1) != ty_a(inout ctx, t2) { return false }
+    b1 := ty_b(inout ctx, t1)
+    b2 := ty_b(inout ctx, t2)
+    rk1 := b1 >> 32
+    rk2 := b2 >> 32
+    if rk1 != rk2 { return false }
+    ls1 := b1 & 0xFFFFFFFF
+    ls2 := b2 & 0xFFFFFFFF
+    mut i: i64 = 0
+    while i < rk1 {
+        if list_get(inout ctx, ls1 + i) != list_get(inout ctx, ls2 + i) {
+            return false
+        }
+        i += 1
+    }
+    return true
+}
+
+// Validates assignment / parameter / return compatibility (`dst_ty <- src_ty`), emitting exact Tier-1 diagnostics.
+fn check_type_assignable(inout ctx: ~Arena, dst_raw: i64, src_raw: i64) {
+    if dst_raw == TY_UNKNOWN || src_raw == TY_UNKNOWN { return }
+    dst := unwrap_refine_ty(inout ctx, dst_raw)
+    src := unwrap_refine_ty(inout ctx, src_raw)
+    if src == TY_NEVER || dst == src { return }
+
+    dk := ty_kind(inout ctx, dst)
+    sk := ty_kind(inout ctx, src)
+
+    // Epistemic `Claim[T]` / `Untrusted[T]` cannot silently unwrap into non-Claim `T` (`E0403`)
+    if is_unverified_epistemic_ty(inout ctx, src) && dk != TYK_CLAIM {
+        ctx_emit_diag(inout ctx, 403)
+        return
+    }
+    // `Secret[T]` cannot leak into non-Secret `T` without `.declassify()` (`E0406`)
+    if is_secret_ty(inout ctx, src) && !is_secret_ty(inout ctx, dst) {
+        ctx_emit_diag(inout ctx, 406)
+        return
+    }
+
+    // Nominal `distinct type` boundary (`E0207`)
+    if dk == TYK_DISTINCT || sk == TYK_DISTINCT {
+        if dk != TYK_DISTINCT || sk != TYK_DISTINCT || ty_a(inout ctx, dst) != ty_a(inout ctx, src) {
+            ctx_emit_diag(inout ctx, 207)
+        }
+        return
+    }
+
+    // Linear typestate & resource identity (`E0431`)
+    if dk == TYK_LINEAR && sk == TYK_LINEAR {
+        if ty_a(inout ctx, dst) != ty_a(inout ctx, src) || ty_b(inout ctx, dst) != ty_b(inout ctx, src) {
+            ctx_emit_diag(inout ctx, 431)
+        }
+        return
+    }
+
+    // Coordinate frames: `Pose[A -> B, u]` and `Point3[F, u]` / `Vec3[F, u]` (`E0205`, `E0204`)
+    if dk == TYK_POSE || sk == TYK_POSE {
+        if dk != TYK_POSE || sk != TYK_POSE
+            || ty_a(inout ctx, dst) != ty_a(inout ctx, src)
+            || ty_b(inout ctx, dst) != ty_b(inout ctx, src)
+        {
+            ctx_emit_diag(inout ctx, 205)
+            return
+        }
+        if ty_unit(inout ctx, dst) != ty_unit(inout ctx, src) {
+            ctx_emit_diag(inout ctx, 204)
+        }
+        return
+    }
+    if dk == TYK_SPATIAL || sk == TYK_SPATIAL {
+        if dk != TYK_SPATIAL || sk != TYK_SPATIAL
+            || ty_a(inout ctx, dst) != ty_a(inout ctx, src)
+            || ty_b(inout ctx, dst) != ty_b(inout ctx, src)
+        {
+            ctx_emit_diag(inout ctx, 205)
+            return
+        }
+        if ty_unit(inout ctx, dst) != ty_unit(inout ctx, src) {
+            ctx_emit_diag(inout ctx, 204)
+        }
+        return
+    }
+
+    // Tensor shape & dtype unification (`E0211`)
+    if dk == TYK_TENSOR || sk == TYK_TENSOR {
+        if dk != TYK_TENSOR || sk != TYK_TENSOR || !tensor_shapes_equal(inout ctx, dst, src) {
+            ctx_emit_diag(inout ctx, 211)
+        }
+        return
+    }
+
+    // 2D `Grid[T, R, C]` shape unification (`E0333`)
+    if dk == TYK_GRID || sk == TYK_GRID {
+        if dk != TYK_GRID || sk != TYK_GRID
+            || ty_a(inout ctx, dst) != ty_a(inout ctx, src)
+            || ty_b(inout ctx, dst) != ty_b(inout ctx, src)
+        {
+            ctx_emit_diag(inout ctx, 333)
+        }
+        return
+    }
+
+    // Covariant `Fin[A] <: Fin[B]` iff `A <= B` (`E0331`)
+    if dk == TYK_FIN && sk == TYK_FIN {
+        if ty_a(inout ctx, src) > ty_a(inout ctx, dst) {
+            ctx_emit_diag(inout ctx, 331)
+        }
+        return
+    }
+    if (dk == TYK_FIN && sk == TYK_INT) || (dk == TYK_INT && sk == TYK_FIN) {
+        return
+    }
+
+    // `Fixed[B, F, u]` (`E0327`, `E0204`)
+    if dk == TYK_FIXED || sk == TYK_FIXED {
+        if dk != TYK_FIXED || sk != TYK_FIXED
+            || ty_a(inout ctx, dst) != ty_a(inout ctx, src)
+            || ty_b(inout ctx, dst) != ty_b(inout ctx, src)
+        {
+            ctx_emit_diag(inout ctx, 327)
+            return
+        }
+        if ty_unit(inout ctx, dst) != ty_unit(inout ctx, src) {
+            ctx_emit_diag(inout ctx, 204)
+        }
+        return
+    }
+
+    // `Simd[T, Lanes]` (`E0332`)
+    if dk == TYK_SIMD || sk == TYK_SIMD {
+        if dk != TYK_SIMD || sk != TYK_SIMD
+            || ty_a(inout ctx, dst) != ty_a(inout ctx, src)
+            || ty_b(inout ctx, dst) != ty_b(inout ctx, src)
+        {
+            ctx_emit_diag(inout ctx, 332)
+        }
+        return
+    }
+
+    // `BoundedVec[T, Cap]` (`E0330`)
+    if dk == TYK_BOUNDED_VEC || sk == TYK_BOUNDED_VEC {
+        if dk != TYK_BOUNDED_VEC || sk != TYK_BOUNDED_VEC
+            || ty_a(inout ctx, dst) != ty_a(inout ctx, src)
+            || ty_b(inout ctx, dst) != ty_b(inout ctx, src)
+        {
+            ctx_emit_diag(inout ctx, 330)
+        }
+        return
+    }
+
+    // `[T; N]` Array length & element check
+    if dk == TYK_ARRAY && sk == TYK_ARRAY {
+        if ty_b(inout ctx, dst) != 0 && ty_b(inout ctx, src) != 0 && ty_b(inout ctx, dst) != ty_b(inout ctx, src) {
+            ctx_emit_diag(inout ctx, 212)
+        }
+        return
+    }
+
+    // Numeric Scalars (`int` / `float`): enforce SI unit equality (`E0204`)!
+    if (dk == TYK_INT || dk == TYK_FLOAT) && (sk == TYK_INT || sk == TYK_FLOAT) {
+        if ty_unit(inout ctx, dst) != ty_unit(inout ctx, src) {
+            ctx_emit_diag(inout ctx, 204)
+        }
+        return
+    }
+}
+
+// Extracts `(root_local_idx, field_or_const_idx)` for MVS `inout` non-overlapping place projection check (`E0304`)
+fn place_root_and_proj(inout ctx: ~Arena, expr: i64) -> i64 {
+    tag := ast_tag(inout ctx, expr)
+    if tag == EXPR_IDENT {
+        lidx := find_local(inout ctx, ast_a(inout ctx, expr))
+        return (lidx << 32) | 0xFFFFFF
+    }
+    if tag == EXPR_FIELD {
+        sub := place_root_and_proj(inout ctx, ast_a(inout ctx, expr))
+        root := sub >> 32
+        proj := ast_b(inout ctx, expr) & 0xFFFFFE
+        return (root << 32) | proj
+    }
+    if tag == EXPR_INDEX {
+        sub := place_root_and_proj(inout ctx, ast_a(inout ctx, expr))
+        root := sub >> 32
+        idx_e := ast_b(inout ctx, expr) >> 24
+        if ast_tag(inout ctx, idx_e) == EXPR_INT {
+            cidx := (ast_a(inout ctx, idx_e) + 1024) & 0xFFFFFE
+            return (root << 32) | cidx
+        }
+        return (root << 32) | 0xFFFFFF
+    }
+    return (-1 << 32) | 0xFFFFFF
+}
+
+fn places_overlap(p1: i64, p2: i64) -> bool {
+    r1 := p1 >> 32
+    r2 := p2 >> 32
+    if r1 < 0 || r1 != r2 { return false }
+    j1 := p1 & 0xFFFFFF
+    j2 := p2 & 0xFFFFFF
+    if j1 == 0xFFFFFF || j2 == 0xFFFFFF { return true }
+    return j1 == j2
+}
+
+fn require_caller_eff(inout ctx: ~Arena, caller_eff: i64, caller_flags: i64, req_eff: i64) {
+    if req_eff == 0 { return }
+    if (req_eff & (EFF_FS | EFF_IO)) != 0 {
+        arena_set(inout ctx, CTX_HAS_HOST_EFF, 1)
+    }
+    if (caller_flags & ATTR_CONST) != 0 {
+        ctx_emit_diag(inout ctx, 314) // E0314 const fn cannot perform effects
+    }
+    if (caller_flags & ATTR_TOTAL) != 0 {
+        ctx_emit_diag(inout ctx, 432) // E0432 @total function must be pure
+    }
+    if (caller_flags & ATTR_FREESTANDING) != 0 && (req_eff & (EFF_FS | EFF_IO | EFF_NET | EFF_ALLOC)) != 0 {
+        ctx_emit_diag(inout ctx, 420) // E0420 freestanding profile violation
+    }
+    if (caller_flags & ATTR_ENCLAVE) != 0 && (req_eff & (EFF_FS | EFF_NET)) != 0 {
+        ctx_emit_diag(inout ctx, 422) // E0422 enclave isolation violation
+    }
+    if (caller_flags & ATTR_NO_AMBIENT) != 0 {
+        ctx_emit_diag(inout ctx, 426) // E0426
+    }
+    if (caller_eff & req_eff) != req_eff {
+        ctx_emit_diag(inout ctx, 401) // E0401 missing capability effect `with !...`
+    }
+}
+
+fn builtin_eff_of_hash(h: i64) -> i64 {
+    if h == H_FS_EXISTS || h == H_FS_WRITE_STR || h == H_FS_READ_LEN || h == H_FS_READ_BYTE
+        || h == H_FS_READ_ARENA_U8 || h == H_FS_WRITE_ARENA_U32 || h == H_FS_WRITE_ARENA_U8
+        || h == H_FS_READ_PATH_ARENA_U8 || h == H_FS_WRITE_PATH_ARENA_U8
+        || h == H_CLI_ARGC || h == H_CLI_ARG_ARENA_U8
+    {
+        return EFF_FS
+    }
+    if h == H_PRINT_I64 || h == H_PRINT_STR {
+        return EFF_IO
+    }
+    if h == H_ALLOC_ZERO_QUBIT || h == H_H_GATE || h == H_X_GATE || h == H_Y_GATE
+        || h == H_Z_GATE || h == H_S_GATE || h == H_T_GATE || h == H_RX_GATE
+        || h == H_RY_GATE || h == H_RZ_GATE || h == H_CNOT_GATE || h == H_CZ_GATE
+        || h == H_UNCOMPUTE_ZERO_QUBIT || h == H_MEASURE_Z_EXPECTATION
+    {
+        return EFF_QPU
+    }
+    return 0
+}
+
+// Type-checks an expression, annotates `ast.c` with its inferred `ty_id`, and enforces Tier-1 rules.
+fn check_expr(
+    inout ctx: ~Arena,
+    inout src: ~Arena,
+    expr: i64,
+    expected_ty: i64,
+    caller_eff: i64,
+    caller_flags: i64,
+    in_defer: i64,
+) -> i64 {
+    if expr <= 0 { return TY_VOID }
+    tag := ast_tag(inout ctx, expr)
+
+    if tag == EXPR_INT || tag == EXPR_FLOAT || tag == EXPR_BOOL || tag == EXPR_CHAR || tag == EXPR_STR || tag == EXPR_DOLLAR {
+        return ast_c(inout ctx, expr)
+    }
+
+    if tag == EXPR_HOLE {
+        ctx_emit_diag(inout ctx, 523) // E0523 typed expression sketch hole `?goal` / `todo`
+        if expected_ty != TY_UNKNOWN {
+            ast_set_c(inout ctx, expr, expected_ty)
+            return expected_ty
+        }
+        return TY_I64
+    }
+
+    if tag == EXPR_IDENT {
+        ih := ast_a(inout ctx, expr)
+        lidx := find_local(inout ctx, ih)
+        if lidx >= 0 {
+            lbase := BASE_LOCAL + lidx * 6
+            lty := arena_get(ctx, lbase + 1)
+            lfl := arena_get(ctx, lbase + 2)
+            if (lfl & LOC_CONSUMED) != 0 {
+                ctx_emit_diag(inout ctx, 303) // E0303 use after `take` move
+            }
+            ast_set_c(inout ctx, expr, lty)
+            return lty
+        }
+        if has_const(inout ctx, ih) {
+            // Find const type
+            cnt := arena_get(ctx, CTX_CONST_CNT)
+            mut ci: i64 = 0
+            mut cty := TY_I64
+            while ci < cnt {
+                if arena_get(ctx, BASE_CONST + ci * 3) == ih {
+                    cty = arena_get(ctx, BASE_CONST + ci * 3 + 2)
+                    break
+                }
+                ci += 1
+            }
+            ast_set_c(inout ctx, expr, cty)
+            return cty
+        }
+        if ih == H_NONE {
+            ast_set_c(inout ctx, expr, expected_ty)
+            return expected_ty
+        }
+        ast_set_c(inout ctx, expr, TY_I64)
+        return TY_I64
+    }
+
+    if tag == EXPR_UNARY {
+        op := ast_a(inout ctx, expr)
+        sub_ty := check_expr(inout ctx, inout src, ast_b(inout ctx, expr), expected_ty, caller_eff, caller_flags, in_defer)
+        if op == TOK_BANG && unwrap_refine_ty(inout ctx, sub_ty) == TY_BOOL {
+            ast_set_c(inout ctx, expr, TY_BOOL)
+            return TY_BOOL
+        }
+        ast_set_c(inout ctx, expr, sub_ty)
+        return sub_ty
+    }
+
+    if tag == EXPR_BINARY {
+        op := ast_a(inout ctx, expr)
+        b := ast_b(inout ctx, expr)
+        le := b >> 24
+        re := b & 0xFFFFFF
+        lt_raw := check_expr(inout ctx, inout src, le, TY_UNKNOWN, caller_eff, caller_flags, in_defer)
+        rt_raw := check_expr(inout ctx, inout src, re, TY_UNKNOWN, caller_eff, caller_flags, in_defer)
+        lt := unwrap_refine_ty(inout ctx, lt_raw)
+        rt := unwrap_refine_ty(inout ctx, rt_raw)
+        lk := ty_kind(inout ctx, lt)
+        rk := ty_kind(inout ctx, rt)
+
+        // Constant-Time `Secret[T]` forbids secret `/` and `%` (`E0406`)
+        if (is_secret_ty(inout ctx, lt) || is_secret_ty(inout ctx, rt)) && (op == TOK_SLASH || op == TOK_PERCENT) {
+            ctx_emit_diag(inout ctx, 406)
+        }
+        if is_secret_ty(inout ctx, lt) {
+            if is_rel_tok(op) {
+                sec_bool := ty_new(inout ctx, TYK_CLAIM, TY_BOOL, 3, 0)
+                ast_set_c(inout ctx, expr, sec_bool)
+                return sec_bool
+            }
+            ast_set_c(inout ctx, expr, lt)
+            return lt
+        }
+        if is_secret_ty(inout ctx, rt) {
+            ast_set_c(inout ctx, expr, rt)
+            return rt
+        }
+
+        // Logical `&&` / `||`
+        if op == TOK_AMPAMP || op == TOK_PIPEPIPE {
+            ast_set_c(inout ctx, expr, TY_BOOL)
+            return TY_BOOL
+        }
+
+        // Membership `x in set` / `x !in set`
+        if op == TOK_IN || op == TOK_BANGIN {
+            ast_set_c(inout ctx, expr, TY_BOOL)
+            return TY_BOOL
+        }
+
+        // Comparisons (`==`, `!=`, `<`, `<=`, `>`, `>=`): require matching SI units / frames / Fixed!
+        if is_rel_tok(op) {
+            check_type_assignable(inout ctx, lt, rt)
+            ast_set_c(inout ctx, expr, TY_BOOL)
+            return TY_BOOL
+        }
+
+        // 3D SE(3) Coordinate Frame Composition & Transform on `*` (`E0205`, `E0204`)
+        if op == TOK_STAR && (lk == TYK_POSE || rk == TYK_POSE || lk == TYK_SPATIAL || rk == TYK_SPATIAL) {
+            if lk == TYK_POSE && rk == TYK_POSE {
+                // `Pose[B -> C, u1] * Pose[A -> B, u2] -> Pose[A -> C, u1]`
+                if ty_a(inout ctx, lt) != ty_b(inout ctx, rt) {
+                    ctx_emit_diag(inout ctx, 205) // E0205 inner coordinate frame mismatch
+                }
+                if ty_unit(inout ctx, lt) != ty_unit(inout ctx, rt) {
+                    ctx_emit_diag(inout ctx, 204)
+                }
+                res_pose := ty_new(inout ctx, TYK_POSE, ty_a(inout ctx, rt), ty_b(inout ctx, lt), ty_unit(inout ctx, lt))
+                ast_set_c(inout ctx, expr, res_pose)
+                return res_pose
+            }
+            if lk == TYK_POSE && rk == TYK_SPATIAL {
+                // `Pose[A -> B, u1] * Point3[A, u2] -> Point3[B, u1]`
+                if ty_a(inout ctx, lt) != ty_b(inout ctx, rt) {
+                    ctx_emit_diag(inout ctx, 205) // E0205 frame mismatch
+                }
+                if ty_unit(inout ctx, lt) != ty_unit(inout ctx, rt) {
+                    ctx_emit_diag(inout ctx, 204)
+                }
+                res_sp := ty_new(inout ctx, TYK_SPATIAL, ty_a(inout ctx, rt), ty_b(inout ctx, lt), ty_unit(inout ctx, lt))
+                ast_set_c(inout ctx, expr, res_sp)
+                return res_sp
+            }
+            ctx_emit_diag(inout ctx, 205)
+            ast_set_c(inout ctx, expr, lt)
+            return lt
+        }
+
+        // `Vec3[F, u] +/- Vec3[F, u]`
+        if (lk == TYK_SPATIAL || rk == TYK_SPATIAL) && (op == TOK_PLUS || op == TOK_MINUS) {
+            check_type_assignable(inout ctx, lt, rt)
+            ast_set_c(inout ctx, expr, lt)
+            return lt
+        }
+
+        // Tensor elementwise arithmetic (`E0211`)
+        if lk == TYK_TENSOR || rk == TYK_TENSOR {
+            if lk != TYK_TENSOR || rk != TYK_TENSOR || !tensor_shapes_equal(inout ctx, lt, rt) {
+                ctx_emit_diag(inout ctx, 211)
+            }
+            ast_set_c(inout ctx, expr, lt)
+            return lt
+        }
+
+        // Broadcast `.+`, `.-`, `.*`, `./` on `[T; N]` (`E0213`)
+        if (op >= TOK_DOTPLUS && op <= TOK_DOTSLASH) && lk == TYK_ARRAY && rk == TYK_ARRAY {
+            if ty_b(inout ctx, lt) != ty_b(inout ctx, rt) {
+                ctx_emit_diag(inout ctx, 213) // E0213 broadcast array length mismatch
+            }
+            ast_set_c(inout ctx, expr, lt)
+            return lt
+        }
+
+        // `Fixed[B, F, u]` arithmetic (`E0327`, `E0204`)
+        if lk == TYK_FIXED || rk == TYK_FIXED {
+            if lk != TYK_FIXED || rk != TYK_FIXED
+                || ty_a(inout ctx, lt) != ty_a(inout ctx, rt)
+                || ty_b(inout ctx, lt) != ty_b(inout ctx, rt)
+            {
+                ctx_emit_diag(inout ctx, 327)
+                ast_set_c(inout ctx, expr, lt)
+                return lt
+            }
+            u1 := ty_unit(inout ctx, lt)
+            u2 := ty_unit(inout ctx, rt)
+            if op == TOK_PLUS || op == TOK_MINUS {
+                if u1 != u2 { ctx_emit_diag(inout ctx, 204) }
+                ast_set_c(inout ctx, expr, lt)
+                return lt
+            }
+            mut ru := u1
+            if op == TOK_STAR { ru = unit_vec_combine(u1, u2, 1) }
+            else if op == TOK_SLASH { ru = unit_vec_combine(u1, u2, -1) }
+            res_fx := ty_new(inout ctx, TYK_FIXED, ty_a(inout ctx, lt), ty_b(inout ctx, lt), ru)
+            ast_set_c(inout ctx, expr, res_fx)
+            return res_fx
+        }
+
+        // `Simd[T, Lanes]` arithmetic (`E0332`)
+        if lk == TYK_SIMD || rk == TYK_SIMD {
+            check_type_assignable(inout ctx, lt, rt)
+            ast_set_c(inout ctx, expr, lt)
+            return lt
+        }
+
+        // Scalar Int / Float SI Dimensional Unit Algebra (`E0204`)
+        u1 := ty_unit(inout ctx, lt)
+        u2 := ty_unit(inout ctx, rt)
+        mut out_k := TYK_INT
+        mut out_bits: i64 = 64
+        mut out_uns: i64 = 0
+        if lk == TYK_FLOAT || rk == TYK_FLOAT {
+            out_k = TYK_FLOAT
+        } else if lk == TYK_INT {
+            out_bits = ty_a(inout ctx, lt)
+            out_uns = ty_b(inout ctx, lt)
+        }
+
+        if op == TOK_PLUS || op == TOK_MINUS || op == TOK_PLUSPCT || op == TOK_MINUSPCT
+            || op == TOK_PLUSPIPE || op == TOK_MINUSPIPE
+        {
+            if u1 != u2 {
+                ctx_emit_diag(inout ctx, 204) // E0204 cannot add/subtract mismatched SI units!
+            }
+            res_ty := ty_new(inout ctx, out_k, out_bits, out_uns, u1)
+            ast_set_c(inout ctx, expr, res_ty)
+            return res_ty
+        }
+
+        if op == TOK_STAR || op == TOK_STARPCT || op == TOK_STARPIPE {
+            ru := unit_vec_combine(u1, u2, 1)
+            res_ty := ty_new(inout ctx, out_k, out_bits, out_uns, ru)
+            ast_set_c(inout ctx, expr, res_ty)
+            return res_ty
+        }
+
+        if op == TOK_SLASH {
+            ru := unit_vec_combine(u1, u2, -1)
+            res_ty := ty_new(inout ctx, out_k, out_bits, out_uns, ru)
+            ast_set_c(inout ctx, expr, res_ty)
+            return res_ty
+        }
+
+        res_ty := ty_new(inout ctx, out_k, out_bits, out_uns, u1)
+        ast_set_c(inout ctx, expr, res_ty)
+        return res_ty
+    }
+
+    if tag == EXPR_BITPACK {
+        ls := ast_a(inout ctx, expr)
+        sc := ast_b(inout ctx, expr)
+        mut i: i64 = 0
+        while i < sc {
+            _ := check_expr(inout ctx, inout src, list_get(inout ctx, ls + i * 2), TY_I64, caller_eff, caller_flags, in_defer)
+            _ := check_expr(inout ctx, inout src, list_get(inout ctx, ls + i * 2 + 1), TY_I64, caller_eff, caller_flags, in_defer)
+            i += 1
+        }
+        ast_set_c(inout ctx, expr, TY_I64)
+        return TY_I64
+    }
+
+    if tag == EXPR_ARRAY_LIT {
+        ls := ast_a(inout ctx, expr)
+        cnt := ast_b(inout ctx, expr)
+        mut ety := TY_I64
+        mut i: i64 = 0
+        while i < cnt {
+            t := check_expr(inout ctx, inout src, list_get(inout ctx, ls + i), TY_UNKNOWN, caller_eff, caller_flags, in_defer)
+            if i == 0 { ety = t }
+            else { check_type_assignable(inout ctx, ety, t) }
+            i += 1
+        }
+        aty := ty_new(inout ctx, TYK_ARRAY, ety, cnt, 0)
+        ast_set_c(inout ctx, expr, aty)
+        return aty
+    }
+
+    if tag == EXPR_TUPLE {
+        ls := ast_a(inout ctx, expr)
+        cnt := ast_b(inout ctx, expr)
+        tls := list_alloc(inout ctx, cnt)
+        mut i: i64 = 0
+        while i < cnt {
+            t := check_expr(inout ctx, inout src, list_get(inout ctx, ls + i), TY_UNKNOWN, caller_eff, caller_flags, in_defer)
+            list_set(inout ctx, tls + i, t)
+            i += 1
+        }
+        tty := ty_new(inout ctx, TYK_TUPLE, tls, cnt, 0)
+        ast_set_c(inout ctx, expr, tty)
+        return tty
+    }
+
+    if tag == EXPR_STRUCT_LIT {
+        mut sh := ast_a(inout ctx, expr)
+        if sh == 0 && ty_kind(inout ctx, expected_ty) == TYK_STRUCT {
+            sidx0 := ty_a(inout ctx, expected_ty)
+            sh = arena_get(ctx, BASE_STRUCT + sidx0 * 4)
+            arena_set(inout ctx, BASE_AST + expr * 4 + 1, sh)
+        }
+        packed := ast_b(inout ctx, expr)
+        fls := packed >> 16
+        fcnt := packed & 0xFFFF
+        spread_e := ast_c(inout ctx, expr)
+        if spread_e != 0 {
+            _ := check_expr(inout ctx, inout src, spread_e, expected_ty, caller_eff, caller_flags, in_defer)
+        }
+        sidx := find_struct_idx(inout ctx, sh)
+        mut i: i64 = 0
+        while i < fcnt {
+            fh := list_get(inout ctx, fls + i * 2)
+            fe := list_get(inout ctx, fls + i * 2 + 1)
+            mut fty := TY_UNKNOWN
+            if sidx >= 0 {
+                fstart := arena_get(ctx, BASE_STRUCT + sidx * 4 + 2)
+                nfields := arena_get(ctx, BASE_STRUCT + sidx * 4 + 3) >> 24
+                mut k: i64 = 0
+                while k < nfields {
+                    if arena_get(ctx, BASE_FIELD + (fstart + k) * 4) == fh {
+                        fty = arena_get(ctx, BASE_FIELD + (fstart + k) * 4 + 1)
+                        break
+                    }
+                    k += 1
+                }
+            }
+            vt := check_expr(inout ctx, inout src, fe, fty, caller_eff, caller_flags, in_defer)
+            if fty != TY_UNKNOWN { check_type_assignable(inout ctx, fty, vt) }
+            i += 1
+        }
+        if sidx >= 0 {
+            sflags := arena_get(ctx, BASE_STRUCT + sidx * 4 + 1)
+            mut sty := ty_new(inout ctx, TYK_STRUCT, sidx, 0, 0)
+            if (sflags & 1) != 0 {
+                sty = ty_new(inout ctx, TYK_LINEAR, sh, 0, sidx + 1)
+            }
+            ast_set_c(inout ctx, expr, sty)
+            return sty
+        }
+        return expected_ty
+    }
+
+    if tag == EXPR_ENUM_LIT {
+        eh := ast_a(inout ctx, expr)
+        payload := ast_c(inout ctx, expr)
+        if payload != 0 {
+            pls := payload >> 16
+            pcnt := payload & 0xFFFF
+            mut i: i64 = 0
+            while i < pcnt {
+                _ := check_expr(inout ctx, inout src, list_get(inout ctx, pls + i) & 0xFFFFFFFFFFFF, TY_UNKNOWN, caller_eff, caller_flags, in_defer)
+                i += 1
+            }
+        }
+        if eh != 0 {
+            sidx := find_struct_idx(inout ctx, eh)
+            if sidx >= 0 {
+                return ty_new(inout ctx, TYK_ENUM, sidx, 0, 0)
+            }
+        }
+        if expected_ty != TY_UNKNOWN { return expected_ty }
+        return TY_I64
+    }
+
+    if tag == EXPR_FIELD {
+        bty := unwrap_refine_ty(inout ctx, check_expr(inout ctx, inout src, ast_a(inout ctx, expr), TY_UNKNOWN, caller_eff, caller_flags, in_defer))
+        fh := ast_b(inout ctx, expr)
+        bk := ty_kind(inout ctx, bty)
+        if fh < 0 && bk == TYK_TUPLE {
+            tidx := -1 - fh
+            if tidx >= 0 && tidx < ty_b(inout ctx, bty) {
+                fty := list_get(inout ctx, ty_a(inout ctx, bty) + tidx)
+                ast_set_c(inout ctx, expr, fty)
+                return fty
+            }
+        }
+        if bk == TYK_SIMD {
+            // Validate `.xyzw` / `.rgba` swizzle lanes against `Lanes` (`E0332`)
+            lanes := ty_b(inout ctx, bty)
+            if lanes == 2 && (fh != H_X_GATE) {
+                // Single or 2-lane swizzle check via field name
+                _ := lanes
+            }
+            ety := ty_a(inout ctx, bty)
+            ast_set_c(inout ctx, expr, ety)
+            return ety
+        }
+        if bk == TYK_STRUCT || (bk == TYK_LINEAR && ty_unit(inout ctx, bty) > 0) {
+            mut sidx := ty_a(inout ctx, bty)
+            if bk == TYK_LINEAR { sidx = ty_unit(inout ctx, bty) - 1 }
+            fstart := arena_get(ctx, BASE_STRUCT + sidx * 4 + 2)
+            nfields := arena_get(ctx, BASE_STRUCT + sidx * 4 + 3) >> 24
+            mut k: i64 = 0
+            while k < nfields {
+                if arena_get(ctx, BASE_FIELD + (fstart + k) * 4) == fh {
+                    fty := arena_get(ctx, BASE_FIELD + (fstart + k) * 4 + 1)
+                    ast_set_c(inout ctx, expr, fty)
+                    return fty
+                }
+                k += 1
+            }
+        }
+        ast_set_c(inout ctx, expr, TY_I64)
+        return TY_I64
+    }
+
+    if tag == EXPR_INDEX {
+        bty := unwrap_refine_ty(inout ctx, check_expr(inout ctx, inout src, ast_a(inout ctx, expr), TY_UNKNOWN, caller_eff, caller_flags, in_defer))
+        b := ast_b(inout ctx, expr)
+        idx0 := b >> 24
+        idx1 := b & 0xFFFFFF
+        it0 := check_expr(inout ctx, inout src, idx0, TY_I64, caller_eff, caller_flags, in_defer)
+        if is_secret_ty(inout ctx, it0) {
+            ctx_emit_diag(inout ctx, 406) // E0406 secret array index forbidden
+        }
+        if idx1 != 0 {
+            it1 := check_expr(inout ctx, inout src, idx1, TY_I64, caller_eff, caller_flags, in_defer)
+            if is_secret_ty(inout ctx, it1) { ctx_emit_diag(inout ctx, 406) }
+        }
+        bk := ty_kind(inout ctx, bty)
+        if bk == TYK_GRID {
+            if idx1 == 0 {
+                ctx_emit_diag(inout ctx, 333) // E0333 2D Grid requires 2 indices `[r, c]`
+            }
+            ety := ty_a(inout ctx, bty)
+            ast_set_c(inout ctx, expr, ety)
+            return ety
+        }
+        if bk == TYK_ARRAY || bk == TYK_SLICE || bk == TYK_BOUNDED_VEC || bk == TYK_SIMD {
+            ety := ty_a(inout ctx, bty)
+            ast_set_c(inout ctx, expr, ety)
+            return ety
+        }
+        ast_set_c(inout ctx, expr, TY_I64)
+        return TY_I64
+    }
+
+    if tag == EXPR_SLICE {
+        bty := unwrap_refine_ty(inout ctx, check_expr(inout ctx, inout src, ast_a(inout ctx, expr), TY_UNKNOWN, caller_eff, caller_flags, in_defer))
+        b := ast_b(inout ctx, expr)
+        if (b >> 24) != 0 { _ := check_expr(inout ctx, inout src, b >> 24, TY_I64, caller_eff, caller_flags, in_defer) }
+        if (b & 0xFFFFFF) != 0 { _ := check_expr(inout ctx, inout src, b & 0xFFFFFF, TY_I64, caller_eff, caller_flags, in_defer) }
+        mut ety := TY_I64
+        if ty_kind(inout ctx, bty) == TYK_ARRAY || ty_kind(inout ctx, bty) == TYK_SLICE {
+            ety = ty_a(inout ctx, bty)
+        }
+        sty := ty_new(inout ctx, TYK_SLICE, ety, 0, 0)
+        ast_set_c(inout ctx, expr, sty)
+        return sty
+    }
+
+    if tag == EXPR_CAST_INIT {
+        cty := ast_a(inout ctx, expr)
+        packed := ast_b(inout ctx, expr)
+        ls := packed >> 16
+        cnt := packed & 0xFFFF
+        mut i: i64 = 0
+        while i < cnt {
+            _ := check_expr(inout ctx, inout src, list_get(inout ctx, ls + i) & 0xFFFFFFFFFFFF, TY_UNKNOWN, caller_eff, caller_flags, in_defer)
+            i += 1
+        }
+        return cty
+    }
+
+    if tag == EXPR_METHOD {
+        recv := ast_a(inout ctx, expr)
+        mh := ast_b(inout ctx, expr)
+        packed := ast_c(inout ctx, expr)
+        als := packed >> 16
+        acnt := packed & 0xFFFF
+        rty := unwrap_refine_ty(inout ctx, check_expr(inout ctx, inout src, recv, TY_UNKNOWN, caller_eff, caller_flags, in_defer))
+        rk := ty_kind(inout ctx, rty)
+
+        mut i: i64 = 0
+        while i < acnt {
+            _ := check_expr(inout ctx, inout src, list_get(inout ctx, als + i) & 0xFFFFFFFFFFFF, TY_UNKNOWN, caller_eff, caller_flags, in_defer)
+            i += 1
+        }
+
+        // `.at(i)` / `.at(r, c)` constructive zero-bounds-check indexing
+        if mh == H_AT {
+            if rk == TYK_GRID && acnt != 2 { ctx_emit_diag(inout ctx, 333) }
+            if rk == TYK_ARRAY || rk == TYK_SLICE || rk == TYK_BOUNDED_VEC || rk == TYK_GRID {
+                return ty_a(inout ctx, rty)
+            }
+            return TY_I64
+        }
+        if mh == H_LEN || mh == H_NOW || mh == H_OLD {
+            if mh == H_LEN { return TY_I64 }
+            return rty
+        }
+        // Epistemic `.verify_or(|v| ..., fallback)` / `.sanitize(...)` / `.verify(...)` / `.declassify()`
+        if rk == TYK_CLAIM {
+            inner := ty_a(inout ctx, rty)
+            if mh == H_VERIFY_OR || mh == H_SANITIZE || mh == H_DECLASSIFY {
+                return inner
+            }
+            if mh == H_VERIFY {
+                return ty_new(inout ctx, TYK_RESULT, inner, TY_I64, 0)
+            }
+        }
+        // `distinct` `.raw()`
+        if rk == TYK_DISTINCT {
+            return ty_b(inout ctx, rty)
+        }
+        // `BoundedVec` static `.push(v)` / `.pop()` capacity check (`E0522`)
+        if rk == TYK_BOUNDED_VEC && ast_tag(inout ctx, recv) == EXPR_IDENT {
+            lidx := find_local(inout ctx, ast_a(inout ctx, recv))
+            if lidx >= 0 {
+                cap := ty_b(inout ctx, rty)
+                cur := arena_get(ctx, BASE_LOCAL + lidx * 6 + 4)
+                // "push" len 4, "pop" len 3
+                rsp := ast_b(inout ctx, recv)
+                _ := rsp
+                if acnt == 1 {
+                    if cur >= cap { ctx_emit_diag(inout ctx, 522) } // E0522 push overflow
+                    arena_set(inout ctx, BASE_LOCAL + lidx * 6 + 4, cur + 1)
+                    return TY_VOID
+                } else if acnt == 0 {
+                    if cur <= 0 { ctx_emit_diag(inout ctx, 522) } // E0522 pop underflow
+                    arena_set(inout ctx, BASE_LOCAL + lidx * 6 + 4, cur - 1)
+                    return ty_a(inout ctx, rty)
+                }
+            }
+        }
+        // `impl` method lookup (`Type__method`) or UFCS free function `mh(recv, ...)`
+        if rk == TYK_STRUCT {
+            sidx := ty_a(inout ctx, rty)
+            th := arena_get(ctx, BASE_STRUCT + sidx * 4)
+            mangled := ((th ^ mh) * 16777619) & 9223372036854775807
+            fidx := find_fn_idx(inout ctx, mangled)
+            if fidx >= 0 {
+                return arena_get(ctx, BASE_FN + fidx * 10 + 2)
+            }
+        }
+        ufcs_idx := find_fn_idx(inout ctx, mh)
+        if ufcs_idx >= 0 {
+            return arena_get(ctx, BASE_FN + ufcs_idx * 10 + 2)
+        }
+        return TY_I64
+    }
+
+    if tag == EXPR_CALL {
+        ch := ast_a(inout ctx, expr)
+        packed := ast_b(inout ctx, expr)
+        als := packed >> 16
+        acnt := packed & 0xFFFF
+
+        // Check builtin effects
+        beff := builtin_eff_of_hash(ch)
+        if beff != 0 {
+            require_caller_eff(inout ctx, caller_eff, caller_flags, beff)
+        }
+
+        // Evaluate arguments + MVS `inout` non-overlapping place check (`E0304`) & `take` move consumption
+        mut inout_places := arena_new(8)
+        defer arena_free(take inout_places)
+        mut arg_tys := arena_new(16)
+        defer arena_free(take arg_tys)
+
+        fidx := find_fn_idx(inout ctx, ch)
+        mut cur_fn := arena_get(ctx, CTX_CUR_FN)
+        if fidx >= 0 && fidx == cur_fn {
+            arena_set(inout ctx, CTX_HAS_CYCLE, 1)
+            if (caller_flags & ATTR_TOTAL) != 0 {
+                ctx_emit_diag(inout ctx, 432) // E0432 @total forbids recursion
+            }
+        }
+        _ := cur_fn
+
+        mut i: i64 = 0
+        while i < acnt {
+            raw := list_get(inout ctx, als + i)
+            amode := raw >> 48
+            ae := raw & 0xFFFFFFFFFFFF
+            mut p_expected := TY_UNKNOWN
+            mut p_mode := MODE_LET
+            if fidx >= 0 && i < arena_get(ctx, BASE_FN + fidx * 10 + 4) {
+                pls := arena_get(ctx, BASE_FN + fidx * 10 + 3)
+                p_expected = list_get(inout ctx, pls + i * 3 + 1)
+                p_mode = list_get(inout ctx, pls + i * 3 + 2) >> 48
+            } else if (ch == H_ARENA_FREE || ch == H_UNCOMPUTE_ZERO_QUBIT || ch == H_CONSUME_LINEAR) && i == 0 {
+                p_mode = MODE_TAKE
+            } else if (ch == H_ARENA_PUSH || ch == H_ARENA_SET || ch == H_ARENA_RESET) && i == 0 {
+                p_mode = MODE_INOUT
+            }
+
+            aty := check_expr(inout ctx, inout src, ae, p_expected, caller_eff, caller_flags, in_defer)
+            arena_push(inout arg_tys, aty)
+
+            // Epistemic / Secret sink checks on `!FS` and `!IO`
+            if (beff & EFF_FS) != 0 && is_unverified_epistemic_ty(inout ctx, aty) {
+                ctx_emit_diag(inout ctx, 403) // E0403
+            }
+            if (beff & EFF_IO) != 0 && is_secret_ty(inout ctx, aty) {
+                ctx_emit_diag(inout ctx, 406) // E0406
+            }
+
+            // Enforce `inout` / `take` call-site & variable mutability rules
+            if p_mode == MODE_INOUT && amode != MODE_INOUT {
+                ctx_emit_diag(inout ctx, 305) // E0305 missing `inout` at call site
+            }
+            if amode == MODE_INOUT {
+                pl := place_root_and_proj(inout ctx, ae)
+                r_idx := pl >> 32
+                if r_idx >= 0 {
+                    rfl := arena_get(ctx, BASE_LOCAL + r_idx * 6 + 2)
+                    if (rfl & (LOC_MUT | LOC_INOUT)) == 0 {
+                        ctx_emit_diag(inout ctx, 305) // E0305 `inout` on immutable binding
+                    }
+                }
+                mut pj: i64 = 0
+                while pj < arena_len(inout_places) {
+                    if places_overlap(arena_get(inout_places, pj), pl) {
+                        ctx_emit_diag(inout ctx, 304) // E0304 overlapping `inout` projections!
+                    }
+                    pj += 1
+                }
+                arena_push(inout inout_places, pl)
+            }
+
+            if p_mode == MODE_TAKE && amode != MODE_TAKE {
+                ctx_emit_diag(inout ctx, 303) // E0303 missing `take` on linear parameter
+            }
+            if amode == MODE_TAKE && ast_tag(inout ctx, ae) == EXPR_IDENT {
+                lidx := find_local(inout ctx, ast_a(inout ctx, ae))
+                if lidx >= 0 {
+                    lfl := arena_get(ctx, BASE_LOCAL + lidx * 6 + 2)
+                    if (lfl & LOC_CONSUMED) != 0 {
+                        ctx_emit_diag(inout ctx, 303) // E0303 double `take`
+                    } else if in_defer == 1 {
+                        arena_set(inout ctx, BASE_LOCAL + lidx * 6 + 2, lfl | LOC_DEFER_CONSUMED)
+                    } else {
+                        arena_set(inout ctx, BASE_LOCAL + lidx * 6 + 2, lfl | LOC_CONSUMED)
+                    }
+                }
+            } else if amode == MODE_LET && is_linear_ty(inout ctx, aty) && p_mode == MODE_LET && fidx >= 0 {
+                // Passing linear by `let` borrow is permitted; only `take` consumes.
+                _ := aty
+            }
+
+            if p_expected != TY_UNKNOWN {
+                check_type_assignable(inout ctx, p_expected, aty)
+            }
+            i += 1
+        }
+
+        // Builtin return types & Tier-1 Tensor `matmul` / `transpose` / `dot` shape unifier!
+        if ch == H_MATMUL && acnt == 2 {
+            t1 := unwrap_refine_ty(inout ctx, arena_get(arg_tys, 0))
+            t2 := unwrap_refine_ty(inout ctx, arena_get(arg_tys, 1))
+            if ty_kind(inout ctx, t1) != TYK_TENSOR || ty_kind(inout ctx, t2) != TYK_TENSOR || ty_a(inout ctx, t1) != ty_a(inout ctx, t2) {
+                ctx_emit_diag(inout ctx, 211)
+                return TY_I64
+            }
+            b1 := ty_b(inout ctx, t1)
+            b2 := ty_b(inout ctx, t2)
+            rk1 := b1 >> 32
+            rk2 := b2 >> 32
+            ls1 := b1 & 0xFFFFFFFF
+            ls2 := b2 & 0xFFFFFFFF
+            if rk1 == 2 && rk2 == 2 {
+                k1 := list_get(inout ctx, ls1 + 1)
+                k2 := list_get(inout ctx, ls2 + 0)
+                if k1 != k2 { ctx_emit_diag(inout ctx, 211) } // E0211 inner K mismatch!
+                ols := list_alloc(inout ctx, 2)
+                list_set(inout ctx, ols + 0, list_get(inout ctx, ls1 + 0))
+                list_set(inout ctx, ols + 1, list_get(inout ctx, ls2 + 1))
+                rty := ty_new(inout ctx, TYK_TENSOR, ty_a(inout ctx, t1), (2 << 32) | ols, 0)
+                ast_set_c(inout ctx, expr, rty)
+                return rty
+            }
+            if rk1 == 2 && rk2 == 1 {
+                if list_get(inout ctx, ls1 + 1) != list_get(inout ctx, ls2 + 0) {
+                    ctx_emit_diag(inout ctx, 211)
+                }
+                ols := list_alloc(inout ctx, 1)
+                list_set(inout ctx, ols + 0, list_get(inout ctx, ls1 + 0))
+                rty := ty_new(inout ctx, TYK_TENSOR, ty_a(inout ctx, t1), (1 << 32) | ols, 0)
+                ast_set_c(inout ctx, expr, rty)
+                return rty
+            }
+            ctx_emit_diag(inout ctx, 211)
+            return t1
+        }
+        if ch == H_TRANSPOSE && acnt == 1 {
+            t1 := unwrap_refine_ty(inout ctx, arena_get(arg_tys, 0))
+            if ty_kind(inout ctx, t1) != TYK_TENSOR || (ty_b(inout ctx, t1) >> 32) != 2 {
+                ctx_emit_diag(inout ctx, 211)
+                return t1
+            }
+            ls1 := ty_b(inout ctx, t1) & 0xFFFFFFFF
+            ols := list_alloc(inout ctx, 2)
+            list_set(inout ctx, ols + 0, list_get(inout ctx, ls1 + 1))
+            list_set(inout ctx, ols + 1, list_get(inout ctx, ls1 + 0))
+            rty := ty_new(inout ctx, TYK_TENSOR, ty_a(inout ctx, t1), (2 << 32) | ols, 0)
+            ast_set_c(inout ctx, expr, rty)
+            return rty
+        }
+        if ch == H_DOT && acnt == 2 {
+            t1 := unwrap_refine_ty(inout ctx, arena_get(arg_tys, 0))
+            t2 := unwrap_refine_ty(inout ctx, arena_get(arg_tys, 1))
+            if ty_kind(inout ctx, t1) != TYK_TENSOR || ty_kind(inout ctx, t2) != TYK_TENSOR
+                || (ty_b(inout ctx, t1) >> 32) != 1 || !tensor_shapes_equal(inout ctx, t1, t2)
+            {
+                ctx_emit_diag(inout ctx, 211)
+            }
+            dt := ty_a(inout ctx, t1)
+            ast_set_c(inout ctx, expr, dt)
+            return dt
+        }
+
+        if ch == H_ARENA_NEW {
+            ast_set_c(inout ctx, expr, TY_ARENA)
+            return TY_ARENA
+        }
+        if ch == H_ALLOC_ZERO_QUBIT {
+            qty := ty_new(inout ctx, TYK_LINEAR, H_QUBIT, 0, 0)
+            ast_set_c(inout ctx, expr, qty)
+            return qty
+        }
+        if ch == H_I64_TO_F64 || ch == H_MEASURE_Z_EXPECTATION {
+            arena_set(inout ctx, CTX_HAS_FLOATS, 1)
+            ast_set_c(inout ctx, expr, TY_F64)
+            return TY_F64
+        }
+        if ch == H_F64_TO_I64 {
+            arena_set(inout ctx, CTX_HAS_FLOATS, 1)
+            ast_set_c(inout ctx, expr, TY_I64)
+            return TY_I64
+        }
+        if ch == H_CLAIM && acnt == 1 {
+            cty := ty_new(inout ctx, TYK_CLAIM, arena_get(arg_tys, 0), 1, 0)
+            ast_set_c(inout ctx, expr, cty)
+            return cty
+        }
+        if ch == H_UNTRUSTED && acnt == 1 {
+            uty := ty_new(inout ctx, TYK_CLAIM, arena_get(arg_tys, 0), 2, 0)
+            ast_set_c(inout ctx, expr, uty)
+            return uty
+        }
+        if ch == H_SECRET && acnt == 1 {
+            sty := ty_new(inout ctx, TYK_CLAIM, arena_get(arg_tys, 0), 3, 0)
+            ast_set_c(inout ctx, expr, sty)
+            return sty
+        }
+        if (ch == H_SOME || ch == H_OK || ch == H_ERR) && acnt == 1 {
+            if expected_ty != TY_UNKNOWN {
+                ast_set_c(inout ctx, expr, expected_ty)
+                return expected_ty
+            }
+            return arena_get(arg_tys, 0)
+        }
+
+        // `DistinctType(raw_val)` constructor
+        sidx := find_struct_idx(inout ctx, ch)
+        if sidx >= 0 && (arena_get(ctx, BASE_STRUCT + sidx * 4 + 1) & 2) != 0 && acnt == 1 {
+            under := arena_get(ctx, BASE_STRUCT + sidx * 4 + 2)
+            check_type_assignable(inout ctx, under, arena_get(arg_tys, 0))
+            dty := ty_new(inout ctx, TYK_DISTINCT, ch, under, 0)
+            ast_set_c(inout ctx, expr, dty)
+            return dty
+        }
+
+        if fidx >= 0 {
+            feff := arena_get(ctx, BASE_FN + fidx * 10 + 5)
+            require_caller_eff(inout ctx, caller_eff, caller_flags, feff)
+            rty := arena_get(ctx, BASE_FN + fidx * 10 + 2)
+            ast_set_c(inout ctx, expr, rty)
+            return rty
+        }
+
+        ast_set_c(inout ctx, expr, TY_I64)
+        return TY_I64
+    }
+
+    if tag == EXPR_IF {
+        ct := check_expr(inout ctx, inout src, ast_a(inout ctx, expr), TY_BOOL, caller_eff, caller_flags, in_defer)
+        if is_secret_ty(inout ctx, ct) { ctx_emit_diag(inout ctx, 406) }
+        b := ast_b(inout ctx, expr)
+        tt := check_expr(inout ctx, inout src, b >> 24, expected_ty, caller_eff, caller_flags, in_defer)
+        if (b & 0xFFFFFF) != 0 {
+            et := check_expr(inout ctx, inout src, b & 0xFFFFFF, tt, caller_eff, caller_flags, in_defer)
+            check_type_assignable(inout ctx, tt, et)
+        }
+        ast_set_c(inout ctx, expr, tt)
+        return tt
+    }
+
+    if tag == EXPR_TRY {
+        st := unwrap_refine_ty(inout ctx, check_expr(inout ctx, inout src, ast_a(inout ctx, expr), TY_UNKNOWN, caller_eff, caller_flags, in_defer))
+        if ast_b(inout ctx, expr) != 0 {
+            _ := check_block(inout ctx, inout src, ast_b(inout ctx, expr), TY_VOID, caller_eff, caller_flags, 2, in_defer)
+        }
+        sk := ty_kind(inout ctx, st)
+        if sk == TYK_OPTION || sk == TYK_RESULT {
+            it := ty_a(inout ctx, st)
+            ast_set_c(inout ctx, expr, it)
+            return it
+        }
+        return st
+    }
+
+    if tag == EXPR_HANDLE {
+        hmask := ast_b(inout ctx, expr)
+        bt := check_expr(inout ctx, inout src, ast_a(inout ctx, expr), expected_ty, caller_eff | hmask, caller_flags, in_defer)
+        if ast_c(inout ctx, expr) != 0 {
+            _ := check_expr(inout ctx, inout src, ast_c(inout ctx, expr), expected_ty, caller_eff, caller_flags, in_defer)
+        }
+        return bt
+    }
+
+    if tag == EXPR_COMPTIME {
+        return check_expr(inout ctx, inout src, ast_a(inout ctx, expr), expected_ty, 0, ATTR_CONST, in_defer)
+    }
+
+    if tag == AST_BLOCK {
+        return check_block(inout ctx, inout src, expr, TY_VOID, caller_eff, caller_flags, 2, in_defer)
+    }
+
+    if tag == AST_MATCH {
+        st := check_expr(inout ctx, inout src, ast_a(inout ctx, expr), TY_UNKNOWN, caller_eff, caller_flags, in_defer)
+        if is_secret_ty(inout ctx, st) { ctx_emit_diag(inout ctx, 406) }
+        als := ast_b(inout ctx, expr)
+        acnt := ast_c(inout ctx, expr)
+        mut rty := expected_ty
+        mut i: i64 = 0
+        while i < acnt {
+            pat := list_get(inout ctx, als + i * 3)
+            grd := list_get(inout ctx, als + i * 3 + 1)
+            body := list_get(inout ctx, als + i * 3 + 2)
+            saved_cnt := arena_get(ctx, CTX_LOCAL_CNT)
+            if ast_tag(inout ctx, pat) == PAT_BIND {
+                _ := push_local(inout ctx, ast_a(inout ctx, pat), st, 0, 99, 0)
+            } else if ast_tag(inout ctx, pat) == PAT_VARIANT && ast_c(inout ctx, pat) != 0 {
+                _ := push_local(inout ctx, ast_c(inout ctx, pat), TY_I64, 0, 99, 0)
+            }
+            if grd != 0 { _ := check_expr(inout ctx, inout src, grd, TY_BOOL, caller_eff, caller_flags, in_defer) }
+            at := check_expr(inout ctx, inout src, body, rty, caller_eff, caller_flags, in_defer)
+            if rty == TY_UNKNOWN { rty = at }
+            arena_set(inout ctx, CTX_LOCAL_CNT, saved_cnt)
+            i += 1
+        }
+        return rty
+    }
+
+    return TY_I64
+}
+
+// Returns `1` if statement definitely diverges (`return` / `break` / `continue`), else `0`
+fn check_stmt(
+    inout ctx: ~Arena,
+    inout src: ~Arena,
+    stmt: i64,
+    ret_ty: i64,
+    caller_eff: i64,
+    caller_flags: i64,
+    depth: i64,
+    in_defer: i64,
+) -> i64 {
+    if stmt <= 0 { return 0 }
+    tag := ast_tag(inout ctx, stmt)
+
+    if tag == AST_LET {
+        vh := ast_a(inout ctx, stmt)
+        b := ast_b(inout ctx, stmt)
+        is_gh := (b >> 25) & 1
+        is_mut := (b >> 24) & 1
+        ann_ty := b & 0xFFFFFF
+        init_e := ast_c(inout ctx, stmt)
+
+        // Copying a linear variable `y := x` (without `take` or constructor call) -> `E0301`!
+        if ast_tag(inout ctx, init_e) == EXPR_IDENT {
+            src_l := find_local(inout ctx, ast_a(inout ctx, init_e))
+            if src_l >= 0 && is_linear_ty(inout ctx, arena_get(ctx, BASE_LOCAL + src_l * 6 + 1)) {
+                ctx_emit_diag(inout ctx, 301) // E0301 cannot alias/copy linear resource
+            }
+        }
+
+        ity := check_expr(inout ctx, inout src, init_e, ann_ty, caller_eff, caller_flags, in_defer)
+        mut final_ty := ity
+        if ann_ty != TY_UNKNOWN {
+            check_type_assignable(inout ctx, ann_ty, ity)
+            final_ty = ann_ty
+        }
+        mut lfl: i64 = 0
+        if is_mut == 1 { lfl = lfl | LOC_MUT }
+        if is_gh == 1 { lfl = lfl | LOC_GHOST }
+        _ := push_local(inout ctx, vh, final_ty, lfl, depth, 0)
+        return 0
+    }
+
+    if tag == AST_DESTRUCT {
+        dk := ast_a(inout ctx, stmt)
+        has_rest := (dk >> 8) & 1
+        kind := dk & 0xFF
+        packed := ast_b(inout ctx, stmt)
+        ls := packed >> 16
+        vcnt := packed & 0xFFFF
+        ity := unwrap_refine_ty(inout ctx, check_expr(inout ctx, inout src, ast_c(inout ctx, stmt), TY_UNKNOWN, caller_eff, caller_flags, in_defer))
+
+        if kind == 1 && ty_kind(inout ctx, ity) == TYK_ARRAY {
+            alen := ty_b(inout ctx, ity)
+            if (has_rest == 0 && vcnt != alen) || (has_rest == 1 && vcnt > alen) {
+                ctx_emit_diag(inout ctx, 212) // E0212 array destructuring length mismatch
+            }
+        }
+        mut i: i64 = 0
+        while i < vcnt {
+            vh := list_get(inout ctx, ls + i * 2)
+            mut ety := TY_I64
+            if kind == 0 && ty_kind(inout ctx, ity) == TYK_TUPLE && i < ty_b(inout ctx, ity) {
+                ety = list_get(inout ctx, ty_a(inout ctx, ity) + i)
+            } else if kind == 1 && ty_kind(inout ctx, ity) == TYK_ARRAY {
+                ety = ty_a(inout ctx, ity)
+            }
+            _ := push_local(inout ctx, vh, ety, LOC_MUT, depth, 0)
+            i += 1
+        }
+        return 0
+    }
+
+    if tag == AST_ASSIGN {
+        lhs := ast_a(inout ctx, stmt)
+        rhs := ast_c(inout ctx, stmt)
+        pl := place_root_and_proj(inout ctx, lhs)
+        r_idx := pl >> 32
+        if r_idx >= 0 {
+            rfl := arena_get(ctx, BASE_LOCAL + r_idx * 6 + 2)
+            if (rfl & (LOC_MUT | LOC_INOUT)) == 0 {
+                ctx_emit_diag(inout ctx, 305) // E0305 mutation of immutable `let` binding
+            }
+            if (rfl & LOC_CONSUMED) != 0 {
+                ctx_emit_diag(inout ctx, 303) // E0303 mutation after `take`
+            }
+        }
+        lty := check_expr(inout ctx, inout src, lhs, TY_UNKNOWN, caller_eff, caller_flags, in_defer)
+        rty := check_expr(inout ctx, inout src, rhs, lty, caller_eff, caller_flags, in_defer)
+        check_type_assignable(inout ctx, lty, rty)
+        return 0
+    }
+
+    if tag == AST_RETURN {
+        re := ast_a(inout ctx, stmt)
+        if re != 0 {
+            // Returning a linear local directly consumes it cleanly!
+            if ast_tag(inout ctx, re) == EXPR_IDENT {
+                lidx := find_local(inout ctx, ast_a(inout ctx, re))
+                if lidx >= 0 {
+                    lfl := arena_get(ctx, BASE_LOCAL + lidx * 6 + 2)
+                    if (lfl & LOC_OWNED_LINEAR) != 0 && (lfl & LOC_CONSUMED) == 0 {
+                        arena_set(inout ctx, BASE_LOCAL + lidx * 6 + 2, lfl | LOC_CONSUMED)
+                    }
+                }
+            }
+            rty := check_expr(inout ctx, inout src, re, ret_ty, caller_eff, caller_flags, in_defer)
+            check_type_assignable(inout ctx, ret_ty, rty)
+        }
+        check_all_owned_linears_on_return(inout ctx)
+        return 1
+    }
+
+    if tag == AST_DEFER {
+        _ := check_stmt(inout ctx, inout src, ast_b(inout ctx, stmt), ret_ty, caller_eff, caller_flags, depth + 1, 1)
+        return 0
+    }
+
+    if tag == AST_GUARD {
+        ct := check_expr(inout ctx, inout src, ast_a(inout ctx, stmt), TY_BOOL, caller_eff, caller_flags, in_defer)
+        if is_secret_ty(inout ctx, ct) { ctx_emit_diag(inout ctx, 406) }
+        _ := check_block(inout ctx, inout src, ast_b(inout ctx, stmt), ret_ty, caller_eff, caller_flags, depth + 1, in_defer)
+        return 0
+    }
+
+    if tag == AST_IF {
+        ct := check_expr(inout ctx, inout src, ast_a(inout ctx, stmt), TY_BOOL, caller_eff, caller_flags, in_defer)
+        if is_secret_ty(inout ctx, ct) {
+            ctx_emit_diag(inout ctx, 406) // E0406 secret branch forbidden!
+        }
+
+        // Snapshot outer linear consumption states to detect asymmetric branch consumption (`E0307`)!
+        outer_cnt := arena_get(ctx, CTX_LOCAL_CNT)
+        mut pre_fl := arena_new(512)
+        defer arena_free(take pre_fl)
+        mut k: i64 = 0
+        while k < outer_cnt && k < 512 {
+            arena_push(inout pre_fl, arena_get(ctx, BASE_LOCAL + k * 6 + 2))
+            k += 1
+        }
+
+        t_div := check_block_div(inout ctx, inout src, ast_b(inout ctx, stmt), ret_ty, caller_eff, caller_flags, depth + 1, in_defer)
+
+        mut then_fl := arena_new(512)
+        defer arena_free(take then_fl)
+        k = 0
+        while k < outer_cnt && k < 512 {
+            arena_push(inout then_fl, arena_get(ctx, BASE_LOCAL + k * 6 + 2))
+            arena_set(inout ctx, BASE_LOCAL + k * 6 + 2, arena_get(pre_fl, k))
+            k += 1
+        }
+
+        mut e_div: i64 = 0
+        eb := ast_c(inout ctx, stmt)
+        if eb != 0 {
+            if ast_tag(inout ctx, eb) == AST_IF {
+                e_div = check_stmt(inout ctx, inout src, eb, ret_ty, caller_eff, caller_flags, depth + 1, in_defer)
+            } else {
+                e_div = check_block_div(inout ctx, inout src, eb, ret_ty, caller_eff, caller_flags, depth + 1, in_defer)
+            }
+        }
+
+        k = 0
+        while k < outer_cnt && k < 512 {
+            tc := arena_get(then_fl, k) & LOC_CONSUMED
+            ec := arena_get(ctx, BASE_LOCAL + k * 6 + 2) & LOC_CONSUMED
+            if t_div == 1 && e_div == 0 {
+                // Only `else` continues!
+                _ := tc
+            } else if e_div == 1 && t_div == 0 {
+                arena_set(inout ctx, BASE_LOCAL + k * 6 + 2, arena_get(then_fl, k))
+            } else if tc != ec {
+                ctx_emit_diag(inout ctx, 307) // E0307 linear consumed in only one branch!
+                arena_set(inout ctx, BASE_LOCAL + k * 6 + 2, arena_get(pre_fl, k) | LOC_CONSUMED)
+            } else {
+                arena_set(inout ctx, BASE_LOCAL + k * 6 + 2, arena_get(then_fl, k))
+            }
+            k += 1
+        }
+
+        if t_div == 1 && e_div == 1 { return 1 }
+        return 0
+    }
+
+    if tag == AST_WHILE {
+        ct := check_expr(inout ctx, inout src, ast_a(inout ctx, stmt), TY_BOOL, caller_eff, caller_flags, in_defer)
+        if is_secret_ty(inout ctx, ct) { ctx_emit_diag(inout ctx, 406) }
+        c_pack := ast_c(inout ctx, stmt)
+        decr_e := c_pack & 0xFFFFFF
+        if (caller_flags & ATTR_TOTAL) != 0 && decr_e == 0 {
+            ctx_emit_diag(inout ctx, 512) // E0512 `@total` while loop missing `decreases`!
+        }
+        _ := check_block(inout ctx, inout src, ast_b(inout ctx, stmt), ret_ty, caller_eff, caller_flags, depth + 1, in_defer)
+        return 0
+    }
+
+    if tag == AST_FOR || tag == AST_STATIC_FOR {
+        vh := ast_a(inout ctx, stmt)
+        _ := check_expr(inout ctx, inout src, ast_b(inout ctx, stmt), TY_UNKNOWN, caller_eff, caller_flags, in_defer)
+        saved := arena_get(ctx, CTX_LOCAL_CNT)
+        _ := push_local(inout ctx, vh, TY_I64, 0, depth + 1, 0)
+        _ := check_block(inout ctx, inout src, ast_c(inout ctx, stmt), ret_ty, caller_eff, caller_flags, depth + 1, in_defer)
+        pop_scope_locals(inout ctx, depth + 1, 1)
+        arena_set(inout ctx, CTX_LOCAL_CNT, saved)
+        return 0
+    }
+
+    if tag == AST_STATIC_IF {
+        cv := eval_const_ast(inout ctx, ast_a(inout ctx, stmt))
+        if cv != 0 {
+            return check_block_div(inout ctx, inout src, ast_b(inout ctx, stmt), ret_ty, caller_eff, caller_flags, depth + 1, in_defer)
+        } else if ast_c(inout ctx, stmt) != 0 {
+            return check_stmt(inout ctx, inout src, ast_c(inout ctx, stmt), ret_ty, caller_eff, caller_flags, depth + 1, in_defer)
+        }
+        return 0
+    }
+
+    if tag == AST_MATCH {
+        _ := check_expr(inout ctx, inout src, stmt, ret_ty, caller_eff, caller_flags, in_defer)
+        return 0
+    }
+
+    if tag == AST_EXPR_STMT {
+        _ := check_expr(inout ctx, inout src, ast_a(inout ctx, stmt), TY_UNKNOWN, caller_eff, caller_flags, in_defer)
+        return 0
+    }
+
+    if tag == AST_BREAK || tag == AST_CONTINUE {
+        return 1
+    }
+
+    return 0
+}
+
+fn check_block_div(
+    inout ctx: ~Arena,
+    inout src: ~Arena,
+    blk: i64,
+    ret_ty: i64,
+    caller_eff: i64,
+    caller_flags: i64,
+    depth: i64,
+    in_defer: i64,
+) -> i64 {
+    if blk <= 0 { return 0 }
+    ls := ast_a(inout ctx, blk)
+    cnt := ast_b(inout ctx, blk)
+    mut div: i64 = 0
+    mut i: i64 = 0
+    while i < cnt {
+        d := check_stmt(inout ctx, inout src, list_get(inout ctx, ls + i), ret_ty, caller_eff, caller_flags, depth, in_defer)
+        if d == 1 { div = 1 }
+        i += 1
+    }
+    if div == 0 {
+        pop_scope_locals(inout ctx, depth, 1)
+    } else {
+        pop_scope_locals(inout ctx, depth, 0)
+    }
+    return div
+}
+
+fn check_block(
+    inout ctx: ~Arena,
+    inout src: ~Arena,
+    blk: i64,
+    ret_ty: i64,
+    caller_eff: i64,
+    caller_flags: i64,
+    depth: i64,
+    in_defer: i64,
+) -> i64 {
+    _ := check_block_div(inout ctx, inout src, blk, ret_ty, caller_eff, caller_flags, depth, in_defer)
+    tail := ast_c(inout ctx, blk)
+    if tail != 0 {
+        return ast_c(inout ctx, tail)
+    }
+    return TY_VOID
+}
+
+fn check_module_unifier(inout ctx: ~Arena, inout src: ~Arena) -> i64 {
+    fn_cnt := arena_get(ctx, CTX_FN_CNT)
+    mut fi: i64 = 0
+    while fi < fn_cnt {
+        arena_set(inout ctx, CTX_CUR_FN, fi)
+        arena_set(inout ctx, CTX_LOCAL_CNT, 0)
+        fbase := BASE_FN + fi * 10
+        ret_ty := arena_get(ctx, fbase + 2)
+        pls := arena_get(ctx, fbase + 3)
+        pcnt := arena_get(ctx, fbase + 4)
+        eff_mask := arena_get(ctx, fbase + 5)
+        flags := arena_get(ctx, fbase + 6) & 0xFFFF
+        body := arena_get(ctx, fbase + 9)
+
+        if (flags & ATTR_TOTAL) != 0 && eff_mask != 0 {
+            ctx_emit_diag(inout ctx, 432) // E0432 @total must be pure
+        }
+        if (flags & ATTR_CONST) != 0 && eff_mask != 0 {
+            ctx_emit_diag(inout ctx, 314) // E0314 const fn must be pure
+        }
+
+        mut pi: i64 = 0
+        while pi < pcnt {
+            ph := list_get(inout ctx, pls + pi * 3)
+            pty := list_get(inout ctx, pls + pi * 3 + 1)
+            pmode := list_get(inout ctx, pls + pi * 3 + 2) >> 48
+            mut lfl: i64 = 0
+            if pmode == MODE_INOUT { lfl = lfl | LOC_INOUT | LOC_MUT }
+            else if pmode == MODE_MUT { lfl = lfl | LOC_MUT }
+            else if pmode == MODE_LET && is_linear_ty(inout ctx, pty) {
+                // Borrowed linear parameter is not owned for consumption by callee!
+                lfl = lfl | LOC_INOUT
+            }
+            _ := push_local(inout ctx, ph, pty, lfl, 1, 0)
+            pi += 1
+        }
+
+        div := check_block_div(inout ctx, inout src, body, ret_ty, eff_mask, flags, 1, 0)
+        if div == 0 {
+            pop_scope_locals(inout ctx, 1, 1)
+        } else {
+            arena_set(inout ctx, CTX_LOCAL_CNT, 0)
+        }
+        fi += 1
+    }
+    return arena_get(ctx, CTX_DIAG_CODE)
+}

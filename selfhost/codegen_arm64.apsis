@@ -1,0 +1,1433 @@
+// Stage-2 Self-Hosted ARMv8-A + FP64 Native Backend & Mach-O / ELF64 / Bare-Metal Linkers
+// (`selfhost/codegen_arm64.apsis`)
+//
+// Targets 0..4 (5 of 23):
+//   0: `macos-arm64`        — Apple Silicon 64-bit Mach-O + dyld `_write` + pure-Apsis SHA-256 `LC_CODE_SIGNATURE`
+//   1: `ios-arm64`          — Apple iOS 64-bit ARM64 Mach-O (`PLATFORM_IOS = 2`) + SHA-256 `LC_CODE_SIGNATURE`
+//   2: `android-arm64`      — Static 64-bit Android ARM64 ELF64 (`EM_AARCH64 = 183`)
+//   3: `linux-arm64`        — Static 64-bit Linux ARM64 ELF64 (`EM_AARCH64 = 183`, `_start` + `SVC #0`)
+//   4: `freestanding-arm64` — Bare-metal ARMv8-A firmware (`BL main; WFI 0xD503207F`)
+
+import ir
+
+const TARGET_MACOS_ARM64: i64 = 0
+const TARGET_IOS_ARM64: i64 = 1
+const TARGET_ANDROID_ARM64: i64 = 2
+const TARGET_LINUX_ARM64: i64 = 3
+const TARGET_FREESTANDING_ARM64: i64 = 4
+const TARGET_LINUX_X86_64: i64 = 5
+const TARGET_WINDOWS_X86_64: i64 = 6
+const TARGET_LINUX_RISCV64: i64 = 7
+const TARGET_FREESTANDING_RISCV64: i64 = 8
+const TARGET_ZKVM_RISCV64: i64 = 9
+const TARGET_WASM32: i64 = 10
+const TARGET_WASIP1: i64 = 11
+const TARGET_WASM_CONTRACT: i64 = 12
+const TARGET_SOLANA_SBPF: i64 = 13
+const TARGET_LINUX_EBPF: i64 = 14
+const TARGET_EVM: i64 = 15
+const TARGET_NVIDIA_PTX: i64 = 16
+const TARGET_APPLE_METAL: i64 = 17
+const TARGET_VULKAN_SPIRV: i64 = 18
+const TARGET_WEBGPU_WGSL: i64 = 19
+const TARGET_OPENQASM3: i64 = 20
+const TARGET_QIR: i64 = 21
+const TARGET_ZK_R1CS: i64 = 22
+
+const H_STR_LEN: i64 = 1350385812301090132
+const H_STR_BYTE_AT: i64 = 574694469774114349
+const H_PRINT_I64_HELPER: i64 = 9199999999999901
+
+// --- ARMv8-A 32-bit Instruction Encoders (via Apsis `<<...>>` Bitstring Packing) ---
+
+fn a64_movz(rd: i64, imm16: i64, hw: i64) -> i64 {
+    return <<0b110100101:9, hw:2, imm16:16, rd:5>>
+}
+
+fn a64_movn(rd: i64, imm16: i64, hw: i64) -> i64 {
+    return <<0b100100101:9, hw:2, imm16:16, rd:5>>
+}
+
+fn a64_movk(rd: i64, imm16: i64, hw: i64) -> i64 {
+    return <<0b111100101:9, hw:2, imm16:16, rd:5>>
+}
+
+fn a64_add(rd: i64, rn: i64, rm: i64) -> i64 {
+    return <<0b10001011000:11, rm:5, 0:6, rn:5, rd:5>>
+}
+
+fn a64_sub(rd: i64, rn: i64, rm: i64) -> i64 {
+    return <<0b11001011000:11, rm:5, 0:6, rn:5, rd:5>>
+}
+
+fn a64_add_imm(rd: i64, rn: i64, imm12: i64) -> i64 {
+    return <<0b1001000100:10, imm12:12, rn:5, rd:5>>
+}
+
+fn a64_sub_imm(rd: i64, rn: i64, imm12: i64) -> i64 {
+    return <<0b1101000100:10, imm12:12, rn:5, rd:5>>
+}
+
+fn a64_cmp(rn: i64, rm: i64) -> i64 {
+    return <<0b11101011000:11, rm:5, 0:6, rn:5, 31:5>>
+}
+
+fn a64_cset(rd: i64, inv_cond: i64) -> i64 {
+    return <<0b10011010100:11, 31:5, inv_cond:4, 0b01:2, 31:5, rd:5>>
+}
+
+fn a64_mul(rd: i64, rn: i64, rm: i64) -> i64 {
+    return <<0b10011011000:11, rm:5, 0b011111:6, rn:5, rd:5>>
+}
+
+fn a64_msub(rd: i64, rn: i64, rm: i64, ra: i64) -> i64 {
+    return <<0b10011011000:11, rm:5, 1:1, ra:5, rn:5, rd:5>>
+}
+
+fn a64_sdiv(rd: i64, rn: i64, rm: i64) -> i64 {
+    return <<0b10011010110:11, rm:5, 0b000011:6, rn:5, rd:5>>
+}
+
+fn a64_and(rd: i64, rn: i64, rm: i64) -> i64 {
+    return <<0b10001010000:11, rm:5, 0:6, rn:5, rd:5>>
+}
+
+fn a64_orr(rd: i64, rn: i64, rm: i64) -> i64 {
+    return <<0b10101010000:11, rm:5, 0:6, rn:5, rd:5>>
+}
+
+fn a64_eor(rd: i64, rn: i64, rm: i64) -> i64 {
+    return <<0b11001010000:11, rm:5, 0:6, rn:5, rd:5>>
+}
+
+fn a64_lslv(rd: i64, rn: i64, rm: i64) -> i64 {
+    return <<0b10011010110:11, rm:5, 0b001000:6, rn:5, rd:5>>
+}
+
+fn a64_lsrv(rd: i64, rn: i64, rm: i64) -> i64 {
+    return <<0b10011010110:11, rm:5, 0b001001:6, rn:5, rd:5>>
+}
+
+fn a64_mov(rd: i64, rm: i64) -> i64 {
+    return a64_orr(rd, 31, rm)
+}
+
+fn a64_ldr_uoff(rd: i64, rn: i64, qword_idx: i64) -> i64 {
+    return <<0b1111100101:10, qword_idx:12, rn:5, rd:5>>
+}
+
+fn a64_str_uoff(rt: i64, rn: i64, qword_idx: i64) -> i64 {
+    return <<0b1111100100:10, qword_idx:12, rn:5, rt:5>>
+}
+
+fn a64_cbz(rt: i64, word_delta: i64) -> i64 {
+    return <<0b10110100:8, word_delta:19, rt:5>>
+}
+
+fn a64_b_cond(cond_code: i64, word_delta: i64) -> i64 {
+    return <<0b01010100:8, word_delta:19, 0:1, cond_code:4>>
+}
+
+fn a64_b(word_delta: i64) -> i64 {
+    return <<0b000101:6, word_delta:26>>
+}
+
+fn a64_bl(word_delta: i64) -> i64 {
+    return <<0b100101:6, word_delta:26>>
+}
+
+fn a64_emit_imm64(inout words: ~Arena, rd: i64, val: i64) {
+    if val >= 0 && val <= 65535 {
+        arena_push(inout words, a64_movz(rd, val, 0))
+        return
+    }
+    if val < 0 && val >= -65536 {
+        arena_push(inout words, a64_movn(rd, (val ^ (-1)) & 0xFFFF, 0))
+        return
+    }
+    lo0 := val & 0xFFFF
+    lo1 := (val >> 16) & 0xFFFF
+    lo2 := (val >> 32) & 0xFFFF
+    lo3 := (val >> 48) & 0xFFFF
+    arena_push(inout words, a64_movz(rd, lo0, 0))
+    if lo1 != 0 { arena_push(inout words, a64_movk(rd, lo1, 1)) }
+    if lo2 != 0 { arena_push(inout words, a64_movk(rd, lo2, 2)) }
+    if lo3 != 0 { arena_push(inout words, a64_movk(rd, lo3, 3)) }
+}
+
+fn a64_emit_ldr_fp(inout words: ~Arena, rd: i64, byte_off: i64) {
+    qidx := byte_off / 8
+    if qidx >= 0 && qidx < 4096 {
+        arena_push(inout words, a64_ldr_uoff(rd, 29, qidx))
+    } else {
+        a64_emit_imm64(inout words, 16, byte_off)
+        arena_push(inout words, 0xF8706BA0 | (rd & 31)) // ldr xRd, [x29, x16]
+    }
+}
+
+fn a64_emit_str_fp(inout words: ~Arena, rs: i64, byte_off: i64) {
+    qidx := byte_off / 8
+    if qidx >= 0 && qidx < 4096 {
+        arena_push(inout words, a64_str_uoff(rs, 29, qidx))
+    } else {
+        a64_emit_imm64(inout words, 16, byte_off)
+        arena_push(inout words, 0xF8306BA0 | (rs & 31)) // str xRs, [x29, x16]
+    }
+}
+
+fn a64_emit_sub_sp(inout words: ~Arena, frame_bytes: i64) {
+    if frame_bytes < 4096 {
+        arena_push(inout words, a64_sub_imm(31, 31, frame_bytes))
+    } else if frame_bytes < 16384 {
+        a64_emit_imm64(inout words, 16, frame_bytes)
+        arena_push(inout words, 0xCB3063FF) // sub sp, sp, x16
+    } else {
+        // 16 KB guard-page probe loop
+        a64_emit_imm64(inout words, 16, frame_bytes)
+        arena_push(inout words, 0xF140121F) // cmp x16, #16384
+        arena_push(inout words, 0x540000AD) // b.le +5
+        arena_push(inout words, 0xD14013FF) // sub sp, sp, #16384
+        arena_push(inout words, 0xF94003FF) // ldr xzr, [sp]
+        arena_push(inout words, 0xD1401210) // sub x16, x16, #16384
+        arena_push(inout words, 0x17FFFFFB) // b -5
+        arena_push(inout words, 0xCB3063FF) // sub sp, sp, x16
+    }
+}
+
+fn a64_emit_epilogue(inout words: ~Arena, frame_bytes: i64) {
+    arena_push(inout words, 0xA9407BFD) // ldp x29, x30, [sp]
+    if frame_bytes < 4096 {
+        arena_push(inout words, a64_add_imm(31, 31, frame_bytes))
+    } else {
+        a64_emit_imm64(inout words, 16, frame_bytes)
+        arena_push(inout words, 0x8B3063FF) // add sp, sp, x16
+    }
+    arena_push(inout words, 0xD65F03C0) // ret
+}
+
+fn a64_emit_rodata_adr(inout words: ~Arena, inout str_sites: ~Arena, inout str_roffs: ~Arena, rd: i64, roff: i64) {
+    sidx := arena_len(words)
+    arena_push(inout words, 0x10000000 | (rd & 31)) // ADR Xd, #0 (or #delta if < 1 MB)
+    arena_push(inout words, 0xD503201F)             // NOP (or ADD Xd, Xd, #hi12, LSL #12)
+    arena_push(inout words, 0xD503201F)             // NOP (or ADD Xd, Xd, #lo12)
+    arena_push(inout str_sites, sidx)
+    arena_push(inout str_roffs, roff)
+}
+
+fn a64_emit_os_write(inout words: ~Arena, inout adrp_patches: ~Arena, is_apple: i64) {
+    if is_apple == 1 {
+        pidx := arena_len(words)
+        arena_push(inout words, 0x90000010) // patched ADRP x16, __DATA@PAGE
+        arena_push(inout adrp_patches, pidx)
+        arena_push(inout words, 0xF9400210) // ldr x16, [x16, #0] (_write GOT entry)
+        arena_push(inout words, 0xD63F0200) // blr x16
+    } else {
+        arena_push(inout words, 0xD2800808) // movz x8, #64 (SYS_write)
+        arena_push(inout words, 0xD4000001) // svc #0
+    }
+}
+
+fn a64_emit_print_i64_helper(inout words: ~Arena, inout adrp_patches: ~Arena, is_apple: i64) {
+    arena_push(inout words, a64_sub_imm(31, 31, 48))
+    arena_push(inout words, 0xA9007BFD) // stp x29, x30, [sp]
+    arena_push(inout words, a64_add_imm(11, 31, 47))
+    arena_push(inout words, 0x5280014C) // movz w12, #10
+    arena_push(inout words, 0x3900016C) // strb w12, [x11]
+    arena_push(inout words, 0xD280000D) // movz x13, #0
+    arena_push(inout words, 0xF100001F) // cmp x0, #0
+    arena_push(inout words, 0x5400006A) // b.ge +3
+    arena_push(inout words, 0xCB0003E0) // neg x0, x0
+    arena_push(inout words, 0xD280002D) // movz x13, #1
+    arena_push(inout words, 0xD280014A) // movz x10, #10
+    loop_top := arena_len(words)
+    arena_push(inout words, a64_sub_imm(11, 11, 1))
+    arena_push(inout words, 0x9ACA080E) // udiv x14, x0, x10
+    arena_push(inout words, 0x9B0A81CF) // msub x15, x14, x10, x0
+    arena_push(inout words, a64_add_imm(15, 15, 48))
+    arena_push(inout words, 0x3900016F) // strb w15, [x11]
+    arena_push(inout words, 0xAA0E03E0) // mov x0, x14
+    back_d := loop_top - arena_len(words)
+    arena_push(inout words, 0xB5000000 | ((back_d & 0x7FFFF) << 5)) // cbnz x0, loop_top
+    arena_push(inout words, 0xB400008D) // cbz x13, +4
+    arena_push(inout words, a64_sub_imm(11, 11, 1))
+    arena_push(inout words, 0x528005AF) // movz w15, #45 ('-')
+    arena_push(inout words, 0x3900016F) // strb w15, [x11]
+    arena_push(inout words, a64_add_imm(12, 31, 48))
+    arena_push(inout words, 0xCB0B0182) // sub x2, x12, x11
+    arena_push(inout words, 0xAA0B03E1) // mov x1, x11
+    arena_push(inout words, 0xD2800020) // movz x0, #1
+    a64_emit_os_write(inout words, inout adrp_patches, is_apple)
+    arena_push(inout words, 0xA9407BFD) // ldp x29, x30, [sp]
+    arena_push(inout words, a64_add_imm(31, 31, 48))
+    arena_push(inout words, 0xD65F03C0) // ret
+}
+
+fn a64_emit_open_cstr_x0(inout words: ~Arena, is_apple: i64, for_write: i64) -> i64 {
+    if is_apple == 1 {
+        mut fl: i64 = 0
+        mut md: i64 = 0
+        if for_write == 1 { fl = 0x0601; md = 420 } // 0o644 = 420
+        a64_emit_imm64(inout words, 1, fl)
+        a64_emit_imm64(inout words, 2, md)
+        a64_emit_imm64(inout words, 16, 5) // SYS_open
+        arena_push(inout words, 0xD4001001) // svc #0x80
+        berr := arena_len(words)
+        arena_push(inout words, 0x54000002) // b.cs err
+        arena_push(inout words, 0xAA0003EB) // mov x11, x0
+        return berr
+    }
+    mut fl2: i64 = 0
+    mut md2: i64 = 0
+    if for_write == 1 { fl2 = 0x0241; md2 = 420 }
+    arena_push(inout words, 0xAA0003E1) // mov x1, x0
+    a64_emit_imm64(inout words, 0, -100) // AT_FDCWD
+    a64_emit_imm64(inout words, 2, fl2)
+    a64_emit_imm64(inout words, 3, md2)
+    a64_emit_imm64(inout words, 8, 56) // SYS_openat
+    arena_push(inout words, 0xD4000001) // svc #0
+    arena_push(inout words, 0xF100001F) // cmp x0, #0
+    berr := arena_len(words)
+    arena_push(inout words, 0x5400000B) // b.lt err
+    arena_push(inout words, 0xAA0003EB) // mov x11, x0
+    return berr
+}
+
+fn a64_emit_open_path_arena(inout words: ~Arena, is_apple: i64, for_write: i64) -> i64 {
+    arena_push(inout words, a64_sub_imm(31, 31, 1024))
+    arena_push(inout words, 0xF85F018E) // ldur x14, [x12, #-16]
+    a64_emit_imm64(inout words, 9, 1023)
+    arena_push(inout words, 0xEB0901DF) // cmp x14, x9
+    arena_push(inout words, 0x9A89B1CE) // csel x14, x14, x9, lt
+    arena_push(inout words, 0x910003EA) // mov x10, sp
+    a64_emit_imm64(inout words, 15, 0)
+    lp := arena_len(words)
+    arena_push(inout words, 0xEB0E01FF) // cmp x15, x14
+    bge := arena_len(words)
+    arena_push(inout words, 0x5400000A) // b.ge lp_end
+    arena_push(inout words, 0xF86F7989) // ldr x9, [x12, x15, lsl #3]
+    arena_push(inout words, 0x382F6949) // strb w9, [x10, x15]
+    arena_push(inout words, a64_add_imm(15, 15, 1))
+    arena_push(inout words, a64_b(lp - arena_len(words)))
+    lp_end := arena_len(words)
+    arena_set(inout words, bge, a64_b_cond(10, lp_end - bge))
+    arena_push(inout words, 0x382F695F) // strb wzr, [x10, x15]
+    arena_push(inout words, 0x910003E0) // mov x0, sp
+    if is_apple == 1 {
+        if for_write == 1 {
+            // Unlink existing output file first so macOS creates a fresh vnode (prevents AMFI cached CS_ADHOC SIGKILL).
+            a64_emit_imm64(inout words, 16, 10) // SYS_unlink
+            arena_push(inout words, 0xD4001001) // svc #0x80
+            arena_push(inout words, 0x910003E0) // mov x0, sp
+        }
+        mut fl: i64 = 0; mut md: i64 = 0
+        if for_write == 1 { fl = 0x0601; md = 420 }
+        a64_emit_imm64(inout words, 1, fl)
+        a64_emit_imm64(inout words, 2, md)
+        a64_emit_imm64(inout words, 16, 5)
+        arena_push(inout words, 0xD4001001)
+        arena_push(inout words, a64_add_imm(31, 31, 1024))
+        berr := arena_len(words)
+        arena_push(inout words, 0x54000002)
+        arena_push(inout words, 0xAA0003EB)
+        return berr
+    }
+    mut fl2: i64 = 0; mut md2: i64 = 0
+    if for_write == 1 { fl2 = 0x0241; md2 = 420 }
+    arena_push(inout words, 0xAA0003E1)
+    a64_emit_imm64(inout words, 0, -100)
+    a64_emit_imm64(inout words, 2, fl2)
+    a64_emit_imm64(inout words, 3, md2)
+    a64_emit_imm64(inout words, 8, 56)
+    arena_push(inout words, 0xD4000001)
+    arena_push(inout words, a64_add_imm(31, 31, 1024))
+    arena_push(inout words, 0xF100001F)
+    berr := arena_len(words)
+    arena_push(inout words, 0x5400000B)
+    arena_push(inout words, 0xAA0003EB)
+    return berr
+}
+
+fn a64_emit_read_fd_to_arena(inout words: ~Arena, is_apple: i64) {
+    arena_push(inout words, 0xD14007FF) // sub sp, sp, #4096
+    arena_push(inout words, 0xF85F81AE) // ldur x14, [x13, #-8] (cap)
+    a64_emit_imm64(inout words, 12, 0)
+    rd_loop := arena_len(words)
+    arena_push(inout words, 0xCB0C01C2) // sub x2, x14, x12
+    arena_push(inout words, 0xF100005F) // cmp x2, #0
+    ble_done := arena_len(words)
+    arena_push(inout words, 0x5400000D) // b.le rd_done
+    a64_emit_imm64(inout words, 9, 4096)
+    arena_push(inout words, 0xEB09005F) // cmp x2, x9
+    arena_push(inout words, 0x9A89B042) // csel x2, x2, x9, lt
+    arena_push(inout words, 0xAA0B03E0) // mov x0, x11
+    arena_push(inout words, 0x910003E1) // mov x1, sp
+    mut berr_r: i64 = 0
+    if is_apple == 1 {
+        a64_emit_imm64(inout words, 16, 3)
+        arena_push(inout words, 0xD4001001)
+        berr_r = arena_len(words)
+        arena_push(inout words, 0x54000002)
+    } else {
+        a64_emit_imm64(inout words, 8, 63)
+        arena_push(inout words, 0xD4000001)
+        arena_push(inout words, 0xF100001F)
+        berr_r = arena_len(words)
+        arena_push(inout words, 0x5400000B)
+    }
+    cbz_eof := arena_len(words)
+    arena_push(inout words, 0xB4000000) // cbz x0, rd_done
+    arena_push(inout words, 0x910003EA) // mov x10, sp
+    a64_emit_imm64(inout words, 15, 0)
+    cp_hdr := arena_len(words)
+    arena_push(inout words, 0xEB0001FF) // cmp x15, x0
+    bge_cp := arena_len(words)
+    arena_push(inout words, 0x5400000A)
+    arena_push(inout words, 0x386F6949) // ldrb w9, [x10, x15]
+    arena_push(inout words, 0x8B0F0191) // add x17, x12, x15
+    arena_push(inout words, 0xF83179A9) // str x9, [x13, x17, lsl #3]
+    arena_push(inout words, a64_add_imm(15, 15, 1))
+    arena_push(inout words, a64_b(cp_hdr - arena_len(words)))
+    cp_end := arena_len(words)
+    arena_set(inout words, bge_cp, a64_b_cond(10, cp_end - bge_cp))
+    arena_push(inout words, 0x8B00018C) // add x12, x12, x0
+    arena_push(inout words, a64_b(rd_loop - arena_len(words)))
+    rd_done := arena_len(words)
+    arena_set(inout words, ble_done, a64_b_cond(13, rd_done - ble_done))
+    arena_set(inout words, berr_r, a64_b_cond(arena_get(words, berr_r) & 15, rd_done - berr_r))
+    arena_set(inout words, cbz_eof, a64_cbz(0, rd_done - cbz_eof))
+    arena_push(inout words, 0xF81F01AC) // stur x12, [x13, #-16]
+    arena_push(inout words, 0x914007FF) // add sp, sp, #4096
+    arena_push(inout words, 0xAA0B03E0) // mov x0, x11
+    if is_apple == 1 {
+        a64_emit_imm64(inout words, 16, 6)
+        arena_push(inout words, 0xD4001001)
+    } else {
+        a64_emit_imm64(inout words, 8, 57)
+        arena_push(inout words, 0xD4000001)
+    }
+    arena_push(inout words, 0xAA0C03E9) // mov x9, x12
+}
+
+fn a64_emit_write_arena_to_fd(inout words: ~Arena, is_apple: i64, is_u32: i64) {
+    arena_push(inout words, 0xD14007FF) // sub sp, sp, #4096
+    arena_push(inout words, 0xF85F01AE) // ldur x14, [x13, #-16] (src.len)
+    a64_emit_imm64(inout words, 12, 0)
+    wr_loop := arena_len(words)
+    arena_push(inout words, 0xCB0C01CF) // sub x15, x14, x12
+    arena_push(inout words, 0xF10001FF) // cmp x15, #0
+    ble_done := arena_len(words)
+    arena_push(inout words, 0x5400000D) // b.le wr_done
+    mut max_ch: i64 = 4096
+    if is_u32 == 1 { max_ch = 1024 }
+    a64_emit_imm64(inout words, 9, max_ch)
+    arena_push(inout words, 0xEB0901FF) // cmp x15, x9
+    arena_push(inout words, 0x9A89B1EF) // csel x15, x15, x9, lt
+    arena_push(inout words, 0x910003EA) // mov x10, sp
+    a64_emit_imm64(inout words, 17, 0)
+    pk_hdr := arena_len(words)
+    arena_push(inout words, 0xEB0F023F) // cmp x17, x15
+    bge_pk := arena_len(words)
+    arena_push(inout words, 0x5400000A)
+    arena_push(inout words, 0x8B110189) // add x9, x12, x17
+    arena_push(inout words, 0xF86979A9) // ldr x9, [x13, x9, lsl #3]
+    if is_u32 == 1 {
+        arena_push(inout words, 0xB8317949) // str w9, [x10, x17, lsl #2]
+    } else {
+        arena_push(inout words, 0x38316949) // strb w9, [x10, x17]
+    }
+    arena_push(inout words, a64_add_imm(17, 17, 1))
+    arena_push(inout words, a64_b(pk_hdr - arena_len(words)))
+    pk_end := arena_len(words)
+    arena_set(inout words, bge_pk, a64_b_cond(10, pk_end - bge_pk))
+    arena_push(inout words, 0xAA0B03E0) // mov x0, x11
+    arena_push(inout words, 0x910003E1) // mov x1, sp
+    if is_u32 == 1 {
+        arena_push(inout words, 0xD37EF5E2) // lsl x2, x15, #2
+    } else {
+        arena_push(inout words, 0xAA0F03E2) // mov x2, x15
+    }
+    if is_apple == 1 {
+        a64_emit_imm64(inout words, 16, 4)
+        arena_push(inout words, 0xD4001001)
+    } else {
+        a64_emit_imm64(inout words, 8, 64)
+        arena_push(inout words, 0xD4000001)
+    }
+    arena_push(inout words, 0x8B0F018C) // add x12, x12, x15
+    arena_push(inout words, a64_b(wr_loop - arena_len(words)))
+    wr_done := arena_len(words)
+    arena_set(inout words, ble_done, a64_b_cond(13, wr_done - ble_done))
+    arena_push(inout words, 0x914007FF) // add sp, sp, #4096
+    arena_push(inout words, 0xAA0B03E0)
+    if is_apple == 1 {
+        a64_emit_imm64(inout words, 16, 6)
+        arena_push(inout words, 0xD4001001)
+    } else {
+        a64_emit_imm64(inout words, 8, 57)
+        arena_push(inout words, 0xD4000001)
+    }
+    if is_u32 == 1 {
+        arena_push(inout words, 0xD37EF589) // lsl x9, x12, #2
+    } else {
+        arena_push(inout words, 0xAA0C03E9) // mov x9, x12
+    }
+}
+
+// Compiles all `IrFunction`s in `ctx` into ARMv8-A `words` + `rodata`, returning `main_word_off` (or `-1` on error).
+fn compile_ir_to_arm64(
+    inout ctx: ~Arena,
+    inout src: ~Arena,
+    is_apple: i64,
+    inout words: ~Arena,
+    inout rodata: ~Arena,
+    inout adrp_patches: ~Arena,
+) -> i64 {
+    ir_fn_cnt := arena_get(ctx, CTX_IR_FN_CNT)
+    mut fn_hashes := arena_new(1024); defer arena_free(take fn_hashes)
+    mut fn_words := arena_new(1024); defer arena_free(take fn_words)
+    mut call_sites := arena_new(131072); defer arena_free(take call_sites)
+    mut call_targets := arena_new(131072); defer arena_free(take call_targets)
+    mut str_sites := arena_new(16384); defer arena_free(take str_sites)
+    mut str_roffs := arena_new(16384); defer arena_free(take str_roffs)
+
+    // Emit `__apsis_print_i64` helper at word 0 if any function calls `print_i64`
+    mut has_print_i64: i64 = 0
+    mut has_cli: i64 = 0
+    total_ops := arena_get(ctx, CTX_IR_OP_CNT)
+    mut scan_op: i64 = 0
+    while scan_op < total_ops {
+        if ir_op_code(inout ctx, scan_op) == OP_CALL {
+            ch := ir_extra_get(inout ctx, ir_op_a(inout ctx, scan_op))
+            if ch == H_PRINT_I64 { has_print_i64 = 1 }
+            if ch == H_CLI_ARGC || ch == H_CLI_ARG_ARENA_U8 { has_cli = 1 }
+        }
+        scan_op += 1
+    }
+
+    if has_print_i64 == 1 {
+        arena_push(inout fn_hashes, H_PRINT_I64_HELPER)
+        arena_push(inout fn_words, arena_len(words))
+        a64_emit_print_i64_helper(inout words, inout adrp_patches, is_apple)
+    }
+
+    mut cli_ro_off: i64 = 0
+    if has_cli == 1 && is_apple == 0 {
+        cli_ro_off = arena_len(rodata)
+        out_push_zeros(inout rodata, 16)
+    }
+
+    mut lbl_words := arena_new(8192); defer arena_free(take lbl_words)
+    mut br_sites := arena_new(16384); defer arena_free(take br_sites)
+    mut br_lbls := arena_new(16384); defer arena_free(take br_lbls)
+    mut br_is_cbz := arena_new(16384); defer arena_free(take br_is_cbz)
+
+    mut main_word: i64 = -1
+    mut fi: i64 = 0
+    while fi < ir_fn_cnt {
+        ibase := BASE_IR_FN + fi * 8
+        fn_h := arena_get(ctx, ibase + 0)
+        ret_irt := arena_get(ctx, ibase + 2)
+        ps_pack := arena_get(ctx, ibase + 3)
+        pcnt := ps_pack >> 16
+        num_slots := ps_pack & 0xFFFF
+        op_start := arena_get(ctx, ibase + 4)
+        op_end := arena_get(ctx, ibase + 5)
+        la_pack := arena_get(ctx, ibase + 6)
+        num_lbls := la_pack >> 32
+        arena_qw := la_pack & 0xFFFFFFFF
+        fl_pack := arena_get(ctx, ibase + 7)
+        f64_pmask := fl_pack >> 48
+        max_stk_lim := (fl_pack >> 16) & 0xFFFFFFFF
+        flags := fl_pack & 0xFFFF
+
+        if (flags & ATTR_SHADER) == 0 {
+            cur_fn_word := arena_len(words)
+            arena_push(inout fn_hashes, fn_h)
+            arena_push(inout fn_words, cur_fn_word)
+            if fn_h == H_MAIN { main_word = cur_fn_word }
+
+            num_ops := op_end - op_start
+            total_qwords := 2 + num_slots + num_ops + arena_qw
+            frame_bytes := ((total_qwords + 1) / 2) * 16
+            if max_stk_lim > 0 && frame_bytes > max_stk_lim {
+                ctx_emit_diag(inout ctx, 414) // E0414 max_stack exceeded!
+            }
+
+            slots_base := 16
+            vals_base := 16 + num_slots * 8
+            regions_base := vals_base + num_ops * 8
+
+            // Save `(argc, argv)` at entry to `main` when `has_cli == 1`
+            if has_cli == 1 && fn_h == H_MAIN && pcnt == 0 {
+                if is_apple == 1 {
+                    pidx := arena_len(words)
+                    arena_push(inout words, 0x90000010) // ADRP x16, __DATA@PAGE
+                    arena_push(inout adrp_patches, pidx)
+                    arena_push(inout words, 0xF9000A00) // str x0, [x16, #16]
+                    arena_push(inout words, 0xF9000E01) // str x1, [x16, #24]
+                } else {
+                    arena_push(inout words, 0xF94003E9) // ldr x9, [sp, #0]
+                    arena_push(inout words, 0x910023EA) // add x10, sp, #8
+                    a64_emit_rodata_adr(inout words, inout str_sites, inout str_roffs, 16, cli_ro_off)
+                    arena_push(inout words, 0xF9000209) // str x9, [x16, #0]
+                    arena_push(inout words, 0xF900060A) // str x10, [x16, #8]
+                }
+            }
+
+            a64_emit_sub_sp(inout words, frame_bytes)
+            arena_push(inout words, 0xA9007BFD) // stp x29, x30, [sp]
+            arena_push(inout words, 0x910003FD) // mov x29, sp
+
+            // Store incoming parameters `0..min(pcnt, 8)` directly into their `OP_PARAM` SSA slots
+            arena_reset(inout lbl_words)
+            mut li: i64 = 0
+            while li <= num_lbls { arena_push(inout lbl_words, 0); li += 1 }
+            arena_reset(inout br_sites)
+            arena_reset(inout br_lbls)
+            arena_reset(inout br_is_cbz)
+
+            mut oi := op_start
+            while oi < op_end {
+                v_rel := oi - op_start
+                v_off := vals_base + v_rel * 8
+                opc := ir_op_code(inout ctx, oi)
+                oty := ir_op_ty(inout ctx, oi)
+                oa := ir_op_a(inout ctx, oi)
+                ob := ir_op_b(inout ctx, oi)
+
+                if opc == OP_PARAM {
+                    if oa < 8 {
+                        if ((f64_pmask >> oa) & 1) != 0 {
+                            // `fmov x9, d<oa>` (`0x9E660009 | (oa << 5)`)
+                            arena_push(inout words, 0x9E660009 | (oa << 5))
+                            a64_emit_str_fp(inout words, 9, v_off)
+                        } else {
+                            a64_emit_str_fp(inout words, oa, v_off)
+                        }
+                    }
+                } else if opc == OP_CONST_INT {
+                    a64_emit_imm64(inout words, 9, ir_extra_get(inout ctx, oa))
+                    a64_emit_str_fp(inout words, 9, v_off)
+                } else if opc == OP_CONST_FLOAT {
+                    a64_emit_imm64(inout words, 9, ir_extra_get(inout ctx, oa))
+                    a64_emit_str_fp(inout words, 9, v_off)
+                } else if opc == OP_CONST_BOOL {
+                    a64_emit_imm64(inout words, 9, oa)
+                    a64_emit_str_fp(inout words, 9, v_off)
+                } else if opc == OP_CONST_STR {
+                    roff := arena_len(rodata)
+                    out_push_src_span(inout rodata, inout src, ir_extra_get(inout ctx, oa))
+                    out_push_u8(inout rodata, 0) // NUL-terminated C string!
+                    a64_emit_rodata_adr(inout words, inout str_sites, inout str_roffs, 9, roff)
+                    a64_emit_str_fp(inout words, 9, v_off)
+                } else if opc == OP_STORE_SLOT {
+                    a64_emit_ldr_fp(inout words, 9, vals_base + (ob - op_start) * 8)
+                    a64_emit_str_fp(inout words, 9, slots_base + oa * 8)
+                } else if opc == OP_LOAD_SLOT {
+                    a64_emit_ldr_fp(inout words, 9, slots_base + oa * 8)
+                    a64_emit_str_fp(inout words, 9, v_off)
+                } else if opc == OP_NEG {
+                    a64_emit_ldr_fp(inout words, 9, vals_base + (oa - op_start) * 8)
+                    if oty == IR_F64 {
+                        arena_push(inout words, 0x9E670129) // fmov d9, x9
+                        arena_push(inout words, 0x1E614129) // fneg d9, d9
+                        arena_push(inout words, 0x9E660129) // fmov x9, d9
+                    } else {
+                        arena_push(inout words, a64_sub(9, 31, 9))
+                    }
+                    a64_emit_str_fp(inout words, 9, v_off)
+                } else if opc == OP_NOT {
+                    a64_emit_ldr_fp(inout words, 9, vals_base + (oa - op_start) * 8)
+                    arena_push(inout words, 0xF100013F) // cmp x9, #0
+                    arena_push(inout words, a64_cset(9, 1)) // cset x9, eq (inv(eq)=ne=1)
+                    a64_emit_str_fp(inout words, 9, v_off)
+                } else if opc >= OP_ADD && opc <= OP_SHR {
+                    a64_emit_ldr_fp(inout words, 9, vals_base + (oa - op_start) * 8)
+                    a64_emit_ldr_fp(inout words, 10, vals_base + (ob - op_start) * 8)
+                    lhs_is_f64 := ir_op_ty(inout ctx, oa) == IR_F64 || ir_op_ty(inout ctx, ob) == IR_F64
+                    if lhs_is_f64 {
+                        arena_push(inout words, 0x9E670129) // fmov d9, x9
+                        arena_push(inout words, 0x9E67014A) // fmov d10, x10
+                        if opc == OP_ADD { arena_push(inout words, 0x1E6A2929); arena_push(inout words, 0x9E660129) }
+                        else if opc == OP_SUB { arena_push(inout words, 0x1E6A3929); arena_push(inout words, 0x9E660129) }
+                        else if opc == OP_MUL { arena_push(inout words, 0x1E6A0929); arena_push(inout words, 0x9E660129) }
+                        else if opc == OP_DIV { arena_push(inout words, 0x1E6A1929); arena_push(inout words, 0x9E660129) }
+                        else {
+                            arena_push(inout words, 0x1E6A2120) // fcmp d9, d10
+                            mut invc: i64 = 1
+                            if opc == OP_NEQ { invc = 0 }
+                            else if opc == OP_LT { invc = 5 }  // MI=4 -> inv PL=5
+                            else if opc == OP_LE { invc = 8 }  // LS=9 -> inv HI=8
+                            else if opc == OP_GT { invc = 13 } // GT=12 -> inv LE=13
+                            else if opc == OP_GE { invc = 11 } // GE=10 -> inv LT=11
+                            arena_push(inout words, a64_cset(9, invc))
+                        }
+                    } else if opc == OP_ADD { arena_push(inout words, a64_add(9, 9, 10)) }
+                    else if opc == OP_SUB { arena_push(inout words, a64_sub(9, 9, 10)) }
+                    else if opc == OP_MUL { arena_push(inout words, a64_mul(9, 9, 10)) }
+                    else if opc == OP_DIV { arena_push(inout words, a64_sdiv(9, 9, 10)) }
+                    else if opc == OP_REM {
+                        arena_push(inout words, a64_sdiv(11, 9, 10))
+                        arena_push(inout words, a64_msub(9, 11, 10, 9))
+                    } else if opc == OP_BITAND { arena_push(inout words, a64_and(9, 9, 10)) }
+                    else if opc == OP_BITOR { arena_push(inout words, a64_orr(9, 9, 10)) }
+                    else if opc == OP_BITXOR { arena_push(inout words, a64_eor(9, 9, 10)) }
+                    else if opc == OP_SHL { arena_push(inout words, a64_lslv(9, 9, 10)) }
+                    else if opc == OP_SHR { arena_push(inout words, a64_lsrv(9, 9, 10)) }
+                    else {
+                        arena_push(inout words, a64_cmp(9, 10))
+                        mut invc: i64 = 1
+                        if opc == OP_NEQ { invc = 0 }
+                        else if opc == OP_LT { invc = 10 }
+                        else if opc == OP_LE { invc = 12 }
+                        else if opc == OP_GT { invc = 13 }
+                        else if opc == OP_GE { invc = 11 }
+                        arena_push(inout words, a64_cset(9, invc))
+                    }
+                    a64_emit_str_fp(inout words, 9, v_off)
+                } else if opc == OP_ARENA_NEW {
+                    // Point handle at `data[0] = x29 + regions_base + ob + 16`; `[-16] = len(0)`, `[-8] = cap(oa)`
+                    data_off := regions_base + ob + 16
+                    a64_emit_imm64(inout words, 9, data_off)
+                    arena_push(inout words, 0x8B0903A9) // add x9, x29, x9
+                    arena_push(inout words, 0xF81F013F) // stur xzr, [x9, #-16] (len = 0)
+                    a64_emit_imm64(inout words, 10, oa)
+                    arena_push(inout words, 0xF81F812A) // stur x10, [x9, #-8] (cap = oa)
+                    a64_emit_str_fp(inout words, 9, v_off)
+                } else if opc == OP_ARRAY_ADDR {
+                    arr_off := regions_base + ob
+                    a64_emit_imm64(inout words, 9, arr_off)
+                    arena_push(inout words, 0x8B0903A9) // add x9, x29, x9
+                    a64_emit_str_fp(inout words, 9, v_off)
+                } else if opc == OP_MEM_LOAD {
+                    a64_emit_ldr_fp(inout words, 9, vals_base + (oa - op_start) * 8)
+                    a64_emit_ldr_fp(inout words, 10, vals_base + (ob - op_start) * 8)
+                    arena_push(inout words, 0xF86A7929) // ldr x9, [x9, x10, lsl #3]
+                    a64_emit_str_fp(inout words, 9, v_off)
+                } else if opc == OP_MEM_STORE {
+                    idx_op := ir_extra_get(inout ctx, ob)
+                    val_op := ir_extra_get(inout ctx, ob + 1)
+                    a64_emit_ldr_fp(inout words, 9, vals_base + (oa - op_start) * 8)
+                    a64_emit_ldr_fp(inout words, 10, vals_base + (idx_op - op_start) * 8)
+                    a64_emit_ldr_fp(inout words, 11, vals_base + (val_op - op_start) * 8)
+                    arena_push(inout words, 0xF82A792B) // str x11, [x9, x10, lsl #3]
+                } else if opc == OP_LABEL {
+                    if oa < arena_len(lbl_words) {
+                        arena_set(inout lbl_words, oa, arena_len(words))
+                    }
+                } else if opc == OP_JUMP {
+                    arena_push(inout br_sites, arena_len(words))
+                    arena_push(inout br_lbls, oa)
+                    arena_push(inout br_is_cbz, 0)
+                    arena_push(inout words, 0x14000000)
+                } else if opc == OP_BRZ {
+                    a64_emit_ldr_fp(inout words, 9, vals_base + (oa - op_start) * 8)
+                    arena_push(inout br_sites, arena_len(words))
+                    arena_push(inout br_lbls, ob)
+                    arena_push(inout br_is_cbz, 1)
+                    arena_push(inout words, 0xB4000009) // cbz x9, target
+                } else if opc == OP_RET {
+                    a64_emit_ldr_fp(inout words, 0, vals_base + (oa - op_start) * 8)
+                    if ret_irt == IR_F64 {
+                        arena_push(inout words, 0x9E670000) // fmov d0, x0
+                    }
+                    a64_emit_epilogue(inout words, frame_bytes)
+                } else if opc == OP_RET_VOID {
+                    a64_emit_imm64(inout words, 0, 0)
+                    a64_emit_epilogue(inout words, frame_bytes)
+                } else if opc == OP_CALL {
+                    ch := ir_extra_get(inout ctx, oa)
+                    acnt := ob
+
+                    if ch == H_ARENA_PUSH && acnt == 2 {
+                        a0 := ir_extra_get(inout ctx, oa + 1)
+                        a1 := ir_extra_get(inout ctx, oa + 2)
+                        a64_emit_ldr_fp(inout words, 9, vals_base + (a0 - op_start) * 8)
+                        a64_emit_ldr_fp(inout words, 10, vals_base + (a1 - op_start) * 8)
+                        arena_push(inout words, 0xF85F012B) // ldur x11, [x9, #-16] (len)
+                        arena_push(inout words, 0xF85F812C) // ldur x12, [x9, #-8]  (cap)
+                        arena_push(inout words, a64_cmp(11, 12))
+                        arena_push(inout words, 0x5400008A) // b.ge +4 (clamp on overflow)
+                        arena_push(inout words, 0xF82B792A) // str x10, [x9, x11, lsl #3]
+                        arena_push(inout words, a64_add_imm(12, 11, 1))
+                        arena_push(inout words, 0xF81F012C) // stur x12, [x9, #-16]
+                        a64_emit_str_fp(inout words, 11, v_off)
+                    } else if ch == H_ARENA_GET && acnt == 2 {
+                        a0 := ir_extra_get(inout ctx, oa + 1)
+                        a1 := ir_extra_get(inout ctx, oa + 2)
+                        a64_emit_ldr_fp(inout words, 9, vals_base + (a0 - op_start) * 8)
+                        a64_emit_ldr_fp(inout words, 10, vals_base + (a1 - op_start) * 8)
+                        arena_push(inout words, 0xF86A7929) // ldr x9, [x9, x10, lsl #3]
+                        a64_emit_str_fp(inout words, 9, v_off)
+                    } else if ch == H_ARENA_SET && acnt == 3 {
+                        a0 := ir_extra_get(inout ctx, oa + 1)
+                        a1 := ir_extra_get(inout ctx, oa + 2)
+                        a2 := ir_extra_get(inout ctx, oa + 3)
+                        a64_emit_ldr_fp(inout words, 9, vals_base + (a0 - op_start) * 8)
+                        a64_emit_ldr_fp(inout words, 10, vals_base + (a1 - op_start) * 8)
+                        a64_emit_ldr_fp(inout words, 11, vals_base + (a2 - op_start) * 8)
+                        arena_push(inout words, 0xF82A792B) // str x11, [x9, x10, lsl #3]
+                    } else if ch == H_ARENA_LEN && acnt == 1 {
+                        a0 := ir_extra_get(inout ctx, oa + 1)
+                        a64_emit_ldr_fp(inout words, 9, vals_base + (a0 - op_start) * 8)
+                        arena_push(inout words, 0xF85F0129) // ldur x9, [x9, #-16]
+                        a64_emit_str_fp(inout words, 9, v_off)
+                    } else if ch == H_ARENA_CAP && acnt == 1 {
+                        a0 := ir_extra_get(inout ctx, oa + 1)
+                        a64_emit_ldr_fp(inout words, 9, vals_base + (a0 - op_start) * 8)
+                        arena_push(inout words, 0xF85F8129) // ldur x9, [x9, #-8]
+                        a64_emit_str_fp(inout words, 9, v_off)
+                    } else if ch == H_ARENA_RESET && acnt == 1 {
+                        a0 := ir_extra_get(inout ctx, oa + 1)
+                        a64_emit_ldr_fp(inout words, 9, vals_base + (a0 - op_start) * 8)
+                        arena_push(inout words, 0xF81F013F) // stur xzr, [x9, #-16]
+                    } else if ch == H_STR_LEN && acnt == 1 {
+                        a0 := ir_extra_get(inout ctx, oa + 1)
+                        a64_emit_ldr_fp(inout words, 10, vals_base + (a0 - op_start) * 8)
+                        a64_emit_imm64(inout words, 9, 0)
+                        sl_h := arena_len(words)
+                        arena_push(inout words, 0x3869694B) // ldrb w11, [x10, x9]
+                        arena_push(inout words, 0x3400006B) // cbz w11, +3
+                        arena_push(inout words, a64_add_imm(9, 9, 1))
+                        arena_push(inout words, a64_b(sl_h - arena_len(words)))
+                        a64_emit_str_fp(inout words, 9, v_off)
+                    } else if ch == H_STR_BYTE_AT && acnt == 2 {
+                        a0 := ir_extra_get(inout ctx, oa + 1)
+                        a1 := ir_extra_get(inout ctx, oa + 2)
+                        a64_emit_ldr_fp(inout words, 10, vals_base + (a0 - op_start) * 8)
+                        a64_emit_ldr_fp(inout words, 11, vals_base + (a1 - op_start) * 8)
+                        arena_push(inout words, 0x386B6949) // ldrb w9, [x10, x11]
+                        a64_emit_str_fp(inout words, 9, v_off)
+                    } else if ch == H_I64_TO_F64 && acnt == 1 {
+                        a0 := ir_extra_get(inout ctx, oa + 1)
+                        a64_emit_ldr_fp(inout words, 9, vals_base + (a0 - op_start) * 8)
+                        arena_push(inout words, 0x9E620129) // scvtf d9, x9
+                        arena_push(inout words, 0x9E660129) // fmov x9, d9
+                        a64_emit_str_fp(inout words, 9, v_off)
+                    } else if ch == H_F64_TO_I64 && acnt == 1 {
+                        a0 := ir_extra_get(inout ctx, oa + 1)
+                        a64_emit_ldr_fp(inout words, 9, vals_base + (a0 - op_start) * 8)
+                        arena_push(inout words, 0x9E670129) // fmov d9, x9
+                        arena_push(inout words, 0x9E780129) // fcvtzs x9, d9
+                        a64_emit_str_fp(inout words, 9, v_off)
+                    } else if ch == H_CLAMP_I64 && acnt == 3 {
+                        a0 := ir_extra_get(inout ctx, oa + 1)
+                        a1 := ir_extra_get(inout ctx, oa + 2)
+                        a2 := ir_extra_get(inout ctx, oa + 3)
+                        a64_emit_ldr_fp(inout words, 9, vals_base + (a0 - op_start) * 8)
+                        a64_emit_ldr_fp(inout words, 10, vals_base + (a1 - op_start) * 8)
+                        a64_emit_ldr_fp(inout words, 11, vals_base + (a2 - op_start) * 8)
+                        arena_push(inout words, a64_cmp(9, 10))
+                        arena_push(inout words, 0x9A8AA129) // csel x9, x9, x10, ge
+                        arena_push(inout words, a64_cmp(9, 11))
+                        arena_push(inout words, 0x9A8BD129) // csel x9, x9, x11, le
+                        a64_emit_str_fp(inout words, 9, v_off)
+                    } else if ch == H_PRINT_I64 && acnt == 1 {
+                        a0 := ir_extra_get(inout ctx, oa + 1)
+                        a64_emit_ldr_fp(inout words, 0, vals_base + (a0 - op_start) * 8)
+                        cidx := arena_len(words)
+                        arena_push(inout words, 0x94000000)
+                        arena_push(inout call_sites, cidx)
+                        arena_push(inout call_targets, H_PRINT_I64_HELPER)
+                    } else if ch == H_PRINT_STR && acnt == 1 {
+                        a0 := ir_extra_get(inout ctx, oa + 1)
+                        a64_emit_ldr_fp(inout words, 13, vals_base + (a0 - op_start) * 8)
+                        // Write C-string `x13` + `\n` to stdout
+                        arena_push(inout words, a64_mov(1, 13))
+                        a64_emit_imm64(inout words, 2, 0)
+                        sl_h := arena_len(words)
+                        arena_push(inout words, 0x38626829) // ldrb w9, [x1, x2]
+                        arena_push(inout words, 0x34000069) // cbz w9, +3
+                        arena_push(inout words, a64_add_imm(2, 2, 1))
+                        arena_push(inout words, a64_b(sl_h - arena_len(words)))
+                        a64_emit_imm64(inout words, 0, 1)
+                        a64_emit_os_write(inout words, inout adrp_patches, is_apple)
+                        arena_push(inout words, a64_sub_imm(31, 31, 16))
+                        arena_push(inout words, 0x52800149) // movz w9, #10 ('\n')
+                        arena_push(inout words, 0x390003E9) // strb w9, [sp]
+                        a64_emit_imm64(inout words, 0, 1)
+                        arena_push(inout words, 0x910003E1) // mov x1, sp
+                        a64_emit_imm64(inout words, 2, 1)
+                        a64_emit_os_write(inout words, inout adrp_patches, is_apple)
+                        arena_push(inout words, a64_add_imm(31, 31, 16))
+                    } else if ch == H_CLI_ARGC || ch == H_CLI_ARG_ARENA_U8 {
+                        if ch == H_CLI_ARGC {
+                            if is_apple == 1 {
+                                pidx := arena_len(words)
+                                arena_push(inout words, 0x90000010)
+                                arena_push(inout adrp_patches, pidx)
+                                arena_push(inout words, a64_add_imm(16, 16, 16))
+                            } else {
+                                a64_emit_rodata_adr(inout words, inout str_sites, inout str_roffs, 16, cli_ro_off)
+                            }
+                            arena_push(inout words, 0xF9400209) // ldr x9, [x16, #0]
+                            a64_emit_str_fp(inout words, 9, v_off)
+                        } else if acnt == 2 {
+                            a0 := ir_extra_get(inout ctx, oa + 1)
+                            a1 := ir_extra_get(inout ctx, oa + 2)
+                            a64_emit_ldr_fp(inout words, 12, vals_base + (a0 - op_start) * 8)
+                            a64_emit_ldr_fp(inout words, 13, vals_base + (a1 - op_start) * 8)
+                            if is_apple == 1 {
+                                pidx := arena_len(words)
+                                arena_push(inout words, 0x90000010)
+                                arena_push(inout adrp_patches, pidx)
+                                arena_push(inout words, a64_add_imm(16, 16, 16))
+                            } else {
+                                a64_emit_rodata_adr(inout words, inout str_sites, inout str_roffs, 16, cli_ro_off)
+                            }
+                            arena_push(inout words, 0xF940020E) // ldr x14, [x16, #0] (argc)
+                            arena_push(inout words, 0xF940060B) // ldr x11, [x16, #8] (argv)
+                            arena_push(inout words, 0xF100019F) // cmp x12, #0
+                            blt_e := arena_len(words); arena_push(inout words, 0x5400000B)
+                            arena_push(inout words, 0xEB0E019F) // cmp x12, x14
+                            bge_e := arena_len(words); arena_push(inout words, 0x5400000A)
+                            arena_push(inout words, 0xF86C796A) // ldr x10, [x11, x12, lsl #3]
+                            cbz_e := arena_len(words); arena_push(inout words, 0xB400000A)
+                            arena_push(inout words, 0xF85F81AE) // ldur x14, [x13, #-8] (cap)
+                            a64_emit_imm64(inout words, 15, 0)
+                            lp_h := arena_len(words)
+                            arena_push(inout words, 0xEB0E01FF) // cmp x15, x14
+                            bge_l := arena_len(words); arena_push(inout words, 0x5400000A)
+                            arena_push(inout words, 0x386F6949) // ldrb w9, [x10, x15]
+                            cbz_l := arena_len(words); arena_push(inout words, 0x34000009)
+                            arena_push(inout words, 0xF82F79A9) // str x9, [x13, x15, lsl #3]
+                            arena_push(inout words, a64_add_imm(15, 15, 1))
+                            arena_push(inout words, a64_b(lp_h - arena_len(words)))
+                            lp_end := arena_len(words)
+                            arena_set(inout words, bge_l, a64_b_cond(10, lp_end - bge_l))
+                            arena_set(inout words, cbz_l, 0x34000009 | (((lp_end - cbz_l) & 0x7FFFF) << 5))
+                            arena_push(inout words, 0xF81F01AF) // stur x15, [x13, #-16]
+                            arena_push(inout words, 0xAA0F03E9) // mov x9, x15
+                            b_dn := arena_len(words); arena_push(inout words, 0x14000000)
+                            err_p := arena_len(words)
+                            arena_set(inout words, blt_e, a64_b_cond(11, err_p - blt_e))
+                            arena_set(inout words, bge_e, a64_b_cond(10, err_p - bge_e))
+                            arena_set(inout words, cbz_e, a64_cbz(10, err_p - cbz_e))
+                            a64_emit_imm64(inout words, 9, -1)
+                            dn_p := arena_len(words)
+                            arena_set(inout words, b_dn, a64_b(dn_p - b_dn))
+                            a64_emit_str_fp(inout words, 9, v_off)
+                        }
+                    } else if (ch == H_FS_READ_ARENA_U8 || ch == H_FS_WRITE_ARENA_U32 || ch == H_FS_WRITE_ARENA_U8
+                        || ch == H_FS_READ_PATH_ARENA_U8 || ch == H_FS_WRITE_PATH_ARENA_U8) && acnt == 2
+                    {
+                        a0 := ir_extra_get(inout ctx, oa + 1)
+                        a1 := ir_extra_get(inout ctx, oa + 2)
+                        a64_emit_ldr_fp(inout words, 13, vals_base + (a1 - op_start) * 8)
+                        mut for_wr: i64 = 1
+                        if ch == H_FS_READ_ARENA_U8 || ch == H_FS_READ_PATH_ARENA_U8 { for_wr = 0 }
+                        mut is_u32: i64 = 0
+                        if ch == H_FS_WRITE_ARENA_U32 { is_u32 = 1 }
+                        mut berr_o: i64 = 0
+                        if ch == H_FS_READ_PATH_ARENA_U8 || ch == H_FS_WRITE_PATH_ARENA_U8 {
+                            a64_emit_ldr_fp(inout words, 12, vals_base + (a0 - op_start) * 8)
+                            berr_o = a64_emit_open_path_arena(inout words, is_apple, for_wr)
+                        } else {
+                            a64_emit_ldr_fp(inout words, 0, vals_base + (a0 - op_start) * 8)
+                            berr_o = a64_emit_open_cstr_x0(inout words, is_apple, for_wr)
+                        }
+                        if for_wr == 1 {
+                            a64_emit_write_arena_to_fd(inout words, is_apple, is_u32)
+                        } else {
+                            a64_emit_read_fd_to_arena(inout words, is_apple)
+                        }
+                        b_dn := arena_len(words); arena_push(inout words, 0x14000000)
+                        err_p := arena_len(words)
+                        arena_set(inout words, berr_o, a64_b_cond(arena_get(words, berr_o) & 15, err_p - berr_o))
+                        a64_emit_imm64(inout words, 9, -1)
+                        dn_p := arena_len(words)
+                        arena_set(inout words, b_dn, a64_b(dn_p - b_dn))
+                        a64_emit_str_fp(inout words, 9, v_off)
+                    } else if ch == H_FS_WRITE_STR && acnt == 2 {
+                        a0 := ir_extra_get(inout ctx, oa + 1)
+                        a1 := ir_extra_get(inout ctx, oa + 2)
+                        a64_emit_ldr_fp(inout words, 13, vals_base + (a1 - op_start) * 8)
+                        a64_emit_ldr_fp(inout words, 0, vals_base + (a0 - op_start) * 8)
+                        berr_o := a64_emit_open_cstr_x0(inout words, is_apple, 1)
+                        arena_push(inout words, a64_mov(1, 13))
+                        a64_emit_imm64(inout words, 2, 0)
+                        sl_h := arena_len(words)
+                        arena_push(inout words, 0x38626829)
+                        arena_push(inout words, 0x34000069)
+                        arena_push(inout words, a64_add_imm(2, 2, 1))
+                        arena_push(inout words, a64_b(sl_h - arena_len(words)))
+                        arena_push(inout words, 0xAA0B03E0)
+                        if is_apple == 1 {
+                            a64_emit_imm64(inout words, 16, 4); arena_push(inout words, 0xD4001001)
+                            arena_push(inout words, 0xAA0003EC)
+                            arena_push(inout words, 0xAA0B03E0)
+                            a64_emit_imm64(inout words, 16, 6); arena_push(inout words, 0xD4001001)
+                        } else {
+                            a64_emit_imm64(inout words, 8, 64); arena_push(inout words, 0xD4000001)
+                            arena_push(inout words, 0xAA0003EC)
+                            arena_push(inout words, 0xAA0B03E0)
+                            a64_emit_imm64(inout words, 8, 57); arena_push(inout words, 0xD4000001)
+                        }
+                        arena_push(inout words, 0xAA0C03E9)
+                        b_dn := arena_len(words); arena_push(inout words, 0x14000000)
+                        err_p := arena_len(words)
+                        arena_set(inout words, berr_o, a64_b_cond(arena_get(words, berr_o) & 15, err_p - berr_o))
+                        a64_emit_imm64(inout words, 9, -1)
+                        dn_p := arena_len(words)
+                        arena_set(inout words, b_dn, a64_b(dn_p - b_dn))
+                        a64_emit_str_fp(inout words, 9, v_off)
+                    } else if (ch == H_FS_READ_BYTE || ch == H_FS_READ_LEN) && acnt >= 1 {
+                        a0 := ir_extra_get(inout ctx, oa + 1)
+                        if ch == H_FS_READ_BYTE && acnt >= 2 {
+                            a1 := ir_extra_get(inout ctx, oa + 2)
+                            a64_emit_ldr_fp(inout words, 13, vals_base + (a1 - op_start) * 8)
+                        }
+                        a64_emit_ldr_fp(inout words, 0, vals_base + (a0 - op_start) * 8)
+                        berr_o := a64_emit_open_cstr_x0(inout words, is_apple, 0)
+                        arena_push(inout words, 0xD14007FF) // sub sp, sp, #4096
+                        arena_push(inout words, 0xAA0B03E0)
+                        arena_push(inout words, 0x910003E1)
+                        a64_emit_imm64(inout words, 2, 4096)
+                        if is_apple == 1 {
+                            a64_emit_imm64(inout words, 16, 3); arena_push(inout words, 0xD4001001)
+                        } else {
+                            a64_emit_imm64(inout words, 8, 63); arena_push(inout words, 0xD4000001)
+                        }
+                        arena_push(inout words, 0xAA0003EC)
+                        if ch == H_FS_READ_BYTE {
+                            a64_emit_imm64(inout words, 9, -1)
+                            arena_push(inout words, 0xF10001BF)
+                            blt_s := arena_len(words); arena_push(inout words, 0x5400000B)
+                            arena_push(inout words, 0xEB0C01BF)
+                            bge_s := arena_len(words); arena_push(inout words, 0x5400000A)
+                            arena_push(inout words, 0x910003EA)
+                            arena_push(inout words, 0x386D6949)
+                            sk_p := arena_len(words)
+                            arena_set(inout words, blt_s, a64_b_cond(11, sk_p - blt_s))
+                            arena_set(inout words, bge_s, a64_b_cond(10, sk_p - bge_s))
+                        } else {
+                            arena_push(inout words, 0xAA0C03E9)
+                        }
+                        arena_push(inout words, 0x914007FF)
+                        arena_push(inout words, 0xAA0B03E0)
+                        if is_apple == 1 {
+                            a64_emit_imm64(inout words, 16, 6); arena_push(inout words, 0xD4001001)
+                        } else {
+                            a64_emit_imm64(inout words, 8, 57); arena_push(inout words, 0xD4000001)
+                        }
+                        b_dn := arena_len(words); arena_push(inout words, 0x14000000)
+                        err_p := arena_len(words)
+                        arena_set(inout words, berr_o, a64_b_cond(arena_get(words, berr_o) & 15, err_p - berr_o))
+                        a64_emit_imm64(inout words, 9, -1)
+                        dn_p := arena_len(words)
+                        arena_set(inout words, b_dn, a64_b(dn_p - b_dn))
+                        a64_emit_str_fp(inout words, 9, v_off)
+                    } else if ch == H_FS_EXISTS && acnt == 1 {
+                        a0 := ir_extra_get(inout ctx, oa + 1)
+                        a64_emit_ldr_fp(inout words, 0, vals_base + (a0 - op_start) * 8)
+                        if is_apple == 1 {
+                            a64_emit_imm64(inout words, 1, 0)
+                            a64_emit_imm64(inout words, 16, 33) // SYS_access
+                            arena_push(inout words, 0xD4001001)
+                            arena_push(inout words, 0x9A9F27E9) // cset x9, cc
+                        } else {
+                            arena_push(inout words, 0xAA0003E1)
+                            a64_emit_imm64(inout words, 0, -100)
+                            a64_emit_imm64(inout words, 2, 0)
+                            a64_emit_imm64(inout words, 8, 48) // SYS_faccessat
+                            arena_push(inout words, 0xD4000001)
+                            arena_push(inout words, 0xF100001F)
+                            arena_push(inout words, a64_cset(9, 1))
+                        }
+                        a64_emit_str_fp(inout words, 9, v_off)
+                    } else {
+                        // Inter-procedural call: load up to 8 arguments into `x0..x7` (and `d0..d7` if float!)
+                        mut ai: i64 = 0
+                        while ai < acnt && ai < 8 {
+                            arg_op := ir_extra_get(inout ctx, oa + 1 + ai)
+                            a64_emit_ldr_fp(inout words, ai, vals_base + (arg_op - op_start) * 8)
+                            if ir_op_ty(inout ctx, arg_op) == IR_F64 {
+                                // `fmov d<ai>, x<ai>` (`0x9E670000 | (ai << 5) | ai`)
+                                arena_push(inout words, 0x9E670000 | (ai << 5) | ai)
+                            }
+                            ai += 1
+                        }
+                        cidx := arena_len(words)
+                        arena_push(inout words, 0x94000000)
+                        arena_push(inout call_sites, cidx)
+                        arena_push(inout call_targets, ch)
+                        if oty == IR_F64 {
+                            arena_push(inout words, 0x9E660000) // fmov x0, d0
+                        }
+                        a64_emit_str_fp(inout words, 0, v_off)
+                    }
+                }
+                oi += 1
+            }
+
+            // Backpatch intra-function branches
+            nb := arena_len(br_sites)
+            mut bi: i64 = 0
+            while bi < nb {
+                site := arena_get(br_sites, bi)
+                tlbl := arena_get(br_lbls, bi)
+                tword := arena_get(lbl_words, tlbl)
+                delta := tword - site
+                if arena_get(br_is_cbz, bi) == 1 {
+                    arena_set(inout words, site, a64_cbz(9, delta))
+                } else {
+                    arena_set(inout words, site, a64_b(delta))
+                }
+                bi += 1
+            }
+        }
+        fi += 1
+    }
+
+    // Backpatch inter-procedural `BL` call sites
+    nc := arena_len(call_sites)
+    mut ci: i64 = 0
+    while ci < nc {
+        site := arena_get(call_sites, ci)
+        th := arena_get(call_targets, ci)
+        mut tw: i64 = -1
+        mut fk: i64 = 0
+        while fk < arena_len(fn_hashes) {
+            if arena_get(fn_hashes, fk) == th {
+                tw = arena_get(fn_words, fk)
+                break
+            }
+            fk += 1
+        }
+        if tw >= 0 {
+            arena_set(inout words, site, a64_bl(tw - site))
+        }
+        ci += 1
+    }
+
+    // Backpatch `ADR Xd, rodata_off` (up to 16 MB `.text + .rodata`)
+    ro_base_byte := arena_len(words) * 4
+    ns := arena_len(str_sites)
+    mut si: i64 = 0
+    while si < ns {
+        site := arena_get(str_sites, si)
+        roff := arena_get(str_roffs, si)
+        delta_b := (ro_base_byte + roff) - (site * 4)
+        rd := arena_get(words, site) & 31
+        if delta_b >= 0 && delta_b < 1048576 {
+            immlo := (delta_b & 3) << 29
+            immhi := ((delta_b >> 2) & 0x7FFFF) << 5
+            arena_set(inout words, site, 0x10000000 | immlo | immhi | rd)
+        } else {
+            hi12 := (delta_b >> 12) & 0xFFF
+            lo12 := delta_b & 0xFFF
+            arena_set(inout words, site, 0x10000000 | rd)
+            arena_set(inout words, site + 1, 0x91400000 | (hi12 << 10) | (rd << 5) | rd)
+            arena_set(inout words, site + 2, 0x91000000 | (lo12 << 10) | (rd << 5) | rd)
+        }
+        si += 1
+    }
+
+    out_align(inout rodata, 4)
+    return main_word
+}
+
+// --- Mach-O 64-Bit Segment & Load Command Helpers (`macos-arm64` & `ios-arm64`, <= 7 args!) ---
+
+fn macho_push_segname16(inout cmds: ~Arena, s: Str) {
+    n := str_len(s)
+    mut i: i64 = 0
+    while i < 16 {
+        if i < n { out_push_u8(inout cmds, str_byte_at(s, i)) }
+        else { out_push_u8(inout cmds, 0) }
+        i += 1
+    }
+}
+
+fn macho_push_seg_hdr(
+    inout cmds: ~Arena,
+    seg_s: Str,
+    vmaddr: i64,
+    vmsize: i64,
+    fileoff: i64,
+    filesize: i64,
+    prot_and_nsec: i64,
+) {
+    prot := prot_and_nsec >> 4
+    nsec := prot_and_nsec & 15
+    cmdsize := 72 + nsec * 80
+    out_push_u32_le(inout cmds, 0x19) // LC_SEGMENT_64
+    out_push_u32_le(inout cmds, cmdsize)
+    macho_push_segname16(inout cmds, seg_s)
+    out_push_u64_le(inout cmds, vmaddr)
+    out_push_u64_le(inout cmds, vmsize)
+    out_push_u64_le(inout cmds, fileoff)
+    out_push_u64_le(inout cmds, filesize)
+    out_push_u32_le(inout cmds, prot)
+    out_push_u32_le(inout cmds, prot)
+    out_push_u32_le(inout cmds, nsec)
+    out_push_u32_le(inout cmds, 0)
+}
+
+fn macho_push_sec_hdr(
+    inout cmds: ~Arena,
+    sec_s: Str,
+    seg_s: Str,
+    sec_addr: i64,
+    sec_size: i64,
+    off_and_align: i64,
+    sec_flags: i64,
+) {
+    macho_push_segname16(inout cmds, sec_s)
+    macho_push_segname16(inout cmds, seg_s)
+    out_push_u64_le(inout cmds, sec_addr)
+    out_push_u64_le(inout cmds, sec_size)
+    out_push_u32_le(inout cmds, off_and_align >> 4)
+    out_push_u32_le(inout cmds, off_and_align & 15)
+    out_push_u32_le(inout cmds, 0)
+    out_push_u32_le(inout cmds, 0)
+    out_push_u32_le(inout cmds, sec_flags)
+    out_push_u32_le(inout cmds, 0)
+    out_push_u32_le(inout cmds, 0)
+    out_push_u32_le(inout cmds, 0)
+}
+
+fn emit_apple_arm64_macho_out(inout ctx: ~Arena, inout src: ~Arena, platform: i64, minos: i64, inout out: ~Arena) -> i64 {
+    mut words := arena_new(1048576); defer arena_free(take words)
+    mut rodata := arena_new(131072); defer arena_free(take rodata)
+    mut adrp_patches := arena_new(4096); defer arena_free(take adrp_patches)
+
+    main_w := compile_ir_to_arm64(inout ctx, inout src, 1, inout words, inout rodata, inout adrp_patches)
+    if main_w < 0 || arena_get(ctx, CTX_DIAG_CODE) != 0 { return -1 }
+
+    page_sz: i64 = 0x4000
+    text_off: i64 = 0x800
+    code_bytes := arena_len(words) * 4 + arena_len(rodata)
+    mut text_vmsz := ((text_off + code_bytes + page_sz - 1) / page_sz) * page_sz
+    if text_vmsz < page_sz { text_vmsz = page_sz }
+    data_off := text_vmsz
+    linkedit_off := data_off + page_sz
+
+    // Single-pass patch of all `ADRP x16, __DATA@PAGE` instructions!
+    got_page := data_off >> 12
+    mut pi: i64 = 0
+    while pi < arena_len(adrp_patches) {
+        inst_idx := arena_get(adrp_patches, pi)
+        pc_page := (text_off + inst_idx * 4) >> 12
+        rel_pages := got_page - pc_page
+        immlo := (rel_pages & 3) << 29
+        immhi := ((rel_pages >> 2) & 0x7FFFF) << 5
+        arena_set(inout words, inst_idx, 0x90000010 | immlo | immhi)
+        pi += 1
+    }
+
+    fixups_off := linkedit_off
+    fixups_sz: i64 = 96
+    trie_off := fixups_off + fixups_sz
+    strtab_off := trie_off + 8
+    strtab_sz: i64 = 8
+    codesig_off := (strtab_off + strtab_sz + 15) & (-16)
+
+    n_slots := (codesig_off + 4095) / 4096
+    cd_hdr_len: i64 = 88
+    ident_len: i64 = 10 // "apsis.out\0"
+    hashes_off_cd := (cd_hdr_len + ident_len + 7) & (-8)
+    cd_len := hashes_off_cd + n_slots * 32
+    superblob_len := 20 + cd_len
+    linkedit_filesz := (codesig_off + superblob_len) - linkedit_off
+    linkedit_vmsz := ((linkedit_filesz + page_sz - 1) / page_sz) * page_sz
+    base_vm: i64 = 0x100000000
+
+    mut cmds := arena_new(2048); defer arena_free(take cmds)
+    macho_push_seg_hdr(inout cmds, "__PAGEZERO", 0, base_vm, 0, 0, 0)
+    macho_push_seg_hdr(inout cmds, "__TEXT", base_vm, text_vmsz, 0, text_vmsz, (5 << 4) | 1)
+    macho_push_sec_hdr(inout cmds, "__text", "__TEXT", base_vm + text_off, code_bytes, (text_off << 4) | 2, 0x80000400)
+    macho_push_seg_hdr(inout cmds, "__DATA", base_vm + data_off, page_sz, data_off, page_sz, (3 << 4) | 1)
+    macho_push_sec_hdr(inout cmds, "__got", "__DATA", base_vm + data_off, 8, (data_off << 4) | 3, 6)
+    macho_push_seg_hdr(inout cmds, "__LINKEDIT", base_vm + linkedit_off, linkedit_vmsz, linkedit_off, linkedit_filesz, (1 << 4) | 0)
+
+    // 5. LC_DYLD_CHAINED_FIXUPS & 6. LC_DYLD_EXPORTS_TRIE
+    out_push_u32_le(inout cmds, 0x80000034); out_push_u32_le(inout cmds, 16); out_push_u32_le(inout cmds, fixups_off); out_push_u32_le(inout cmds, fixups_sz)
+    out_push_u32_le(inout cmds, 0x80000033); out_push_u32_le(inout cmds, 16); out_push_u32_le(inout cmds, trie_off); out_push_u32_le(inout cmds, 0)
+    // 7. LC_SYMTAB
+    out_push_u32_le(inout cmds, 2); out_push_u32_le(inout cmds, 24); out_push_u32_le(inout cmds, 0); out_push_u32_le(inout cmds, 0); out_push_u32_le(inout cmds, strtab_off); out_push_u32_le(inout cmds, strtab_sz)
+    // 8. LC_DYSYMTAB
+    out_push_u32_le(inout cmds, 0x0B); out_push_u32_le(inout cmds, 80); out_push_zeros(inout cmds, 72)
+    // 9. LC_LOAD_DYLINKER ("/usr/lib/dyld\0" -> padded to 32 bytes)
+    out_push_u32_le(inout cmds, 0x0E); out_push_u32_le(inout cmds, 32); out_push_u32_le(inout cmds, 12)
+    out_push_str_lit(inout cmds, "/usr/lib/dyld"); out_push_zeros(inout cmds, 7)
+    // 10. LC_BUILD_VERSION
+    out_push_u32_le(inout cmds, 0x32); out_push_u32_le(inout cmds, 24); out_push_u32_le(inout cmds, platform); out_push_u32_le(inout cmds, minos); out_push_u32_le(inout cmds, minos); out_push_u32_le(inout cmds, 0)
+    // 11. LC_MAIN (256 MB main-thread stack)
+    out_push_u32_le(inout cmds, 0x80000028); out_push_u32_le(inout cmds, 24); out_push_u64_le(inout cmds, text_off + main_w * 4); out_push_u64_le(inout cmds, 0x10000000)
+    // 12. LC_LOAD_DYLIB ("/usr/lib/libSystem.B.dylib\0" -> 24 + 27 = 51 -> padded to 56 bytes)
+    out_push_u32_le(inout cmds, 0x0C); out_push_u32_le(inout cmds, 56); out_push_u32_le(inout cmds, 24)
+    out_push_u32_le(inout cmds, 2); out_push_u32_le(inout cmds, 0x05480000); out_push_u32_le(inout cmds, 0x00010000)
+    out_push_str_lit(inout cmds, "/usr/lib/libSystem.B.dylib"); out_push_zeros(inout cmds, 6)
+    // 13. LC_UUID
+    out_push_u32_le(inout cmds, 0x1B); out_push_u32_le(inout cmds, 24); out_push_str_lit(inout cmds, "APSIS-SOVEREIGN!")
+    // 14. LC_CODE_SIGNATURE
+    out_push_u32_le(inout cmds, 0x1D); out_push_u32_le(inout cmds, 16); out_push_u32_le(inout cmds, codesig_off); out_push_u32_le(inout cmds, superblob_len)
+
+    arena_reset(inout out)
+    // Mach-O 64-bit Header (32 bytes)
+    out_push_u32_le(inout out, 0xFEEDFACF)
+    out_push_u32_le(inout out, 0x0100000C)
+    out_push_u32_le(inout out, 0)
+    out_push_u32_le(inout out, 2) // MH_EXECUTE
+    out_push_u32_le(inout out, 14)
+    out_push_u32_le(inout out, arena_len(cmds))
+    out_push_u32_le(inout out, 0x00200085)
+    out_push_u32_le(inout out, 0)
+
+    mut ci: i64 = 0
+    while ci < arena_len(cmds) { out_push_u8(inout out, arena_get(cmds, ci)); ci += 1 }
+    out_pad_to(inout out, text_off)
+
+    mut wi: i64 = 0
+    while wi < arena_len(words) { out_push_u32_le(inout out, arena_get(words, wi)); wi += 1 }
+    mut ri: i64 = 0
+    while ri < arena_len(rodata) { out_push_u8(inout out, arena_get(rodata, ri)); ri += 1 }
+
+    out_pad_to(inout out, data_off)
+    // `__DATA,__got[0]`: `dyld_chained_ptr_64_bind` (`1 << 63`)
+    out_push_u32_le(inout out, 0)
+    out_push_u32_le(inout out, 0x80000000)
+
+    out_pad_to(inout out, fixups_off)
+    // `dyld_chained_fixups` (96 bytes)
+    out_push_u32_le(inout out, 0); out_push_u32_le(inout out, 32); out_push_u32_le(inout out, 80); out_push_u32_le(inout out, 84)
+    out_push_u32_le(inout out, 1); out_push_u32_le(inout out, 1); out_push_u32_le(inout out, 0); out_push_u32_le(inout out, 0)
+    out_push_u32_le(inout out, 4); out_push_u32_le(inout out, 0); out_push_u32_le(inout out, 0); out_push_u32_le(inout out, 24); out_push_u32_le(inout out, 0); out_push_u32_le(inout out, 0)
+    out_push_u32_le(inout out, 24); out_push_u16_le(inout out, page_sz); out_push_u16_le(inout out, 6); out_push_u64_le(inout out, data_off); out_push_u32_le(inout out, 0); out_push_u16_le(inout out, 1); out_push_u16_le(inout out, 0)
+    out_push_u32_le(inout out, 1 | (1 << 9))
+    out_push_u8(inout out, 0); out_push_str_lit(inout out, "_write"); out_push_u8(inout out, 0)
+
+    out_pad_to(inout out, codesig_off)
+
+    // Ad-hoc SHA-256 `LC_CODE_SIGNATURE` SuperBlob + CodeDirectory
+    mut sig := arena_new(65536); defer arena_free(take sig)
+    out_push_u32_be(inout sig, 0xFADE0CC0)
+    out_push_u32_be(inout sig, superblob_len)
+    out_push_u32_be(inout sig, 1)
+    out_push_u32_be(inout sig, 0)
+    out_push_u32_be(inout sig, 20)
+
+    out_push_u32_be(inout sig, 0xFADE0C02)
+    out_push_u32_be(inout sig, cd_len)
+    out_push_u32_be(inout sig, 0x00020400)
+    out_push_u32_be(inout sig, 0x00020002)
+    out_push_u32_be(inout sig, hashes_off_cd)
+    out_push_u32_be(inout sig, cd_hdr_len)
+    out_push_u32_be(inout sig, 0)
+    out_push_u32_be(inout sig, n_slots)
+    out_push_u32_be(inout sig, codesig_off)
+    out_push_u8(inout sig, 32); out_push_u8(inout sig, 2); out_push_u8(inout sig, 0); out_push_u8(inout sig, 12)
+    out_push_zeros(inout sig, 24)
+    out_push_u64_be(inout sig, 0)
+    out_push_u64_be(inout sig, text_vmsz)
+    out_push_u64_be(inout sig, 1)
+    out_push_str_lit(inout sig, "apsis.out"); out_push_u8(inout sig, 0)
+    out_pad_to(inout sig, 20 + hashes_off_cd)
+
+    mut digest := arena_new(32); defer arena_free(take digest)
+    mut sl: i64 = 0
+    while sl < n_slots {
+        p_st := sl * 4096
+        mut p_en := (sl + 1) * 4096
+        if p_en > codesig_off { p_en = codesig_off }
+        sha256_range(inout out, p_st, p_en, inout digest)
+        mut di: i64 = 0
+        while di < 32 {
+            out_push_u8(inout sig, arena_get(digest, di))
+            di += 1
+        }
+        sl += 1
+    }
+
+    mut gi: i64 = 0
+    while gi < arena_len(sig) {
+        out_push_u8(inout out, arena_get(sig, gi))
+        gi += 1
+    }
+    return arena_len(out)
+}
+
+fn emit_linux_arm64_elf_out(inout ctx: ~Arena, inout src: ~Arena, inout out: ~Arena) -> i64 {
+    mut words := arena_new(1048576); defer arena_free(take words)
+    mut rodata := arena_new(131072); defer arena_free(take rodata)
+    mut adrp_patches := arena_new(32); defer arena_free(take adrp_patches)
+
+    main_w := compile_ir_to_arm64(inout ctx, inout src, 0, inout words, inout rodata, inout adrp_patches)
+    if main_w < 0 || arena_get(ctx, CTX_DIAG_CODE) != 0 { return -1 }
+
+    text_len := 12 + arena_len(words) * 4 + arena_len(rodata)
+    total_sz := 120 + text_len
+
+    mut has_cli: i64 = 0
+    total_ops := arena_get(ctx, CTX_IR_OP_CNT)
+    mut si: i64 = 0
+    while si < total_ops {
+        if ir_op_code(inout ctx, si) == OP_CALL {
+            ch := ir_extra_get(inout ctx, ir_op_a(inout ctx, si))
+            if ch == H_CLI_ARGC || ch == H_CLI_ARG_ARENA_U8 { has_cli = 1 }
+        }
+        si += 1
+    }
+    mut p_flags: i64 = 5
+    if has_cli == 1 { p_flags = 7 }
+
+    arena_reset(inout out)
+    // ELF64 Header (64 bytes)
+    out_push_u32_le(inout out, 0x464C457F)
+    out_push_u32_le(inout out, 0x00010102)
+    out_push_u64_le(inout out, 0)
+    out_push_u16_le(inout out, 2)   // ET_EXEC
+    out_push_u16_le(inout out, 183) // EM_AARCH64
+    out_push_u32_le(inout out, 1)
+    out_push_u64_le(inout out, 0x00400078)
+    out_push_u64_le(inout out, 64)
+    out_push_u64_le(inout out, 0)
+    out_push_u32_le(inout out, 0)
+    out_push_u16_le(inout out, 64)
+    out_push_u16_le(inout out, 56)
+    out_push_u16_le(inout out, 1)
+    out_push_u16_le(inout out, 0)
+    out_push_u16_le(inout out, 0)
+    out_push_u16_le(inout out, 0)
+
+    // PT_LOAD (56 bytes)
+    out_push_u32_le(inout out, 1)
+    out_push_u32_le(inout out, p_flags)
+    out_push_u64_le(inout out, 0)
+    out_push_u64_le(inout out, 0x00400000)
+    out_push_u64_le(inout out, 0x00400000)
+    out_push_u64_le(inout out, total_sz)
+    out_push_u64_le(inout out, total_sz)
+    out_push_u64_le(inout out, 0x10000)
+
+    // `_start`: `bl main; mov x8, #93; svc #0`
+    out_push_u32_le(inout out, a64_bl(3 + main_w))
+    out_push_u32_le(inout out, 0xD2800BA8)
+    out_push_u32_le(inout out, 0xD4000001)
+
+    mut wi: i64 = 0
+    while wi < arena_len(words) { out_push_u32_le(inout out, arena_get(words, wi)); wi += 1 }
+    mut ri: i64 = 0
+    while ri < arena_len(rodata) { out_push_u8(inout out, arena_get(rodata, ri)); ri += 1 }
+
+    return arena_len(out)
+}
+
+fn emit_freestanding_arm64_out(inout ctx: ~Arena, inout src: ~Arena, inout out: ~Arena) -> i64 {
+    mut words := arena_new(65536); defer arena_free(take words)
+    mut rodata := arena_new(16384); defer arena_free(take rodata)
+    mut adrp_patches := arena_new(16); defer arena_free(take adrp_patches)
+
+    main_w := compile_ir_to_arm64(inout ctx, inout src, 0, inout words, inout rodata, inout adrp_patches)
+    if main_w < 0 || arena_get(ctx, CTX_DIAG_CODE) != 0 { return -1 }
+
+    arena_reset(inout out)
+    out_push_u32_le(inout out, a64_bl(2 + main_w))
+    out_push_u32_le(inout out, 0xD503207F) // WFI
+    mut wi: i64 = 0
+    while wi < arena_len(words) { out_push_u32_le(inout out, arena_get(words, wi)); wi += 1 }
+    mut ri: i64 = 0
+    while ri < arena_len(rodata) { out_push_u8(inout out, arena_get(rodata, ri)); ri += 1 }
+    return arena_len(out)
+}

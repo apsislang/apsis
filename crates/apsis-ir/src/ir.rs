@@ -4416,6 +4416,14 @@ fn try_inline_inout_call(
     {
         return None;
     }
+    let only_handle_inouts = target_fn
+        .params
+        .iter()
+        .filter(|p| p.mode == ParamMode::Inout)
+        .all(|p| p.ty.is_linear && matches!(p.ty.name.as_str(), "Arena" | "Place" | "Budget"));
+    if only_handle_inouts {
+        return None;
+    }
 
     enum BoundParam {
         InoutScalar(String, u32, IrType),
@@ -6821,6 +6829,11 @@ fn lower_expr(b: &mut FnBuilder<'_>, expr: &Expr) -> (ValueId, IrType) {
                     | "fs_exists"
                     | "fs_read_arena_u8"
                     | "fs_write_arena_u32"
+                    | "fs_write_arena_u8"
+                    | "fs_read_path_arena_u8"
+                    | "fs_write_path_arena_u8"
+                    | "cli_argc"
+                    | "cli_arg_arena_u8"
                     | "sensor_read_f64"
                     | "clock_now_us"
                     | "infer_f64"
@@ -6993,6 +7006,48 @@ fn lower_expr(b: &mut FnBuilder<'_>, expr: &Expr) -> (ValueId, IrType) {
                         return (b.emit(OpCode::Div, IrType::I64, 0, scaled, rv), IrType::I64);
                     }
                 }
+            }
+            if matches!(op, BinOp::And | BinOp::Or) && expr_needs_short_circuit(rhs) {
+                let (lv, _) = lower_expr(b, lhs);
+                let res_slot = b.func.num_locals;
+                b.func.num_locals += 1;
+                let rhs_bb = b.new_block("sc_rhs");
+                let skip_bb = b.new_block("sc_skip");
+                let merge_bb = b.new_block("sc_merge");
+                let (then_bb, else_bb, skip_val) = if *op == BinOp::And {
+                    (rhs_bb, skip_bb, false)
+                } else {
+                    (skip_bb, rhs_bb, true)
+                };
+                let br_idx = b.func.branches.len() as u32;
+                b.func.branches.push(BranchExtra {
+                    cond: lv,
+                    then_bb,
+                    else_bb,
+                });
+                b.emit(OpCode::BranchIf, IrType::Void, 0, br_idx, 0);
+
+                let pre_slots = b.slot_values.clone();
+                b.cur_bb = rhs_bb;
+                let (rv, _) = lower_expr(b, rhs);
+                b.emit(OpCode::Move, IrType::Bool, 0, res_slot, rv);
+                if !b.is_terminated(b.cur_bb) {
+                    b.emit(OpCode::Jump, IrType::Void, 0, merge_bb, 0);
+                }
+                let rhs_changed_slots = b.slot_values != pre_slots;
+
+                b.slot_values = pre_slots;
+                b.cur_bb = skip_bb;
+                let sv = b.emit(OpCode::ConstBool, IrType::Bool, 0, u32::from(skip_val), 0);
+                b.emit(OpCode::Move, IrType::Bool, 0, res_slot, sv);
+                b.emit(OpCode::Jump, IrType::Void, 0, merge_bb, 0);
+
+                b.cur_bb = merge_bb;
+                if rhs_changed_slots {
+                    reload_slots(b);
+                }
+                let out = b.emit(OpCode::Move, IrType::Bool, 1, res_slot, 0);
+                return (out, IrType::Bool);
             }
             let (lv, lty) = lower_expr(b, lhs);
             let (rv, rty) = lower_expr(b, rhs);
@@ -7178,6 +7233,43 @@ fn lower_expr(b: &mut FnBuilder<'_>, expr: &Expr) -> (ValueId, IrType) {
             }
         }
         _ => (b.const_int(0), IrType::I64),
+    }
+}
+
+/// Returns `true` when `expr` contains an operation whose eager evaluation across `&&` / `||`
+/// could mutate state (`inout` / calls), trap (division/remainder/try), or index memory/arenas.
+fn expr_needs_short_circuit(expr: &Expr) -> bool {
+    match expr {
+        Expr::Call { .. }
+        | Expr::MethodCall { .. }
+        | Expr::Index { .. }
+        | Expr::Slice { .. }
+        | Expr::MultiIndex { .. }
+        | Expr::Try { .. }
+        | Expr::OrElse { .. }
+        | Expr::Block { .. }
+        | Expr::IfExpr { .. }
+        | Expr::MatchExpr { .. }
+        | Expr::Handle { .. } => true,
+        Expr::Binary { op, lhs, rhs, .. } => {
+            matches!(op, BinOp::Div | BinOp::Rem | BinOp::DotDiv)
+                || expr_needs_short_circuit(lhs)
+                || expr_needs_short_circuit(rhs)
+        }
+        Expr::UnaryNeg { inner, .. } | Expr::UnaryNot { inner, .. } => {
+            expr_needs_short_circuit(inner)
+        }
+        Expr::FieldAccess { receiver, .. } | Expr::DynamicField { receiver, .. } => {
+            expr_needs_short_circuit(receiver)
+        }
+        Expr::ArrayLit { elements, .. } | Expr::Tuple { elements, .. } => {
+            elements.iter().any(expr_needs_short_circuit)
+        }
+        Expr::StructInit { fields, base, .. } => {
+            base.as_deref().is_some_and(expr_needs_short_circuit)
+                || fields.iter().any(|(_, e)| expr_needs_short_circuit(e))
+        }
+        _ => false,
     }
 }
 

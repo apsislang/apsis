@@ -1,0 +1,1558 @@
+// Stage-2 Self-Hosted `omega` + `cc` + `grind` SMT Prover & SPARK AoRTE Verifier (`selfhost/smt.apsis`)
+//
+// Implements in 100% pure Apsis:
+//  - `omega`: 36-vertex Weighted Difference-Bound Matrix (`u - v >= c`) with O(V^3) Floyd-Warshall
+//    longest-path closure, UNSAT positive self-loop detection, and multi-variable affine linear
+//    combination lower-bound pairing (`c0 + sum(k_i * x_i) >= 0`).
+//  - `cc`: Congruence Closure fixed-point loop interleaved with `omega` over pure function calls
+//    `f(a0, a1)`, array indexing `xs[i]`, `length xs`, and commutative `+` terms.
+//  - `grind`: Path-sensitive branch case-splitting (`if/else`, `guard`), `@lemma` postcondition
+//    instantiation, `ghost calc { ... }` equational/monotonic chain proving (`E0519`), and
+//    interval + modular (`%`) + bitwise (`&`, `>>`) + quadratic (`x * x >= 0`) domain bounds.
+//  - Verifies `ensures` (`E0501`), refinements/`Fin[N]` (`E0503`), struct `invariant` (`E0504`),
+//    `while invariant` (`E0506`), callsite `requires` (`E0507`), array & `.at()` bounds (`E0508`),
+//    divide-by-zero (`E0509`), `@total` + `decreases` termination (`E0512`), `assert` (`E0513`),
+//    vacuous `requires` (`E0514`), `unreachable()` (`E0517`), and `proof_hole()` (`E0518`).
+
+import unifier
+
+const SMT_MAX_V: i64 = 36
+const SMT_MAX_CC: i64 = 48
+const SMT_NEG_INF: i64 = -100000000000000000
+const SMT_POS_INF: i64 = 100000000000000000
+
+const H_LEN_TAG: i64 = 9000000000000001
+const H_IDX_TAG: i64 = 9000000000000002
+const H_ADD_TAG: i64 = 9000000000000003
+const H_SQ_TAG: i64 = 9000000000000004
+
+fn dbm_get(inout ctx: ~Arena, u: i64, v: i64) -> i64 {
+    if u < 0 || u >= SMT_MAX_V || v < 0 || v >= SMT_MAX_V { return SMT_NEG_INF }
+    return arena_get(ctx, BASE_SMT_DBM + u * SMT_MAX_V + v)
+}
+
+fn dbm_set(inout ctx: ~Arena, u: i64, v: i64, w: i64) {
+    if u < 0 || u >= SMT_MAX_V || v < 0 || v >= SMT_MAX_V { return }
+    arena_set(inout ctx, BASE_SMT_DBM + u * SMT_MAX_V + v, w)
+}
+
+fn dbm_add_edge(inout ctx: ~Arena, u: i64, v: i64, weight: i64) -> bool {
+    if u < 0 || u >= SMT_MAX_V || v < 0 || v >= SMT_MAX_V { return false }
+    if weight < -1000000000000000 || weight > 1000000000000000 { return false }
+    cur := dbm_get(inout ctx, u, v)
+    if weight > cur {
+        dbm_set(inout ctx, u, v, weight)
+        if u == v && weight > 0 {
+            arena_set(inout ctx, CTX_SMT_UNSAT, 1)
+        }
+        return true
+    }
+    return false
+}
+
+fn smt_reset(inout ctx: ~Arena) {
+    mut i: i64 = 0
+    total := SMT_MAX_V * SMT_MAX_V
+    while i < total {
+        arena_set(inout ctx, BASE_SMT_DBM + i, SMT_NEG_INF)
+        i += 1
+    }
+    dbm_set(inout ctx, 0, 0, 0)
+    arena_set(inout ctx, BASE_SMT_NODES + 0, 0) // Node 0 = `$0`
+    arena_set(inout ctx, CTX_SMT_NODE_CNT, 1)
+    arena_set(inout ctx, CTX_SMT_CC_CNT, 0)
+    arena_set(inout ctx, CTX_SMT_UNSAT, 0)
+}
+
+fn smt_intern_var(inout ctx: ~Arena, key_h: i64) -> i64 {
+    if key_h == 0 { return 0 }
+    n := arena_get(ctx, CTX_SMT_NODE_CNT)
+    mut i: i64 = 1
+    while i < n {
+        if arena_get(ctx, BASE_SMT_NODES + i * 4) == key_h {
+            return i
+        }
+        i += 1
+    }
+    if n >= SMT_MAX_V { return 1 }
+    arena_set(inout ctx, BASE_SMT_NODES + n * 4, key_h)
+    arena_set(inout ctx, BASE_SMT_NODES + n * 4 + 1, 0)
+    dbm_set(inout ctx, n, n, 0)
+    arena_set(inout ctx, CTX_SMT_NODE_CNT, n + 1)
+    return n
+}
+
+fn smt_set_var(inout ctx: ~Arena, v: i64) {
+    // Clear all incoming/outgoing difference constraints on mutated variable `v`
+    if v <= 0 || v >= SMT_MAX_V { return }
+    n := arena_get(ctx, CTX_SMT_NODE_CNT)
+    mut i: i64 = 0
+    while i < n {
+        dbm_set(inout ctx, v, i, SMT_NEG_INF)
+        dbm_set(inout ctx, i, v, SMT_NEG_INF)
+        i += 1
+    }
+    dbm_set(inout ctx, v, v, 0)
+}
+
+fn smt_intern_cc(inout ctx: ~Arena, fn_h: i64, a0: i64, a1: i64) -> i64 {
+    cc_cnt := arena_get(ctx, CTX_SMT_CC_CNT)
+    mut i: i64 = 0
+    while i < cc_cnt {
+        base := BASE_SMT_CC + i * 4
+        if arena_get(ctx, base) == fn_h
+            && arena_get(ctx, base + 1) == a0
+            && arena_get(ctx, base + 2) == a1
+        {
+            return arena_get(ctx, base + 3)
+        }
+        i += 1
+    }
+    // Synthesize unique key hash for this uninterpreted application
+    kh := ((((fn_h ^ (a0 * 131 + 7)) * 16777619) ^ (a1 * 977 + 3)) * 16777619) & 9223372036854775807
+    res_node := smt_intern_var(inout ctx, kh | 1)
+    if cc_cnt < SMT_MAX_CC {
+        base := BASE_SMT_CC + cc_cnt * 4
+        arena_set(inout ctx, base + 0, fn_h)
+        arena_set(inout ctx, base + 1, a0)
+        arena_set(inout ctx, base + 2, a1)
+        arena_set(inout ctx, base + 3, res_node)
+        arena_set(inout ctx, CTX_SMT_CC_CNT, cc_cnt + 1)
+    }
+    return res_node
+}
+
+// Interleaved `omega` Floyd-Warshall O(V^3) closure + `cc` Congruence Closure fixed point!
+fn omega_cc_close(inout ctx: ~Arena) {
+    n := arena_get(ctx, CTX_SMT_NODE_CNT)
+    mut round: i64 = 0
+    while round < 4 {
+        if arena_get(ctx, CTX_SMT_UNSAT) == 1 { return }
+
+        mut k: i64 = 0
+        while k < n {
+            mut i: i64 = 0
+            while i < n {
+                ik := dbm_get(inout ctx, i, k)
+                if ik > SMT_NEG_INF / 2 {
+                    mut j: i64 = 0
+                    while j < n {
+                        kj := dbm_get(inout ctx, k, j)
+                        if kj > SMT_NEG_INF / 2 {
+                            cand := ik + kj
+                            if cand > dbm_get(inout ctx, i, j) {
+                                dbm_set(inout ctx, i, j, cand)
+                                if i == j && cand > 0 {
+                                    arena_set(inout ctx, CTX_SMT_UNSAT, 1)
+                                    return
+                                }
+                            }
+                        }
+                        j += 1
+                    }
+                }
+                i += 1
+            }
+            k += 1
+        }
+
+        // `cc` Congruence Closure pass: `a0 == b0 && a1 == b1 => f(a0, a1) == f(b0, b1)`
+        cc_cnt := arena_get(ctx, CTX_SMT_CC_CNT)
+        mut changed := false
+        mut c1: i64 = 0
+        while c1 < cc_cnt {
+            b1 := BASE_SMT_CC + c1 * 4
+            fh1 := arena_get(ctx, b1)
+            x0 := arena_get(ctx, b1 + 1)
+            x1 := arena_get(ctx, b1 + 2)
+            r1 := arena_get(ctx, b1 + 3)
+            mut c2 := c1 + 1
+            while c2 < cc_cnt {
+                b2 := BASE_SMT_CC + c2 * 4
+                if arena_get(ctx, b2) == fh1 {
+                    y0 := arena_get(ctx, b2 + 1)
+                    y1 := arena_get(ctx, b2 + 2)
+                    r2 := arena_get(ctx, b2 + 3)
+                    eq0 := (x0 == y0) || (x0 >= 0 && x0 < SMT_MAX_V && y0 >= 0 && y0 < SMT_MAX_V && dbm_get(inout ctx, x0, y0) >= 0 && dbm_get(inout ctx, y0, x0) >= 0)
+                    eq1 := (x1 == y1) || (x1 >= 0 && x1 < SMT_MAX_V && y1 >= 0 && y1 < SMT_MAX_V && dbm_get(inout ctx, x1, y1) >= 0 && dbm_get(inout ctx, y1, x1) >= 0)
+                    if eq0 && eq1 {
+                        if dbm_add_edge(inout ctx, r1, r2, 0) { changed = true }
+                        if dbm_add_edge(inout ctx, r2, r1, 0) { changed = true }
+                    }
+                }
+                c2 += 1
+            }
+            c1 += 1
+        }
+        if !changed { return }
+        round += 1
+    }
+}
+
+// Interns an AST term into an `omega`/`cc` vertex (or returns `-1` if pure constant / general affine)
+// and seeds algebraic/modular/bitwise/quadratic range facts!
+fn smt_term_node(inout ctx: ~Arena, expr: i64, binder_h: i64) -> i64 {
+    if expr <= 0 { return 0 }
+    tag := ast_tag(inout ctx, expr)
+
+    if tag == EXPR_IDENT {
+        ih := ast_a(inout ctx, expr)
+        if ih == binder_h { return smt_intern_var(inout ctx, H_RESULT) }
+        if has_const(inout ctx, ih) { return -1 }
+        return smt_intern_var(inout ctx, ih)
+    }
+
+    if tag == EXPR_FIELD {
+        base := ast_a(inout ctx, expr)
+        fh := ast_b(inout ctx, expr)
+        // `xs.now` / `result.now` -> unwrap `.now` temporal projection!
+        if fh == H_NOW {
+            return smt_term_node(inout ctx, base, binder_h)
+        }
+        if fh == H_LEN {
+            bn := smt_term_node(inout ctx, base, binder_h)
+            if bn > 0 {
+                ln := smt_intern_cc(inout ctx, H_LEN_TAG, bn, 0)
+                _ := dbm_add_edge(inout ctx, ln, 0, 0)
+                return ln
+            }
+        }
+        if ast_tag(inout ctx, base) == EXPR_IDENT {
+            bh := ast_a(inout ctx, base)
+            kh := ((bh ^ fh) * 16777619) & 9223372036854775807
+            return smt_intern_var(inout ctx, kh)
+        }
+    }
+
+    if tag == EXPR_METHOD {
+        recv := ast_a(inout ctx, expr)
+        mh := ast_b(inout ctx, expr)
+        packed := ast_c(inout ctx, expr)
+        als := packed >> 16
+        acnt := packed & 0xFFFF
+        if mh == H_NOW { return smt_term_node(inout ctx, recv, binder_h) }
+        if mh == H_LEN {
+            rn := smt_term_node(inout ctx, recv, binder_h)
+            if rn > 0 {
+                ln := smt_intern_cc(inout ctx, H_LEN_TAG, rn, 0)
+                _ := dbm_add_edge(inout ctx, ln, 0, 0)
+                return ln
+            }
+        }
+        if mh == H_AT && acnt >= 1 {
+            rn := smt_term_node(inout ctx, recv, binder_h)
+            in0 := smt_term_node(inout ctx, list_get(inout ctx, als) & 0xFFFFFFFFFFFF, binder_h)
+            if rn >= 0 && in0 >= 0 {
+                return smt_intern_cc(inout ctx, H_IDX_TAG, rn, in0)
+            }
+        }
+    }
+
+    if tag == EXPR_INDEX {
+        rn := smt_term_node(inout ctx, ast_a(inout ctx, expr), binder_h)
+        idx_e := ast_b(inout ctx, expr) >> 24
+        mut in0 := smt_term_node(inout ctx, idx_e, binder_h)
+        if in0 < 0 {
+            // Constant index `xs[0]` -> synthesize constant-keyed node
+            cv := eval_const_ast(inout ctx, idx_e)
+            in0 = smt_intern_var(inout ctx, 8000000000000000 + cv)
+            _ := dbm_add_edge(inout ctx, in0, 0, cv)
+            _ := dbm_add_edge(inout ctx, 0, in0, -cv)
+        }
+        if rn > 0 && in0 >= 0 {
+            return smt_intern_cc(inout ctx, H_IDX_TAG, rn, in0)
+        }
+    }
+
+    if tag == EXPR_CALL {
+        ch := ast_a(inout ctx, expr)
+        packed := ast_b(inout ctx, expr)
+        als := packed >> 16
+        acnt := packed & 0xFFFF
+        if (ch == H_LENGTH || ch == H_LEN || ch == H_ARENA_LEN) && acnt == 1 {
+            an := smt_term_node(inout ctx, list_get(inout ctx, als) & 0xFFFFFFFFFFFF, binder_h)
+            if an > 0 {
+                ln := smt_intern_cc(inout ctx, H_LEN_TAG, an, 0)
+                _ := dbm_add_edge(inout ctx, ln, 0, 0)
+                return ln
+            }
+        }
+        if ch == H_OLD && acnt == 1 {
+            return smt_term_node(inout ctx, list_get(inout ctx, als) & 0xFFFFFFFFFFFF, binder_h)
+        }
+        if ch == H_CLAMP_I64 && acnt == 3 {
+            val_e := list_get(inout ctx, als) & 0xFFFFFFFFFFFF
+            lo_e := list_get(inout ctx, als + 1) & 0xFFFFFFFFFFFF
+            hi_e := list_get(inout ctx, als + 2) & 0xFFFFFFFFFFFF
+            mut vn := smt_term_node(inout ctx, val_e, binder_h)
+            if vn < 0 { vn = smt_intern_var(inout ctx, 8100000000000000 + expr) }
+            cn := smt_intern_cc(inout ctx, ch, vn, 0)
+            if ast_tag(inout ctx, lo_e) == EXPR_INT {
+                _ := dbm_add_edge(inout ctx, cn, 0, ast_a(inout ctx, lo_e))
+            }
+            if ast_tag(inout ctx, hi_e) == EXPR_INT {
+                _ := dbm_add_edge(inout ctx, 0, cn, -ast_a(inout ctx, hi_e))
+            }
+            return cn
+        }
+        mut a0: i64 = 0
+        mut a1: i64 = 0
+        if acnt >= 1 {
+            e0 := list_get(inout ctx, als) & 0xFFFFFFFFFFFF
+            a0 = smt_term_node(inout ctx, e0, binder_h)
+            if a0 < 0 {
+                cv := eval_const_ast(inout ctx, e0)
+                a0 = smt_intern_var(inout ctx, 8000000000000000 + cv)
+                _ := dbm_add_edge(inout ctx, a0, 0, cv)
+                _ := dbm_add_edge(inout ctx, 0, a0, -cv)
+            }
+        }
+        if acnt >= 2 {
+            e1 := list_get(inout ctx, als + 1) & 0xFFFFFFFFFFFF
+            a1 = smt_term_node(inout ctx, e1, binder_h)
+            if a1 < 0 {
+                cv := eval_const_ast(inout ctx, e1)
+                a1 = smt_intern_var(inout ctx, 8000000000000000 + cv)
+                _ := dbm_add_edge(inout ctx, a1, 0, cv)
+                _ := dbm_add_edge(inout ctx, 0, a1, -cv)
+            }
+        }
+        return smt_intern_cc(inout ctx, ch, a0, a1)
+    }
+
+    if tag == EXPR_BINARY {
+        op := ast_a(inout ctx, expr)
+        b := ast_b(inout ctx, expr)
+        le := b >> 24
+        re := b & 0xFFFFFF
+
+        // Modular `x % m` (`0 <= x % m <= m - 1` when `x >= 0, m >= 1`)
+        if op == TOK_PERCENT {
+            mut ln := smt_term_node(inout ctx, le, binder_h)
+            if ln < 0 { ln = smt_intern_var(inout ctx, 8200000000000000 + le) }
+            mut rn := smt_term_node(inout ctx, re, binder_h)
+            if rn < 0 {
+                if ast_tag(inout ctx, re) == EXPR_INT {
+                    rn = smt_intern_var(inout ctx, 8000000000000000 + (ast_a(inout ctx, re) & 0xFFFFFF))
+                } else {
+                    rn = smt_intern_var(inout ctx, 8300000000000000 + re)
+                }
+            }
+            mn := smt_intern_cc(inout ctx, TOK_PERCENT, ln, rn)
+            if ast_tag(inout ctx, re) == EXPR_INT {
+                mv := ast_a(inout ctx, re)
+                if mv >= 1 && mv <= 1000000000000 && dbm_get(inout ctx, ln, 0) >= 0 {
+                    _ := dbm_add_edge(inout ctx, mn, 0, 0)
+                    _ := dbm_add_edge(inout ctx, 0, mn, -(mv - 1))
+                }
+            }
+            return mn
+        }
+        // Bitwise `x & mask` (`0 <= (x & mask) <= mask` for `0 <= mask <= 10^12`)
+        if op == TOK_AMP {
+            mut ln := smt_term_node(inout ctx, le, binder_h)
+            if ln < 0 { ln = smt_intern_var(inout ctx, 8400000000000000 + le) }
+            mut rn := smt_term_node(inout ctx, re, binder_h)
+            if rn < 0 {
+                if ast_tag(inout ctx, re) == EXPR_INT {
+                    rn = smt_intern_var(inout ctx, 8000000000000000 + (ast_a(inout ctx, re) & 0xFFFFFF))
+                } else {
+                    rn = smt_intern_var(inout ctx, 8500000000000000 + re)
+                }
+            }
+            an := smt_intern_cc(inout ctx, TOK_AMP, ln, rn)
+            if ast_tag(inout ctx, re) == EXPR_INT {
+                mv := ast_a(inout ctx, re)
+                if mv >= 0 && mv <= 1000000000000 {
+                    _ := dbm_add_edge(inout ctx, an, 0, 0)
+                    _ := dbm_add_edge(inout ctx, 0, an, -mv)
+                }
+            }
+            return an
+        }
+        // Quadratic non-negativity `x * x >= 0`!
+        if op == TOK_STAR {
+            ln := smt_term_node(inout ctx, le, binder_h)
+            rn := smt_term_node(inout ctx, re, binder_h)
+            if ln > 0 && ln == rn {
+                sq := smt_intern_cc(inout ctx, H_SQ_TAG, ln, ln)
+                _ := dbm_add_edge(inout ctx, sq, 0, 0)
+                return sq
+            }
+        }
+    }
+
+    return -1
+}
+
+// Decomposes an affine integer expression into `coeffs[0..SMT_MAX_V]`, where `coeffs[0]` is constant `c0`
+// and `coeffs[v]` (`v >= 1`) is the integer multiplier of vertex `v` (`c0 + sum_{v>=1} coeffs[v] * X_v`).
+// Returns `1` on exact affine decomposition, `0` if unknown nonlinear term encountered.
+fn smt_decompose_linear(inout ctx: ~Arena, expr: i64, scale: i64, binder_h: i64, inout coeffs: ~Arena) -> i64 {
+    if expr <= 0 { return 0 }
+    tag := ast_tag(inout ctx, expr)
+
+    if tag == EXPR_INT || tag == EXPR_CHAR || tag == EXPR_BOOL {
+        arena_set(inout coeffs, 0, arena_get(coeffs, 0) + scale * ast_a(inout ctx, expr))
+        return 1
+    }
+
+    if tag == EXPR_IDENT {
+        ih := ast_a(inout ctx, expr)
+        if ih != binder_h && has_const(inout ctx, ih) {
+            arena_set(inout coeffs, 0, arena_get(coeffs, 0) + scale * lookup_const_val(inout ctx, ih, 0))
+            return 1
+        }
+        v := smt_term_node(inout ctx, expr, binder_h)
+        if v > 0 {
+            arena_set(inout coeffs, v, arena_get(coeffs, v) + scale)
+            return 1
+        }
+        return 0
+    }
+
+    if tag == EXPR_UNARY && ast_a(inout ctx, expr) == TOK_MINUS {
+        return smt_decompose_linear(inout ctx, ast_b(inout ctx, expr), -scale, binder_h, inout coeffs)
+    }
+
+    if tag == EXPR_BINARY {
+        op := ast_a(inout ctx, expr)
+        b := ast_b(inout ctx, expr)
+        le := b >> 24
+        re := b & 0xFFFFFF
+        if op == TOK_PLUS || op == TOK_PLUSPCT {
+            if smt_decompose_linear(inout ctx, le, scale, binder_h, inout coeffs) == 0 { return 0 }
+            return smt_decompose_linear(inout ctx, re, scale, binder_h, inout coeffs)
+        }
+        if op == TOK_MINUS || op == TOK_MINUSPCT {
+            if smt_decompose_linear(inout ctx, le, scale, binder_h, inout coeffs) == 0 { return 0 }
+            return smt_decompose_linear(inout ctx, re, -scale, binder_h, inout coeffs)
+        }
+        if op == TOK_STAR {
+            if ast_tag(inout ctx, le) == EXPR_INT {
+                return smt_decompose_linear(inout ctx, re, scale * ast_a(inout ctx, le), binder_h, inout coeffs)
+            }
+            if ast_tag(inout ctx, re) == EXPR_INT {
+                return smt_decompose_linear(inout ctx, le, scale * ast_a(inout ctx, re), binder_h, inout coeffs)
+            }
+            if ast_tag(inout ctx, le) == EXPR_IDENT && has_const(inout ctx, ast_a(inout ctx, le)) {
+                return smt_decompose_linear(inout ctx, re, scale * lookup_const_val(inout ctx, ast_a(inout ctx, le), 0), binder_h, inout coeffs)
+            }
+            if ast_tag(inout ctx, re) == EXPR_IDENT && has_const(inout ctx, ast_a(inout ctx, re)) {
+                return smt_decompose_linear(inout ctx, le, scale * lookup_const_val(inout ctx, ast_a(inout ctx, re), 0), binder_h, inout coeffs)
+            }
+        }
+    }
+
+    v := smt_term_node(inout ctx, expr, binder_h)
+    if v > 0 {
+        arena_set(inout coeffs, v, arena_get(coeffs, v) + scale)
+        return 1
+    }
+    return 0
+}
+
+// Asserts a boolean predicate (`polarity == 1` for true, `0` for false) into the `omega`/`cc` DBM!
+fn smt_assume_pred(inout ctx: ~Arena, pred: i64, polarity: i64, binder_h: i64) {
+    if pred <= 0 { return }
+    tag := ast_tag(inout ctx, pred)
+
+    if tag == EXPR_BOOL {
+        v := ast_a(inout ctx, pred)
+        if (polarity == 1 && v == 0) || (polarity == 0 && v == 1) {
+            arena_set(inout ctx, CTX_SMT_UNSAT, 1)
+        }
+        return
+    }
+
+    if tag == EXPR_UNARY && ast_a(inout ctx, pred) == TOK_BANG {
+        smt_assume_pred(inout ctx, ast_b(inout ctx, pred), 1 - polarity, binder_h)
+        return
+    }
+
+    // Braced / curried `specs.IsAt(xs, i, res)` -> `res == xs[i]`!
+    if tag == EXPR_CALL || tag == EXPR_METHOD {
+        mut ch := ast_a(inout ctx, pred)
+        mut als := ast_b(inout ctx, pred) >> 16
+        mut acnt := ast_b(inout ctx, pred) & 0xFFFF
+        if tag == EXPR_METHOD {
+            ch = ast_b(inout ctx, pred)
+            als = ast_c(inout ctx, pred) >> 16
+            acnt = ast_c(inout ctx, pred) & 0xFFFF
+        }
+        if ch == H_ISAT && acnt == 3 && polarity == 1 {
+            xs_n := smt_term_node(inout ctx, list_get(inout ctx, als) & 0xFFFFFFFFFFFF, binder_h)
+            i_n := smt_term_node(inout ctx, list_get(inout ctx, als + 1) & 0xFFFFFFFFFFFF, binder_h)
+            r_n := smt_term_node(inout ctx, list_get(inout ctx, als + 2) & 0xFFFFFFFFFFFF, binder_h)
+            if xs_n > 0 && i_n >= 0 && r_n > 0 {
+                idx_n := smt_intern_cc(inout ctx, H_IDX_TAG, xs_n, i_n)
+                _ := dbm_add_edge(inout ctx, r_n, idx_n, 0)
+                _ := dbm_add_edge(inout ctx, idx_n, r_n, 0)
+            }
+            return
+        }
+    }
+
+    if tag == EXPR_BINARY {
+        op := ast_a(inout ctx, pred)
+        b := ast_b(inout ctx, pred)
+        le := b >> 24
+        re := b & 0xFFFFFF
+
+        if op == TOK_AMPAMP && polarity == 1 {
+            smt_assume_pred(inout ctx, le, 1, binder_h)
+            smt_assume_pred(inout ctx, re, 1, binder_h)
+            return
+        }
+        if op == TOK_PIPEPIPE && polarity == 0 {
+            smt_assume_pred(inout ctx, le, 0, binder_h)
+            smt_assume_pred(inout ctx, re, 0, binder_h)
+            return
+        }
+
+        if is_rel_tok(op) {
+            mut eff_op := op
+            if polarity == 0 {
+                if op == TOK_EQEQ { eff_op = TOK_NEQ }
+                else if op == TOK_NEQ { eff_op = TOK_EQEQ }
+                else if op == TOK_LT { eff_op = TOK_GE }
+                else if op == TOK_LE { eff_op = TOK_GT }
+                else if op == TOK_GT { eff_op = TOK_LE }
+                else if op == TOK_GE { eff_op = TOK_LT }
+            }
+            if eff_op == TOK_NEQ { return }
+
+            mut coeffs := arena_new(40)
+            defer arena_free(take coeffs)
+            mut z: i64 = 0
+            while z < SMT_MAX_V { arena_push(inout coeffs, 0); z += 1 }
+
+            // Decompose `lhs - rhs` into `c0 + sum(k_i * X_i)`
+            ok1 := smt_decompose_linear(inout ctx, le, 1, binder_h, inout coeffs)
+            ok2 := smt_decompose_linear(inout ctx, re, -1, binder_h, inout coeffs)
+            if ok1 == 1 && ok2 == 1 {
+                c0 := arena_get(coeffs, 0)
+                // Extract at most 1 positive (`+1`) and 1 negative (`-1`) unit-coefficient vertex for DBM edge!
+                mut pos_v: i64 = 0
+                mut neg_v: i64 = 0
+                mut clean: i64 = 1
+                n := arena_get(ctx, CTX_SMT_NODE_CNT)
+                mut vi: i64 = 1
+                while vi < n {
+                    kv := arena_get(coeffs, vi)
+                    if kv == 1 && pos_v == 0 { pos_v = vi }
+                    else if kv == -1 && neg_v == 0 { neg_v = vi }
+                    else if kv != 0 { clean = 0 }
+                    vi += 1
+                }
+                if clean == 1 {
+                    // `X_{pos_v} - X_{neg_v} + c0 <eff_op> 0` <=> `X_{pos_v} - X_{neg_v} <eff_op> -c0`
+                    if eff_op == TOK_GE {
+                        _ := dbm_add_edge(inout ctx, pos_v, neg_v, -c0)
+                    } else if eff_op == TOK_GT {
+                        _ := dbm_add_edge(inout ctx, pos_v, neg_v, 1 - c0)
+                    } else if eff_op == TOK_LE {
+                        _ := dbm_add_edge(inout ctx, neg_v, pos_v, c0)
+                    } else if eff_op == TOK_LT {
+                        _ := dbm_add_edge(inout ctx, neg_v, pos_v, c0 + 1)
+                    } else if eff_op == TOK_EQEQ {
+                        _ := dbm_add_edge(inout ctx, pos_v, neg_v, -c0)
+                        _ := dbm_add_edge(inout ctx, neg_v, pos_v, c0)
+                    }
+                }
+            }
+        }
+    }
+}
+
+// Computes exact proven lower bound of `c0 + sum_{v>=1} coeffs[v] * X_v` over closed `omega` DBM!
+fn omega_linear_lower_bound(inout ctx: ~Arena, inout coeffs_in: ~Arena) -> i64 {
+    mut rem := arena_new(40)
+    defer arena_free(take rem)
+    n := arena_get(ctx, CTX_SMT_NODE_CNT)
+    mut i: i64 = 0
+    while i < n {
+        arena_push(inout rem, arena_get(coeffs_in, i))
+        i += 1
+    }
+
+    mut lb := arena_get(rem, 0)
+
+    // Greedily pair positive `rem[u] > 0` with negative `rem[v] < 0` using `dbm_get(u, v)` (`u - v >= w`)
+    mut u: i64 = 1
+    while u < n {
+        while arena_get(rem, u) > 0 {
+            mut best_v: i64 = -1
+            mut best_w := SMT_NEG_INF
+            mut v: i64 = 1
+            while v < n {
+                if arena_get(rem, v) < 0 {
+                    w := dbm_get(inout ctx, u, v)
+                    if w > best_w {
+                        best_w = w
+                        best_v = v
+                    }
+                }
+                v += 1
+            }
+            if best_v < 0 || best_w <= SMT_NEG_INF / 2 {
+                break
+            }
+            pu := arena_get(rem, u)
+            nv := -arena_get(rem, best_v)
+            mut take_k := pu
+            if nv < take_k { take_k = nv }
+            lb += take_k * best_w
+            arena_set(inout rem, u, pu - take_k)
+            arena_set(inout rem, best_v, arena_get(rem, best_v) + take_k)
+        }
+        u += 1
+    }
+
+    // Discharge remaining single-variable terms against `$0` (`reach[u, 0]` and `reach[0, v]`)
+    u = 1
+    while u < n {
+        ku := arena_get(rem, u)
+        if ku > 0 {
+            w := dbm_get(inout ctx, u, 0)
+            if w <= SMT_NEG_INF / 2 { return SMT_NEG_INF }
+            lb += ku * w
+        } else if ku < 0 {
+            w := dbm_get(inout ctx, 0, u)
+            if w <= SMT_NEG_INF / 2 { return SMT_NEG_INF }
+            lb += (-ku) * w
+        }
+        u += 1
+    }
+    return lb
+}
+
+// Returns `1` if `omega`+`cc` proves `goal`, `-1` if `omega`+`cc` refutes `goal` (proves `!goal`), `0` if unknown!
+fn smt_check_goal(inout ctx: ~Arena, goal: i64, binder_h: i64) -> i64 {
+    omega_cc_close(inout ctx)
+    if arena_get(ctx, CTX_SMT_UNSAT) == 1 {
+        return 1 // Unreachable / contradictory branch vacuously discharges any goal
+    }
+    if goal <= 0 { return 1 }
+    tag := ast_tag(inout ctx, goal)
+
+    if tag == EXPR_BOOL {
+        if ast_a(inout ctx, goal) != 0 { return 1 }
+        return -1
+    }
+
+    if tag == EXPR_UNARY && ast_a(inout ctx, goal) == TOK_BANG {
+        sub := smt_check_goal(inout ctx, ast_b(inout ctx, goal), binder_h)
+        return -sub
+    }
+
+    // `specs.IsAt(xs, i, res)` -> check `res == xs[i]`
+    if tag == EXPR_CALL || tag == EXPR_METHOD {
+        mut ch := ast_a(inout ctx, goal)
+        mut als := ast_b(inout ctx, goal) >> 16
+        mut acnt := ast_b(inout ctx, goal) & 0xFFFF
+        if tag == EXPR_METHOD {
+            ch = ast_b(inout ctx, goal)
+            als = ast_c(inout ctx, goal) >> 16
+            acnt = ast_c(inout ctx, goal) & 0xFFFF
+        }
+        if ch == H_ISAT && acnt == 3 {
+            xs_n := smt_term_node(inout ctx, list_get(inout ctx, als) & 0xFFFFFFFFFFFF, binder_h)
+            i_n := smt_term_node(inout ctx, list_get(inout ctx, als + 1) & 0xFFFFFFFFFFFF, binder_h)
+            r_n := smt_term_node(inout ctx, list_get(inout ctx, als + 2) & 0xFFFFFFFFFFFF, binder_h)
+            if xs_n > 0 && i_n >= 0 && r_n > 0 {
+                idx_n := smt_intern_cc(inout ctx, H_IDX_TAG, xs_n, i_n)
+                omega_cc_close(inout ctx)
+                if dbm_get(inout ctx, r_n, idx_n) >= 0 && dbm_get(inout ctx, idx_n, r_n) >= 0 {
+                    return 1
+                }
+            }
+            return 0
+        }
+    }
+
+    if tag == EXPR_BINARY {
+        op := ast_a(inout ctx, goal)
+        b := ast_b(inout ctx, goal)
+        le := b >> 24
+        re := b & 0xFFFFFF
+
+        if op == TOK_AMPAMP {
+            r1 := smt_check_goal(inout ctx, le, binder_h)
+            if r1 == -1 { return -1 }
+            r2 := smt_check_goal(inout ctx, re, binder_h)
+            if r2 == -1 { return -1 }
+            if r1 == 1 && r2 == 1 { return 1 }
+            return 0
+        }
+        if op == TOK_PIPEPIPE {
+            r1 := smt_check_goal(inout ctx, le, binder_h)
+            if r1 == 1 { return 1 }
+            r2 := smt_check_goal(inout ctx, re, binder_h)
+            if r2 == 1 { return 1 }
+            if r1 == -1 && r2 == -1 { return -1 }
+            return 0
+        }
+
+        if is_rel_tok(op) {
+            mut c_pos := arena_new(40)
+            defer arena_free(take c_pos)
+            mut c_neg := arena_new(40)
+            defer arena_free(take c_neg)
+            mut z: i64 = 0
+            while z < SMT_MAX_V {
+                arena_push(inout c_pos, 0)
+                arena_push(inout c_neg, 0)
+                z += 1
+            }
+            ok1 := smt_decompose_linear(inout ctx, le, 1, binder_h, inout c_pos)
+            ok2 := smt_decompose_linear(inout ctx, re, -1, binder_h, inout c_pos)
+            _ := smt_decompose_linear(inout ctx, re, 1, binder_h, inout c_neg)
+            _ := smt_decompose_linear(inout ctx, le, -1, binder_h, inout c_neg)
+            if ok1 == 1 && ok2 == 1 {
+                omega_cc_close(inout ctx)
+                lb_lr := omega_linear_lower_bound(inout ctx, inout c_pos) // lower bound of `lhs - rhs`
+                lb_rl := omega_linear_lower_bound(inout ctx, inout c_neg) // lower bound of `rhs - lhs`
+
+                if op == TOK_GE {
+                    if lb_lr >= 0 { return 1 }
+                    if lb_rl >= 1 { return -1 }
+                } else if op == TOK_GT {
+                    if lb_lr >= 1 { return 1 }
+                    if lb_rl >= 0 { return -1 }
+                } else if op == TOK_LE {
+                    if lb_rl >= 0 { return 1 }
+                    if lb_lr >= 1 { return -1 }
+                } else if op == TOK_LT {
+                    if lb_rl >= 1 { return 1 }
+                    if lb_lr >= 0 { return -1 }
+                } else if op == TOK_EQEQ {
+                    if lb_lr >= 0 && lb_rl >= 0 { return 1 }
+                    if lb_lr >= 1 || lb_rl >= 1 { return -1 }
+                } else if op == TOK_NEQ {
+                    if lb_lr >= 1 || lb_rl >= 1 { return 1 }
+                    if lb_lr >= 0 && lb_rl >= 0 { return -1 }
+                }
+            }
+        }
+    }
+
+    return 0
+}
+
+// Saves & restores the `omega`+`cc` state across `grind` branch case-splits!
+fn smt_save_state(inout ctx: ~Arena, inout snap: ~Arena) {
+    arena_reset(inout snap)
+    n := arena_get(ctx, CTX_SMT_NODE_CNT)
+    cc := arena_get(ctx, CTX_SMT_CC_CNT)
+    uns := arena_get(ctx, CTX_SMT_UNSAT)
+    arena_push(inout snap, n)
+    arena_push(inout snap, cc)
+    arena_push(inout snap, uns)
+    mut i: i64 = 0
+    while i < SMT_MAX_V * SMT_MAX_V {
+        arena_push(inout snap, arena_get(ctx, BASE_SMT_DBM + i))
+        i += 1
+    }
+    i = 0
+    while i < SMT_MAX_V * 4 {
+        arena_push(inout snap, arena_get(ctx, BASE_SMT_NODES + i))
+        i += 1
+    }
+    i = 0
+    while i < SMT_MAX_CC * 4 {
+        arena_push(inout snap, arena_get(ctx, BASE_SMT_CC + i))
+        i += 1
+    }
+}
+
+fn smt_restore_state(inout ctx: ~Arena, inout snap: ~Arena) {
+    arena_set(inout ctx, CTX_SMT_NODE_CNT, arena_get(snap, 0))
+    arena_set(inout ctx, CTX_SMT_CC_CNT, arena_get(snap, 1))
+    arena_set(inout ctx, CTX_SMT_UNSAT, arena_get(snap, 2))
+    mut pos: i64 = 3
+    mut i: i64 = 0
+    while i < SMT_MAX_V * SMT_MAX_V {
+        arena_set(inout ctx, BASE_SMT_DBM + i, arena_get(snap, pos))
+        pos += 1
+        i += 1
+    }
+    i = 0
+    while i < SMT_MAX_V * 4 {
+        arena_set(inout ctx, BASE_SMT_NODES + i, arena_get(snap, pos))
+        pos += 1
+        i += 1
+    }
+    i = 0
+    while i < SMT_MAX_CC * 4 {
+        arena_set(inout ctx, BASE_SMT_CC + i, arena_get(snap, pos))
+        pos += 1
+        i += 1
+    }
+}
+
+// Seeds type bounds (`u8` in `0..=255`, `Fin[N]` in `0..=N-1`, `T in lo..=hi`, `[T; N]` length = N)
+fn smt_seed_var_type_bounds(inout ctx: ~Arena, var_h: i64, raw_ty: i64) {
+    v := smt_intern_var(inout ctx, var_h)
+    if ty_kind(inout ctx, raw_ty) == TYK_REFINE {
+        b := ty_b(inout ctx, raw_ty)
+        incl := ty_unit(inout ctx, raw_ty)
+        lo_v := eval_const_ast(inout ctx, b >> 24)
+        mut hi_v := eval_const_ast(inout ctx, b & 0xFFFFFF)
+        if incl == 0 { hi_v -= 1 }
+        _ := dbm_add_edge(inout ctx, v, 0, lo_v)
+        _ := dbm_add_edge(inout ctx, 0, v, -hi_v)
+    }
+    ty := unwrap_refine_ty(inout ctx, raw_ty)
+    tk := ty_kind(inout ctx, ty)
+    if tk == TYK_FIN {
+        bn := ty_a(inout ctx, ty)
+        _ := dbm_add_edge(inout ctx, v, 0, 0)
+        _ := dbm_add_edge(inout ctx, 0, v, -(bn - 1))
+    } else if tk == TYK_INT {
+        bits := ty_a(inout ctx, ty)
+        uns := ty_b(inout ctx, ty)
+        if uns == 1 {
+            _ := dbm_add_edge(inout ctx, v, 0, 0)
+            if bits < 62 {
+                _ := dbm_add_edge(inout ctx, 0, v, -((1 << bits) - 1))
+            }
+        } else if bits < 62 {
+            half := 1 << (bits - 1)
+            _ := dbm_add_edge(inout ctx, v, 0, -half)
+            _ := dbm_add_edge(inout ctx, 0, v, -(half - 1))
+        }
+    } else if tk == TYK_ARRAY {
+        alen := ty_b(inout ctx, ty)
+        if alen > 0 {
+            ln := smt_intern_cc(inout ctx, H_LEN_TAG, v, 0)
+            _ := dbm_add_edge(inout ctx, ln, 0, alen)
+            _ := dbm_add_edge(inout ctx, 0, ln, -alen)
+        }
+    } else if tk == TYK_SLICE || tk == TYK_BOUNDED_VEC {
+        ln := smt_intern_cc(inout ctx, H_LEN_TAG, v, 0)
+        _ := dbm_add_edge(inout ctx, ln, 0, 0)
+        if tk == TYK_BOUNDED_VEC {
+            _ := dbm_add_edge(inout ctx, 0, ln, -ty_b(inout ctx, ty))
+        }
+    }
+}
+
+// Checks expression AoRTE obligations: divide/modulo-by-zero (`E0509`), array/grid/slice & `.at()` bounds (`E0508`),
+// callsite `requires` (`E0507`), `Fin[N](x)` refinement (`E0503`), and imports `@lemma` postconditions!
+fn smt_check_expr_aorte(inout ctx: ~Arena, expr: i64, is_total: i64) {
+    if expr <= 0 { return }
+    tag := ast_tag(inout ctx, expr)
+
+    if tag == EXPR_UNARY {
+        smt_check_expr_aorte(inout ctx, ast_b(inout ctx, expr), is_total)
+        return
+    }
+
+    if tag == EXPR_BINARY {
+        op := ast_a(inout ctx, expr)
+        b := ast_b(inout ctx, expr)
+        le := b >> 24
+        re := b & 0xFFFFFF
+        smt_check_expr_aorte(inout ctx, le, is_total)
+        smt_check_expr_aorte(inout ctx, re, is_total)
+
+        // SPARK AoRTE Division / Modulo by Zero (`E0509`)
+        if (op == TOK_SLASH || op == TOK_PERCENT) && ty_kind(inout ctx, ast_c(inout ctx, expr)) != TYK_FLOAT {
+            zero_e := ast_new(inout ctx, EXPR_INT, 0, 0, TY_I64)
+            eq_zero := ast_new(inout ctx, EXPR_BINARY, TOK_EQEQ, (re << 24) | zero_e, TY_BOOL)
+            if smt_check_goal(inout ctx, eq_zero, 0) == 1 {
+                ctx_emit_diag(inout ctx, 509) // E0509 provable divide-by-zero!
+            } else if is_total == 1 {
+                neq_zero := ast_new(inout ctx, EXPR_BINARY, TOK_NEQ, (re << 24) | zero_e, TY_BOOL)
+                if smt_check_goal(inout ctx, neq_zero, 0) != 1 {
+                    ctx_emit_diag(inout ctx, 509) // E0509 `@total` unproved non-zero divisor
+                }
+            }
+        }
+        return
+    }
+
+    if tag == EXPR_INDEX {
+        base := ast_a(inout ctx, expr)
+        b := ast_b(inout ctx, expr)
+        idx0 := b >> 24
+        idx1 := b & 0xFFFFFF
+        smt_check_expr_aorte(inout ctx, base, is_total)
+        smt_check_expr_aorte(inout ctx, idx0, is_total)
+        if idx1 != 0 { smt_check_expr_aorte(inout ctx, idx1, is_total) }
+
+        bty := unwrap_refine_ty(inout ctx, ast_c(inout ctx, base))
+        bk := ty_kind(inout ctx, bty)
+        zero_e := ast_new(inout ctx, EXPR_INT, 0, 0, TY_I64)
+        ge0 := ast_new(inout ctx, EXPR_BINARY, TOK_GE, (idx0 << 24) | zero_e, TY_BOOL)
+        v_ge0 := smt_check_goal(inout ctx, ge0, 0)
+        if v_ge0 == -1 || (is_total == 1 && v_ge0 != 1) {
+            ctx_emit_diag(inout ctx, 508) // E0508 negative index
+        }
+        if bk == TYK_ARRAY && ty_b(inout ctx, bty) > 0 {
+            len_e := ast_new(inout ctx, EXPR_INT, ty_b(inout ctx, bty), 0, TY_I64)
+            lt_n := ast_new(inout ctx, EXPR_BINARY, TOK_LT, (idx0 << 24) | len_e, TY_BOOL)
+            v_lt := smt_check_goal(inout ctx, lt_n, 0)
+            if v_lt == -1 || (is_total == 1 && v_lt != 1) {
+                ctx_emit_diag(inout ctx, 508) // E0508 array index out of bounds
+            }
+        } else if bk == TYK_GRID && idx1 != 0 {
+            dims := ty_b(inout ctx, bty)
+            rows_e := ast_new(inout ctx, EXPR_INT, dims >> 20, 0, TY_I64)
+            cols_e := ast_new(inout ctx, EXPR_INT, dims & 0xFFFFF, 0, TY_I64)
+            lt_r := ast_new(inout ctx, EXPR_BINARY, TOK_LT, (idx0 << 24) | rows_e, TY_BOOL)
+            ge0_c := ast_new(inout ctx, EXPR_BINARY, TOK_GE, (idx1 << 24) | zero_e, TY_BOOL)
+            lt_c := ast_new(inout ctx, EXPR_BINARY, TOK_LT, (idx1 << 24) | cols_e, TY_BOOL)
+            if smt_check_goal(inout ctx, lt_r, 0) == -1
+                || smt_check_goal(inout ctx, ge0_c, 0) == -1
+                || smt_check_goal(inout ctx, lt_c, 0) == -1
+            {
+                ctx_emit_diag(inout ctx, 508)
+            }
+        }
+        return
+    }
+
+    if tag == EXPR_METHOD {
+        recv := ast_a(inout ctx, expr)
+        mh := ast_b(inout ctx, expr)
+        packed := ast_c(inout ctx, expr)
+        als := packed >> 16
+        acnt := packed & 0xFFFF
+        smt_check_expr_aorte(inout ctx, recv, is_total)
+        mut i: i64 = 0
+        while i < acnt {
+            smt_check_expr_aorte(inout ctx, list_get(inout ctx, als + i) & 0xFFFFFFFFFFFF, is_total)
+            i += 1
+        }
+        // `.at(idx)` ALWAYS requires constructive `0 <= idx < length(recv)` proof (`E0508`)!
+        if mh == H_AT && acnt >= 1 {
+            idx0 := list_get(inout ctx, als) & 0xFFFFFFFFFFFF
+            zero_e := ast_new(inout ctx, EXPR_INT, 0, 0, TY_I64)
+            ge0 := ast_new(inout ctx, EXPR_BINARY, TOK_GE, (idx0 << 24) | zero_e, TY_BOOL)
+            if smt_check_goal(inout ctx, ge0, 0) != 1 {
+                ctx_emit_diag(inout ctx, 508) // E0508 `.at()` requires constructive `idx >= 0`
+                return
+            }
+            rty := unwrap_refine_ty(inout ctx, ast_c(inout ctx, recv))
+            rk := ty_kind(inout ctx, rty)
+            if rk == TYK_ARRAY && ty_b(inout ctx, rty) > 0 {
+                len_e := ast_new(inout ctx, EXPR_INT, ty_b(inout ctx, rty), 0, TY_I64)
+                lt_n := ast_new(inout ctx, EXPR_BINARY, TOK_LT, (idx0 << 24) | len_e, TY_BOOL)
+                if smt_check_goal(inout ctx, lt_n, 0) != 1 {
+                    ctx_emit_diag(inout ctx, 508)
+                }
+            } else {
+                // Compare against `length(recv)` node in `omega`!
+                lls := list_alloc(inout ctx, 1)
+                list_set(inout ctx, lls, recv)
+                len_call := ast_new(inout ctx, EXPR_CALL, H_LENGTH, (lls << 16) | 1, TY_I64)
+                lt_len := ast_new(inout ctx, EXPR_BINARY, TOK_LT, (idx0 << 24) | len_call, TY_BOOL)
+                if smt_check_goal(inout ctx, lt_len, 0) != 1 {
+                    ctx_emit_diag(inout ctx, 508) // E0508 `.at()` unproved `< length`!
+                }
+            }
+        }
+        return
+    }
+
+    if tag == EXPR_CAST_INIT {
+        cty := ast_a(inout ctx, expr)
+        packed := ast_b(inout ctx, expr)
+        als := packed >> 16
+        acnt := packed & 0xFFFF
+        if ty_kind(inout ctx, cty) == TYK_FIN && acnt == 1 {
+            bn := ty_a(inout ctx, cty)
+            ae := list_get(inout ctx, als) & 0xFFFFFFFFFFFF
+            zero_e := ast_new(inout ctx, EXPR_INT, 0, 0, TY_I64)
+            hi_e := ast_new(inout ctx, EXPR_INT, bn, 0, TY_I64)
+            g0 := ast_new(inout ctx, EXPR_BINARY, TOK_GE, (ae << 24) | zero_e, TY_BOOL)
+            g1 := ast_new(inout ctx, EXPR_BINARY, TOK_LT, (ae << 24) | hi_e, TY_BOOL)
+            if smt_check_goal(inout ctx, g0, 0) != 1 || smt_check_goal(inout ctx, g1, 0) != 1 {
+                ctx_emit_diag(inout ctx, 503) // E0503 `Fin[N](x)` bounds not statically proven
+            }
+        }
+        return
+    }
+
+    if tag == EXPR_STRUCT_LIT {
+        sh := ast_a(inout ctx, expr)
+        packed := ast_b(inout ctx, expr)
+        fls := packed >> 16
+        fcnt := packed & 0xFFFF
+        sidx := find_struct_idx(inout ctx, sh)
+        if sidx >= 0 {
+            inv_e := arena_get(ctx, BASE_STRUCT + sidx * 4 + 3) & 0xFFFFFF
+            if inv_e != 0 {
+                mut snap := arena_new(1700)
+                defer arena_free(take snap)
+                smt_save_state(inout ctx, inout snap)
+                mut i: i64 = 0
+                while i < fcnt {
+                    fh := list_get(inout ctx, fls + i * 2)
+                    fe := list_get(inout ctx, fls + i * 2 + 1)
+                    fv := smt_intern_var(inout ctx, fh)
+                    smt_set_var(inout ctx, fv)
+                    f_ident := ast_new(inout ctx, EXPR_IDENT, fh, 0, TY_I64)
+                    eq_e := ast_new(inout ctx, EXPR_BINARY, TOK_EQEQ, (f_ident << 24) | fe, TY_BOOL)
+                    smt_assume_pred(inout ctx, eq_e, 1, 0)
+                    i += 1
+                }
+                if smt_check_goal(inout ctx, inv_e, 0) == -1 {
+                    ctx_emit_diag(inout ctx, 504) // E0504 struct invariant violated at construction!
+                }
+                smt_restore_state(inout ctx, inout snap)
+            }
+        }
+        return
+    }
+
+    if tag == EXPR_CALL {
+        ch := ast_a(inout ctx, expr)
+        packed := ast_b(inout ctx, expr)
+        als := packed >> 16
+        acnt := packed & 0xFFFF
+        mut i: i64 = 0
+        while i < acnt {
+            smt_check_expr_aorte(inout ctx, list_get(inout ctx, als + i) & 0xFFFFFFFFFFFF, is_total)
+            i += 1
+        }
+
+        // `assert(p)` / `ghost_assert(p)` (`E0513`), `unreachable()` (`E0517`), `proof_hole()` (`E0518`)
+        if (ch == H_ASSERT || ch == H_GHOST_ASSERT) && acnt == 1 {
+            pe := list_get(inout ctx, als) & 0xFFFFFFFFFFFF
+            verd := smt_check_goal(inout ctx, pe, 0)
+            if verd == -1 || (ch == H_GHOST_ASSERT && verd != 1) {
+                ctx_emit_diag(inout ctx, 513) // E0513 assertion violated!
+            } else {
+                smt_assume_pred(inout ctx, pe, 1, 0)
+            }
+            return
+        }
+        if ch == H_UNREACHABLE {
+            omega_cc_close(inout ctx)
+            if arena_get(ctx, CTX_SMT_UNSAT) == 0 {
+                ctx_emit_diag(inout ctx, 517) // E0517 unproven unreachable()
+            }
+            return
+        }
+        if ch == H_PROOF_HOLE {
+            ctx_emit_diag(inout ctx, 518) // E0518 proof_hole() inspection diagnostic
+            return
+        }
+
+        // Inter-procedural `requires` verification (`E0507`) & `@lemma` postcondition import!
+        fidx := find_fn_idx(inout ctx, ch)
+        if fidx >= 0 {
+            fbase := BASE_FN + fidx * 10
+            pls := arena_get(ctx, fbase + 3)
+            pcnt := arena_get(ctx, fbase + 4)
+            callee_fl := arena_get(ctx, fbase + 6) & 0xFFFF
+            req_p := arena_get(ctx, fbase + 7)
+            rls := req_p >> 16
+            rcnt := req_p & 0xFFFF
+            ens_p := arena_get(ctx, fbase + 8)
+            els := ens_p >> 16
+            ecnt := ens_p & 0xFFFF
+
+            if rcnt > 0 && acnt == pcnt {
+                mut snap := arena_new(1700)
+                defer arena_free(take snap)
+                smt_save_state(inout ctx, inout snap)
+                mut pi: i64 = 0
+                while pi < pcnt {
+                    ph := list_get(inout ctx, pls + pi * 3)
+                    ae := list_get(inout ctx, als + pi) & 0xFFFFFFFFFFFF
+                    // Alias temporary param symbol `$param ^ ph` if distinct from local `ph`
+                    p_ident := ast_new(inout ctx, EXPR_IDENT, ph, 0, TY_I64)
+                    if ast_tag(inout ctx, ae) != EXPR_IDENT || ast_a(inout ctx, ae) != ph {
+                        pv := smt_intern_var(inout ctx, ph)
+                        smt_set_var(inout ctx, pv)
+                        eq_p := ast_new(inout ctx, EXPR_BINARY, TOK_EQEQ, (p_ident << 24) | ae, TY_BOOL)
+                        smt_assume_pred(inout ctx, eq_p, 1, 0)
+                    }
+                    pi += 1
+                }
+                mut ri: i64 = 0
+                while ri < rcnt {
+                    rq := list_get(inout ctx, rls + ri)
+                    rv := smt_check_goal(inout ctx, rq, 0)
+                    callee_total := (callee_fl & ATTR_TOTAL) != 0 || is_total == 1
+                    if rv == -1 || (callee_total && rv != 1) {
+                        ctx_emit_diag(inout ctx, 507) // E0507 callsite `requires` violated!
+                    }
+                    ri += 1
+                }
+                smt_restore_state(inout ctx, inout snap)
+            }
+
+            // `@lemma` instantiation: bind param == arg when ident/const and assume `ensures`!
+            if (callee_fl & ATTR_LEMMA) != 0 && ecnt > 0 && acnt == pcnt {
+                mut pi: i64 = 0
+                while pi < pcnt {
+                    ph := list_get(inout ctx, pls + pi * 3)
+                    ae := list_get(inout ctx, als + pi) & 0xFFFFFFFFFFFF
+                    p_ident := ast_new(inout ctx, EXPR_IDENT, ph, 0, TY_I64)
+                    eq_p := ast_new(inout ctx, EXPR_BINARY, TOK_EQEQ, (p_ident << 24) | ae, TY_BOOL)
+                    smt_assume_pred(inout ctx, eq_p, 1, 0)
+                    pi += 1
+                }
+                mut ei: i64 = 0
+                while ei < ecnt {
+                    bh := list_get(inout ctx, els + ei * 2)
+                    ee := list_get(inout ctx, els + ei * 2 + 1)
+                    smt_assume_pred(inout ctx, ee, 1, bh)
+                    ei += 1
+                }
+            }
+        }
+    }
+}
+
+// Verifies a `ghost calc { e0; == e1; >= e2; ... }` equational/monotonic chain (`E0519`)
+// and exports the transitive theorem `e0 <combined_rel> e_{n-1}` into `omega`!
+fn smt_verify_calc_stmt(inout ctx: ~Arena, stmt: i64) {
+    ls := ast_a(inout ctx, stmt)
+    sc := ast_b(inout ctx, stmt)
+    if sc < 2 { return }
+
+    mut dir: i64 = 0 // `1` for `>=` / `>`, `-1` for `<=` / `<`
+    mut strict: i64 = 0
+    e_first := list_get(inout ctx, ls + 1)
+    mut prev_e := e_first
+    mut i: i64 = 1
+    while i < sc {
+        rel := list_get(inout ctx, ls + i * 2)
+        cur_e := list_get(inout ctx, ls + i * 2 + 1)
+        if rel == TOK_GE || rel == TOK_GT {
+            if dir == -1 {
+                ctx_emit_diag(inout ctx, 519) // E0519 mixed relation directions in `calc`
+                return
+            }
+            dir = 1
+            if rel == TOK_GT { strict = 1 }
+        } else if rel == TOK_LE || rel == TOK_LT {
+            if dir == 1 {
+                ctx_emit_diag(inout ctx, 519)
+                return
+            }
+            dir = -1
+            if rel == TOK_LT { strict = 1 }
+        }
+        step_goal := ast_new(inout ctx, EXPR_BINARY, rel, (prev_e << 24) | cur_e, TY_BOOL)
+        if smt_check_goal(inout ctx, step_goal, 0) != 1 {
+            ctx_emit_diag(inout ctx, 519) // E0519 unproven `calc` step!
+            return
+        }
+        prev_e = cur_e
+        i += 1
+    }
+
+    mut comb_rel := TOK_EQEQ
+    if dir == 1 {
+        if strict == 1 { comb_rel = TOK_GT } else { comb_rel = TOK_GE }
+    } else if dir == -1 {
+        if strict == 1 { comb_rel = TOK_LT } else { comb_rel = TOK_LE }
+    }
+    thm := ast_new(inout ctx, EXPR_BINARY, comb_rel, (e_first << 24) | prev_e, TY_BOOL)
+    smt_assume_pred(inout ctx, thm, 1, 0)
+}
+
+// Verifies `ensures` clauses at a `return ret_expr` site!
+fn smt_verify_return_ensures(inout ctx: ~Arena, fn_idx: i64, ret_expr: i64, is_total: i64) {
+    ens_p := arena_get(ctx, BASE_FN + fn_idx * 10 + 8)
+    els := ens_p >> 16
+    ecnt := ens_p & 0xFFFF
+    if ecnt == 0 { return }
+
+    mut snap := arena_new(1700)
+    defer arena_free(take snap)
+    smt_save_state(inout ctx, inout snap)
+
+    if ret_expr != 0 {
+        res_v := smt_intern_var(inout ctx, H_RESULT)
+        smt_set_var(inout ctx, res_v)
+        res_ident := ast_new(inout ctx, EXPR_IDENT, H_RESULT, 0, TY_I64)
+        eq_res := ast_new(inout ctx, EXPR_BINARY, TOK_EQEQ, (res_ident << 24) | ret_expr, TY_BOOL)
+        smt_assume_pred(inout ctx, eq_res, 1, 0)
+    }
+
+    mut ei: i64 = 0
+    while ei < ecnt {
+        bh := list_get(inout ctx, els + ei * 2)
+        ee := list_get(inout ctx, els + ei * 2 + 1)
+        verd := smt_check_goal(inout ctx, ee, bh)
+        if verd == -1 || (is_total == 1 && verd != 1) || verd == 0 {
+            ctx_emit_diag(inout ctx, 501) // E0501 `ensures` postcondition failed!
+        }
+        ei += 1
+    }
+
+    smt_restore_state(inout ctx, inout snap)
+}
+
+// Path-sensitive `grind` statement verifier:
+// - When `grind_split == 1` (functions with contracts/totality), splits `if/else` continuation paths
+//   with bounded depth (`<= 8`) so relational path facts prove postconditions across diamond branches!
+// - Always runs in O(N) on large `else if` dispatch tables when `grind_split == 0`!
+fn smt_verify_stmts_range(
+    inout ctx: ~Arena,
+    fn_idx: i64,
+    sls: i64,
+    start_idx: i64,
+    scnt: i64,
+    is_total: i64,
+    split_budget: i64,
+) -> i64 {
+    mut idx := start_idx
+    while idx < scnt {
+        if arena_get(ctx, CTX_SMT_UNSAT) == 1 { return 1 }
+        stmt := list_get(inout ctx, sls + idx)
+        tag := ast_tag(inout ctx, stmt)
+
+        if tag == AST_LET {
+            vh := ast_a(inout ctx, stmt)
+            b := ast_b(inout ctx, stmt)
+            ann_ty := b & 0xFFFFFF
+            init_e := ast_c(inout ctx, stmt)
+            smt_check_expr_aorte(inout ctx, init_e, is_total)
+
+            // Check refinement subtype `x: T in lo..=hi = init` or `x: Fin[N] = init` (`E0503`)
+            if ty_kind(inout ctx, ann_ty) == TYK_REFINE {
+                rb := ty_b(inout ctx, ann_ty)
+                incl := ty_unit(inout ctx, ann_ty)
+                lo_e := rb >> 24
+                hi_e := rb & 0xFFFFFF
+                mut hi_op := TOK_LT
+                if incl == 1 { hi_op = TOK_LE }
+                g0 := ast_new(inout ctx, EXPR_BINARY, TOK_GE, (init_e << 24) | lo_e, TY_BOOL)
+                g1 := ast_new(inout ctx, EXPR_BINARY, hi_op, (init_e << 24) | hi_e, TY_BOOL)
+                if smt_check_goal(inout ctx, g0, 0) != 1 || smt_check_goal(inout ctx, g1, 0) != 1 {
+                    ctx_emit_diag(inout ctx, 503) // E0503 refinement bounds violated!
+                }
+            }
+
+            if arena_get(ctx, CTX_SMT_NODE_CNT) < SMT_MAX_V - 2 {
+                vv := smt_intern_var(inout ctx, vh)
+                smt_set_var(inout ctx, vv)
+                if ann_ty != TY_UNKNOWN { smt_seed_var_type_bounds(inout ctx, vh, ann_ty) }
+                v_ident := ast_new(inout ctx, EXPR_IDENT, vh, 0, TY_I64)
+                eq_e := ast_new(inout ctx, EXPR_BINARY, TOK_EQEQ, (v_ident << 24) | init_e, TY_BOOL)
+                smt_assume_pred(inout ctx, eq_e, 1, 0)
+            }
+        } else if tag == AST_ASSIGN {
+            lhs := ast_a(inout ctx, stmt)
+            op := ast_b(inout ctx, stmt)
+            rhs := ast_c(inout ctx, stmt)
+            smt_check_expr_aorte(inout ctx, rhs, is_total)
+            if ast_tag(inout ctx, lhs) == EXPR_IDENT {
+                vh := ast_a(inout ctx, lhs)
+                vv := smt_intern_var(inout ctx, vh)
+                if (op == TOK_PLUSEQ || op == TOK_MINUSEQ) && ast_tag(inout ctx, rhs) == EXPR_INT {
+                    mut delta := ast_a(inout ctx, rhs)
+                    if op == TOK_MINUSEQ { delta = -delta }
+                    // Shift existing bounds vs `$0` and other vars by `delta`!
+                    n := arena_get(ctx, CTX_SMT_NODE_CNT)
+                    mut u: i64 = 0
+                    while u < n {
+                        if u != vv {
+                            w_vu := dbm_get(inout ctx, vv, u)
+                            if w_vu > SMT_NEG_INF / 2 { dbm_set(inout ctx, vv, u, w_vu + delta) }
+                            w_uv := dbm_get(inout ctx, u, vv)
+                            if w_uv > SMT_NEG_INF / 2 { dbm_set(inout ctx, u, vv, w_uv - delta) }
+                        }
+                        u += 1
+                    }
+                } else {
+                    old_lb := dbm_get(inout ctx, vv, 0)
+                    old_ub := dbm_get(inout ctx, 0, vv)
+                    mut rhs_ge0: i64 = 0
+                    if op == TOK_PLUSEQ || op == TOK_MINUSEQ {
+                        z_e := ast_new(inout ctx, EXPR_INT, 0, 0, TY_I64)
+                        ge_rhs := ast_new(inout ctx, EXPR_BINARY, TOK_GE, (rhs << 24) | z_e, TY_BOOL)
+                        if smt_check_goal(inout ctx, ge_rhs, 0) == 1 { rhs_ge0 = 1 }
+                    }
+                    smt_set_var(inout ctx, vv)
+                    if op == TOK_EQ {
+                        eq_e := ast_new(inout ctx, EXPR_BINARY, TOK_EQEQ, (lhs << 24) | rhs, TY_BOOL)
+                        smt_assume_pred(inout ctx, eq_e, 1, 0)
+                    } else if op == TOK_PLUSEQ && rhs_ge0 == 1 && old_lb > SMT_NEG_INF / 2 {
+                        _ := dbm_add_edge(inout ctx, vv, 0, old_lb)
+                    } else if op == TOK_MINUSEQ && rhs_ge0 == 1 && old_ub > SMT_NEG_INF / 2 {
+                        _ := dbm_add_edge(inout ctx, 0, vv, old_ub)
+                    }
+                }
+            }
+        } else if tag == AST_CALC {
+            smt_verify_calc_stmt(inout ctx, stmt)
+        } else if tag == AST_GHOST_BLOCK {
+            gb := ast_a(inout ctx, stmt)
+            _ := smt_verify_stmts_range(inout ctx, fn_idx, ast_a(inout ctx, gb), 0, ast_b(inout ctx, gb), is_total, split_budget)
+        } else if tag == AST_GUARD {
+            gc := ast_a(inout ctx, stmt)
+            gb := ast_b(inout ctx, stmt)
+            smt_check_expr_aorte(inout ctx, gc, is_total)
+            mut snap := arena_new(1700)
+            defer arena_free(take snap)
+            smt_save_state(inout ctx, inout snap)
+            smt_assume_pred(inout ctx, gc, 0, 0)
+            _ := smt_verify_stmts_range(inout ctx, fn_idx, ast_a(inout ctx, gb), 0, ast_b(inout ctx, gb), is_total, split_budget)
+            smt_restore_state(inout ctx, inout snap)
+            smt_assume_pred(inout ctx, gc, 1, 0)
+        } else if tag == AST_RETURN {
+            re := ast_a(inout ctx, stmt)
+            if re != 0 { smt_check_expr_aorte(inout ctx, re, is_total) }
+            smt_verify_return_ensures(inout ctx, fn_idx, re, is_total)
+            return 1
+        } else if tag == AST_IF {
+            ic := ast_a(inout ctx, stmt)
+            tb := ast_b(inout ctx, stmt)
+            eb := ast_c(inout ctx, stmt)
+            smt_check_expr_aorte(inout ctx, ic, is_total)
+
+            mut snap := arena_new(1700)
+            defer arena_free(take snap)
+            smt_save_state(inout ctx, inout snap)
+
+            // `then` branch
+            smt_assume_pred(inout ctx, ic, 1, 0)
+            t_ret := smt_verify_stmts_range(inout ctx, fn_idx, ast_a(inout ctx, tb), 0, ast_b(inout ctx, tb), is_total, split_budget)
+            if t_ret == 0 && split_budget > 0 && (idx + 1) < scnt {
+                _ := smt_verify_stmts_range(inout ctx, fn_idx, sls, idx + 1, scnt, is_total, split_budget - 1)
+            }
+
+            // `else` branch
+            smt_restore_state(inout ctx, inout snap)
+            smt_assume_pred(inout ctx, ic, 0, 0)
+            mut e_ret: i64 = 0
+            if eb != 0 {
+                if ast_tag(inout ctx, eb) == AST_IF {
+                    // Wrap nested `else if` cleanly without deep stack blowup
+                    tmp_ls := list_alloc(inout ctx, 1)
+                    list_set(inout ctx, tmp_ls, eb)
+                    e_ret = smt_verify_stmts_range(inout ctx, fn_idx, tmp_ls, 0, 1, is_total, split_budget)
+                } else {
+                    e_ret = smt_verify_stmts_range(inout ctx, fn_idx, ast_a(inout ctx, eb), 0, ast_b(inout ctx, eb), is_total, split_budget)
+                }
+            }
+
+            if split_budget > 0 && (idx + 1) < scnt {
+                if e_ret == 0 {
+                    _ := smt_verify_stmts_range(inout ctx, fn_idx, sls, idx + 1, scnt, is_total, split_budget - 1)
+                }
+                return 1
+            }
+            if t_ret == 1 && e_ret == 0 {
+                // `then` returned early -> `!ic` holds for all remaining statements in block!
+                _ := e_ret
+            } else if e_ret == 1 && t_ret == 0 {
+                smt_restore_state(inout ctx, inout snap)
+                smt_assume_pred(inout ctx, ic, 1, 0)
+            } else if t_ret == 1 && e_ret == 1 {
+                return 1
+            } else {
+                // Conservative join when neither arm returned and `split_budget == 0`:
+                // restore pre-branch state and havoc variables assigned inside `tb`/`eb`.
+                smt_restore_state(inout ctx, inout snap)
+                smt_havoc_assigned_in_stmt(inout ctx, tb)
+                if eb != 0 { smt_havoc_assigned_in_stmt(inout ctx, eb) }
+            }
+        } else if tag == AST_WHILE {
+            wc := ast_a(inout ctx, stmt)
+            wb := ast_b(inout ctx, stmt)
+            c_pack := ast_c(inout ctx, stmt)
+            inv_e := c_pack >> 24
+            dec_e := c_pack & 0xFFFFFF
+
+            // 1. Entry check: `invariant` must hold before entering loop (`E0506`)!
+            if inv_e != 0 {
+                if smt_check_goal(inout ctx, inv_e, 0) != 1 {
+                    ctx_emit_diag(inout ctx, 506) // E0506 loop invariant violated on entry!
+                }
+            }
+
+            // 2. Havoc loop-modified variables, assume `invariant` + `wc`, verify body preserves `invariant` & strictly decreases `decreases`!
+            smt_havoc_assigned_in_stmt(inout ctx, wb)
+            if inv_e != 0 { smt_assume_pred(inout ctx, inv_e, 1, 0) }
+
+            mut post_snap := arena_new(1700)
+            defer arena_free(take post_snap)
+            smt_save_state(inout ctx, inout post_snap)
+
+            smt_assume_pred(inout ctx, wc, 1, 0)
+            smt_check_expr_aorte(inout ctx, wc, is_total)
+
+            // Termination check (`E0512`): `decreases` must be `>= 0` on loop entry and strictly decrease after body!
+            mut old_dec_e: i64 = 0
+            if dec_e != 0 {
+                zero_e := ast_new(inout ctx, EXPR_INT, 0, 0, TY_I64)
+                ge0 := ast_new(inout ctx, EXPR_BINARY, TOK_GE, (dec_e << 24) | zero_e, TY_BOOL)
+                if smt_check_goal(inout ctx, ge0, 0) != 1 {
+                    ctx_emit_diag(inout ctx, 512) // E0512 `decreases` variant not proven `>= 0`!
+                }
+                if ast_tag(inout ctx, dec_e) == EXPR_BINARY && (ast_a(inout ctx, dec_e) == TOK_MINUS || ast_a(inout ctx, dec_e) == TOK_PLUS) {
+                    dop := ast_a(inout ctx, dec_e)
+                    da := ast_b(inout ctx, dec_e) >> 24
+                    db := ast_b(inout ctx, dec_e) & 0xFFFFFF
+                    oa_h := 9100000000000098
+                    ob_h := 9100000000000099
+                    oa_v := smt_intern_var(inout ctx, oa_h); smt_set_var(inout ctx, oa_v)
+                    ob_v := smt_intern_var(inout ctx, ob_h); smt_set_var(inout ctx, ob_v)
+                    oa_id := ast_new(inout ctx, EXPR_IDENT, oa_h, 0, TY_I64)
+                    ob_id := ast_new(inout ctx, EXPR_IDENT, ob_h, 0, TY_I64)
+                    smt_assume_pred(inout ctx, ast_new(inout ctx, EXPR_BINARY, TOK_EQEQ, (oa_id << 24) | da, TY_BOOL), 1, 0)
+                    smt_assume_pred(inout ctx, ast_new(inout ctx, EXPR_BINARY, TOK_EQEQ, (ob_id << 24) | db, TY_BOOL), 1, 0)
+                    old_dec_e = ast_new(inout ctx, EXPR_BINARY, dop, (oa_id << 24) | ob_id, TY_I64)
+                } else {
+                    dec_init_h := 9100000000000099
+                    dec_init_v := smt_intern_var(inout ctx, dec_init_h)
+                    smt_set_var(inout ctx, dec_init_v)
+                    old_dec_e = ast_new(inout ctx, EXPR_IDENT, dec_init_h, 0, TY_I64)
+                    eq_d := ast_new(inout ctx, EXPR_BINARY, TOK_EQEQ, (old_dec_e << 24) | dec_e, TY_BOOL)
+                    smt_assume_pred(inout ctx, eq_d, 1, 0)
+                }
+            }
+
+            _ := smt_verify_stmts_range(inout ctx, fn_idx, ast_a(inout ctx, wb), 0, ast_b(inout ctx, wb), is_total, 0)
+
+            if inv_e != 0 {
+                if smt_check_goal(inout ctx, inv_e, 0) != 1 {
+                    ctx_emit_diag(inout ctx, 506) // E0506 loop invariant not preserved by iteration!
+                }
+            }
+            if dec_e != 0 && old_dec_e != 0 {
+                lt_d := ast_new(inout ctx, EXPR_BINARY, TOK_LT, (dec_e << 24) | old_dec_e, TY_BOOL)
+                if smt_check_goal(inout ctx, lt_d, 0) != 1 {
+                    ctx_emit_diag(inout ctx, 512) // E0512 `decreases` variant failed to strictly decrease!
+                }
+            }
+
+            // 3. After loop exit: `invariant` and `!wc` hold!
+            smt_restore_state(inout ctx, inout post_snap)
+            smt_assume_pred(inout ctx, wc, 0, 0)
+        } else if tag == AST_FOR {
+            vh := ast_a(inout ctx, stmt)
+            rng := ast_b(inout ctx, stmt)
+            fb := ast_c(inout ctx, stmt)
+            smt_havoc_assigned_in_stmt(inout ctx, fb)
+            if ast_tag(inout ctx, rng) == EXPR_RANGE && arena_get(ctx, CTX_SMT_NODE_CNT) < SMT_MAX_V - 2 {
+                vv := smt_intern_var(inout ctx, vh)
+                smt_set_var(inout ctx, vv)
+                v_id := ast_new(inout ctx, EXPR_IDENT, vh, 0, TY_I64)
+                ge_lo := ast_new(inout ctx, EXPR_BINARY, TOK_GE, (v_id << 24) | ast_a(inout ctx, rng), TY_BOOL)
+                mut hi_op := TOK_LT
+                if ast_c(inout ctx, rng) == 1 { hi_op = TOK_LE }
+                ub_hi := ast_new(inout ctx, EXPR_BINARY, hi_op, (v_id << 24) | ast_b(inout ctx, rng), TY_BOOL)
+                smt_assume_pred(inout ctx, ge_lo, 1, 0)
+                smt_assume_pred(inout ctx, ub_hi, 1, 0)
+            }
+            _ := smt_verify_stmts_range(inout ctx, fn_idx, ast_a(inout ctx, fb), 0, ast_b(inout ctx, fb), is_total, 0)
+        } else if tag == AST_EXPR_STMT {
+            smt_check_expr_aorte(inout ctx, ast_a(inout ctx, stmt), is_total)
+        }
+
+        idx += 1
+    }
+    return 0
+}
+
+fn smt_havoc_assigned_in_stmt(inout ctx: ~Arena, node: i64) {
+    if node <= 0 { return }
+    tag := ast_tag(inout ctx, node)
+    if tag == AST_BLOCK {
+        ls := ast_a(inout ctx, node)
+        cnt := ast_b(inout ctx, node)
+        mut i: i64 = 0
+        while i < cnt {
+            smt_havoc_assigned_in_stmt(inout ctx, list_get(inout ctx, ls + i))
+            i += 1
+        }
+    } else if tag == AST_ASSIGN {
+        lhs := ast_a(inout ctx, node)
+        if ast_tag(inout ctx, lhs) == EXPR_IDENT {
+            vh := ast_a(inout ctx, lhs)
+            n := arena_get(ctx, CTX_SMT_NODE_CNT)
+            mut i: i64 = 1
+            while i < n {
+                if arena_get(ctx, BASE_SMT_NODES + i * 4) == vh {
+                    smt_set_var(inout ctx, i)
+                    break
+                }
+                i += 1
+            }
+        }
+    } else if tag == AST_IF {
+        smt_havoc_assigned_in_stmt(inout ctx, ast_b(inout ctx, node))
+        if ast_c(inout ctx, node) != 0 { smt_havoc_assigned_in_stmt(inout ctx, ast_c(inout ctx, node)) }
+    } else if tag == AST_WHILE {
+        smt_havoc_assigned_in_stmt(inout ctx, ast_b(inout ctx, node))
+    } else if tag == AST_FOR {
+        smt_havoc_assigned_in_stmt(inout ctx, ast_c(inout ctx, node))
+    }
+}
+
+fn verify_module_smt(inout ctx: ~Arena) -> i64 {
+    fn_cnt := arena_get(ctx, CTX_FN_CNT)
+    saved_ast_cnt := arena_get(ctx, CTX_AST_CNT)
+    saved_list_cnt := arena_get(ctx, CTX_LIST_CNT)
+    mut fi: i64 = 0
+    while fi < fn_cnt {
+        arena_set(inout ctx, CTX_AST_CNT, saved_ast_cnt)
+        arena_set(inout ctx, CTX_LIST_CNT, saved_list_cnt)
+        fbase := BASE_FN + fi * 10
+        pls := arena_get(ctx, fbase + 3)
+        pcnt := arena_get(ctx, fbase + 4)
+        flags := arena_get(ctx, fbase + 6) & 0xFFFF
+        req_p := arena_get(ctx, fbase + 7)
+        rls := req_p >> 16
+        rcnt := req_p & 0xFFFF
+        ens_p := arena_get(ctx, fbase + 8)
+        ecnt := ens_p & 0xFFFF
+        body := arena_get(ctx, fbase + 9)
+
+        smt_reset(inout ctx)
+
+        mut pi: i64 = 0
+        while pi < pcnt {
+            ph := list_get(inout ctx, pls + pi * 3)
+            pty := list_get(inout ctx, pls + pi * 3 + 1)
+            smt_seed_var_type_bounds(inout ctx, ph, pty)
+            pi += 1
+        }
+
+        mut ri: i64 = 0
+        while ri < rcnt {
+            smt_assume_pred(inout ctx, list_get(inout ctx, rls + ri), 1, 0)
+            ri += 1
+        }
+
+        if rcnt > 0 {
+            omega_cc_close(inout ctx)
+            if arena_get(ctx, CTX_SMT_UNSAT) == 1 {
+                ctx_emit_diag(inout ctx, 514) // E0514 contradictory / vacuous `requires`!
+            }
+        }
+
+        mut is_tot: i64 = 0
+        if (flags & ATTR_TOTAL) != 0 { is_tot = 1 }
+        mut split_b: i64 = 0
+        if ecnt > 0 || is_tot == 1 { split_b = 6 }
+
+        if arena_get(ctx, CTX_SMT_UNSAT) == 0 && (flags & ATTR_LEMMA) == 0 {
+            _ := smt_verify_stmts_range(
+                inout ctx,
+                fi,
+                ast_a(inout ctx, body),
+                0,
+                ast_b(inout ctx, body),
+                is_tot,
+                split_b,
+            )
+        }
+        fi += 1
+    }
+    arena_set(inout ctx, CTX_AST_CNT, saved_ast_cnt)
+    arena_set(inout ctx, CTX_LIST_CNT, saved_list_cnt)
+    return arena_get(ctx, CTX_DIAG_CODE)
+}

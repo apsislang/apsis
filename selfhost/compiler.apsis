@@ -1,734 +1,509 @@
-// Stage-1 / Stage-2 Self-Hosted Apsis-to-ARM64 ELF64 Compiler (`selfhost/compiler.apsis`)
+// Stage-2 Self-Hosted `apsisc` Full Compiler, Tier-1 Unifier, `omega`/`cc`/`grind` Prover,
+// Multi-File Module Loader, and 23-Target Zero-LLVM Code Generator (`selfhost/compiler.apsis`)
 //
-// Written in 100% pure, zero-recursion Apsis using linear `~Arena` regions, `<<...>>`
-// Erlang-style bitstring ARMv8-A instruction encoders, `defer` cleanup, and `!FS` I/O:
-//  - Multi-function `fn name(p0: i64, ...) -> i64 { ... }` declarations & recursive `BL` calls
-//  - Explicit block-stack `if / else` and `while` loops with backpatched `CBZ` & `B` branches
-//  - Relational comparisons (`==`, `!=`, `<`, `<=`, `>`, `>=`), arithmetic, bitwise & shifts
-//  - Local `:=`, `mut`, `=`, `+=`, `-=` bindings mapped to callee-saved `x19..x26`
-//  - Direct Linux ARM64 ELF64 executable emission (`Ehdr + PT_LOAD + _start + .text`)
-//  - Deterministic Stage-1 (VM) == Stage-2 (Native ARM64 binary) byte-identical fixed point!
+// Pipeline (100% Pure `.apsis` — zero external C/Rust/LLVM/linker dependencies):
+//   1. Comment- & string-aware topological multi-file `.apsis` `import` resolver (`!FS`)
+//   2. `selfhost/lexer.apsis`              — Full surface lexer & 10 `@literal` domain validators
+//   3. `selfhost/parser.apsis`             — LL(k) + Pratt AST parser & 60-bit Abelian SI unit algebra
+//   4. `selfhost/unifier.apsis`            — Tier-1 SI unit/frame/shape, MVS, `~T` linear & effect unifier
+//   5. `selfhost/smt.apsis`                — Weighted-DBM `omega` + `cc` + `grind` + `ghost calc` AoRTE prover
+//   6. `selfhost/ir.apsis`                 — 16-byte `ApsisIR` lowerer + FIPS 180-4 SHA-256 + FIPS 202 Keccak/SHA-3
+//   7. `selfhost/codegen_arm64.apsis`      — Targets 0..4 (`macos-arm64`, `ios-arm64`, `android-arm64`, `linux-arm64`, `freestanding-arm64`)
+//   8. `selfhost/codegen_x86_rv64.apsis`   — Targets 5..9 (`linux-x86_64`, `windows-x86_64`, `linux-riscv64`, `freestanding-riscv64`, `zkvm-rv64`)
+//   9. `selfhost/codegen_wasm_chain.apsis` — Targets 10..15 (`wasm32`, `wasip1`, `wasm-contract`, `solana-sbpf`, `ebpf`, `evm`)
+//  10. `selfhost/codegen_accel.apsis`      — Targets 16..22 (`ptx`, `metal`, `spirv`, `wgsl`, `qasm3`, `qir`, `r1cs`)
 
-import lexer
+import codegen_accel
 
-const BLK_FN: i64 = 0
-const BLK_IF: i64 = 1
-const BLK_ELSE: i64 = 2
-const BLK_WHILE: i64 = 3
+// --- String & Path Arena Helpers ---
 
-const OP_LPAREN: i64 = 100
-const OP_CALL: i64 = 101
-
-const STMT_NONE: i64 = 0
-const STMT_RET: i64 = 1
-const STMT_IF: i64 = 2
-const STMT_WHILE: i64 = 3
-const STMT_SET: i64 = 4
-const STMT_PLUSEQ: i64 = 5
-const STMT_MINUSEQ: i64 = 6
-const STMT_EXPR: i64 = 7
-
-// --- ARMv8-A 32-bit Instruction Encoders (via Apsis `<<...>>` Bitstring Packing) ---
-fn enc_movz(rd: i64, imm16: i64, hw: i64) -> i64 {
-    return <<0b110100101:9, hw:2, imm16:16, rd:5>>
-}
-
-fn enc_movk(rd: i64, imm16: i64, hw: i64) -> i64 {
-    return <<0b111100101:9, hw:2, imm16:16, rd:5>>
-}
-
-fn enc_add(rd: i64, rn: i64, rm: i64) -> i64 {
-    return <<0b10001011000:11, rm:5, 0:6, rn:5, rd:5>>
-}
-
-fn enc_sub(rd: i64, rn: i64, rm: i64) -> i64 {
-    return <<0b11001011000:11, rm:5, 0:6, rn:5, rd:5>>
-}
-
-fn enc_cmp(rn: i64, rm: i64) -> i64 {
-    return <<0b11101011000:11, rm:5, 0:6, rn:5, 31:5>>
-}
-
-fn enc_cset(rd: i64, inv_cond: i64) -> i64 {
-    return <<0b10011010100:11, 31:5, inv_cond:4, 0b01:2, 31:5, rd:5>>
-}
-
-fn enc_mul(rd: i64, rn: i64, rm: i64) -> i64 {
-    return <<0b10011011000:11, rm:5, 0b011111:6, rn:5, rd:5>>
-}
-
-fn enc_sdiv(rd: i64, rn: i64, rm: i64) -> i64 {
-    return <<0b10011010110:11, rm:5, 0b000011:6, rn:5, rd:5>>
-}
-
-fn enc_and(rd: i64, rn: i64, rm: i64) -> i64 {
-    return <<0b10001010000:11, rm:5, 0:6, rn:5, rd:5>>
-}
-
-fn enc_orr(rd: i64, rn: i64, rm: i64) -> i64 {
-    return <<0b10101010000:11, rm:5, 0:6, rn:5, rd:5>>
-}
-
-fn enc_eor(rd: i64, rn: i64, rm: i64) -> i64 {
-    return <<0b11001010000:11, rm:5, 0:6, rn:5, rd:5>>
-}
-
-fn enc_lslv(rd: i64, rn: i64, rm: i64) -> i64 {
-    return <<0b10011010110:11, rm:5, 0b001000:6, rn:5, rd:5>>
-}
-
-fn enc_lsrv(rd: i64, rn: i64, rm: i64) -> i64 {
-    return <<0b10011010110:11, rm:5, 0b001001:6, rn:5, rd:5>>
-}
-
-fn enc_mov_reg(rd: i64, rm: i64) -> i64 {
-    return enc_orr(rd, 31, rm)
-}
-
-fn enc_sub_sp(imm12: i64) -> i64 {
-    return <<0b1101000100:10, imm12:12, 31:5, 31:5>>
-}
-
-fn enc_add_sp(imm12: i64) -> i64 {
-    return <<0b1001000100:10, imm12:12, 31:5, 31:5>>
-}
-
-fn enc_stp_sp(rt1: i64, rt2: i64, byte_off: i64) -> i64 {
-    imm7 := byte_off / 8
-    return <<0b1010100100:10, imm7:7, rt2:5, 31:5, rt1:5>>
-}
-
-fn enc_ldp_sp(rt1: i64, rt2: i64, byte_off: i64) -> i64 {
-    imm7 := byte_off / 8
-    return <<0b1010100101:10, imm7:7, rt2:5, 31:5, rt1:5>>
-}
-
-fn enc_cbz(rt: i64, word_delta: i64) -> i64 {
-    return <<0b10110100:8, word_delta:19, rt:5>>
-}
-
-fn enc_b(word_delta: i64) -> i64 {
-    return <<0b000101:6, word_delta:26>>
-}
-
-fn enc_bl(word_delta: i64) -> i64 {
-    return <<0b100101:6, word_delta:26>>
-}
-
-const fn enc_ret() -> i64 {
-    return 0xD65F03C0
-}
-
-const fn hash_main_ident() -> i64 {
-    h0 := 2166136261
-    h1 := ((h0 ^ 109) * 16777619) & 9223372036854775807
-    h2 := ((h1 ^ 97) * 16777619) & 9223372036854775807
-    h3 := ((h2 ^ 105) * 16777619) & 9223372036854775807
-    return ((h3 ^ 110) * 16777619) & 9223372036854775807
-}
-
-fn emit_prologue(inout code: ~Arena) {
-    arena_push(inout code, enc_sub_sp(80))
-    arena_push(inout code, enc_stp_sp(29, 30, 0))
-    arena_push(inout code, enc_stp_sp(19, 20, 16))
-    arena_push(inout code, enc_stp_sp(21, 22, 32))
-    arena_push(inout code, enc_stp_sp(23, 24, 48))
-}
-
-fn emit_epilogue_ret(inout code: ~Arena) {
-    arena_push(inout code, enc_ldp_sp(23, 24, 48))
-    arena_push(inout code, enc_ldp_sp(21, 22, 32))
-    arena_push(inout code, enc_ldp_sp(19, 20, 16))
-    arena_push(inout code, enc_ldp_sp(29, 30, 0))
-    arena_push(inout code, enc_add_sp(80))
-    arena_push(inout code, enc_ret())
-}
-
-fn emit_imm64(inout code: ~Arena, rd: i64, val: i64) {
-    lo0 := val & 0xFFFF
-    lo1 := (val >> 16) & 0xFFFF
-    lo2 := (val >> 32) & 0xFFFF
-    lo3 := (val >> 48) & 0xFFFF
-    arena_push(inout code, enc_movz(rd, lo0, 0))
-    if lo1 != 0 { arena_push(inout code, enc_movk(rd, lo1, 1)) }
-    if lo2 != 0 { arena_push(inout code, enc_movk(rd, lo2, 2)) }
-    if lo3 != 0 { arena_push(inout code, enc_movk(rd, lo3, 3)) }
-}
-
-fn find_var_reg(inout sym_hashes: ~Arena, hash: i64) -> i64 {
-    n := arena_len(sym_hashes)
+fn path_from_str(s: Str, inout dst: ~Arena) {
+    arena_reset(inout dst)
+    n := str_len(s)
     mut i: i64 = 0
     while i < n {
-        if arena_get(sym_hashes, i) == hash {
-            return 19 + i
-        }
+        arena_push(inout dst, str_byte_at(s, i))
         i += 1
+    }
+}
+
+fn arena_eq_str(inout a: ~Arena, s: Str) -> bool {
+    n := str_len(s)
+    if arena_len(a) != n { return false }
+    mut i: i64 = 0
+    while i < n {
+        if arena_get(a, i) != str_byte_at(s, i) { return false }
+        i += 1
+    }
+    return true
+}
+
+fn parse_target_name_arena(inout arg: ~Arena) -> i64 {
+    if arena_eq_str(inout arg, "macos-arm64") || arena_eq_str(inout arg, "aarch64-apple-darwin") || arena_eq_str(inout arg, "native") {
+        return TARGET_MACOS_ARM64
+    }
+    if arena_eq_str(inout arg, "ios-arm64") || arena_eq_str(inout arg, "aarch64-apple-ios") || arena_eq_str(inout arg, "ios") {
+        return TARGET_IOS_ARM64
+    }
+    if arena_eq_str(inout arg, "android-arm64") || arena_eq_str(inout arg, "aarch64-linux-android") || arena_eq_str(inout arg, "android") {
+        return TARGET_ANDROID_ARM64
+    }
+    if arena_eq_str(inout arg, "linux-arm64") || arena_eq_str(inout arg, "aarch64-unknown-linux") || arena_eq_str(inout arg, "elf-arm64") {
+        return TARGET_LINUX_ARM64
+    }
+    if arena_eq_str(inout arg, "freestanding-arm64") || arena_eq_str(inout arg, "aarch64-none") {
+        return TARGET_FREESTANDING_ARM64
+    }
+    if arena_eq_str(inout arg, "linux-x86_64") || arena_eq_str(inout arg, "x86_64-unknown-linux") || arena_eq_str(inout arg, "elf-x86_64") {
+        return TARGET_LINUX_X86_64
+    }
+    if arena_eq_str(inout arg, "windows-x86_64") || arena_eq_str(inout arg, "x86_64-pc-windows") || arena_eq_str(inout arg, "win64") || arena_eq_str(inout arg, "pe") {
+        return TARGET_WINDOWS_X86_64
+    }
+    if arena_eq_str(inout arg, "linux-riscv64") || arena_eq_str(inout arg, "riscv64-unknown-linux") || arena_eq_str(inout arg, "elf-riscv64") {
+        return TARGET_LINUX_RISCV64
+    }
+    if arena_eq_str(inout arg, "freestanding-riscv64") || arena_eq_str(inout arg, "riscv64-none") {
+        return TARGET_FREESTANDING_RISCV64
+    }
+    if arena_eq_str(inout arg, "zkvm-rv64") || arena_eq_str(inout arg, "polkavm") || arena_eq_str(inout arg, "sp1") || arena_eq_str(inout arg, "risc0") || arena_eq_str(inout arg, "zkvm") {
+        return TARGET_ZKVM_RISCV64
+    }
+    if arena_eq_str(inout arg, "wasm32") || arena_eq_str(inout arg, "wasm") {
+        return TARGET_WASM32
+    }
+    if arena_eq_str(inout arg, "wasip1") || arena_eq_str(inout arg, "wasm32-wasip1") || arena_eq_str(inout arg, "wasi") {
+        return TARGET_WASIP1
+    }
+    if arena_eq_str(inout arg, "wasm-contract") || arena_eq_str(inout arg, "soroban") || arena_eq_str(inout arg, "cosmwasm") || arena_eq_str(inout arg, "near-wasm") {
+        return TARGET_WASM_CONTRACT
+    }
+    if arena_eq_str(inout arg, "solana-sbpf") || arena_eq_str(inout arg, "solana") || arena_eq_str(inout arg, "sbpf") || arena_eq_str(inout arg, "sbf") {
+        return TARGET_SOLANA_SBPF
+    }
+    if arena_eq_str(inout arg, "ebpf") || arena_eq_str(inout arg, "linux-ebpf") || arena_eq_str(inout arg, "bpf") || arena_eq_str(inout arg, "xdp") {
+        return TARGET_LINUX_EBPF
+    }
+    if arena_eq_str(inout arg, "evm") || arena_eq_str(inout arg, "ethereum") || arena_eq_str(inout arg, "evm-bin") {
+        return TARGET_EVM
+    }
+    if arena_eq_str(inout arg, "ptx") || arena_eq_str(inout arg, "cuda") || arena_eq_str(inout arg, "nvidia-ptx") {
+        return TARGET_NVIDIA_PTX
+    }
+    if arena_eq_str(inout arg, "metal") || arena_eq_str(inout arg, "msl") || arena_eq_str(inout arg, "apple-metal") {
+        return TARGET_APPLE_METAL
+    }
+    if arena_eq_str(inout arg, "spirv") || arena_eq_str(inout arg, "spv") || arena_eq_str(inout arg, "vulkan-spirv") {
+        return TARGET_VULKAN_SPIRV
+    }
+    if arena_eq_str(inout arg, "wgsl") || arena_eq_str(inout arg, "webgpu") || arena_eq_str(inout arg, "webgpu-wgsl") {
+        return TARGET_WEBGPU_WGSL
+    }
+    if arena_eq_str(inout arg, "qasm3") || arena_eq_str(inout arg, "qasm") || arena_eq_str(inout arg, "openqasm") {
+        return TARGET_OPENQASM3
+    }
+    if arena_eq_str(inout arg, "qir") || arena_eq_str(inout arg, "qir1") || arena_eq_str(inout arg, "qir-ll") {
+        return TARGET_QIR
+    }
+    if arena_eq_str(inout arg, "r1cs") || arena_eq_str(inout arg, "zk") || arena_eq_str(inout arg, "zk-r1cs") {
+        return TARGET_ZK_R1CS
     }
     return -1
 }
 
-fn find_fn_word(inout fn_hashes: ~Arena, inout fn_words: ~Arena, hash: i64) -> i64 {
-    n := arena_len(fn_hashes)
+// --- Comment- & String-Aware Topological Multi-File `.apsis` `import` Resolver ---
+
+fn collect_topo_imports(
+    inout dir_p: ~Arena,
+    inout cur_path: ~Arena,
+    inout scratch: ~Arena,
+    inout seen_h: ~Arena,
+    inout order_bytes: ~Arena,
+    inout order_spans: ~Arena,
+    depth: i64,
+) -> i64 with !FS {
+    if depth > 32 { return -1 }
+    ph := hash_bytes(inout cur_path, 0, arena_len(cur_path))
+    mut si: i64 = 0
+    while si < arena_len(seen_h) {
+        if arena_get(seen_h, si) == ph { return 0 }
+        si += 1
+    }
+    arena_push(inout seen_h, ph)
+
+    n := fs_read_path_arena_u8(inout cur_path, inout scratch)
+    if n < 0 { return -1 }
+
+    // Extract top-level sibling `import <mod>` identifiers into tiny local arenas before recursing
+    mut dep_bytes := arena_new(512); defer arena_free(take dep_bytes)
+    mut dep_spans := arena_new(32); defer arena_free(take dep_spans)
+
+    mut brace_d: i64 = 0
     mut i: i64 = 0
     while i < n {
-        if arena_get(fn_hashes, i) == hash {
-            return arena_get(fn_words, i)
+        ch := arena_get(scratch, i)
+        if ch == 47 && i + 1 < n && arena_get(scratch, i + 1) == 47 {
+            // `//` line comment
+            i += 2
+            while i < n && arena_get(scratch, i) != 10 { i += 1 }
+        } else if ch == 47 && i + 1 < n && arena_get(scratch, i + 1) == 42 {
+            // Nested `/* ... */` block comment
+            i += 2
+            mut cd: i64 = 1
+            while i < n && cd > 0 {
+                if arena_get(scratch, i) == 47 && i + 1 < n && arena_get(scratch, i + 1) == 42 {
+                    cd += 1; i += 2
+                } else if arena_get(scratch, i) == 42 && i + 1 < n && arena_get(scratch, i + 1) == 47 {
+                    cd -= 1; i += 2
+                } else {
+                    i += 1
+                }
+            }
+        } else if ch == 34 {
+            // `"..."` string literal
+            i += 1
+            while i < n {
+                if arena_get(scratch, i) == 92 { i += 2 }
+                else if arena_get(scratch, i) == 34 { i += 1; break }
+                else { i += 1 }
+            }
+        } else if ch == 39 {
+            // `'...'` char literal or `'label`
+            i += 1
+            if i < n && arena_get(scratch, i) == 92 { i += 2 }
+            else if i + 1 < n && arena_get(scratch, i + 1) == 39 { i += 2 }
+        } else if ch == 123 {
+            brace_d += 1; i += 1
+        } else if ch == 125 {
+            if brace_d > 0 { brace_d -= 1 }
+            i += 1
+        } else if is_ident_start(ch) {
+            id_s := i
+            while i < n && is_ident_cont(arena_get(scratch, i)) { i += 1 }
+            id_len := i - id_s
+            // Match `"import"` (`105, 109, 112, 111, 114, 116`) at `brace_d == 0`
+            if brace_d == 0 && id_len == 6
+                && arena_get(scratch, id_s) == 105
+                && arena_get(scratch, id_s + 1) == 109
+                && arena_get(scratch, id_s + 2) == 112
+                && arena_get(scratch, id_s + 3) == 111
+                && arena_get(scratch, id_s + 4) == 114
+                && arena_get(scratch, id_s + 5) == 116
+            {
+                while i < n && is_space(arena_get(scratch, i)) { i += 1 }
+                if i < n && is_ident_start(arena_get(scratch, i)) {
+                    ms := i
+                    while i < n && is_ident_cont(arena_get(scratch, i)) { i += 1 }
+                    mlen := i - ms
+                    is_std := mlen == 3 && arena_get(scratch, ms) == 115 && arena_get(scratch, ms + 1) == 116 && arena_get(scratch, ms + 2) == 100
+                    has_dot := i < n && arena_get(scratch, i) == 46
+                    if !is_std && !has_dot {
+                        ds := arena_len(dep_bytes)
+                        mut k := ms
+                        while k < ms + mlen {
+                            arena_push(inout dep_bytes, arena_get(scratch, k))
+                            k += 1
+                        }
+                        arena_push(inout dep_spans, (ds << 20) | mlen)
+                    }
+                }
+            }
+        } else {
+            i += 1
+        }
+    }
+
+    // Recurse on sibling imports (`<dir_p><mod>.apsis`) before appending `cur_path`
+    mut child_p := arena_new(512); defer arena_free(take child_p)
+    mut di: i64 = 0
+    while di < arena_len(dep_spans) {
+        dsp := arena_get(dep_spans, di)
+        ds := dsp >> 20
+        dl := dsp & 0xFFFFF
+        arena_reset(inout child_p)
+        mut pk: i64 = 0
+        while pk < arena_len(dir_p) { arena_push(inout child_p, arena_get(dir_p, pk)); pk += 1 }
+        pk = 0
+        while pk < dl { arena_push(inout child_p, arena_get(dep_bytes, ds + pk)); pk += 1 }
+        out_push_str_lit(inout child_p, ".apsis")
+        rc := collect_topo_imports(inout dir_p, inout child_p, inout scratch, inout seen_h, inout order_bytes, inout order_spans, depth + 1)
+        if rc < 0 { return rc }
+        di += 1
+    }
+
+    os := arena_len(order_bytes)
+    plen := arena_len(cur_path)
+    mut ck: i64 = 0
+    while ck < plen {
+        arena_push(inout order_bytes, arena_get(cur_path, ck))
+        ck += 1
+    }
+    arena_push(inout order_spans, (os << 20) | plen)
+    return 0
+}
+
+fn load_apsis_source_with_imports(inout in_path: ~Arena, inout out_src: ~Arena) -> i64 with !FS {
+    arena_reset(inout out_src)
+    mut last_slash: i64 = -1
+    mut i: i64 = 0
+    while i < arena_len(in_path) {
+        if arena_get(in_path, i) == 47 { last_slash = i }
+        i += 1
+    }
+    mut dir_p := arena_new(512); defer arena_free(take dir_p)
+    if last_slash >= 0 {
+        mut k: i64 = 0
+        while k <= last_slash {
+            arena_push(inout dir_p, arena_get(in_path, k))
+            k += 1
+        }
+    }
+
+    mut scratch := arena_new(262144); defer arena_free(take scratch)
+    mut seen_h := arena_new(64); defer arena_free(take seen_h)
+    mut order_bytes := arena_new(8192); defer arena_free(take order_bytes)
+    mut order_spans := arena_new(64); defer arena_free(take order_spans)
+
+    rc := collect_topo_imports(inout dir_p, inout in_path, inout scratch, inout seen_h, inout order_bytes, inout order_spans, 0)
+    if rc < 0 { return -1 }
+
+    mut one_p := arena_new(512); defer arena_free(take one_p)
+    mut fi: i64 = 0
+    while fi < arena_len(order_spans) {
+        osp := arena_get(order_spans, fi)
+        os := osp >> 20
+        ol := osp & 0xFFFFF
+        arena_reset(inout one_p)
+        mut k: i64 = 0
+        while k < ol { arena_push(inout one_p, arena_get(order_bytes, os + k)); k += 1 }
+        n := fs_read_path_arena_u8(inout one_p, inout scratch)
+        if n < 0 { return -1 }
+        k = 0
+        while k < n {
+            arena_push(inout out_src, arena_get(scratch, k))
+            k += 1
+        }
+        arena_push(inout out_src, 10) // '\n' module boundary separator
+        fi += 1
+    }
+    return arena_len(out_src)
+}
+
+// --- Call-Graph Cycle Detector on Lowered `ApsisIR` (Catches Direct & Mutual Recursion) ---
+
+fn detect_ir_cycle_dfs(inout ctx: ~Arena, fi: i64, inout state: ~Arena) -> i64 {
+    // `state[fi]`: `0` = unvisited, `1` = visiting (on active stack!), `2` = visited
+    st := arena_get(state, fi)
+    if st == 1 { return 1 }
+    if st == 2 { return 0 }
+    arena_set(inout state, fi, 1)
+    ops_s := arena_get(ctx, BASE_IR_FN + fi * 8 + 4)
+    ops_e := arena_get(ctx, BASE_IR_FN + fi * 8 + 5)
+    ir_fn_cnt := arena_get(ctx, CTX_IR_FN_CNT)
+    mut oi := ops_s
+    while oi < ops_e {
+        if ir_op_code(inout ctx, oi) == OP_CALL {
+            ch := ir_extra_get(inout ctx, ir_op_a(inout ctx, oi))
+            mut cf: i64 = 0
+            while cf < ir_fn_cnt {
+                if arena_get(ctx, BASE_IR_FN + cf * 8) == ch {
+                    if detect_ir_cycle_dfs(inout ctx, cf, inout state) == 1 {
+                        return 1
+                    }
+                    break
+                }
+                cf += 1
+            }
+        }
+        oi += 1
+    }
+    arena_set(inout state, fi, 2)
+    return 0
+}
+
+fn update_ir_cycle_flag(inout ctx: ~Arena) {
+    ir_fn_cnt := arena_get(ctx, CTX_IR_FN_CNT)
+    mut state := arena_new(1024); defer arena_free(take state)
+    mut i: i64 = 0
+    while i < ir_fn_cnt { arena_push(inout state, 0); i += 1 }
+    i = 0
+    while i < ir_fn_cnt {
+        fl := arena_get(ctx, BASE_IR_FN + i * 8 + 7) & 0xFFFF
+        if (fl & ATTR_TEST) == 0 && arena_get(state, i) == 0 {
+            if detect_ir_cycle_dfs(inout ctx, i, inout state) == 1 {
+                arena_set(inout ctx, CTX_HAS_CYCLE, 1)
+                return
+            }
         }
         i += 1
     }
-    return 0
 }
 
-// Leaf scalar atom (`INT`, `IDENT`, `-INT`, `-IDENT`) — zero recursion!
-fn compile_leaf_atom(
-    inout kinds: ~Arena,
-    inout vals: ~Arena,
-    inout sym_hashes: ~Arena,
-    inout code: ~Arena,
-    inout st: ~Arena,
-    dst: i64,
-) {
-    mut pos := arena_get(st, 0)
-    mut neg := 0
-    if arena_get(kinds, pos) == TOK_MINUS {
-        neg = 1
-        pos += 1
-        arena_set(inout st, 0, pos)
-    }
-    tk := arena_get(kinds, pos)
-    if tk == TOK_INT {
-        v := arena_get(vals, pos)
-        arena_set(inout st, 0, pos + 1)
-        emit_imm64(inout code, dst, v)
-    } else if tk == TOK_IDENT {
-        h := arena_get(vals, pos)
-        arena_set(inout st, 0, pos + 1)
-        reg := find_var_reg(inout sym_hashes, h)
-        if reg >= 0 {
-            arena_push(inout code, enc_mov_reg(dst, reg))
-        } else {
-            emit_imm64(inout code, dst, 0)
+// --- Full Verification & 23-Target Compilation Pipeline ---
+
+fn verify_source_into_ctx(inout ctx: ~Arena, inout src: ~Arena, inout toks: ~Arena) -> i64 {
+    tok_cnt := lex_tokens(inout src, inout toks)
+    init_compiler_ctx(inout ctx, tok_cnt)
+
+    // Surface lexer errors (`E0326` invalid char, `E0901` `@literal` domain violation, `E0001` unterminated)
+    mut ti: i64 = 0
+    while ti < tok_cnt {
+        if arena_get(toks, ti * 3) == TOK_ERR {
+            mut ecode := arena_get(toks, ti * 3 + 1)
+            if ecode <= 0 { ecode = 1 }
+            ctx_emit_diag(inout ctx, ecode)
+            return ecode
         }
+        ti += 1
     }
-    if neg == 1 {
-        arena_push(inout code, enc_sub(dst, 31, dst))
+
+    _ := parse_module(inout ctx, inout src, inout toks)
+    if arena_get(ctx, CTX_DIAG_CODE) != 0 {
+        return arena_get(ctx, CTX_DIAG_CODE)
     }
+
+    _ := check_module_unifier(inout ctx, inout src)
+    if arena_get(ctx, CTX_DIAG_CODE) != 0 {
+        return arena_get(ctx, CTX_DIAG_CODE)
+    }
+
+    _ := verify_module_smt(inout ctx)
+    return arena_get(ctx, CTX_DIAG_CODE)
 }
 
-fn tok_prec(tk: i64) -> i64 {
-    if tk == TOK_STAR || tk == TOK_SLASH { return 40 }
-    if tk == TOK_PLUS || tk == TOK_MINUS { return 30 }
-    if tk >= TOK_AMP && tk <= TOK_SHR { return 20 }
-    if tk >= TOK_EQEQ && tk <= TOK_GE { return 10 }
-    return 0
+fn emit_target_artifact(inout ctx: ~Arena, inout src: ~Arena, target_id: i64, inout out: ~Arena) -> i64 {
+    if target_id == TARGET_MACOS_ARM64 {
+        return emit_apple_arm64_macho_out(inout ctx, inout src, 1, 0x000E0000, inout out)
+    }
+    if target_id == TARGET_IOS_ARM64 {
+        return emit_apple_arm64_macho_out(inout ctx, inout src, 2, 0x00110000, inout out)
+    }
+    if target_id == TARGET_ANDROID_ARM64 || target_id == TARGET_LINUX_ARM64 {
+        return emit_linux_arm64_elf_out(inout ctx, inout src, inout out)
+    }
+    if target_id == TARGET_FREESTANDING_ARM64 {
+        return emit_freestanding_arm64_out(inout ctx, inout src, inout out)
+    }
+    if target_id == TARGET_LINUX_X86_64 {
+        return emit_linux_x86_64_elf_out(inout ctx, inout src, inout out)
+    }
+    if target_id == TARGET_WINDOWS_X86_64 {
+        return emit_windows_x86_64_pe_out(inout ctx, inout src, inout out)
+    }
+    if target_id == TARGET_LINUX_RISCV64 {
+        return emit_riscv64_elf_common(inout ctx, inout src, 0, inout out)
+    }
+    if target_id == TARGET_FREESTANDING_RISCV64 {
+        return emit_freestanding_riscv64_out(inout ctx, inout src, inout out)
+    }
+    if target_id == TARGET_ZKVM_RISCV64 {
+        return emit_riscv64_elf_common(inout ctx, inout src, 1, inout out)
+    }
+    if target_id == TARGET_WASM32 {
+        return emit_wasm_common_out(inout ctx, inout src, 0, 0, inout out)
+    }
+    if target_id == TARGET_WASIP1 {
+        return emit_wasm_common_out(inout ctx, inout src, 1, 0, inout out)
+    }
+    if target_id == TARGET_WASM_CONTRACT {
+        return emit_wasm_common_out(inout ctx, inout src, 0, 1, inout out)
+    }
+    if target_id == TARGET_SOLANA_SBPF {
+        return emit_bpf_common_out(inout ctx, inout src, 1, inout out)
+    }
+    if target_id == TARGET_LINUX_EBPF {
+        return emit_bpf_common_out(inout ctx, inout src, 0, inout out)
+    }
+    if target_id == TARGET_EVM {
+        return emit_evm_bytecode_out(inout ctx, inout src, inout out)
+    }
+    if target_id == TARGET_NVIDIA_PTX {
+        return emit_nvidia_ptx_out(inout ctx, inout src, inout out)
+    }
+    if target_id == TARGET_APPLE_METAL {
+        return emit_apple_metal_out(inout ctx, inout src, inout out)
+    }
+    if target_id == TARGET_VULKAN_SPIRV {
+        return emit_vulkan_spirv_out(inout ctx, inout src, inout out)
+    }
+    if target_id == TARGET_WEBGPU_WGSL {
+        return emit_webgpu_wgsl_out(inout ctx, inout src, inout out)
+    }
+    if target_id == TARGET_OPENQASM3 {
+        return emit_openqasm3_out(inout ctx, inout src, inout out)
+    }
+    if target_id == TARGET_QIR {
+        return emit_qir_out(inout ctx, inout src, inout out)
+    }
+    if target_id == TARGET_ZK_R1CS {
+        return emit_zk_r1cs_out(inout ctx, inout src, inout out)
+    }
+    return -1
 }
 
-fn emit_binop(inout code: ~Arena, op_tk: i64, lhs: i64, rhs: i64) {
-    if op_tk == TOK_PLUS { arena_push(inout code, enc_add(lhs, lhs, rhs)) }
-    else if op_tk == TOK_MINUS { arena_push(inout code, enc_sub(lhs, lhs, rhs)) }
-    else if op_tk == TOK_STAR { arena_push(inout code, enc_mul(lhs, lhs, rhs)) }
-    else if op_tk == TOK_SLASH { arena_push(inout code, enc_sdiv(lhs, lhs, rhs)) }
-    else if op_tk == TOK_AMP { arena_push(inout code, enc_and(lhs, lhs, rhs)) }
-    else if op_tk == TOK_PIPE { arena_push(inout code, enc_orr(lhs, lhs, rhs)) }
-    else if op_tk == TOK_CARET { arena_push(inout code, enc_eor(lhs, lhs, rhs)) }
-    else if op_tk == TOK_SHL { arena_push(inout code, enc_lslv(lhs, lhs, rhs)) }
-    else if op_tk == TOK_SHR { arena_push(inout code, enc_lsrv(lhs, lhs, rhs)) }
-    else {
-        arena_push(inout code, enc_cmp(lhs, rhs))
-        inv_cond := cond {
-            op_tk == TOK_EQEQ => 1,
-            op_tk == TOK_NEQ => 0,
-            op_tk == TOK_LT => 10,
-            op_tk == TOK_LE => 12,
-            op_tk == TOK_GT => 13,
-            _ => 11,
-        }
-        arena_push(inout code, enc_cset(lhs, inv_cond))
+fn check_apsis_path_arena(inout in_path: ~Arena) -> i64 with !FS {
+    mut src := arena_new(1200000); defer arena_free(take src)
+    if load_apsis_source_with_imports(inout in_path, inout src) < 0 {
+        return 1
     }
+    mut toks := arena_new(1200000); defer arena_free(take toks)
+    mut ctx := arena_new(3800000); defer arena_free(take ctx)
+    return verify_source_into_ctx(inout ctx, inout src, inout toks)
 }
 
-// Shunting-Yard expression compiler into `x9` (supports arbitrary nested `(...)`, recursive
-// `f(e0, e1, ...)` calls, and full precedence `* /` > `+ -` > `& | ^ << >>` > `== != < <= > >=`).
-fn compile_expr(
-    inout kinds: ~Arena,
-    inout vals: ~Arena,
-    inout sym_hashes: ~Arena,
-    inout code: ~Arena,
-    inout call_sites: ~Arena,
-    inout call_targets: ~Arena,
-    inout st: ~Arena,
-) {
-    mut op_stk := arena_new(16)
-    defer arena_free(take op_stk)
-    mut call_fn_stk := arena_new(8)
-    defer arena_free(take call_fn_stk)
-    mut call_base_stk := arena_new(8)
-    defer arena_free(take call_base_stk)
-
-    mut op_len: i64 = 0
-    mut call_len: i64 = 0
-    mut rtop: i64 = 0
-    mut expect_opnd: i64 = 1
-
-    while true {
-        pos := arena_get(st, 0)
-        tk := arena_get(kinds, pos)
-        if expect_opnd == 1 {
-            if tk == TOK_LPAREN {
-                if op_len < arena_len(op_stk) {
-                    arena_set(inout op_stk, op_len, OP_LPAREN)
-                } else {
-                    arena_push(inout op_stk, OP_LPAREN)
-                }
-                op_len += 1
-                arena_set(inout st, 0, pos + 1)
-            } else if tk == TOK_IDENT && arena_get(kinds, pos + 1) == TOK_LPAREN {
-                fn_h := arena_get(vals, pos)
-                if arena_get(kinds, pos + 2) == TOK_RPAREN {
-                    if rtop > 0 {
-                        arena_push(inout code, enc_stp_sp(9, 10, 64))
-                    }
-                    bl_idx0 := arena_len(code)
-                    arena_push(inout code, enc_bl(0))
-                    arena_push(inout call_sites, bl_idx0)
-                    arena_push(inout call_targets, fn_h)
-                    if rtop > 0 {
-                        arena_push(inout code, enc_ldp_sp(9, 10, 64))
-                    }
-                    arena_push(inout code, enc_mov_reg(9 + rtop, 0))
-                    rtop += 1
-                    arena_set(inout st, 0, pos + 3)
-                    expect_opnd = 0
-                } else {
-                    if op_len < arena_len(op_stk) {
-                        arena_set(inout op_stk, op_len, OP_CALL)
-                    } else {
-                        arena_push(inout op_stk, OP_CALL)
-                    }
-                    op_len += 1
-                    if call_len < arena_len(call_fn_stk) {
-                        arena_set(inout call_fn_stk, call_len, fn_h)
-                        arena_set(inout call_base_stk, call_len, rtop)
-                    } else {
-                        arena_push(inout call_fn_stk, fn_h)
-                        arena_push(inout call_base_stk, rtop)
-                    }
-                    call_len += 1
-                    arena_set(inout st, 0, pos + 2)
-                }
-            } else {
-                compile_leaf_atom(inout kinds, inout vals, inout sym_hashes, inout code, inout st, 9 + rtop)
-                rtop += 1
-                expect_opnd = 0
-            }
-        } else {
-            p := tok_prec(tk)
-            if p > 0 {
-                while op_len > 0 {
-                    if tok_prec(arena_get(op_stk, op_len - 1)) < p {
-                        break
-                    }
-                    op_len -= 1
-                    top_op := arena_get(op_stk, op_len)
-                    rtop -= 1
-                    emit_binop(inout code, top_op, 9 + rtop - 1, 9 + rtop)
-                }
-                if op_len < arena_len(op_stk) {
-                    arena_set(inout op_stk, op_len, tk)
-                } else {
-                    arena_push(inout op_stk, tk)
-                }
-                op_len += 1
-                arena_set(inout st, 0, pos + 1)
-                expect_opnd = 1
-            } else if tk == TOK_COMMA && call_len > 0 {
-                while op_len > 0 {
-                    if tok_prec(arena_get(op_stk, op_len - 1)) == 0 {
-                        break
-                    }
-                    op_len -= 1
-                    top_op := arena_get(op_stk, op_len)
-                    rtop -= 1
-                    emit_binop(inout code, top_op, 9 + rtop - 1, 9 + rtop)
-                }
-                arena_set(inout st, 0, pos + 1)
-                expect_opnd = 1
-            } else if tk == TOK_RPAREN && op_len > 0 {
-                while op_len > 0 {
-                    if tok_prec(arena_get(op_stk, op_len - 1)) == 0 {
-                        break
-                    }
-                    op_len -= 1
-                    top_op := arena_get(op_stk, op_len)
-                    rtop -= 1
-                    emit_binop(inout code, top_op, 9 + rtop - 1, 9 + rtop)
-                }
-                if op_len > 0 {
-                    marker := arena_get(op_stk, op_len - 1)
-                    if marker == OP_LPAREN {
-                        op_len -= 1
-                        arena_set(inout st, 0, pos + 1)
-                    } else if marker == OP_CALL {
-                        op_len -= 1
-                        call_len -= 1
-                        fn_h := arena_get(call_fn_stk, call_len)
-                        base_r := arena_get(call_base_stk, call_len)
-                        arg_cnt := rtop - base_r
-                        mut ai: i64 = 0
-                        while ai < arg_cnt {
-                            arena_push(inout code, enc_mov_reg(ai, 9 + base_r + ai))
-                            ai += 1
-                        }
-                        if base_r > 0 {
-                            arena_push(inout code, enc_stp_sp(9, 10, 64))
-                        }
-                        bl_idx := arena_len(code)
-                        arena_push(inout code, enc_bl(0))
-                        arena_push(inout call_sites, bl_idx)
-                        arena_push(inout call_targets, fn_h)
-                        if base_r > 0 {
-                            arena_push(inout code, enc_ldp_sp(9, 10, 64))
-                        }
-                        arena_push(inout code, enc_mov_reg(9 + base_r, 0))
-                        rtop = base_r + 1
-                        arena_set(inout st, 0, pos + 1)
-                    } else {
-                        break
-                    }
-                } else {
-                    break
-                }
-            } else {
-                break
-            }
-        }
-    }
-
-    while op_len > 0 {
-        op_len -= 1
-        top_op := arena_get(op_stk, op_len)
-        if tok_prec(top_op) > 0 {
-            rtop -= 1
-            emit_binop(inout code, top_op, 9 + rtop - 1, 9 + rtop)
-        }
-    }
+fn check_apsis_file(in_path: Str) -> i64 with !FS {
+    mut p := arena_new(512); defer arena_free(take p)
+    path_from_str(in_path, inout p)
+    return check_apsis_path_arena(inout p)
 }
 
-// Explicit block-stack function body compiler (`if/else`, `while`, `return`, `:=`, `=`, `+=`, `-=`) — zero recursion!
-fn compile_fn_body(
-    inout kinds: ~Arena,
-    inout vals: ~Arena,
-    inout sym_hashes: ~Arena,
-    inout code: ~Arena,
-    inout call_sites: ~Arena,
-    inout call_targets: ~Arena,
-    inout st: ~Arena,
-) {
-    mut blk_kinds := arena_new(32)
-    defer arena_free(take blk_kinds)
-    mut blk_patch := arena_new(32)
-    defer arena_free(take blk_patch)
-    mut blk_hdr := arena_new(32)
-    defer arena_free(take blk_hdr)
-    mut sp_depth: i64 = 0
-
-    if arena_get(kinds, arena_get(st, 0)) == TOK_LBRACE {
-        arena_set(inout st, 0, arena_get(st, 0) + 1)
+fn compile_apsis_path_arena(
+    inout in_path: ~Arena,
+    target_id: i64,
+    inout out_path: ~Arena,
+    inout diag_out: ~Arena,
+) -> i64 with !FS {
+    mut src := arena_new(1200000); defer arena_free(take src)
+    if load_apsis_source_with_imports(inout in_path, inout src) < 0 {
+        arena_set(inout diag_out, 0, 1)
+        return -1
+    }
+    mut toks := arena_new(1200000); defer arena_free(take toks)
+    mut ctx := arena_new(3800000); defer arena_free(take ctx)
+    diag := verify_source_into_ctx(inout ctx, inout src, inout toks)
+    if diag != 0 {
+        arena_set(inout diag_out, 0, diag)
+        return -1
     }
 
-    while true {
-        pos := arena_get(st, 0)
-        tk := arena_get(kinds, pos)
-        if tk == TOK_EOF {
-            break
-        }
-        mut stmt_kind: i64 = STMT_NONE
-        mut stmt_reg: i64 = 0
-        mut stmt_hdr: i64 = 0
+    _ := lower_module_ir(inout ctx)
+    update_ir_cycle_flag(inout ctx)
 
-        if tk == TOK_RBRACE {
-            arena_set(inout st, 0, pos + 1)
-            if sp_depth == 0 {
-                break
-            }
-            sp_depth -= 1
-            bk := arena_get(blk_kinds, sp_depth)
-            pidx := arena_get(blk_patch, sp_depth)
-            hidx := arena_get(blk_hdr, sp_depth)
-            if bk == BLK_WHILE {
-                back_idx := arena_len(code)
-                arena_push(inout code, enc_b(hidx - back_idx))
-                exit_idx := arena_len(code)
-                arena_set(inout code, pidx, enc_cbz(9, exit_idx - pidx))
-            } else if bk == BLK_IF {
-                if arena_get(kinds, arena_get(st, 0)) == TOK_ELSE {
-                    arena_set(inout st, 0, arena_get(st, 0) + 1)
-                    if arena_get(kinds, arena_get(st, 0)) == TOK_LBRACE {
-                        arena_set(inout st, 0, arena_get(st, 0) + 1)
-                    }
-                    b_end_idx := arena_len(code)
-                    arena_push(inout code, enc_b(0))
-                    else_start := arena_len(code)
-                    arena_set(inout code, pidx, enc_cbz(9, else_start - pidx))
-                    if sp_depth < arena_len(blk_kinds) {
-                        arena_set(inout blk_kinds, sp_depth, BLK_ELSE)
-                        arena_set(inout blk_patch, sp_depth, b_end_idx)
-                        arena_set(inout blk_hdr, sp_depth, 0)
-                    } else {
-                        arena_push(inout blk_kinds, BLK_ELSE)
-                        arena_push(inout blk_patch, b_end_idx)
-                        arena_push(inout blk_hdr, 0)
-                    }
-                    sp_depth += 1
-                } else {
-                    after_then := arena_len(code)
-                    arena_set(inout code, pidx, enc_cbz(9, after_then - pidx))
-                }
-            } else if bk == BLK_ELSE {
-                after_else := arena_len(code)
-                arena_set(inout code, pidx, enc_b(after_else - pidx))
-            }
-        } else if tk == TOK_MUT || tk == TOK_SEMI {
-            arena_set(inout st, 0, pos + 1)
-        } else if tk == TOK_RETURN {
-            arena_set(inout st, 0, pos + 1)
-            stmt_kind = STMT_RET
-        } else if tk == TOK_IF {
-            arena_set(inout st, 0, pos + 1)
-            stmt_kind = STMT_IF
-        } else if tk == TOK_WHILE {
-            arena_set(inout st, 0, pos + 1)
-            stmt_hdr = arena_len(code)
-            stmt_kind = STMT_WHILE
-        } else if tk == TOK_IDENT {
-            sym_h := arena_get(vals, pos)
-            mut bind_op := arena_get(kinds, pos + 1)
-            mut rhs_start := pos + 2
-            if bind_op == TOK_COLON {
-                bind_op = arena_get(kinds, pos + 3)
-                rhs_start = pos + 4
-            }
-            if bind_op == TOK_COLONEQ
-                || bind_op == TOK_EQ
-                || bind_op == TOK_PLUSEQ
-                || bind_op == TOK_MINUSEQ
-            {
-                arena_set(inout st, 0, rhs_start)
-                mut reg := find_var_reg(inout sym_hashes, sym_h)
-                if reg < 0 {
-                    reg = 19 + arena_len(sym_hashes)
-                    arena_push(inout sym_hashes, sym_h)
-                }
-                stmt_reg = reg
-                if bind_op == TOK_PLUSEQ {
-                    stmt_kind = STMT_PLUSEQ
-                } else if bind_op == TOK_MINUSEQ {
-                    stmt_kind = STMT_MINUSEQ
-                } else {
-                    stmt_kind = STMT_SET
-                }
-            } else if bind_op == TOK_LPAREN {
-                stmt_kind = STMT_EXPR
-            } else {
-                arena_set(inout st, 0, pos + 1)
-            }
-        } else {
-            arena_set(inout st, 0, pos + 1)
-        }
-
-        if stmt_kind != STMT_NONE {
-            compile_expr(inout kinds, inout vals, inout sym_hashes, inout code, inout call_sites, inout call_targets, inout st)
-            if stmt_kind == STMT_RET {
-                arena_push(inout code, enc_mov_reg(0, 9))
-                emit_epilogue_ret(inout code)
-            } else if stmt_kind == STMT_IF {
-                cbz_idx := arena_len(code)
-                arena_push(inout code, enc_cbz(9, 0))
-                if arena_get(kinds, arena_get(st, 0)) == TOK_LBRACE {
-                    arena_set(inout st, 0, arena_get(st, 0) + 1)
-                }
-                if sp_depth < arena_len(blk_kinds) {
-                    arena_set(inout blk_kinds, sp_depth, BLK_IF)
-                    arena_set(inout blk_patch, sp_depth, cbz_idx)
-                    arena_set(inout blk_hdr, sp_depth, 0)
-                } else {
-                    arena_push(inout blk_kinds, BLK_IF)
-                    arena_push(inout blk_patch, cbz_idx)
-                    arena_push(inout blk_hdr, 0)
-                }
-                sp_depth += 1
-            } else if stmt_kind == STMT_WHILE {
-                cbz_exit_idx := arena_len(code)
-                arena_push(inout code, enc_cbz(9, 0))
-                if arena_get(kinds, arena_get(st, 0)) == TOK_LBRACE {
-                    arena_set(inout st, 0, arena_get(st, 0) + 1)
-                }
-                if sp_depth < arena_len(blk_kinds) {
-                    arena_set(inout blk_kinds, sp_depth, BLK_WHILE)
-                    arena_set(inout blk_patch, sp_depth, cbz_exit_idx)
-                    arena_set(inout blk_hdr, sp_depth, stmt_hdr)
-                } else {
-                    arena_push(inout blk_kinds, BLK_WHILE)
-                    arena_push(inout blk_patch, cbz_exit_idx)
-                    arena_push(inout blk_hdr, stmt_hdr)
-                }
-                sp_depth += 1
-            } else if stmt_kind == STMT_PLUSEQ {
-                arena_push(inout code, enc_add(stmt_reg, stmt_reg, 9))
-            } else if stmt_kind == STMT_MINUSEQ {
-                arena_push(inout code, enc_sub(stmt_reg, stmt_reg, 9))
-            } else if stmt_kind == STMT_SET {
-                arena_push(inout code, enc_mov_reg(stmt_reg, 9))
-            }
-        }
+    mut out := arena_new(4500000); defer arena_free(take out)
+    nb := emit_target_artifact(inout ctx, inout src, target_id, inout out)
+    if nb < 0 || arena_get(ctx, CTX_DIAG_CODE) != 0 {
+        mut d2 := arena_get(ctx, CTX_DIAG_CODE)
+        if d2 == 0 { d2 = 1 }
+        arena_set(inout diag_out, 0, d2)
+        return -1
     }
+    arena_set(inout diag_out, 0, 0)
+    return fs_write_path_arena_u8(inout out_path, inout out)
 }
 
-// Compiles a multi-function `.apsis` source file at `in_path` into a standalone Linux ARM64 ELF64 binary at `out_path`.
+fn compile_apsis_file(in_path: Str, target_id: i64, out_path: Str) -> i64 with !FS {
+    mut ip := arena_new(512); defer arena_free(take ip)
+    mut op := arena_new(512); defer arena_free(take op)
+    mut dg := arena_new(2); defer arena_free(take dg)
+    arena_push(inout dg, 0)
+    path_from_str(in_path, inout ip)
+    path_from_str(out_path, inout op)
+    return compile_apsis_path_arena(inout ip, target_id, inout op, inout dg)
+}
+
+// Backwards-compatible Stage-1/Stage-2 ARM64 ELF64 entrypoint
 fn compile_apsis_file_to_elf64(in_path: Str, out_path: Str) -> i64 with !FS {
-    mut src := arena_new(8192)
-    defer arena_free(take src)
-    n_bytes := fs_read_arena_u8(in_path, inout src)
-    if n_bytes <= 0 { return -1 }
-
-    mut kinds := arena_new(2048)
-    defer arena_free(take kinds)
-    mut vals := arena_new(2048)
-    defer arena_free(take vals)
-    _ := lex_bytes(inout src, inout kinds, inout vals)
-
-    mut fn_hashes := arena_new(32)
-    defer arena_free(take fn_hashes)
-    mut fn_words := arena_new(32)
-    defer arena_free(take fn_words)
-    mut call_sites := arena_new(128)
-    defer arena_free(take call_sites)
-    mut call_targets := arena_new(128)
-    defer arena_free(take call_targets)
-    mut body_code := arena_new(1024)
-    defer arena_free(take body_code)
-    mut sym_hashes := arena_new(16)
-    defer arena_free(take sym_hashes)
-    mut st := arena_new(4)
-    defer arena_free(take st)
-    arena_push(inout st, 0)
-
-    while arena_get(kinds, arena_get(st, 0)) != TOK_EOF {
-        pos := arena_get(st, 0)
-        if arena_get(kinds, pos) != TOK_FN {
-            arena_set(inout st, 0, pos + 1)
-        } else {
-            fn_name_hash := arena_get(vals, pos + 1)
-            fn_start_word := arena_len(body_code)
-            arena_push(inout fn_hashes, fn_name_hash)
-            arena_push(inout fn_words, fn_start_word)
-
-            arena_reset(inout sym_hashes)
-            emit_prologue(inout body_code)
-
-            arena_set(inout st, 0, pos + 2)
-            if arena_get(kinds, arena_get(st, 0)) == TOK_LPAREN {
-                arena_set(inout st, 0, arena_get(st, 0) + 1)
-            }
-            mut p_idx: i64 = 0
-            while arena_get(kinds, arena_get(st, 0)) != TOK_RPAREN
-                && arena_get(kinds, arena_get(st, 0)) != TOK_EOF
-            {
-                ptk := arena_get(kinds, arena_get(st, 0))
-                if ptk == TOK_IDENT {
-                    ph := arena_get(vals, arena_get(st, 0))
-                    arena_push(inout sym_hashes, ph)
-                    arena_push(inout body_code, enc_mov_reg(19 + p_idx, p_idx))
-                    p_idx += 1
-                    arena_set(inout st, 0, arena_get(st, 0) + 1)
-                    if arena_get(kinds, arena_get(st, 0)) == TOK_COLON {
-                        arena_set(inout st, 0, arena_get(st, 0) + 2)
-                    }
-                } else {
-                    arena_set(inout st, 0, arena_get(st, 0) + 1)
-                }
-            }
-            while arena_get(kinds, arena_get(st, 0)) != TOK_LBRACE
-                && arena_get(kinds, arena_get(st, 0)) != TOK_EOF
-            {
-                arena_set(inout st, 0, arena_get(st, 0) + 1)
-            }
-            compile_fn_body(
-                inout kinds,
-                inout vals,
-                inout sym_hashes,
-                inout body_code,
-                inout call_sites,
-                inout call_targets,
-                inout st,
-            )
-        }
-    }
-
-    // Backpatch all intra-module `BL` call sites
-    n_calls := arena_len(call_sites)
-    mut ci: i64 = 0
-    while ci < n_calls {
-        site := arena_get(call_sites, ci)
-        target_h := arena_get(call_targets, ci)
-        target_w := find_fn_word(inout fn_hashes, inout fn_words, target_h)
-        arena_set(inout body_code, site, enc_bl(target_w - site))
-        ci += 1
-    }
-
-    main_w := find_fn_word(inout fn_hashes, inout fn_words, comptime { hash_main_ident() })
-    code_words := arena_len(body_code)
-    total_bytes := 120 + 12 + code_words * 4
-
-    mut elf := arena_new(1280)
-    defer arena_free(take elf)
-
-    // ELF64 Header (16 u32 words = 64 bytes)
-    arena_push(inout elf, 0x464C457F) // \x7FELF
-    arena_push(inout elf, 0x00010102) // ELFCLASS64, LSB, EV_CURRENT, SYSV
-    arena_push(inout elf, 0x00000000)
-    arena_push(inout elf, 0x00000000)
-    arena_push(inout elf, 0x00B70002) // ET_EXEC, EM_AARCH64 (183)
-    arena_push(inout elf, 0x00000001) // e_version = 1
-    arena_push(inout elf, 0x00400078) // e_entry lo (0x400000 + 120)
-    arena_push(inout elf, 0x00000000)
-    arena_push(inout elf, 0x00000040) // e_phoff = 64
-    arena_push(inout elf, 0x00000000)
-    arena_push(inout elf, 0x00000000)
-    arena_push(inout elf, 0x00000000)
-    arena_push(inout elf, 0x00000000)
-    arena_push(inout elf, 0x00380040) // e_ehsize=64, e_phentsize=56
-    arena_push(inout elf, 0x00000001) // e_phnum=1
-    arena_push(inout elf, 0x00000000)
-
-    // PT_LOAD Program Header (14 u32 words = 56 bytes)
-    arena_push(inout elf, 0x00000001) // PT_LOAD
-    arena_push(inout elf, 0x00000005) // PF_R | PF_X
-    arena_push(inout elf, 0x00000000)
-    arena_push(inout elf, 0x00000000)
-    arena_push(inout elf, 0x00400000) // p_vaddr
-    arena_push(inout elf, 0x00000000)
-    arena_push(inout elf, 0x00400000) // p_paddr
-    arena_push(inout elf, 0x00000000)
-    arena_push(inout elf, total_bytes) // p_filesz
-    arena_push(inout elf, 0x00000000)
-    arena_push(inout elf, total_bytes) // p_memsz
-    arena_push(inout elf, 0x00000000)
-    arena_push(inout elf, 0x00010000) // p_align = 64KB
-    arena_push(inout elf, 0x00000000)
-
-    // `_start` stub: bl main (+3 + main_w words); movz x8, #93; svc #0
-    arena_push(inout elf, enc_bl(3 + main_w))
-    arena_push(inout elf, 0xD2800BA8)
-    arena_push(inout elf, 0xD4000001)
-
-    mut wi: i64 = 0
-    while wi < code_words {
-        arena_push(inout elf, arena_get(body_code, wi))
-        wi += 1
-    }
-
-    return fs_write_arena_u32(out_path, inout elf)
+    return compile_apsis_file(in_path, TARGET_LINUX_ARM64, out_path)
 }
 
 @test
@@ -757,8 +532,75 @@ fn test_stage2_multi_fn_recursion_loops_and_branches() -> i64 with !FS {
     return 0
 }
 
-fn main() -> i64 with !FS {
-    r1 := test_stage1_selfhost_compiler_end_to_end()
-    if r1 != 0 { return r1 }
-    return test_stage2_multi_fn_recursion_loops_and_branches()
+fn main() -> i64 with !FS, !IO {
+    argc := cli_argc()
+    if argc <= 1 {
+        r1 := test_stage1_selfhost_compiler_end_to_end()
+        if r1 != 0 { return r1 }
+        return test_stage2_multi_fn_recursion_loops_and_branches()
+    }
+
+    if argc < 3 {
+        print_str("usage: apsisc <check|smt|build> <file.apsis> [--target <t>] [-o <out>]")
+        return 1
+    }
+
+    mut cmd := arena_new(64); defer arena_free(take cmd)
+    mut in_p := arena_new(512); defer arena_free(take in_p)
+    _ := cli_arg_arena_u8(1, inout cmd)
+    _ := cli_arg_arena_u8(2, inout in_p)
+
+    if arena_eq_str(inout cmd, "check") || arena_eq_str(inout cmd, "smt") {
+        diag := check_apsis_path_arena(inout in_p)
+        if diag == 0 {
+            print_str("OK")
+            return 0
+        }
+        print_str("ERROR")
+        print_i64(diag)
+        return 1
+    }
+
+    if arena_eq_str(inout cmd, "build") {
+        mut target_id := TARGET_MACOS_ARM64
+        mut out_p := arena_new(512); defer arena_free(take out_p)
+        path_from_str("a.out", inout out_p)
+
+        mut flag_a := arena_new(256); defer arena_free(take flag_a)
+        mut val_a := arena_new(512); defer arena_free(take val_a)
+        mut ai: i64 = 3
+        while ai < argc {
+            _ := cli_arg_arena_u8(ai, inout flag_a)
+            if (arena_eq_str(inout flag_a, "--target") || arena_eq_str(inout flag_a, "-t")) && ai + 1 < argc {
+                _ := cli_arg_arena_u8(ai + 1, inout val_a)
+                tid := parse_target_name_arena(inout val_a)
+                if tid < 0 {
+                    print_str("ERROR")
+                    print_i64(2)
+                    return 1
+                }
+                target_id = tid
+                ai += 2
+            } else if (arena_eq_str(inout flag_a, "-o") || arena_eq_str(inout flag_a, "--output")) && ai + 1 < argc {
+                _ := cli_arg_arena_u8(ai + 1, inout out_p)
+                ai += 2
+            } else {
+                ai += 1
+            }
+        }
+
+        mut dg := arena_new(2); defer arena_free(take dg)
+        arena_push(inout dg, 0)
+        written := compile_apsis_path_arena(inout in_p, target_id, inout out_p, inout dg)
+        if written < 0 {
+            print_str("ERROR")
+            print_i64(arena_get(dg, 0))
+            return 1
+        }
+        return 0
+    }
+
+    print_str("ERROR")
+    print_i64(1)
+    return 1
 }

@@ -149,12 +149,7 @@ pub(crate) fn build_live_spill_map(
             && plan.reg_of(vid).is_none()
             && !matches!(
                 op.opcode,
-                OpCode::Nop
-                    | OpCode::Jump
-                    | OpCode::BranchIf
-                    | OpCode::Ret
-                    | OpCode::RetVoid
-                    | OpCode::ConstStr
+                OpCode::Nop | OpCode::Jump | OpCode::BranchIf | OpCode::Ret | OpCode::RetVoid
             )
         {
             spill_map[idx] = num_spills as u32;
@@ -4260,6 +4255,550 @@ mod tests {
         let _ = std::fs::remove_file("/tmp/apsis_stage1_output.elf");
         let _ = std::fs::remove_file("/tmp/apsis_stage2_input.apsis");
         let _ = std::fs::remove_file("/tmp/apsis_stage2_output.elf");
+    }
+
+    #[test]
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    fn proves_stage2_stage3_selfhost_fixed_point_all_23_targets_and_prover() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let compiler_path = workspace_root().join("selfhost/compiler.apsis");
+        let (_, ast) = apsis_core::loader::load_and_resolve_file(&compiler_path)
+            .expect("load selfhost/compiler.apsis");
+        let mut checker = apsis_core::checker::Checker::new();
+        let _ = checker.check_module(&ast);
+        assert!(
+            checker.diagnostics.is_empty(),
+            "selfhost compiler diagnostics: {:?}",
+            checker.diagnostics
+        );
+        let ir = lower_module(&ast);
+
+        let work_dir =
+            std::env::temp_dir().join(format!("apsis_stage2_stage3_proof_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&work_dir);
+        std::fs::create_dir_all(&work_dir).expect("create stage2 proof temp dir");
+
+        let stage1_bin = work_dir.join("apsisc_stage1");
+        let stage2_bin = work_dir.join("apsisc_stage2");
+        let stage3_bin = work_dir.join("apsisc_stage3");
+
+        // 1. Stage-0 emits standalone Zero-LLVM Mach-O ARM64 `apsisc_stage1`.
+        let stage1_bytes = emit_target_binary(&ir, Target::MacosArm64).expect("emit apsisc_stage1");
+        std::fs::write(&stage1_bin, &stage1_bytes).expect("write apsisc_stage1");
+        std::fs::set_permissions(&stage1_bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        // `apsisc_stage1` formally checks all 10 `selfhost/*.apsis` compiler modules itself.
+        let s1_chk = std::process::Command::new(&stage1_bin)
+            .arg("check")
+            .arg(&compiler_path)
+            .output()
+            .expect("run stage1 self-check");
+        assert!(
+            s1_chk.status.success() && String::from_utf8_lossy(&s1_chk.stdout).trim() == "OK",
+            "Stage-1 self-check failed: {:?}",
+            String::from_utf8_lossy(&s1_chk.stdout)
+        );
+
+        // 2. `apsisc_stage1` compiles all 10 pure-Apsis modules -> `apsisc_stage2` (zero Rust executed).
+        let s1_build = std::process::Command::new(&stage1_bin)
+            .arg("build")
+            .arg(&compiler_path)
+            .arg("--target")
+            .arg("macos-arm64")
+            .arg("-o")
+            .arg(&stage2_bin)
+            .output()
+            .expect("stage1 -> stage2 build");
+        assert!(
+            s1_build.status.success(),
+            "Stage-1 -> Stage-2 compilation failed: {}",
+            String::from_utf8_lossy(&s1_build.stdout)
+        );
+        std::fs::set_permissions(&stage2_bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        // 3. `apsisc_stage2` compiles itself -> `apsisc_stage3`; assert byte-identical SHA-256 fixed point!
+        let s2_build = std::process::Command::new(&stage2_bin)
+            .arg("build")
+            .arg(&compiler_path)
+            .arg("--target")
+            .arg("macos-arm64")
+            .arg("-o")
+            .arg(&stage3_bin)
+            .output()
+            .expect("stage2 -> stage3 build");
+        assert!(
+            s2_build.status.success(),
+            "Stage-2 -> Stage-3 self-compilation failed: {}",
+            String::from_utf8_lossy(&s2_build.stdout)
+        );
+        let stage2_bytes = std::fs::read(&stage2_bin).expect("read apsisc_stage2");
+        let stage3_bytes = std::fs::read(&stage3_bin).expect("read apsisc_stage3");
+        assert!(stage2_bytes.len() > 500_000);
+        assert_eq!(
+            sha256::sha256(&stage2_bytes),
+            sha256::sha256(&stage3_bytes),
+            "Stage-2 vs Stage-3 pure-Apsis self-hosted SHA-256 fixed-point mismatch!"
+        );
+
+        // 4. Drive all 23 compilation targets directly through pure-Apsis `apsisc_stage2` and execute/verify!
+        let cpu_src = work_dir.join("cpu_rec.apsis");
+        std::fs::write(
+            &cpu_src,
+            r#"fn fib(n: i64) -> i64 {
+    if n <= 1 { return n }
+    return fib(n - 1) + fib(n - 2)
+}
+fn tri_sum(limit: i64) -> i64 {
+    mut acc := 0
+    mut i := 1
+    while i <= limit { acc += i; i += 1 }
+    return acc
+}
+pub fn quote_add(x: i64) -> i64 {
+    return x + 7
+}
+pub fn main() -> i64 {
+    return fib(8) + tri_sum(5) + 6
+}
+"#,
+        )
+        .unwrap();
+
+        let chain_src = work_dir.join("chain_norec.apsis");
+        std::fs::write(
+            &chain_src,
+            r#"fn tri_sum(limit: i64) -> i64 {
+    mut acc := 0
+    mut i := 1
+    while i <= limit { acc += i; i += 1 }
+    return acc
+}
+pub fn quote_add(x: i64) -> i64 {
+    return x + 7
+}
+pub fn main() -> i64 {
+    return tri_sum(8) + 6
+}
+"#,
+        )
+        .unwrap();
+
+        let shader_src = work_dir.join("shader.apsis");
+        std::fs::write(
+            &shader_src,
+            "@shader\nfn saxpy(a: i64, x: i64, y: i64) -> i64 {\n    return a * x + y\n}\n",
+        )
+        .unwrap();
+
+        let qpu_src = work_dir.join("quantum_bell.apsis");
+        std::fs::write(
+            &qpu_src,
+            r#"import std.quantum
+fn bell() -> f64 with !QPU {
+    mut q0 := alloc_zero_qubit()
+    mut q1 := alloc_zero_qubit()
+    h_gate(inout q0)
+    cnot_gate(inout q0, inout q1)
+    m0 := measure_z_expectation(take q0)
+    m1 := measure_z_expectation(take q1)
+    return m0 + m1
+}
+"#,
+        )
+        .unwrap();
+
+        let r1cs_src = work_dir.join("zk_circuit.apsis");
+        std::fs::write(
+            &r1cs_src,
+            "fn circuit(x: i64, y: i64) -> i64 {\n    z := x * y\n    return z + 5\n}\n",
+        )
+        .unwrap();
+
+        let build_with_stage2 = |src: &std::path::Path, target: &str| -> Vec<u8> {
+            let out_p = work_dir.join(format!("out_{target}"));
+            let res = std::process::Command::new(&stage2_bin)
+                .arg("build")
+                .arg(src)
+                .arg("--target")
+                .arg(target)
+                .arg("-o")
+                .arg(&out_p)
+                .output()
+                .unwrap_or_else(|e| panic!("stage2 build {target}: {e}"));
+            assert!(
+                res.status.success(),
+                "Stage-2 build failed for target `{target}`: {}",
+                String::from_utf8_lossy(&res.stdout)
+            );
+            std::fs::read(&out_p).unwrap_or_else(|e| panic!("read {target} artifact: {e}"))
+        };
+
+        // Targets 0..4: ARM64 family (`macos-arm64`, `ios-arm64`, `android-arm64`, `linux-arm64`, `freestanding-arm64`)
+        let mac_bin = build_with_stage2(&cpu_src, "macos-arm64");
+        let mac_exe = work_dir.join("run_macos_arm64");
+        std::fs::write(&mac_exe, &mac_bin).unwrap();
+        std::fs::set_permissions(&mac_exe, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let mac_status = std::process::Command::new(&mac_exe)
+            .status()
+            .expect("run stage2 macos-arm64 binary");
+        assert_eq!(mac_status.code(), Some(42), "stage2 macos-arm64 exit != 42");
+
+        let ios_bin = build_with_stage2(&cpu_src, "ios-arm64");
+        assert_eq!(&ios_bin[0..4], &0xFEED_FACFu32.to_le_bytes());
+        assert!(
+            ios_bin
+                .windows(12)
+                .any(|w| w[0..4] == 0x32u32.to_le_bytes() && w[8..12] == 2u32.to_le_bytes()),
+            "ios-arm64 missing LC_BUILD_VERSION PLATFORM_IOS=2"
+        );
+        assert!(
+            ios_bin
+                .windows(4)
+                .any(|w| w == 0xFADE_0CC0u32.to_be_bytes()),
+            "ios-arm64 missing CSMAGIC_EMBEDDED_SIGNATURE superblob"
+        );
+
+        for arm_elf_t in ["android-arm64", "linux-arm64"] {
+            let elf = build_with_stage2(&cpu_src, arm_elf_t);
+            assert_eq!(&elf[0..4], b"\x7FELF");
+            assert_eq!(u16::from_le_bytes([elf[18], elf[19]]), 183);
+            let lifted = bin_lift::lift_binary_to_apsis(&elf).expect("lift stage2 arm64 elf");
+            let ret = bin_lift::verify_binary_lift_equivalence(&elf, &lifted)
+                .expect("verify stage2 arm64 elf");
+            assert_eq!(ret, 42, "stage2 {arm_elf_t} != 42");
+        }
+
+        let free_arm = build_with_stage2(&cpu_src, "freestanding-arm64");
+        assert_eq!(
+            arm64_emu::execute_freestanding_arm64(&free_arm, 2_000_000)
+                .expect("emulate stage2 freestanding-arm64"),
+            42
+        );
+
+        // Targets 5..9: x86_64 & RISC-V 64 (`linux-x86_64`, `windows-x86_64`, `linux-riscv64`, `freestanding-riscv64`, `zkvm-rv64`)
+        let lx86 = build_with_stage2(&cpu_src, "linux-x86_64");
+        assert_eq!(
+            x86_64_emu::run_linux_x86_64_elf(&lx86, 2_000_000)
+                .expect("emulate stage2 linux-x86_64")
+                .exit_code,
+            42
+        );
+
+        let win_pe = build_with_stage2(&cpu_src, "windows-x86_64");
+        assert_eq!(&win_pe[0..2], b"MZ");
+        assert_eq!(
+            x86_64_emu::run_windows_x86_64_pe(&win_pe, 2_000_000)
+                .expect("emulate stage2 windows-x86_64")
+                .exit_code,
+            42
+        );
+
+        let lrv = build_with_stage2(&cpu_src, "linux-riscv64");
+        let mut lrv_cpu =
+            rv64_emu::Rv64Emu::from_elf(&lrv, 512 * 1024).expect("load stage2 linux-riscv64");
+        assert_eq!(
+            lrv_cpu.run(2_000_000).expect("run stage2 linux-riscv64"),
+            42
+        );
+
+        let frv = build_with_stage2(&cpu_src, "freestanding-riscv64");
+        let mut frv_cpu = rv64_emu::Rv64Emu::new(&frv, 512 * 1024);
+        assert_eq!(
+            frv_cpu
+                .run(2_000_000)
+                .expect("run stage2 freestanding-riscv64"),
+            42
+        );
+
+        let zk_rv = build_with_stage2(&cpu_src, "zkvm-rv64");
+        assert_eq!(
+            &zk_rv[48..52],
+            &[0, 0, 0, 0],
+            "zkvm-rv64 float ABI flags must be 0"
+        );
+        let mut zk_cpu =
+            rv64_emu::Rv64Emu::from_elf(&zk_rv, 512 * 1024).expect("load stage2 zkvm-rv64");
+        assert_eq!(zk_cpu.run(2_000_000).expect("run stage2 zkvm-rv64"), 42);
+
+        // Targets 10..15: Wasm & Verifiable On-Chain / Kernel VMs (`wasm32`, `wasip1`, `wasm-contract`, `solana-sbpf`, `ebpf`, `evm`)
+        let wasm32_bin = build_with_stage2(&cpu_src, "wasm32");
+        assert_eq!(&wasm32_bin[0..4], b"\0asm");
+        if let Some(out) = run_wasm_in_node(
+            &wasm32_bin,
+            "console.log(e.main().toString() + ',' + e.quote_add(35n).toString());",
+        ) {
+            assert_eq!(out.trim(), "42,42", "stage2 wasm32 V8 mismatch");
+        }
+
+        let wasi_bin = build_with_stage2(&cpu_src, "wasip1");
+        assert_eq!(&wasi_bin[0..4], b"\0asm");
+        assert!(wasi_bin
+            .windows(b"wasi_snapshot_preview1".len())
+            .any(|w| w == b"wasi_snapshot_preview1"));
+
+        let wc_bin = build_with_stage2(&cpu_src, "wasm-contract");
+        assert!(
+            wc_bin
+                .windows(b"contractmetav0".len())
+                .any(|w| w == b"contractmetav0"),
+            "stage2 wasm-contract missing contractmetav0 section"
+        );
+        assert!(
+            wc_bin.windows(5).any(|w| w == b"sha3="),
+            "stage2 wasm-contract missing SHA3-256 manifest"
+        );
+        if let Some(out) = run_wasm_in_node(&wc_bin, "console.log(e.main().toString());") {
+            assert_eq!(out.trim(), "42", "stage2 wasm-contract V8 mismatch");
+        }
+
+        let sbpf_bin = build_with_stage2(&chain_src, "solana-sbpf");
+        let sbpf_res = bpf::execute_solana_sbpf_elf(&sbpf_bin, &[], 1_400_000)
+            .expect("execute stage2 solana-sbpf");
+        assert_eq!(sbpf_res.return_code, 42);
+        assert!(sbpf_res.max_frame_bytes <= bpf::SOLANA_MAX_FRAME_BYTES);
+
+        let ebpf_bin = build_with_stage2(&chain_src, "ebpf");
+        let ebpf_res =
+            bpf::execute_linux_ebpf_obj(&ebpf_bin, &[], 500_000).expect("execute stage2 ebpf");
+        assert_eq!(ebpf_res.return_code, 42);
+        assert!(ebpf_res.max_frame_bytes <= bpf::LINUX_EBPF_MAX_STACK_BYTES);
+
+        let evm_bin = build_with_stage2(&chain_src, "evm");
+        assert_eq!(
+            evm::execute_evm_bytecode(&evm_bin, &[], 5_000_000)
+                .expect("execute stage2 evm main")
+                .return_code,
+            42
+        );
+        let evm_cd = evm::encode_evm_call("quote_add(int256)", &[35]);
+        assert_eq!(
+            evm::execute_evm_bytecode(&evm_bin, &evm_cd, 5_000_000)
+                .expect("execute stage2 evm Keccak-256 ABI selector")
+                .return_code,
+            42
+        );
+        assert!(evm::execute_evm_bytecode(&evm_bin, &[0xDE, 0xAD, 0xBE, 0xEF], 500_000).is_err());
+
+        // Targets 16..22: GPU, Quantum & ZK (`ptx`, `metal`, `spirv`, `wgsl`, `qasm3`, `qir`, `r1cs`)
+        let ptx_txt = String::from_utf8(build_with_stage2(&shader_src, "ptx")).unwrap();
+        assert!(ptx_txt.contains(".version 8.0") && ptx_txt.contains(".visible .entry saxpy"));
+
+        let metal_txt = String::from_utf8(build_with_stage2(&shader_src, "metal")).unwrap();
+        assert!(
+            metal_txt.contains("#include <metal_stdlib>")
+                && metal_txt.contains("kernel void saxpy")
+        );
+
+        let spv_bin = build_with_stage2(&shader_src, "spirv");
+        assert_eq!(spv_bin.len() % 4, 0);
+        assert_eq!(&spv_bin[0..4], &0x0723_0203u32.to_le_bytes());
+        assert_eq!(&spv_bin[4..8], &0x0001_0600u32.to_le_bytes());
+
+        let wgsl_txt = String::from_utf8(build_with_stage2(&shader_src, "wgsl")).unwrap();
+        assert!(wgsl_txt.contains("@compute @workgroup_size(64)") && wgsl_txt.contains("fn saxpy"));
+
+        let qasm_txt = String::from_utf8(build_with_stage2(&qpu_src, "qasm3")).unwrap();
+        assert!(
+            qasm_txt.contains("OPENQASM 3.0;")
+                && qasm_txt.contains("qubit[2] q;")
+                && qasm_txt.contains("h q[0];")
+                && qasm_txt.contains("cx q[0], q[1];")
+                && qasm_txt.contains("c[0] = measure q[0];")
+        );
+
+        let qir_txt = String::from_utf8(build_with_stage2(&qpu_src, "qir")).unwrap();
+        assert!(
+            qir_txt.contains("@__quantum__qis__h__body")
+                && qir_txt.contains("@__quantum__qis__cnot__body")
+                && qir_txt.contains("@__quantum__qis__mz__body")
+                && qir_txt.contains("\"required_num_qubits\"=\"2\"")
+        );
+
+        let r1cs_txt = String::from_utf8(build_with_stage2(&r1cs_src, "r1cs")).unwrap();
+        assert!(
+            r1cs_txt.contains("\"format\": \"apsis-r1cs-v1\"")
+                && r1cs_txt.contains("\"function\": \"circuit\"")
+                && r1cs_txt.contains("\"label\": \"mul\"")
+        );
+
+        // 5. Drive Tier-1 SI unit/frame/shape/linear/MVS/effect unifier & `omega`/`cc`/`grind`/`ghost calc` prover through `apsisc_stage2`!
+        let check_with_stage2 = |name: &str, src: &str| -> i64 {
+            let p = work_dir.join(format!("chk_{name}.apsis"));
+            std::fs::write(&p, src).unwrap();
+            let out = std::process::Command::new(&stage2_bin)
+                .arg("check")
+                .arg(&p)
+                .output()
+                .expect("stage2 check");
+            let txt = String::from_utf8_lossy(&out.stdout);
+            let lines: Vec<&str> = txt.trim().lines().collect();
+            if out.status.success() && lines == ["OK"] {
+                0
+            } else {
+                lines
+                    .last()
+                    .and_then(|s| s.parse::<i64>().ok())
+                    .unwrap_or(-1)
+            }
+        };
+
+        assert_eq!(
+            check_with_stage2(
+                "pos_full",
+                r#"import std.units
+import std.space
+@lemma
+fn sq_nonneg(k: i64) -> i64 ensures |r| r >= 0 { return k * k }
+@total
+fn sum_n(n: i64) -> i64 requires n >= 0 ensures |r| r >= 0 {
+    mut i := 0
+    mut acc := 0
+    while i < n invariant i >= 0 && i <= n && acc >= 0 decreases n - i {
+        acc += i
+        i += 1
+    }
+    ghost calc {
+        acc + 1
+        >= { acc >= 0 }
+        1
+    }
+    return acc
+}
+fn physics_pose(
+    d: f64[m],
+    t: f64[s],
+    p_cb: Pose[Camera -> Body, m],
+    p_bw: Pose[Body -> World, m],
+    pt_c: Point3[Camera, m],
+    a: Tensor[f32, 4, 8],
+    b: Tensor[f32, 8, 16],
+) -> f64[m / s] {
+    p_cw: Pose[Camera -> World, m] = p_bw * p_cb
+    _pw: Point3[World, m] = p_cw * pt_c
+    _c: Tensor[f32, 4, 16] = matmul(a, b)
+    return d / t
+}
+"#
+            ),
+            0
+        );
+        assert_eq!(
+            check_with_stage2(
+                "e0204",
+                "import std.units\nfn bad(d: f64[m], t: f64[s]) -> f64[m] { return d + t }\n"
+            ),
+            204
+        );
+        assert_eq!(
+            check_with_stage2(
+                "e0205",
+                "import std.units\nimport std.space\nfn bad(a: Pose[Camera -> Body, m], b: Pose[World -> Body, m]) -> Pose[Camera -> World, m] { return a * b }\n"
+            ),
+            205
+        );
+        assert_eq!(
+            check_with_stage2(
+                "e0211",
+                "fn bad(a: Tensor[f32, 4, 8], b: Tensor[f32, 9, 16]) -> Tensor[f32, 4, 16] { return matmul(a, b) }\n"
+            ),
+            211
+        );
+        assert_eq!(
+            check_with_stage2(
+                "e0302",
+                "linear type Coin = { v: i64 }\nfn leak() -> i64 { c := Coin { v: 10 }\n return 0 }\n"
+            ),
+            302
+        );
+        assert_eq!(
+            check_with_stage2(
+                "e0304",
+                "fn swap(inout a: i64, inout b: i64) { t := a; a = b; b = t }\nfn bad() { mut x := 1; swap(inout x, inout x) }\n"
+            ),
+            304
+        );
+        assert_eq!(
+            check_with_stage2(
+                "e0401",
+                "fn log() with !IO { print_i64(1) }\nfn pure_caller() -> i64 { log(); return 0 }\n"
+            ),
+            401
+        );
+        assert_eq!(
+            check_with_stage2(
+                "e0501",
+                "fn bad(x: i64) -> i64 requires x >= 0 ensures |r| r > x { return x }\n"
+            ),
+            501
+        );
+        assert_eq!(
+            check_with_stage2(
+                "e0506",
+                "fn bad(n: i64) -> i64 requires n >= 1 { mut i := 0\n while i < n invariant i < 0 { i += 1 }\n return i }\n"
+            ),
+            506
+        );
+        assert_eq!(
+            check_with_stage2(
+                "e0507",
+                "fn need_pos(x: i64) -> i64 requires x > 0 { return x }\n@total\nfn caller(y: i64) -> i64 { return need_pos(y) }\n"
+            ),
+            507
+        );
+        assert_eq!(
+            check_with_stage2(
+                "e0508",
+                "fn bad() -> i64 { xs := [10, 20, 30]\n return xs[3] }\n"
+            ),
+            508
+        );
+        assert_eq!(
+            check_with_stage2("e0509", "fn bad(x: i64) -> i64 { z := 0\n return x / z }\n"),
+            509
+        );
+        assert_eq!(
+            check_with_stage2(
+                "e0512",
+                "@total\nfn bad(n: i64) -> i64 requires n >= 0 { mut i := 0\n while i < n { i += 1 }\n return i }\n"
+            ),
+            512
+        );
+        assert_eq!(
+            check_with_stage2(
+                "e0519",
+                "fn bad(x: i64) -> i64 requires x >= 0 { ghost calc { x\n > { }\n x + 1 }\n return x }\n"
+            ),
+            519
+        );
+
+        // Deterministic target floating-point rejection (`E0433`) via pure-Apsis `apsisc_stage2`
+        let flt_p = work_dir.join("flt_reject.apsis");
+        std::fs::write(
+            &flt_p,
+            "fn main() -> i64 { x := 1.5 + 2.5\n return f64_to_i64(x) }\n",
+        )
+        .unwrap();
+        for det_t in ["solana-sbpf", "ebpf", "evm", "zkvm-rv64", "wasm-contract"] {
+            let out = std::process::Command::new(&stage2_bin)
+                .arg("build")
+                .arg(&flt_p)
+                .arg("--target")
+                .arg(det_t)
+                .arg("-o")
+                .arg(work_dir.join("flt_never.out"))
+                .output()
+                .expect("stage2 float reject");
+            assert!(!out.status.success());
+            let code = String::from_utf8_lossy(&out.stdout)
+                .trim()
+                .lines()
+                .last()
+                .and_then(|s| s.parse::<i64>().ok());
+            assert_eq!(code, Some(433), "expected E0433 on {det_t}");
+        }
+
+        let _ = std::fs::remove_dir_all(&work_dir);
     }
 
     #[test]
