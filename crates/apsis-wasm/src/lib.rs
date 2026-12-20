@@ -203,8 +203,9 @@ fn render_native_inspector(ir: &IrModule, has_main: bool) -> String {
                         "// Freestanding ARMv8-A 32-bit Instruction Words ({} bytes):",
                         raw.len()
                     );
-                    for (idx, chunk) in raw.chunks_exact(4).take(96).enumerate() {
-                        let w = u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
+                    let (words, _) = raw.as_chunks::<4>();
+                    for (idx, &word) in words.iter().take(96).enumerate() {
+                        let w = u32::from_le_bytes(word);
                         let _ = writeln!(&mut out, "  0x{:04x}:  0x{w:08x}", idx * 4);
                     }
                 }
