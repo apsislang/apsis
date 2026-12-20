@@ -272,7 +272,21 @@ fn compile_fn_x86_64(
 ) -> Result<(), String> {
     let regalloc = crate::regalloc::allocate_registers(f, &[3, 12, 13, 14, 15]);
     let saved_regs = regalloc.used_regs.len();
-    let k0 = saved_regs + (f.num_locals as usize) + f.ops.len();
+    let mut spill_map = vec![0u32; f.ops.len()];
+    let mut num_spills = 0usize;
+    for (idx, op) in f.ops.iter().enumerate() {
+        let vid = idx as ValueId;
+        if regalloc.reg_of(vid).is_none()
+            && !matches!(
+                op.opcode,
+                OpCode::Nop | OpCode::Jump | OpCode::BranchIf | OpCode::Ret | OpCode::RetVoid
+            )
+        {
+            spill_map[idx] = num_spills as u32;
+            num_spills += 1;
+        }
+    }
+    let k0 = saved_regs + (f.num_locals as usize) + num_spills;
     let arr_elems: usize = f.arrays.iter().map(Vec::len).sum();
     let mut arena_qwords: usize = 0;
     for op in &f.ops {
@@ -299,8 +313,9 @@ fn compile_fn_x86_64(
     let frame_bytes = (total_qwords * 8) as i32;
 
     let slot_disp = |s: u32| -> i32 { -(((saved_regs + (s as usize) + 1) * 8) as i32) };
-    let val_disp =
-        |v: ValueId| -> i32 { -(((saved_regs + ((f.num_locals + v) as usize) + 1) * 8) as i32) };
+    let val_disp = |v: ValueId| -> i32 {
+        -(((saved_regs + ((f.num_locals + spill_map[v as usize]) as usize) + 1) * 8) as i32)
+    };
     let mut arr_cursor = 0usize;
     let mut arena_cursor = arr_elems;
 

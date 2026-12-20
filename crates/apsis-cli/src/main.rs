@@ -93,7 +93,7 @@ fn print_usage() {
         "apsis 0.2.0 — Zero-LLVM Sovereign Compiler, LSP & Verifier (https://apsislang.org)\n\
          \n\
          USAGE:\n\
-         \x20 apsis check [file | dir]... [--lock]                      Verify MVS, linearity, SI units, Pose frames, WCET & contracts\n\
+         \x20 apsis check [file | dir]... [--lock] [--frozen]           Verify MVS, linearity, SI units, Pose frames, WCET & contracts (SHA3-256 lock)\n\
          \x20 apsis test [file | dir]...                                Execute `@test` functions across .apsis modules\n\
          \x20 apsis bench [file | dir]... [--iters N]                   Benchmark `@bench` functions (`ns/op` & throughput)\n\
          \x20 apsis fuzz [file | dir]... [--iters N]                    Fuzz `@fuzz` functions with edge-case + mutated inputs\n\
@@ -104,9 +104,9 @@ fn print_usage() {
          \x20 apsis replay <trace.apsislog> <file.apsis>                Deterministically replay & verify hash-chained flight log\n\
          \x20 apsis replay --verify <trace.apsislog>                    Verify SHA-256 hash chain integrity of a flight log standalone\n\
          \x20 apsis build <file.apsis> [-o <out>] [--target <target>] [--cert] [--prove-codegen] [--emit-header] Emit Zero-LLVM binary (`macos-arm64`, `ios-arm64`, `android-arm64`, `linux-arm64`, `linux-x86_64`, `windows-x86_64`, `linux-riscv64`, `freestanding-arm64`, `freestanding-riscv64`, `wasm32`, `wasip1`, `ptx`, `metal`, `spirv`, `wgsl`, `qasm3`, `qir`, `r1cs`) + optional `.apsiscert` & C/Swift/JNI `.h`\n\
-         \x20 apsis verify-codegen <file.apsis>                         Prove O3 byte-determinism & machine-code semantic equivalence across x86_64/ARM64/RV64 vs ApsisIR\n\
+         \x20 apsis verify-codegen <file.apsis>                         Prove O3 byte-determinism, stack bounds & multi-input @test/@fuzz ISA equivalence\n\
          \x20 apsis verify-cert <binary> <file.apsiscert>               Verify SHA3-256 Proof-Carrying Binary certificate offline\n\
-         \x20 apsis audit [file | dir]... [--json]                      Run static security, constant-time, enclave & envelope audit\n\
+         \x20 apsis audit [file | dir]... [--tcb] [--json]              Run static security, constant-time, enclave, envelope & TCB boundary audit\n\
          \x20 apsis bindgen <header.h> [-o <out.apsis>]                 Import C11 header declarations without Clang (`@import_c`)\n\
          \x20 apsis lift <file.c | binary> [-o <out.apsis>] [--verify]  Lift C11 or Mach-O/ELF64 binary to `.apsis` & prove equivalence against ApsisIR\n\
          \x20 apsis repair <file.apsis> [--apply]                       Counterexample-guided contract repair & `@synthesize` (auditable diff)\n\
@@ -242,10 +242,14 @@ fn cmd_watch(args: &[String]) -> ExitCode {
 
 fn cmd_check(args: &[String]) -> ExitCode {
     let mut use_lock = false;
+    let mut frozen = false;
     let mut paths = Vec::new();
     for a in args {
         if a == "--lock" {
             use_lock = true;
+        } else if a == "--frozen" {
+            use_lock = true;
+            frozen = true;
         } else {
             paths.push(PathBuf::from(a));
         }
@@ -280,10 +284,39 @@ fn cmd_check(args: &[String]) -> ExitCode {
     }
 
     let lock_path = Path::new("apsis.lock");
+    if frozen && !lock_path.exists() {
+        eprintln!(
+            "error: `--frozen` requires an existing `apsis.lock` proof cache (`apsis check --lock`)"
+        );
+        return ExitCode::FAILURE;
+    }
     let mut lock = if use_lock && lock_path.exists() {
-        fs::read_to_string(lock_path)
-            .map(|s| Lockfile::parse(&s))
-            .unwrap_or_default()
+        match fs::read_to_string(lock_path) {
+            Ok(s) => {
+                let parsed = Lockfile::parse(&s);
+                if !parsed.is_authentic() {
+                    if frozen {
+                        eprintln!(
+                            "error: `apsis.lock` failed SHA3-256 seal or compiler-version authenticity check (forged or stale proof cache rejected under `--frozen`)"
+                        );
+                        return ExitCode::FAILURE;
+                    }
+                    eprintln!(
+                        "warning: `apsis.lock` seal/version stale or tampered; re-verifying all modules from scratch"
+                    );
+                    Lockfile::new()
+                } else {
+                    parsed
+                }
+            }
+            Err(e) => {
+                if frozen {
+                    eprintln!("error: cannot read `apsis.lock` under `--frozen`: {e}");
+                    return ExitCode::FAILURE;
+                }
+                Lockfile::new()
+            }
+        }
     } else {
         Lockfile::new()
     };
@@ -411,13 +444,22 @@ fn cmd_check(args: &[String]) -> ExitCode {
         }
     }
 
+    if frozen && cache_hits != files.len() {
+        eprintln!(
+            "error: `--frozen` lockfile drift: {} of {} file(s) were missing or modified relative to `apsis.lock`",
+            files.len().saturating_sub(cache_hits),
+            files.len()
+        );
+        return ExitCode::FAILURE;
+    }
+
     let elapsed = t0.elapsed();
     if failed == 0 {
-        if use_lock {
+        if use_lock && !frozen {
             let _ = fs::write(lock_path, lock.serialize());
         }
         let cache_note = if use_lock {
-            format!(" ({cache_hits} lockfile cache hits)")
+            format!(" ({cache_hits} SHA3-256 lockfile hits)")
         } else {
             String::new()
         };
@@ -1031,8 +1073,248 @@ fn cmd_build(args: &[String]) -> ExitCode {
     ExitCode::SUCCESS
 }
 
-/// Proves O3 byte-for-byte determinism (`emit_1 == emit_2`) and machine-code semantic preservation
-/// across `ApsisIR` VM, `x86_64` ELF64, `ARM64` bare-metal, and `RV64IMFD`.
+/// Synthesizes a multi-input translation-validation harness `IrModule` calling all pure 0-arg
+/// `@test` functions and sweeping 16 deterministic boundary + SplitMix64 vectors across all
+/// eligible `@fuzz` functions (`1..=4` `i64`/`bool` params), returning `(tv_module, test_count, fuzz_vectors)`.
+fn synthesize_multi_input_tv_harness(
+    ir: &apsis_ir::IrModule,
+) -> Option<(apsis_ir::IrModule, usize, usize)> {
+    use apsis_ir::ir::{CallExtra, IrBlock};
+    use apsis_ir::{IrFunction, IrOp, IrType, OpCode};
+
+    let uses_host_io = |f: &IrFunction| -> bool {
+        f.ops.iter().any(|op| {
+            matches!(op.opcode, OpCode::EffectCall)
+                || (op.opcode == OpCode::Call && {
+                    let c = f.calls[op.a as usize].callee.as_str();
+                    c.starts_with("fs_")
+                        || matches!(c, "println" | "print_str" | "print_i64" | "sensor_read_f64")
+                })
+        })
+    };
+
+    let test_fns: Vec<String> = ir
+        .functions
+        .iter()
+        .filter(|f| {
+            f.is_test
+                && f.params.is_empty()
+                && matches!(f.ret_ty, IrType::Bool | IrType::I64)
+                && !uses_host_io(f)
+        })
+        .map(|f| f.name.clone())
+        .collect();
+
+    let fuzz_fns: Vec<(String, Vec<IrType>)> = ir
+        .functions
+        .iter()
+        .filter(|f| {
+            f.is_fuzz
+                && !f.params.is_empty()
+                && f.params.len() <= 4
+                && f.params
+                    .iter()
+                    .all(|(_, pt, is_io)| !*is_io && matches!(*pt, IrType::I64 | IrType::Bool))
+                && matches!(f.ret_ty, IrType::Bool | IrType::I64)
+                && !uses_host_io(f)
+        })
+        .map(|f| {
+            (
+                f.name.clone(),
+                f.params.iter().map(|(_, pt, _)| *pt).collect(),
+            )
+        })
+        .collect();
+
+    if test_fns.is_empty() && fuzz_fns.is_empty() {
+        return None;
+    }
+
+    let mut tv_mod = ir.clone();
+    tv_mod.functions.retain(|f| f.name != "main");
+
+    let mut ops = Vec::new();
+    let mut insts = Vec::new();
+    let mut int_pool = Vec::new();
+    let mut calls = Vec::new();
+
+    let push_op = |ops: &mut Vec<IrOp>, insts: &mut Vec<u32>, op: IrOp| -> u32 {
+        let vid = ops.len() as u32;
+        ops.push(op);
+        insts.push(vid);
+        vid
+    };
+    let push_int =
+        |ops: &mut Vec<IrOp>, insts: &mut Vec<u32>, pool: &mut Vec<i64>, val: i64| -> u32 {
+            let idx = pool.len() as u32;
+            pool.push(val);
+            push_op(
+                ops,
+                insts,
+                IrOp {
+                    opcode: OpCode::ConstInt,
+                    ty: IrType::I64,
+                    flags: 0,
+                    a: idx,
+                    b: 0,
+                },
+            )
+        };
+
+    let mut acc = push_int(&mut ops, &mut insts, &mut int_pool, 0x517C_C1B7);
+    let mul_k = push_int(&mut ops, &mut insts, &mut int_pool, 131);
+
+    for tname in &test_fns {
+        let cidx = calls.len() as u32;
+        calls.push(CallExtra {
+            callee: tname.clone(),
+            args: Vec::new(),
+            inout_slots: Vec::new(),
+        });
+        let rv = push_op(
+            &mut ops,
+            &mut insts,
+            IrOp {
+                opcode: OpCode::Call,
+                ty: IrType::I64,
+                flags: 0,
+                a: cidx,
+                b: 0,
+            },
+        );
+        let scaled = push_op(
+            &mut ops,
+            &mut insts,
+            IrOp {
+                opcode: OpCode::Mul,
+                ty: IrType::I64,
+                flags: 0,
+                a: acc,
+                b: mul_k,
+            },
+        );
+        acc = push_op(
+            &mut ops,
+            &mut insts,
+            IrOp {
+                opcode: OpCode::Add,
+                ty: IrType::I64,
+                flags: 0,
+                a: scaled,
+                b: rv,
+            },
+        );
+    }
+
+    let seeds: [i64; 16] = [0, 1, 2, 3, 4, 5, 7, 8, 10, 15, 16, 31, 42, 63, 100, 255];
+    let mut fuzz_vectors = 0usize;
+    let mut sm_state: u64 = 0x9E37_79B9_7F4A_7C15;
+    let mut next_sm = || -> i64 {
+        sm_state = sm_state.wrapping_add(0x9E37_79B9_7F4A_7C15);
+        let mut z = sm_state;
+        z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+        ((z ^ (z >> 31)) & 0xFF) as i64
+    };
+
+    for (fname, ptys) in &fuzz_fns {
+        for &base_s in &seeds {
+            let mut arg_vids = Vec::with_capacity(ptys.len());
+            for (pi, pty) in ptys.iter().enumerate() {
+                let raw = if pi == 0 { base_s } else { next_sm() };
+                let v = if *pty == IrType::Bool { raw & 1 } else { raw };
+                arg_vids.push(push_int(&mut ops, &mut insts, &mut int_pool, v));
+            }
+            let cidx = calls.len() as u32;
+            calls.push(CallExtra {
+                callee: fname.clone(),
+                args: arg_vids,
+                inout_slots: Vec::new(),
+            });
+            let rv = push_op(
+                &mut ops,
+                &mut insts,
+                IrOp {
+                    opcode: OpCode::Call,
+                    ty: IrType::I64,
+                    flags: 0,
+                    a: cidx,
+                    b: 0,
+                },
+            );
+            let scaled = push_op(
+                &mut ops,
+                &mut insts,
+                IrOp {
+                    opcode: OpCode::Mul,
+                    ty: IrType::I64,
+                    flags: 0,
+                    a: acc,
+                    b: mul_k,
+                },
+            );
+            acc = push_op(
+                &mut ops,
+                &mut insts,
+                IrOp {
+                    opcode: OpCode::Add,
+                    ty: IrType::I64,
+                    flags: 0,
+                    a: scaled,
+                    b: rv,
+                },
+            );
+            fuzz_vectors += 1;
+        }
+    }
+
+    let _ = push_op(
+        &mut ops,
+        &mut insts,
+        IrOp {
+            opcode: OpCode::Ret,
+            ty: IrType::I64,
+            flags: 0,
+            a: acc,
+            b: 0,
+        },
+    );
+
+    tv_mod.functions.push(IrFunction {
+        name: "main".to_string(),
+        is_shader: false,
+        is_test: false,
+        is_bench: false,
+        is_fuzz: false,
+        is_const: false,
+        max_stack_bytes: None,
+        crystallize_min_traces: None,
+        params: Vec::new(),
+        ret_ty: IrType::I64,
+        ops,
+        blocks: vec![IrBlock {
+            id: 0,
+            name: "entry".to_string(),
+            insts,
+        }],
+        int_pool,
+        float_pool: Vec::new(),
+        str_pool: Vec::new(),
+        calls,
+        branches: Vec::new(),
+        verifies: Vec::new(),
+        handlers: Vec::new(),
+        structs: Vec::new(),
+        arrays: Vec::new(),
+        num_locals: 0,
+    });
+
+    Some((tv_mod, test_fns.len(), fuzz_vectors))
+}
+
+/// Proves O3 byte-for-byte determinism (`emit_1 == emit_2`), backend call-graph stack bounds,
+/// and multi-input machine-code semantic preservation (`main` + `@test` + 16-vector `@fuzz` sweeps)
+/// across `ApsisIR` VM, `x86_64` ELF64/PE32+, `ARM64` bare-metal, and `RV64IMFD`.
 fn run_translation_validation(
     ir: &apsis_ir::IrModule,
     primary_target: Target,
@@ -1046,57 +1328,85 @@ fn run_translation_validation(
             second_bytes.len()
         ));
     }
+    let stack_map = apsis_codegen::compute_target_stack_usage(ir, primary_target)?;
+    let max_stack_seen = stack_map
+        .values()
+        .map(|&(_, trans)| if trans == usize::MAX { 0 } else { trans })
+        .max()
+        .unwrap_or(0);
 
     let has_i64_main = ir
         .functions
         .iter()
         .any(|f| f.name == "main" && f.params.is_empty() && f.ret_ty == apsis_ir::IrType::I64);
     let mut seal_buf = format!(
-        "apsis-tv-v1|{primary_target:?}|{}",
+        "apsis-tv-v2|{primary_target:?}|max_stack={max_stack_seen}|{}",
         apsis_core::sha3::sha3_256_hex(primary_bytes)
     );
 
-    if has_i64_main {
-        let mut vm = Vm::new(ir, Timeline::new_live());
+    let verify_ir_across_isas = |m: &apsis_ir::IrModule,
+                                 label: &str|
+     -> Result<(i64, String), String> {
+        let mut vm = Vm::new(m, Timeline::new_live());
         let vm_ret = match vm.call_fn("main", Vec::new()) {
             Ok((Val::Int(n), _)) => n,
-            Ok((other, _)) => return Err(format!("expected `i64` from `main`, got `{other:?}`")),
-            Err(e) => return Err(format!("ApsisIR VM trap: {e}")),
+            Ok((other, _)) => {
+                return Err(format!("expected `i64` from `{label}`, got `{other:?}`"))
+            }
+            Err(e) => return Err(format!("ApsisIR VM trap in `{label}`: {e}")),
         };
 
-        let x64_elf = emit_target_binary(ir, Target::LinuxX86_64)?;
-        if x64_elf != emit_target_binary(ir, Target::LinuxX86_64)? {
+        let x64_elf = emit_target_binary(m, Target::LinuxX86_64)?;
+        if x64_elf != emit_target_binary(m, Target::LinuxX86_64)? {
             return Err("non-deterministic x86_64 ELF64 emission".to_string());
         }
         let x64_ret =
             apsis_codegen::x86_64_emu::run_linux_x86_64_elf(&x64_elf, 5_000_000)?.exit_code;
 
-        let arm_bin = emit_target_binary(ir, Target::FreestandingArm64)?;
-        if arm_bin != emit_target_binary(ir, Target::FreestandingArm64)? {
+        let pe_bin = emit_target_binary(m, Target::WindowsX86_64)?;
+        let pe_ret =
+            apsis_codegen::x86_64_emu::run_windows_x86_64_pe(&pe_bin, 5_000_000)?.exit_code;
+
+        let arm_bin = emit_target_binary(m, Target::FreestandingArm64)?;
+        if arm_bin != emit_target_binary(m, Target::FreestandingArm64)? {
             return Err("non-deterministic ARM64 emission".to_string());
         }
         let arm_ret = apsis_codegen::arm64_emu::execute_freestanding_arm64(&arm_bin, 5_000_000)?;
 
-        let rv_bin = emit_target_binary(ir, Target::FreestandingRiscv64)?;
-        if rv_bin != emit_target_binary(ir, Target::FreestandingRiscv64)? {
+        let rv_bin = emit_target_binary(m, Target::FreestandingRiscv64)?;
+        if rv_bin != emit_target_binary(m, Target::FreestandingRiscv64)? {
             return Err("non-deterministic RV64IMFD emission".to_string());
         }
         let mut rv_cpu = apsis_codegen::rv64_emu::Rv64Emu::new(&rv_bin, 256 * 1024);
         let rv_ret = rv_cpu.run(5_000_000)?;
 
-        if arm_ret != vm_ret || rv_ret != vm_ret || (x64_ret & 0xFF) != (vm_ret & 0xFF) {
+        if arm_ret != vm_ret || rv_ret != vm_ret || x64_ret != vm_ret || pe_ret != vm_ret {
             return Err(format!(
-                "machine-code semantic mismatch vs ApsisIR: vm={vm_ret}, arm64={arm_ret}, rv64={rv_ret}, x86_64_exit8={}",
-                x64_ret & 0xFF
+                "machine-code semantic mismatch in `{label}` vs ApsisIR: vm={vm_ret}, arm64={arm_ret}, rv64={rv_ret}, linux_x64={x64_ret}, win_pe64={pe_ret}"
             ));
         }
 
-        seal_buf.push_str(&format!(
-            "|vm={vm_ret}|x64={}|arm64={}|rv64={}",
+        let sub_seal = format!(
+            "{label}={vm_ret}|x64={}|pe={}|arm64={}|rv64={}",
             apsis_core::sha3::sha3_256_hex(&x64_elf),
+            apsis_core::sha3::sha3_256_hex(&pe_bin),
             apsis_core::sha3::sha3_256_hex(&arm_bin),
             apsis_core::sha3::sha3_256_hex(&rv_bin),
-        ));
+        );
+        Ok((vm_ret, sub_seal))
+    };
+
+    if has_i64_main {
+        let (_, sub) = verify_ir_across_isas(ir, "main")?;
+        seal_buf.push('|');
+        seal_buf.push_str(&sub);
+    }
+
+    if let Some((tv_ir, n_tests, n_fuzz)) = synthesize_multi_input_tv_harness(ir) {
+        let (_, sub) =
+            verify_ir_across_isas(&tv_ir, &format!("multi_tv(tests={n_tests},fuzz={n_fuzz})"))?;
+        seal_buf.push('|');
+        seal_buf.push_str(&sub);
     }
 
     Ok(apsis_core::sha3::sha3_256_hex(seal_buf.as_bytes()))
@@ -1136,9 +1446,20 @@ fn cmd_verify_codegen(args: &[String]) -> ExitCode {
     match run_translation_validation(&ir, host, &primary_bytes) {
         Ok(seal) => {
             let ms = t0.elapsed().as_secs_f64() * 1000.0;
+            let (n_tests, n_fuzz) = synthesize_multi_input_tv_harness(&ir)
+                .map(|(_, t, fz)| (t, fz))
+                .unwrap_or((0, 0));
+            let peak_stack = apsis_codegen::compute_target_stack_usage(&ir, host)
+                .ok()
+                .and_then(|m| {
+                    m.values()
+                        .map(|&(_, tr)| if tr == usize::MAX { 0 } else { tr })
+                        .max()
+                })
+                .unwrap_or(0);
             println!(
-                "\x1b[1;32m✓ Proven End-to-End Codegen Equivalence & O3 Byte-Determinism\x1b[0m (`{path}`, {} fns, {} contracts) in {:.2} ms\n  targets:  {host:?}, LinuxX86_64, FreestandingArm64, FreestandingRiscv64\n  sha3-256: {seal}",
-                summary.functions, summary.contracts_verified, ms
+                "\x1b[1;32m✓ Proven End-to-End Codegen Equivalence, Stack Bounds & O3 Byte-Determinism\x1b[0m (`{path}`, {} fns, {} contracts, {} @test, {} @fuzz vectors, peak stack {} B) in {:.2} ms\n  targets:  {host:?}, LinuxX86_64, WindowsX86_64, FreestandingArm64, FreestandingRiscv64\n  sha3-256: {seal}",
+                summary.functions, summary.contracts_verified, n_tests, n_fuzz, peak_stack, ms
             );
             ExitCode::SUCCESS
         }
@@ -1322,12 +1643,230 @@ fn cmd_verify_cert(args: &[String]) -> ExitCode {
     }
 }
 
+#[derive(Default)]
+struct TcbBoundaryStats {
+    total_fns: usize,
+    import_c_decls: usize,
+    unsafe_mmio_fns: usize,
+    declassify_sites: usize,
+    sanitize_sites: usize,
+    verify_or_gates: usize,
+    proof_holes: usize,
+}
+
+fn scan_tcb_expr(e: &apsis_core::ast::Expr, stats: &mut TcbBoundaryStats) {
+    use apsis_core::ast::Expr;
+    match e {
+        Expr::MethodCall {
+            receiver,
+            method,
+            args,
+            ..
+        } => {
+            match method.as_str() {
+                "declassify" => stats.declassify_sites += 1,
+                "sanitize" | "sanitize_with" => stats.sanitize_sites += 1,
+                "verify_or" | "verify" => stats.verify_or_gates += 1,
+                _ => {}
+            }
+            scan_tcb_expr(receiver, stats);
+            for a in args {
+                scan_tcb_expr(&a.expr, stats);
+            }
+        }
+        Expr::Call { callee, args, .. } => {
+            if let Expr::Path { segments, .. } = callee.as_ref() {
+                if let Some(last) = segments.last().map(String::as_str) {
+                    match last {
+                        "proof_hole" => stats.proof_holes += 1,
+                        "declassify" => stats.declassify_sites += 1,
+                        "sanitize" | "sanitize_with" => stats.sanitize_sites += 1,
+                        "verify_or" => stats.verify_or_gates += 1,
+                        _ => {}
+                    }
+                }
+            }
+            scan_tcb_expr(callee, stats);
+            for a in args {
+                scan_tcb_expr(&a.expr, stats);
+            }
+        }
+        Expr::Binary { lhs, rhs, .. } => {
+            scan_tcb_expr(lhs, stats);
+            scan_tcb_expr(rhs, stats);
+        }
+        Expr::UnaryNeg { inner, .. } | Expr::UnaryNot { inner, .. } | Expr::Try { inner, .. } => {
+            scan_tcb_expr(inner, stats)
+        }
+        Expr::IfExpr {
+            cond,
+            then_expr,
+            else_expr,
+            ..
+        } => {
+            scan_tcb_expr(cond, stats);
+            scan_tcb_expr(then_expr, stats);
+            scan_tcb_expr(else_expr, stats);
+        }
+        Expr::Index {
+            receiver, index, ..
+        } => {
+            scan_tcb_expr(receiver, stats);
+            scan_tcb_expr(index, stats);
+        }
+        Expr::MultiIndex {
+            receiver, indices, ..
+        } => {
+            scan_tcb_expr(receiver, stats);
+            for ix in indices {
+                scan_tcb_expr(ix, stats);
+            }
+        }
+        Expr::Slice {
+            receiver,
+            start,
+            end,
+            ..
+        } => {
+            scan_tcb_expr(receiver, stats);
+            scan_tcb_expr(start, stats);
+            scan_tcb_expr(end, stats);
+        }
+        Expr::StructInit { fields, base, .. } => {
+            if let Some(b) = base {
+                scan_tcb_expr(b, stats);
+            }
+            for (_, fe) in fields {
+                scan_tcb_expr(fe, stats);
+            }
+        }
+        Expr::ArrayLit { elements, .. } | Expr::Tuple { elements, .. } => {
+            for el in elements {
+                scan_tcb_expr(el, stats);
+            }
+        }
+        Expr::Closure { body, .. } => scan_tcb_expr(body, stats),
+        _ => {}
+    }
+}
+
+fn scan_tcb_stmts(stmts: &[apsis_core::ast::Stmt], stats: &mut TcbBoundaryStats) {
+    use apsis_core::ast::Stmt;
+    for st in stmts {
+        match st {
+            Stmt::Let { init, .. } | Stmt::TupleLet { init, .. } | Stmt::ArrayLet { init, .. } => {
+                scan_tcb_expr(init, stats);
+            }
+            Stmt::Assign { value, .. } => scan_tcb_expr(value, stats),
+            Stmt::IndexAssign { index, value, .. } => {
+                scan_tcb_expr(index, stats);
+                scan_tcb_expr(value, stats);
+            }
+            Stmt::MultiIndexAssign { indices, value, .. } => {
+                for ix in indices {
+                    scan_tcb_expr(ix, stats);
+                }
+                scan_tcb_expr(value, stats);
+            }
+            Stmt::If {
+                cond,
+                then_body,
+                else_body,
+                ..
+            } => {
+                scan_tcb_expr(cond, stats);
+                scan_tcb_stmts(then_body, stats);
+                scan_tcb_stmts(else_body, stats);
+            }
+            Stmt::Guard {
+                cond, else_body, ..
+            } => {
+                scan_tcb_expr(cond, stats);
+                scan_tcb_stmts(else_body, stats);
+            }
+            Stmt::While { body, cond, .. } => {
+                scan_tcb_expr(cond, stats);
+                scan_tcb_stmts(body, stats);
+            }
+            Stmt::ForRange {
+                start, end, body, ..
+            } => {
+                scan_tcb_expr(start, stats);
+                scan_tcb_expr(end, stats);
+                scan_tcb_stmts(body, stats);
+            }
+            Stmt::ForIn { iter, body, .. } => {
+                scan_tcb_expr(iter, stats);
+                scan_tcb_stmts(body, stats);
+            }
+            Stmt::Match {
+                scrutinee, arms, ..
+            } => {
+                scan_tcb_expr(scrutinee, stats);
+                for arm in arms {
+                    if let Some(g) = &arm.guard {
+                        scan_tcb_expr(g, stats);
+                    }
+                    scan_tcb_stmts(&arm.body, stats);
+                }
+            }
+            Stmt::Return { expr: Some(e), .. }
+            | Stmt::Expr { expr: e, .. }
+            | Stmt::Defer { expr: e, .. }
+            | Stmt::ErrDefer { expr: e, .. }
+            | Stmt::OkDefer { expr: e, .. } => scan_tcb_expr(e, stats),
+            Stmt::GhostBlock { body, .. } => scan_tcb_stmts(body, stats),
+            _ => {}
+        }
+    }
+}
+
+fn collect_module_tcb(ast: &apsis_core::ast::Module) -> TcbBoundaryStats {
+    let mut stats = TcbBoundaryStats::default();
+    for a in &ast.attrs {
+        if a.name == "import_c" {
+            stats.import_c_decls += 1;
+        }
+    }
+    let mut visit_fn = |fd: &apsis_core::ast::FnDecl| {
+        if fd.attrs.iter().any(|a| a.name == "total") {
+            stats.total_fns += 1;
+        }
+        if fd.attrs.iter().any(|a| a.name == "import_c") {
+            stats.import_c_decls += 1;
+        }
+        if fd
+            .effects
+            .iter()
+            .any(|e| matches!(e.as_str(), "Unsafe" | "MMIO"))
+        {
+            stats.unsafe_mmio_fns += 1;
+        }
+        scan_tcb_stmts(&fd.body, &mut stats);
+    };
+    for item in &ast.items {
+        match item {
+            apsis_core::ast::Item::FnDecl(fd) => visit_fn(fd),
+            apsis_core::ast::Item::ImplDecl { methods, .. } => {
+                for m in methods {
+                    visit_fn(m);
+                }
+            }
+            _ => {}
+        }
+    }
+    stats
+}
+
 fn cmd_audit(args: &[String]) -> ExitCode {
     let mut json_mode = false;
+    let mut tcb_mode = false;
     let mut targets = Vec::new();
     for a in args {
         if a == "--json" {
             json_mode = true;
+        } else if a == "--tcb" {
+            tcb_mode = true;
         } else {
             targets.push(PathBuf::from(a));
         }
@@ -1412,6 +1951,7 @@ fn cmd_audit(args: &[String]) -> ExitCode {
                         }
                     }
                 }
+                let tcb = collect_module_tcb(&ast);
                 let prof_s = if profiles.is_empty() {
                     "standard".to_string()
                 } else {
@@ -1419,18 +1959,39 @@ fn cmd_audit(args: &[String]) -> ExitCode {
                 };
                 if json_mode {
                     json_entries.push(format!(
-                        "  {{\"file\": \"{display}\", \"status\": \"pass\", \"profiles\": \"{prof_s}\", \"enclaves\": {enclaves}, \"envelopes\": {envelopes}, \"secret_fns\": {secret_fns}, \"ghost_fns\": {ghost_fns}, \"soa_types\": {soa_types}, \"shard_fns\": {shard_fns}, \"contracts\": {}, \"merkle_root\": \"{}\"}}",
-                        summary.contracts_verified, snap.root_hash
+                        "  {{\"file\": \"{display}\", \"status\": \"pass\", \"profiles\": \"{prof_s}\", \"enclaves\": {enclaves}, \"envelopes\": {envelopes}, \"secret_fns\": {secret_fns}, \"ghost_fns\": {ghost_fns}, \"total_fns\": {}, \"soa_types\": {soa_types}, \"shard_fns\": {shard_fns}, \"contracts\": {}, \"tcb\": {{\"import_c\": {}, \"unsafe_mmio\": {}, \"declassify\": {}, \"sanitize\": {}, \"verify_or\": {}, \"proof_holes\": {}}}, \"merkle_root\": \"{}\"}}",
+                        tcb.total_fns,
+                        summary.contracts_verified,
+                        tcb.import_c_decls,
+                        tcb.unsafe_mmio_fns,
+                        tcb.declassify_sites,
+                        tcb.sanitize_sites,
+                        tcb.verify_or_gates,
+                        tcb.proof_holes,
+                        snap.root_hash
                     ));
+                } else if tcb_mode {
+                    println!(
+                        "  \x1b[1;32mPASS\x1b[0m {:<40} @total={} c_ffi={} !Unsafe/!MMIO={} declassify={} sanitize={} verify_or={} holes={}",
+                        display,
+                        tcb.total_fns,
+                        tcb.import_c_decls,
+                        tcb.unsafe_mmio_fns,
+                        tcb.declassify_sites,
+                        tcb.sanitize_sites,
+                        tcb.verify_or_gates,
+                        tcb.proof_holes
+                    );
                 } else {
                     println!(
-                        "  \x1b[1;32mPASS\x1b[0m {:<40} profile={:<12} enclave={} env={} ct={} ghost={} root={}",
+                        "  \x1b[1;32mPASS\x1b[0m {:<40} profile={:<12} enclave={} env={} ct={} ghost={} @total={} root={}",
                         display,
                         prof_s,
                         enclaves,
                         envelopes,
                         secret_fns,
                         ghost_fns,
+                        tcb.total_fns,
                         &snap.root_hash[..12]
                     );
                 }

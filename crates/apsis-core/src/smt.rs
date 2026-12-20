@@ -21,10 +21,12 @@ pub struct RefinementCtx {
     pub const_vals: BTreeMap<String, f64>,
     pub type_invariants: BTreeMap<String, Vec<Expr>>,
     pub struct_field_names: BTreeMap<String, Vec<String>>,
+    pub struct_field_types: BTreeMap<String, Vec<(String, TypeExpr)>>,
     pub unit_enums: BTreeMap<String, Vec<String>>,
     pub fn_requires: BTreeMap<String, (Vec<String>, Vec<Expr>)>,
     pub fn_lemmas: BTreeMap<String, (Vec<String>, Vec<Expr>)>,
     pub inout_first_methods: std::collections::BTreeSet<String>,
+    pub total_fns: std::collections::BTreeSet<String>,
 }
 
 impl RefinementCtx {
@@ -62,6 +64,13 @@ impl RefinementCtx {
                             ctx.struct_field_names.insert(
                                 name.clone(),
                                 fields.iter().map(|f| f.name.clone()).collect(),
+                            );
+                            ctx.struct_field_types.insert(
+                                name.clone(),
+                                fields
+                                    .iter()
+                                    .map(|f| (f.name.clone(), f.ty.clone()))
+                                    .collect(),
                             );
                         }
                     }
@@ -101,6 +110,9 @@ impl RefinementCtx {
     }
 
     fn register_fn(&mut self, f: &FnDecl) {
+        if f.attrs.iter().any(|a| a.name == "total") {
+            self.total_fns.insert(f.name.clone());
+        }
         if f.params.first().is_some_and(|p| p.mode == ParamMode::Inout) {
             self.inout_first_methods.insert(f.name.clone());
         }
@@ -323,6 +335,18 @@ pub fn verify_fn_contracts_with_ctx(
                     }
                     None => {}
                 }
+            }
+            if f.attrs.iter().any(|a| a.name == "total") {
+                let span = f.ensures.first().map(|e| e.span()).unwrap_or(f.span);
+                diagnostics.push(Diagnostic::error(
+                    "E0501",
+                    format!(
+                        "`@total` function `{}` requires a constructive proof of all `ensures` postconditions (could not be discharged by `omega`/`grind`/`cc` or interval analysis)",
+                        f.name
+                    ),
+                    span,
+                ));
+                return;
             }
         }
     }
@@ -796,6 +820,62 @@ fn discharge_omega_grind_cc(f: &FnDecl, ctx: &RefinementCtx) -> bool {
             if hi.is_finite() {
                 base_edges.push((z, u, -(hi.floor() as i64)));
             }
+        } else if let Some(info) = int_type_info(&p.ty.name) {
+            let u = omega_var_idx(&p.name, &mut vars);
+            if info.min == 0 {
+                base_edges.push((u, 0, 0));
+            }
+            if info.bits < 63 {
+                base_edges.push((u, 0, info.min as i64));
+                base_edges.push((0, u, -(info.max as i64)));
+            }
+        }
+        if p.ty.name == "Array" && p.ty.args.len() >= 2 {
+            if let Some(n) = ctx.eval_type_arg_const(&p.ty.args[1]) {
+                if n >= 0 {
+                    let pv = omega_var_idx(&p.name, &mut vars);
+                    let len_key = format!("$cc:len({pv})");
+                    let lv = omega_var_idx(&len_key, &mut vars);
+                    call_terms.push(("len".to_string(), vec![pv], lv));
+                    base_edges.push((lv, 0, n));
+                    base_edges.push((0, lv, -n));
+                }
+            }
+        }
+        if let Some(sfields) = ctx.struct_field_types.get(&p.ty.name) {
+            for (fname, fty) in sfields {
+                let fpath = format!("{}.{fname}", p.name);
+                if let Some((lo, hi)) = ctx.resolve_type_range(fty) {
+                    let fu = omega_var_idx(&fpath, &mut vars);
+                    if lo.is_finite() {
+                        base_edges.push((fu, 0, lo.ceil() as i64));
+                    }
+                    if hi.is_finite() {
+                        base_edges.push((0, fu, -(hi.floor() as i64)));
+                    }
+                } else if let Some(info) = int_type_info(&fty.name) {
+                    let fu = omega_var_idx(&fpath, &mut vars);
+                    if info.min == 0 {
+                        base_edges.push((fu, 0, 0));
+                    }
+                    if info.bits < 63 {
+                        base_edges.push((fu, 0, info.min as i64));
+                        base_edges.push((0, fu, -(info.max as i64)));
+                    }
+                }
+                if fty.name == "Array" && fty.args.len() >= 2 {
+                    if let Some(n) = ctx.eval_type_arg_const(&fty.args[1]) {
+                        if n >= 0 {
+                            let fv = omega_var_idx(&fpath, &mut vars);
+                            let len_key = format!("$cc:len({fv})");
+                            let lv = omega_var_idx(&len_key, &mut vars);
+                            call_terms.push(("len".to_string(), vec![fv], lv));
+                            base_edges.push((lv, 0, n));
+                            base_edges.push((0, lv, -n));
+                        }
+                    }
+                }
+            }
         }
     }
     for req in &f.requires {
@@ -857,6 +937,64 @@ fn omega_term_offset(
             }
             None
         }
+        Expr::Index {
+            receiver, index, ..
+        } => {
+            let (rv, roff) = omega_term_offset(receiver, vars, call_terms)?;
+            if roff != 0 {
+                return None;
+            }
+            let (iv_base, ioff) = omega_term_offset(index, vars, call_terms)?;
+            let iv = if ioff == 0 && iv_base != 0 {
+                iv_base
+            } else {
+                omega_var_idx(&format!("$idx_off:{iv_base}+{ioff}"), vars)
+            };
+            let key = format!("$cc:__idx({rv},{iv})");
+            let term_idx = omega_var_idx(&key, vars);
+            if !call_terms.iter().any(|(_, _, ti)| *ti == term_idx) {
+                call_terms.push(("__idx".to_string(), vec![rv, iv], term_idx));
+            }
+            Some((term_idx, 0))
+        }
+        Expr::MethodCall {
+            receiver,
+            method,
+            args,
+            ..
+        } => {
+            if method == "len" && args.is_empty() {
+                let (rv, roff) = omega_term_offset(receiver, vars, call_terms)?;
+                if roff != 0 {
+                    return None;
+                }
+                let key = format!("$cc:len({rv})");
+                let term_idx = omega_var_idx(&key, vars);
+                if !call_terms.iter().any(|(_, _, ti)| *ti == term_idx) {
+                    call_terms.push(("len".to_string(), vec![rv], term_idx));
+                }
+                return Some((term_idx, 0));
+            }
+            if method == "at" && args.len() == 1 {
+                let (rv, roff) = omega_term_offset(receiver, vars, call_terms)?;
+                if roff != 0 {
+                    return None;
+                }
+                let (iv_base, ioff) = omega_term_offset(&args[0].expr, vars, call_terms)?;
+                let iv = if ioff == 0 && iv_base != 0 {
+                    iv_base
+                } else {
+                    omega_var_idx(&format!("$idx_off:{iv_base}+{ioff}"), vars)
+                };
+                let key = format!("$cc:__idx({rv},{iv})");
+                let term_idx = omega_var_idx(&key, vars);
+                if !call_terms.iter().any(|(_, _, ti)| *ti == term_idx) {
+                    call_terms.push(("__idx".to_string(), vec![rv, iv], term_idx));
+                }
+                return Some((term_idx, 0));
+            }
+            None
+        }
         Expr::Call { callee, args, .. } => {
             if let Expr::Path { segments, .. } = callee.as_ref() {
                 if segments.len() == 1 {
@@ -899,18 +1037,32 @@ fn omega_term_offset(
         }
         Expr::Binary { op, lhs, rhs, .. } => match op {
             BinOp::Add => {
-                if let (Some((u, c1)), Some((0, c2))) = (
-                    omega_term_offset(lhs, vars, call_terms),
-                    omega_term_offset(rhs, vars, call_terms),
-                ) {
-                    Some((u, c1.saturating_add(c2)))
-                } else if let (Some((0, c1)), Some((u, c2))) = (
-                    omega_term_offset(lhs, vars, call_terms),
-                    omega_term_offset(rhs, vars, call_terms),
-                ) {
-                    Some((u, c1.saturating_add(c2)))
-                } else {
-                    None
+                let l = omega_term_offset(lhs, vars, call_terms);
+                let r = omega_term_offset(rhs, vars, call_terms);
+                match (l, r) {
+                    (Some((u, c1)), Some((0, c2))) | (Some((0, c1)), Some((u, c2))) => {
+                        Some((u, c1.saturating_add(c2)))
+                    }
+                    (Some((u1, c1)), Some((u2, c2))) => {
+                        let (lo_u, hi_u) = if u1 <= u2 { (u1, u2) } else { (u2, u1) };
+                        let key = format!("$cc:__add({lo_u},{hi_u})");
+                        let term_idx = omega_var_idx(&key, vars);
+                        if !call_terms
+                            .iter()
+                            .any(|(f, a, ti)| *ti == term_idx && f == "__add" && *a == vec![u1, u2])
+                        {
+                            call_terms.push(("__add".to_string(), vec![u1, u2], term_idx));
+                        }
+                        if u1 != u2
+                            && !call_terms.iter().any(|(f, a, ti)| {
+                                *ti == term_idx && f == "__add" && *a == vec![u2, u1]
+                            })
+                        {
+                            call_terms.push(("__add".to_string(), vec![u2, u1], term_idx));
+                        }
+                        Some((term_idx, c1.saturating_add(c2)))
+                    }
+                    _ => None,
                 }
             }
             BinOp::Sub => {
@@ -2190,13 +2342,83 @@ fn check_interval_contracts(f: &FnDecl, ctx: &RefinementCtx) -> IntervalVerdict 
     }
 }
 
+fn insert_rel_diff_bound(env: &mut BTreeMap<String, Interval>, u: &str, v: &str, min_diff: i64) {
+    let key = format!("__rel__{u}__{v}");
+    let d = min_diff as f64;
+    let next = match env.get(&key).copied() {
+        Some(prev) => Interval {
+            lo: prev.lo.max(d),
+            hi: f64::INFINITY,
+        },
+        None => Interval {
+            lo: d,
+            hi: f64::INFINITY,
+        },
+    };
+    env.insert(key, next);
+}
+
+fn clear_rel_bounds_for(env: &mut BTreeMap<String, Interval>, var: &str) {
+    let p1 = format!("__rel__{var}__");
+    let s1 = format!("__{var}");
+    env.retain(|k, _| {
+        if !k.starts_with("__rel__") {
+            return true;
+        }
+        !(k.starts_with(&p1) || k.ends_with(&s1))
+    });
+}
+
+fn extract_rel_var_key(expr: &Expr) -> Option<String> {
+    match expr {
+        Expr::Path { segments, .. } if !segments.is_empty() && segments.len() <= 2 => {
+            Some(segments.join("."))
+        }
+        Expr::Call { callee, args, .. } if args.len() == 1 => {
+            if let Expr::Path { segments, .. } = callee.as_ref() {
+                if segments.len() == 1 && segments[0] == "len" {
+                    if let Expr::Path { segments: aseg, .. } = &args[0].expr {
+                        if !aseg.is_empty() && aseg.len() <= 2 {
+                            return Some(format!("$len:{}", aseg.join(".")));
+                        }
+                    }
+                }
+            }
+            None
+        }
+        Expr::MethodCall {
+            receiver,
+            method,
+            args,
+            ..
+        } if method == "len" && args.is_empty() => {
+            if let Expr::Path { segments: aseg, .. } = receiver.as_ref() {
+                if !aseg.is_empty() && aseg.len() <= 2 {
+                    return Some(format!("$len:{}", aseg.join(".")));
+                }
+            }
+            None
+        }
+        _ => None,
+    }
+}
+
 fn refine_interval_env(expr: &Expr, truth: bool, env: &mut BTreeMap<String, Interval>) {
+    if let Expr::UnaryNot { inner, .. } = expr {
+        refine_interval_env(inner, !truth, env);
+        return;
+    }
     let Expr::Binary { op, lhs, rhs, .. } = expr else {
         return;
     };
     if *op == BinOp::And && truth {
         refine_interval_env(lhs, true, env);
         refine_interval_env(rhs, true, env);
+        return;
+    }
+    if *op == BinOp::Or && !truth {
+        refine_interval_env(lhs, false, env);
+        refine_interval_env(rhs, false, env);
         return;
     }
     let eff_op = if truth {
@@ -2213,9 +2435,24 @@ fn refine_interval_env(expr: &Expr, truth: bool, env: &mut BTreeMap<String, Inte
         }
     };
 
+    if let (Some(lk), Some(rk)) = (extract_rel_var_key(lhs), extract_rel_var_key(rhs)) {
+        match eff_op {
+            BinOp::GtEq => insert_rel_diff_bound(env, &lk, &rk, 0),
+            BinOp::Gt => insert_rel_diff_bound(env, &lk, &rk, 1),
+            BinOp::LtEq => insert_rel_diff_bound(env, &rk, &lk, 0),
+            BinOp::Lt => insert_rel_diff_bound(env, &rk, &lk, 1),
+            BinOp::Eq => {
+                insert_rel_diff_bound(env, &lk, &rk, 0);
+                insert_rel_diff_bound(env, &rk, &lk, 0);
+            }
+            _ => {}
+        }
+    }
+
     if let (Expr::Path { segments, .. }, Some(c)) = (lhs.as_ref(), eval_const_f64(rhs)) {
-        if segments.len() == 1 {
-            let cur = env.get(&segments[0]).copied().unwrap_or_else(Interval::top);
+        if !segments.is_empty() && segments.len() <= 2 {
+            let key = segments.join(".");
+            let cur = env.get(&key).copied().unwrap_or_else(Interval::top);
             let next = match eff_op {
                 BinOp::GtEq | BinOp::Gt => cur.meet(Interval {
                     lo: c,
@@ -2228,11 +2465,12 @@ fn refine_interval_env(expr: &Expr, truth: bool, env: &mut BTreeMap<String, Inte
                 BinOp::Eq => cur.meet(Interval::point(c)),
                 _ => cur,
             };
-            env.insert(segments[0].clone(), next);
+            env.insert(key, next);
         }
     } else if let (Some(c), Expr::Path { segments, .. }) = (eval_const_f64(lhs), rhs.as_ref()) {
-        if segments.len() == 1 {
-            let cur = env.get(&segments[0]).copied().unwrap_or_else(Interval::top);
+        if !segments.is_empty() && segments.len() <= 2 {
+            let key = segments.join(".");
+            let cur = env.get(&key).copied().unwrap_or_else(Interval::top);
             let next = match eff_op {
                 BinOp::LtEq | BinOp::Lt => cur.meet(Interval {
                     lo: c,
@@ -2245,7 +2483,65 @@ fn refine_interval_env(expr: &Expr, truth: bool, env: &mut BTreeMap<String, Inte
                 BinOp::Eq => cur.meet(Interval::point(c)),
                 _ => cur,
             };
-            env.insert(segments[0].clone(), next);
+            env.insert(key, next);
+        }
+    } else if let Expr::Path { segments, .. } = lhs.as_ref() {
+        if !segments.is_empty() && segments.len() <= 2 {
+            if let Some(riv) = eval_expr_interval(rhs, env) {
+                let key = segments.join(".");
+                let is_int = env.contains_key(&format!("__int_var__{key}"));
+                let cur = env.get(&key).copied().unwrap_or_else(Interval::top);
+                let next = match eff_op {
+                    BinOp::GtEq if riv.lo.is_finite() => cur.meet(Interval {
+                        lo: riv.lo,
+                        hi: f64::INFINITY,
+                    }),
+                    BinOp::Gt if riv.lo.is_finite() => cur.meet(Interval {
+                        lo: if is_int { riv.lo + 1.0 } else { riv.lo },
+                        hi: f64::INFINITY,
+                    }),
+                    BinOp::LtEq if riv.hi.is_finite() => cur.meet(Interval {
+                        lo: f64::NEG_INFINITY,
+                        hi: riv.hi,
+                    }),
+                    BinOp::Lt if riv.hi.is_finite() => cur.meet(Interval {
+                        lo: f64::NEG_INFINITY,
+                        hi: if is_int { riv.hi - 1.0 } else { riv.hi },
+                    }),
+                    BinOp::Eq => cur.meet(riv),
+                    _ => cur,
+                };
+                env.insert(key, next);
+            }
+        }
+    } else if let Expr::Path { segments, .. } = rhs.as_ref() {
+        if !segments.is_empty() && segments.len() <= 2 {
+            if let Some(liv) = eval_expr_interval(lhs, env) {
+                let key = segments.join(".");
+                let is_int = env.contains_key(&format!("__int_var__{key}"));
+                let cur = env.get(&key).copied().unwrap_or_else(Interval::top);
+                let next = match eff_op {
+                    BinOp::LtEq if liv.lo.is_finite() => cur.meet(Interval {
+                        lo: liv.lo,
+                        hi: f64::INFINITY,
+                    }),
+                    BinOp::Lt if liv.lo.is_finite() => cur.meet(Interval {
+                        lo: if is_int { liv.lo + 1.0 } else { liv.lo },
+                        hi: f64::INFINITY,
+                    }),
+                    BinOp::GtEq if liv.hi.is_finite() => cur.meet(Interval {
+                        lo: f64::NEG_INFINITY,
+                        hi: liv.hi,
+                    }),
+                    BinOp::Gt if liv.hi.is_finite() => cur.meet(Interval {
+                        lo: f64::NEG_INFINITY,
+                        hi: if is_int { liv.hi - 1.0 } else { liv.hi },
+                    }),
+                    BinOp::Eq => cur.meet(liv),
+                    _ => cur,
+                };
+                env.insert(key, next);
+            }
         }
     }
 }
@@ -2267,6 +2563,7 @@ fn eval_stmts_interval(
             } => {
                 let rhs = eval_expr_interval_inner(value, env, ctx)?;
                 let cur = env.get(target).copied().unwrap_or_else(Interval::top);
+                clear_rel_bounds_for(env, target);
                 let next = match op {
                     AssignOp::Assign => rhs,
                     AssignOp::AddAssign => cur.add(rhs),
@@ -2422,8 +2719,8 @@ fn eval_expr_interval_inner(
         } => {
             if args.is_empty() {
                 if let Expr::Path { segments, .. } = receiver.as_ref() {
-                    if segments.len() == 1 {
-                        let rname = &segments[0];
+                    if !segments.is_empty() && segments.len() <= 2 {
+                        let rname = segments.join(".");
                         match method.as_str() {
                             "len" => {
                                 if let Some(iv) = env.get(&format!("__bvec_len__{rname}")).copied()
@@ -2707,12 +3004,14 @@ fn eval_expr_interval_inner(
                         Expr::StringLit { value, .. } => {
                             return Some(Interval::point(value.len() as f64));
                         }
-                        Expr::Path { segments: aseg, .. } if aseg.len() == 1 => {
-                            if let Some(iv) = env.get(&format!("__bvec_len__{}", aseg[0])).copied()
-                            {
+                        Expr::Path { segments: aseg, .. }
+                            if !aseg.is_empty() && aseg.len() <= 2 =>
+                        {
+                            let key = aseg.join(".");
+                            if let Some(iv) = env.get(&format!("__bvec_len__{key}")).copied() {
                                 return Some(iv);
                             }
-                            if let Some(iv) = env.get(&format!("__arr_len__{}", aseg[0])).copied() {
+                            if let Some(iv) = env.get(&format!("__arr_len__{key}")).copied() {
                                 return Some(iv);
                             }
                         }
@@ -2831,9 +3130,90 @@ fn eval_expr_interval_inner(
     }
 }
 
+fn omega_proves_from_rel_env(expr: &Expr, env: &BTreeMap<String, Interval>) -> bool {
+    if !env.keys().any(|k| k.starts_with("__rel__")) {
+        return false;
+    }
+    let mut vars: Vec<String> = vec!["$0".to_string()];
+    let mut edges: Vec<(usize, usize, i64)> = Vec::new();
+    let mut call_terms: Vec<(String, Vec<usize>, usize)> = Vec::new();
+
+    let map_rel_name = |raw: &str,
+                        vars: &mut Vec<String>,
+                        call_terms: &mut Vec<(String, Vec<usize>, usize)>|
+     -> usize {
+        if let Some(target) = raw.strip_prefix("$len:") {
+            let tv = omega_var_idx(target, vars);
+            let lkey = format!("$cc:len({tv})");
+            let lv = omega_var_idx(&lkey, vars);
+            if !call_terms.iter().any(|(_, _, ti)| *ti == lv) {
+                call_terms.push(("len".to_string(), vec![tv], lv));
+            }
+            lv
+        } else {
+            omega_var_idx(raw, vars)
+        }
+    };
+
+    for (k, iv) in env {
+        if let Some(rest) = k.strip_prefix("__rel__") {
+            if let Some((u_s, v_s)) = rest.split_once("__") {
+                if iv.lo.is_finite() {
+                    let u = map_rel_name(u_s, &mut vars, &mut call_terms);
+                    let v = map_rel_name(v_s, &mut vars, &mut call_terms);
+                    edges.push((u, v, iv.lo.round() as i64));
+                }
+            }
+        } else if let Some(arr_s) = k
+            .strip_prefix("__arr_len__")
+            .or_else(|| k.strip_prefix("__bvec_len__"))
+        {
+            let lv = map_rel_name(&format!("$len:{arr_s}"), &mut vars, &mut call_terms);
+            if iv.lo.is_finite() {
+                edges.push((lv, 0, iv.lo.ceil() as i64));
+            }
+            if iv.hi.is_finite() {
+                edges.push((0, lv, -(iv.hi.floor() as i64)));
+            }
+        } else if !k.starts_with("__") {
+            let u = omega_var_idx(k, &mut vars);
+            if iv.lo.is_finite() {
+                edges.push((u, 0, iv.lo.ceil() as i64));
+            }
+            if iv.hi.is_finite() {
+                edges.push((0, u, -(iv.hi.floor() as i64)));
+            }
+        }
+    }
+
+    let dummy = Expr::IntLit {
+        value: 0,
+        unit: None,
+        span: expr.span(),
+    };
+    check_omega_cc_entails_ensures(
+        &dummy,
+        std::slice::from_ref(expr),
+        &vars,
+        &edges,
+        &call_terms,
+    )
+}
+
 /// Returns `Some(true)` if provably always true, `Some(false)` if provably always false,
 /// or `None` if inconclusive.
 fn check_interval_predicate(expr: &Expr, env: &BTreeMap<String, Interval>) -> Option<bool> {
+    let res = check_interval_predicate_raw(expr, env);
+    if res.is_some() {
+        return res;
+    }
+    if omega_proves_from_rel_env(expr, env) {
+        return Some(true);
+    }
+    None
+}
+
+fn check_interval_predicate_raw(expr: &Expr, env: &BTreeMap<String, Interval>) -> Option<bool> {
     let Expr::Binary { op, lhs, rhs, .. } = expr else {
         return None;
     };
@@ -3212,6 +3592,7 @@ fn verify_refinement_stmts(
             } => {
                 check_expr_call_refinements(value, env, ctx, diagnostics);
                 let rhs_iv = eval_expr_interval_ctx(value, env, ctx);
+                clear_rel_bounds_for(env, target);
                 let new_iv = match (op, env.get(target).copied(), rhs_iv) {
                     (AssignOp::Assign, _, Some(r)) => Some(r),
                     (AssignOp::AddAssign, Some(l), Some(r)) => Some(l.add(r)),
@@ -3950,6 +4331,12 @@ fn verify_callsite_preconditions_and_bounds(
                 },
             );
         }
+        if p.ty.name == "Slice" {
+            env.insert(
+                format!("__arr_len__{}", p.name),
+                Interval { lo: 0.0, hi: 1e18 },
+            );
+        }
         if let Some((rows, cols)) = ctx.extract_grid_dims(&p.ty) {
             env.insert(
                 format!("__grid_r__{}", p.name),
@@ -3963,6 +4350,30 @@ fn verify_callsite_preconditions_and_bounds(
                 format!("__arr_len__{}", p.name),
                 Interval::point((rows * cols) as f64),
             );
+        }
+        if let Some(sfields) = ctx.struct_field_types.get(&p.ty.name) {
+            for (fname, fty) in sfields {
+                let fpath = format!("{}.{fname}", p.name);
+                if let Some((lo, hi)) = ctx.resolve_type_range(fty) {
+                    env.insert(fpath.clone(), Interval { lo, hi });
+                } else if let Some(info) = int_type_info(&fty.name) {
+                    env.insert(
+                        fpath.clone(),
+                        Interval {
+                            lo: info.min as f64,
+                            hi: info.max as f64,
+                        },
+                    );
+                }
+                if fty.name == "Array" && fty.args.len() >= 2 {
+                    if let Some(n) = ctx.eval_type_arg_const(&fty.args[1]) {
+                        if n >= 0 {
+                            array_lens.insert(fpath.clone(), n as usize);
+                            env.insert(format!("__arr_len__{fpath}"), Interval::point(n as f64));
+                        }
+                    }
+                }
+            }
         }
         if let Some((lo, hi)) = ctx.resolve_type_range(&p.ty) {
             env.insert(p.name.clone(), Interval { lo, hi });
@@ -4011,27 +4422,32 @@ fn verify_callsite_preconditions_and_bounds(
             ));
         }
     }
-    let strict_profile = f.attrs.iter().any(|a| {
-        a.name == "profile"
-            && a.args.iter().any(|(_, e)| {
-                matches!(
-                    e,
-                    Expr::Path { segments, .. }
-                        if matches!(
-                            segments.last().map(String::as_str),
-                            Some(
-                                "do178c_a"
-                                    | "nasa_class_a"
-                                    | "ecss_cat_b"
-                                    | "iso26262_d"
-                                    | "iec62304_c"
-                                    | "en50128_sil4"
-                                    | "iec61508_sil4"
+    let is_total = f.attrs.iter().any(|a| a.name == "total");
+    if is_total {
+        env.insert("__in_total_fn".to_string(), Interval::point(1.0));
+    }
+    let strict_profile = is_total
+        || f.attrs.iter().any(|a| {
+            a.name == "profile"
+                && a.args.iter().any(|(_, e)| {
+                    matches!(
+                        e,
+                        Expr::Path { segments, .. }
+                            if matches!(
+                                segments.last().map(String::as_str),
+                                Some(
+                                    "do178c_a"
+                                        | "nasa_class_a"
+                                        | "ecss_cat_b"
+                                        | "iso26262_d"
+                                        | "iec62304_c"
+                                        | "en50128_sil4"
+                                        | "iec61508_sil4"
+                                )
                             )
-                        )
-                )
-            })
-    });
+                    )
+                })
+        });
     check_stmts_precond_bounds(
         &f.body,
         &mut env,
@@ -4097,6 +4513,21 @@ fn check_stmts_precond_bounds(
                             *span,
                             diagnostics,
                         );
+                    }
+                }
+                if let Expr::StructInit { fields, .. } = init.as_ref() {
+                    for (fname, fexpr) in fields {
+                        let fkey = format!("{name}.{fname}");
+                        if let Some(fiv) = eval_expr_interval_ctx(fexpr, env, ctx) {
+                            env.insert(fkey.clone(), fiv);
+                        }
+                        if let Expr::ArrayLit { elements, .. } = fexpr {
+                            array_lens.insert(fkey.clone(), elements.len());
+                            env.insert(
+                                format!("__arr_len__{fkey}"),
+                                Interval::point(elements.len() as f64),
+                            );
+                        }
                     }
                 }
                 if let Expr::ArrayLit { elements, .. } = init.as_ref() {
@@ -4287,6 +4718,7 @@ fn check_stmts_precond_bounds(
                     diagnostics,
                 );
                 let is_flt = float_vars.contains(target) || is_float_expr(value, float_vars);
+                clear_rel_bounds_for(env, target);
                 let rhs_iv = eval_expr_interval_ctx(value, env, ctx);
                 if *op == AssignOp::DivAssign && !is_flt {
                     if let Some(iv) = rhs_iv {
@@ -4902,6 +5334,7 @@ fn widen_loop_mutated(stmts: &[Stmt], env: &mut BTreeMap<String, Interval>) {
     for s in stmts {
         match s {
             Stmt::Assign { target, .. } => {
+                clear_rel_bounds_for(env, target);
                 env.insert(target.clone(), top);
             }
             Stmt::Expr { expr, .. } => match expr.as_ref() {
@@ -4982,11 +5415,13 @@ fn check_array_bounds(
     ctx: &RefinementCtx,
     diagnostics: &mut Vec<Diagnostic>,
 ) {
+    let strict_total = env.contains_key("__in_total_fn");
     let Some(iv) = eval_expr_interval_ctx(index, env, ctx) else {
         return;
     };
     if let Some(&len) = array_lens.get(arr_name) {
-        if iv.hi < 0.0 || iv.lo >= (len as f64) {
+        let len_f = len as f64;
+        if iv.hi < 0.0 || iv.lo >= len_f {
             diagnostics.push(Diagnostic::error(
                 "E0508",
                 format!(
@@ -4995,6 +5430,42 @@ fn check_array_bounds(
                 ),
                 span,
             ));
+        } else if strict_total && (iv.lo < 0.0 || iv.hi >= len_f) {
+            let sp = index.span();
+            let goal = Expr::Binary {
+                op: BinOp::And,
+                lhs: Box::new(Expr::Binary {
+                    op: BinOp::GtEq,
+                    lhs: Box::new(index.clone()),
+                    rhs: Box::new(Expr::IntLit {
+                        value: 0,
+                        unit: None,
+                        span: sp,
+                    }),
+                    span: sp,
+                }),
+                rhs: Box::new(Expr::Binary {
+                    op: BinOp::Lt,
+                    lhs: Box::new(index.clone()),
+                    rhs: Box::new(Expr::IntLit {
+                        value: len as i64,
+                        unit: None,
+                        span: sp,
+                    }),
+                    span: sp,
+                }),
+                span: sp,
+            };
+            if !omega_proves_from_rel_env(&goal, env) {
+                diagnostics.push(Diagnostic::error(
+                    "E0508",
+                    format!(
+                        "`@total` bounds proof required: `{arr_name}` has length {len}, but index interval [{}, {}] is not statically proven within `0..{len}`",
+                        iv.lo, iv.hi
+                    ),
+                    span,
+                ));
+            }
         }
         return;
     }
@@ -5012,6 +5483,55 @@ fn check_array_bounds(
                 ),
                 span,
             ));
+        } else if strict_total && (!len_iv.lo.is_finite() || iv.lo < 0.0 || iv.hi >= len_iv.lo) {
+            let sp = index.span();
+            let arr_segs: Vec<String> = arr_name.split('.').map(str::to_string).collect();
+            let goal = Expr::Binary {
+                op: BinOp::And,
+                lhs: Box::new(Expr::Binary {
+                    op: BinOp::GtEq,
+                    lhs: Box::new(index.clone()),
+                    rhs: Box::new(Expr::IntLit {
+                        value: 0,
+                        unit: None,
+                        span: sp,
+                    }),
+                    span: sp,
+                }),
+                rhs: Box::new(Expr::Binary {
+                    op: BinOp::Lt,
+                    lhs: Box::new(index.clone()),
+                    rhs: Box::new(Expr::Call {
+                        callee: Box::new(Expr::Path {
+                            segments: vec!["len".to_string()],
+                            span: sp,
+                        }),
+                        type_args: Vec::new(),
+                        args: vec![CallArg {
+                            label: None,
+                            mode: ArgMode::Let,
+                            expr: Expr::Path {
+                                segments: arr_segs,
+                                span: sp,
+                            },
+                            span: sp,
+                        }],
+                        span: sp,
+                    }),
+                    span: sp,
+                }),
+                span: sp,
+            };
+            if !omega_proves_from_rel_env(&goal, env) {
+                diagnostics.push(Diagnostic::error(
+                    "E0508",
+                    format!(
+                        "`@total` bounds proof required: `{arr_name}` has length interval [{}, {}], and index interval [{}, {}] is not statically proven in bounds",
+                        len_iv.lo, len_iv.hi, iv.lo, iv.hi
+                    ),
+                    span,
+                ));
+            }
         }
     }
 }
@@ -5111,6 +5631,15 @@ fn check_expr_precond_bounds(
                         for (k, &v) in &ctx.const_vals {
                             cenv.insert(k.clone(), Interval::point(v));
                         }
+                        for (ek, &ev) in env.iter() {
+                            if ek.starts_with("__rel__")
+                                || ek.starts_with("__arr_len__")
+                                || ek.starts_with("__bvec_len__")
+                                || !ek.starts_with("__")
+                            {
+                                cenv.insert(ek.clone(), ev);
+                            }
+                        }
                         let mut bound_any = false;
                         for (i, a) in args.iter().enumerate() {
                             let target_name = if let Some(lbl) = &a.label {
@@ -5123,15 +5652,89 @@ fn check_expr_precond_bounds(
                                     cenv.insert(pname.to_string(), iv);
                                     bound_any = true;
                                 }
+                                if let Expr::Slice {
+                                    start,
+                                    end,
+                                    inclusive,
+                                    ..
+                                } = &a.expr
+                                {
+                                    if let (Some(s_iv), Some(e_iv)) = (
+                                        eval_expr_interval_ctx(start, env, ctx),
+                                        eval_expr_interval_ctx(end, env, ctx),
+                                    ) {
+                                        let e_eff = if *inclusive {
+                                            e_iv.add(Interval::point(1.0))
+                                        } else {
+                                            e_iv
+                                        };
+                                        cenv.insert(format!("__arr_len__{pname}"), e_eff.sub(s_iv));
+                                        bound_any = true;
+                                    }
+                                }
+                                if let Some(ak) = extract_rel_var_key(&a.expr) {
+                                    insert_rel_diff_bound(&mut cenv, pname, &ak, 0);
+                                    insert_rel_diff_bound(&mut cenv, &ak, pname, 0);
+                                    insert_rel_diff_bound(
+                                        &mut cenv,
+                                        &format!("$len:{pname}"),
+                                        &format!("$len:{ak}"),
+                                        0,
+                                    );
+                                    insert_rel_diff_bound(
+                                        &mut cenv,
+                                        &format!("$len:{ak}"),
+                                        &format!("$len:{pname}"),
+                                        0,
+                                    );
+                                    let prefix = format!("{ak}.");
+                                    for (ek, &ev) in env.iter() {
+                                        if let Some(field_rest) = ek.strip_prefix(&prefix) {
+                                            let pf = format!("{pname}.{field_rest}");
+                                            cenv.insert(pf.clone(), ev);
+                                            insert_rel_diff_bound(&mut cenv, &pf, ek, 0);
+                                            insert_rel_diff_bound(&mut cenv, ek, &pf, 0);
+                                        }
+                                    }
+                                    if let Some(&alen) = array_lens.get(&ak) {
+                                        cenv.insert(
+                                            format!("__arr_len__{pname}"),
+                                            Interval::point(alen as f64),
+                                        );
+                                    }
+                                    for meta in ["__arr_len__", "__bvec_len__", "__bvec_cap__"] {
+                                        let mprefix = format!("{meta}{ak}");
+                                        for (ek, &ev) in env.iter() {
+                                            if ek == &mprefix {
+                                                cenv.insert(format!("{meta}{pname}"), ev);
+                                            } else if let Some(frest) =
+                                                ek.strip_prefix(&format!("{mprefix}."))
+                                            {
+                                                cenv.insert(format!("{meta}{pname}.{frest}"), ev);
+                                            }
+                                        }
+                                    }
+                                    bound_any = true;
+                                }
                             }
                         }
-                        if bound_any {
+                        let callee_is_total = ctx.total_fns.contains(fname);
+                        if bound_any || callee_is_total {
                             for req in reqs {
-                                if check_interval_predicate(req, &cenv) == Some(false) {
+                                let verdict = check_interval_predicate(req, &cenv);
+                                if verdict == Some(false) {
                                     diagnostics.push(Diagnostic::error(
                                         "E0507",
                                         format!(
                                             "inter-procedural precondition violation: call to `{fname}` statically violates its `requires` contract"
+                                        ),
+                                        *span,
+                                    ));
+                                } else if callee_is_total && verdict != Some(true) {
+                                    diagnostics.push(Diagnostic::error(
+                                        "E0507",
+                                        format!(
+                                            "call to `@total` function `{fname}` does not statically prove its `requires` contract"
                                         ),
                                         *span,
                                     ));
@@ -5191,46 +5794,159 @@ fn check_expr_precond_bounds(
                     }
                 }
             }
-            if let Some((pnames, reqs)) = ctx.fn_requires.get(method) {
-                let mut cenv: BTreeMap<String, Interval> = BTreeMap::new();
-                for (k, &v) in &ctx.const_vals {
-                    cenv.insert(k.clone(), Interval::point(v));
-                }
-                for (ename, variants) in &ctx.unit_enums {
-                    for (idx, vname) in variants.iter().enumerate() {
-                        cenv.insert(format!("{ename}.{vname}"), Interval::point(idx as f64));
-                    }
-                }
-                let mut bound_any = false;
-                if let Some(self_name) = pnames.first() {
-                    if let Some(iv) = eval_expr_interval_ctx(receiver, env, ctx) {
-                        cenv.insert(self_name.clone(), iv);
-                        bound_any = true;
-                    }
-                }
-                for (i, a) in args.iter().enumerate() {
-                    let target_name = if let Some(lbl) = &a.label {
-                        Some(lbl.as_str())
-                    } else {
-                        pnames.get(i + 1).map(|s| s.as_str())
-                    };
-                    if let Some(pname) = target_name {
-                        if let Some(iv) = eval_expr_interval_ctx(&a.expr, env, ctx) {
-                            cenv.insert(pname.to_string(), iv);
-                            bound_any = true;
+            let mut handled_builtin_at = false;
+            if method == "at" {
+                if let Expr::Path { segments, .. } = receiver.as_ref() {
+                    if !segments.is_empty() && segments.len() <= 2 {
+                        let key = segments.join(".");
+                        let is_builtin_seq = array_lens.contains_key(&key)
+                            || env.contains_key(&format!("__arr_len__{key}"))
+                            || env.contains_key(&format!("__bvec_cap__{key}"))
+                            || env.contains_key(&format!("__grid_r__{key}"));
+                        if is_builtin_seq {
+                            handled_builtin_at = true;
+                            if args.len() == 1 {
+                                let mut strict_env = env.clone();
+                                strict_env
+                                    .insert("__in_total_fn".to_string(), Interval::point(1.0));
+                                check_array_bounds(
+                                    &key,
+                                    &args[0].expr,
+                                    *span,
+                                    &strict_env,
+                                    array_lens,
+                                    ctx,
+                                    diagnostics,
+                                );
+                            } else if args.len() == 2 {
+                                let idx_exprs = vec![args[0].expr.clone(), args[1].expr.clone()];
+                                check_grid_bounds(&key, &idx_exprs, *span, env, ctx, diagnostics);
+                            }
                         }
                     }
+                } else if matches!(
+                    receiver.as_ref(),
+                    Expr::Slice { .. } | Expr::ArrayLit { .. }
+                ) {
+                    handled_builtin_at = true;
                 }
-                if bound_any {
-                    for req in reqs {
-                        if check_interval_predicate(req, &cenv) == Some(false) {
-                            diagnostics.push(Diagnostic::error(
+            }
+            if !handled_builtin_at {
+                if let Some((pnames, reqs)) = ctx.fn_requires.get(method) {
+                    let mut cenv: BTreeMap<String, Interval> = BTreeMap::new();
+                    for (k, &v) in &ctx.const_vals {
+                        cenv.insert(k.clone(), Interval::point(v));
+                    }
+                    for (ek, &ev) in env.iter() {
+                        if ek.starts_with("__rel__")
+                            || ek.starts_with("__arr_len__")
+                            || ek.starts_with("__bvec_len__")
+                            || !ek.starts_with("__")
+                        {
+                            cenv.insert(ek.clone(), ev);
+                        }
+                    }
+                    for (ename, variants) in &ctx.unit_enums {
+                        for (idx, vname) in variants.iter().enumerate() {
+                            cenv.insert(format!("{ename}.{vname}"), Interval::point(idx as f64));
+                        }
+                    }
+                    let mut bound_any = false;
+                    if let Some(self_name) = pnames.first() {
+                        if let Some(iv) = eval_expr_interval_ctx(receiver, env, ctx) {
+                            cenv.insert(self_name.clone(), iv);
+                            bound_any = true;
+                        }
+                        if let Expr::Path { segments, .. } = receiver.as_ref() {
+                            if !segments.is_empty() && segments.len() <= 2 {
+                                let rkey = segments.join(".");
+                                insert_rel_diff_bound(&mut cenv, self_name, &rkey, 0);
+                                insert_rel_diff_bound(&mut cenv, &rkey, self_name, 0);
+                                insert_rel_diff_bound(
+                                    &mut cenv,
+                                    &format!("$len:{self_name}"),
+                                    &format!("$len:{rkey}"),
+                                    0,
+                                );
+                                insert_rel_diff_bound(
+                                    &mut cenv,
+                                    &format!("$len:{rkey}"),
+                                    &format!("$len:{self_name}"),
+                                    0,
+                                );
+                                let prefix = format!("{rkey}.");
+                                for (ek, &ev) in env.iter() {
+                                    if let Some(field_rest) = ek.strip_prefix(&prefix) {
+                                        let sf = format!("{self_name}.{field_rest}");
+                                        cenv.insert(sf.clone(), ev);
+                                        insert_rel_diff_bound(&mut cenv, &sf, ek, 0);
+                                        insert_rel_diff_bound(&mut cenv, ek, &sf, 0);
+                                        bound_any = true;
+                                    }
+                                }
+                                if let Some(&alen) = array_lens.get(&rkey) {
+                                    cenv.insert(
+                                        format!("__arr_len__{self_name}"),
+                                        Interval::point(alen as f64),
+                                    );
+                                    bound_any = true;
+                                }
+                                for meta in ["__arr_len__", "__bvec_len__", "__bvec_cap__"] {
+                                    let mprefix = format!("{meta}{rkey}");
+                                    for (ek, &ev) in env.iter() {
+                                        if ek == &mprefix {
+                                            cenv.insert(format!("{meta}{self_name}"), ev);
+                                            bound_any = true;
+                                        } else if let Some(frest) =
+                                            ek.strip_prefix(&format!("{mprefix}."))
+                                        {
+                                            cenv.insert(format!("{meta}{self_name}.{frest}"), ev);
+                                            bound_any = true;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    for (i, a) in args.iter().enumerate() {
+                        let target_name = if let Some(lbl) = &a.label {
+                            Some(lbl.as_str())
+                        } else {
+                            pnames.get(i + 1).map(|s| s.as_str())
+                        };
+                        if let Some(pname) = target_name {
+                            if let Some(iv) = eval_expr_interval_ctx(&a.expr, env, ctx) {
+                                cenv.insert(pname.to_string(), iv);
+                                bound_any = true;
+                            }
+                            if let Some(ak) = extract_rel_var_key(&a.expr) {
+                                insert_rel_diff_bound(&mut cenv, pname, &ak, 0);
+                                insert_rel_diff_bound(&mut cenv, &ak, pname, 0);
+                                bound_any = true;
+                            }
+                        }
+                    }
+                    let callee_is_total = ctx.total_fns.contains(method);
+                    if bound_any || callee_is_total {
+                        for req in reqs {
+                            let verdict = check_interval_predicate(req, &cenv);
+                            if verdict == Some(false) {
+                                diagnostics.push(Diagnostic::error(
                                 "E0507",
                                 format!(
                                     "inter-procedural precondition violation: call to `{method}` statically violates its `requires` contract"
                                 ),
                                 *span,
                             ));
+                            } else if callee_is_total && verdict != Some(true) {
+                                diagnostics.push(Diagnostic::error(
+                                "E0507",
+                                format!(
+                                    "call to `@total` method `{method}` does not statically prove its `requires` contract"
+                                ),
+                                *span,
+                            ));
+                            }
                         }
                     }
                 }
@@ -5260,9 +5976,9 @@ fn check_expr_precond_bounds(
                 diagnostics,
             );
             if let Expr::Path { segments, .. } = receiver.as_ref() {
-                if segments.len() == 1 {
+                if !segments.is_empty() && segments.len() <= 2 {
                     check_array_bounds(
-                        &segments[0],
+                        &segments.join("."),
                         index,
                         *span,
                         env,
@@ -6410,6 +7126,7 @@ impl InoutInvState {
         coeffs.insert(idx, 1);
         self.linear_env
             .insert(key.to_string(), CalcLinearForm { const_c: 0, coeffs });
+        clear_rel_bounds_for(&mut self.iv_env, key);
         self.iv_env.insert(key.to_string(), Interval::top());
         idx
     }
@@ -6852,6 +7569,7 @@ fn verify_inout_type_invariants(
                 } => {
                     let rhs_lf = state.eval_linear_expr(value);
                     let rhs_iv = eval_expr_interval_ctx(value, &state.iv_env, ctx);
+                    clear_rel_bounds_for(&mut state.iv_env, target);
                     match op {
                         AssignOp::Assign => {
                             if let Some(lf) = rhs_lf {

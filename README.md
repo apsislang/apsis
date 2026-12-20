@@ -19,7 +19,8 @@
     <a href="https://apsislang.org/tour/"><strong>Interactive Tour</strong></a> ·
     <a href="https://apsislang.org/docs/"><strong>Stdlib &amp; Error Reference</strong></a> ·
     <a href="https://apsislang.org/playground/"><strong>6-Tab Web Playground</strong></a> ·
-    <a href="docs/SPECIFICATION.md"><strong>Language Specification</strong></a>
+    <a href="docs/SPECIFICATION.md"><strong>Language Specification</strong></a> ·
+    <a href="docs/THREAT_MODEL.md"><strong>Threat Model &amp; TCB</strong></a>
   </p>
 </div>
 
@@ -132,14 +133,14 @@ apsis run src/main.apsis --native
 ### 3. Build, Prove, and Cross-Compile Across Silicon
 
 ```bash
-# Verify all 68 golden examples in parallel across all CPU cores (~3 ms)
-apsis check examples --lock && apsis test examples
+# Verify all 69 golden examples in parallel with a SHA3-256 sealed proof cache (~3 ms)
+apsis check examples --lock && apsis check examples --frozen && apsis test examples
 
 # Execute bit-identically across 5 CPU ISAs in-process (VM, Linux x86_64, Windows PE32+, ARM64, RV64IMFD)
-apsis run examples/68_twelve_types_and_features.apsis --target all
+apsis run examples/69_rattle_totality_stack_and_at.apsis --target all
 
-# Prove O3 SHA-256 determinism + multi-ISA machine-code semantic equivalence
-apsis verify-codegen examples/66_orbital_safety_sim.apsis
+# Prove O3 SHA-256 determinism + multi-input (@test + 16-vector @fuzz) 5-ISA semantic equivalence
+apsis verify-codegen examples/69_rattle_totality_stack_and_at.apsis
 
 # Emit native Mach-O/ELF64/PE32+, WebAssembly, GPU shaders, Quantum circuits, or BN254 ZK R1CS
 apsis build examples/66_orbital_safety_sim.apsis --target macos-arm64 -o /tmp/orbital_sim
@@ -180,11 +181,11 @@ In CI (`executes_stage1_selfhost_compiler`), Stage-0 compiles `selfhost/compiler
 
 ---
 
-## Mission-Critical Domains & Golden Examples (`01`–`68`)
+## Mission-Critical Domains & Golden Examples (`01`–`69`)
 
 | Domain | Static Guarantees & Embedded `std.*` Modules | Canonical Runnable Examples |
 | :--- | :--- | :--- |
-| **Aerospace & Spaceflight** | `@profile(nasa_class_a \| ecss_cat_b \| do178c_a)`, `std.orbit` (vis-viva, Hohmann, B-dot, CCSDS 133.0-B-2, CRC-16), TMR voting, `BitSet[Enum]`, `~T[State]` typestates, `Fixed[B, F]`, zero-heap WCET | [`33_satellite_orbit_ccsds.apsis`](examples/33_satellite_orbit_ccsds.apsis), [`66_orbital_safety_sim.apsis`](examples/66_orbital_safety_sim.apsis), [`68_twelve_types_and_features.apsis`](examples/68_twelve_types_and_features.apsis) |
+| **Aerospace & Spaceflight** | `@profile(nasa_class_a \| ecss_cat_b \| do178c_a)`, `@total`, `specs.IsAt` & zero-check `.at(...)`, `std.orbit` (vis-viva, Hohmann, B-dot, CCSDS 133.0-B-2, CRC-16), TMR voting, `BitSet[Enum]`, `~T[State]` typestates, `Fixed[B, F]`, exact prologue `max_stack` & zero-heap WCET | [`33_satellite_orbit_ccsds.apsis`](examples/33_satellite_orbit_ccsds.apsis), [`66_orbital_safety_sim.apsis`](examples/66_orbital_safety_sim.apsis), [`69_rattle_totality_stack_and_at.apsis`](examples/69_rattle_totality_stack_and_at.apsis) |
 | **Robotics & Autonomous GNC** | Chain-canceling `Pose[Camera -> Body -> World]`, counterfactual MPC rollouts, `std.world` contact physics, `std.control` PID, `@profile(iso26262_d)` | [`04_drone_mpc.apsis`](examples/04_drone_mpc.apsis), [`35_os_optim_world.apsis`](examples/35_os_optim_world.apsis) |
 | **Frontier AI & GPU Compute** | Static `Tensor` shapes, 1st/2nd-order `value_and_grad`, FlashAttention, OCP MXFP4, `@shard(tp, dp)`, `@crystallize`, direct PTX/Metal/SPIR-V/WGSL | [`02_epistemic_triage.apsis`](examples/02_epistemic_triage.apsis), [`08_gpu_shader_kernel.apsis`](examples/08_gpu_shader_kernel.apsis), [`61_stage0_complete_flash_attn_smt_wcet.apsis`](examples/61_stage0_complete_flash_attn_smt_wcet.apsis) |
 | **Medical, Rail & Industrial SIL-4** | `@profile(iec62304_c \| en50128_sil4 \| iec61508_sil4)`, thermal `@envelope(watts, max_temp)`, Hamming(7,4) ECC, real-time `std.dsp` FIR/biquad IIR | [`31_safety_medical_rail_space.apsis`](examples/31_safety_medical_rail_space.apsis), [`39_dsp_net_and_ir_opt.apsis`](examples/39_dsp_net_and_ir_opt.apsis) |
@@ -224,9 +225,9 @@ All subsystems in [`docs/SPECIFICATION.md`](docs/SPECIFICATION.md) (§1–§13) 
 <details>
 <summary><strong>2. Formal Verification, SMT Prover &amp; Safety Profiles (<code>apsis-core::smt</code>)</strong></summary>
 
-- **Automated Theorem Proving:** Built-in `omega` (weighted difference logic `u - v >= c`), `grind` (path-sensitive branch splitting), `cc` (congruence closure `a == b => f(a) == f(b)`), Dafny/Lean-4 `ghost calc { ... }` equational/inequality chains (`E0519`), modular `@lemma` imports, interactive `proof_hole()` goal inspection (`E0518`), sound nonlinear/bitvector interval abstract interpretation, SMT-LIB2 (`QF_NRA`) export (`apsis smt`), optional `APSIS_Z3=1` bridge, and `apsis repair [--apply]` contract synthesis.
-- **SPARK-Grade AoRTE & Information Flow:** Inter-procedural `requires`/`ensures` with pre-state `old(x)`, `type invariant` verified at construction and across `inout` mutations (`E0504`), Hoare `while ... invariant ... decreases`, static array/slice/BoundedVec/2D `Grid` bounds & dependent `Fin[N]` indices (`E0508`, `E0331`), static `BoundedVec[T, Cap]` push/pop capacity proofs (`E0522`), divide-by-zero (`E0509`), arbitrary-width integer overflow (`E0511`, `E0325`), ordinal `succ`/`pred` subrange overflow (`E0521`), termination (`E0512`), dead-branch detection (`E0514`), proven `unreachable()` (`E0517`), verified `@simd`/`@unroll(N)` loop contracts (`E0520`), and `@depends(...)` non-interference (`E0510`).
-- **Safety & Security Envelopes:** `@envelope(wcet, max_heap, max_stack, watts, joules, max_temp, max_tokens, determinism: strict)`, `@rate(hz)`, `@isr(irq)`, `@perceive`, `@enclave`, AURA `@authorize(Role)` + `~Grant`, Austral `import ... allow !Eff` capability firewalls, and 8 certification profiles (`freestanding`, `do178c_a`, `ecss_cat_b`, `nasa_class_a`, `iso26262_d`, `iec62304_c`, `en50128_sil4`, `iec61508_sil4`).
+- **Automated Theorem Proving:** `@total` totality enforcement (pure, acyclic call graph `E0432`, mandatory `decreases` `E0512`, positive caller `requires` `E0507`, positive index-bounds `E0508`, constructive `ensures` `E0501`), braced & curried contracts (`requires { index < length xs.now }`, `ensures { specs.IsAt xs.now index result.now }`, `.now`/`.old`), verified zero-bounds-check `.at(...)`, built-in `omega` (weighted difference logic `u - v >= c`), `grind` (path-sensitive branch splitting), `cc` (congruence closure `a == b => f(a) == f(b)`), Dafny/Lean-4 `ghost calc { ... }` equational/inequality chains (`E0519`), modular `@lemma` imports, interactive `proof_hole()` goal inspection (`E0518`), sound nonlinear/bitvector interval abstract interpretation, SMT-LIB2 (`QF_NRA`) export (`apsis smt`), optional `APSIS_Z3=1` bridge, and `apsis repair [--apply]` contract synthesis.
+- **SPARK-Grade AoRTE & Information Flow:** Inter-procedural `requires`/`ensures` with pre-state `old(x)` / `x.old`, `type invariant` verified at construction and across `inout` mutations (`E0504`), Hoare `while ... invariant ... decreases`, static array/slice/BoundedVec/2D `Grid` bounds & dependent `Fin[N]` indices (`E0508`, `E0331`), static `BoundedVec[T, Cap]` push/pop capacity proofs (`E0522`), divide-by-zero (`E0509`), arbitrary-width integer overflow (`E0511`, `E0325`), ordinal `succ`/`pred` subrange overflow (`E0521`), termination (`E0512`), dead-branch detection (`E0514`), proven `unreachable()` (`E0517`), verified `@simd`/`@unroll(N)` loop contracts (`E0520`), and `@depends(...)` non-interference (`E0510`).
+- **Safety, Security & TCB Envelopes:** `@envelope(wcet, max_heap, max_stack, watts, joules, max_temp, max_tokens, determinism: strict)` with exact backend machine-stack call-graph prologue verification (`ARM64` / `x86_64` / `RISC-V64`, `E0414`), `@rate(hz)`, `@isr(irq)`, `@perceive`, `@enclave`, AURA `@authorize(Role)` + `~Grant`, Austral `import ... allow !Eff` capability firewalls, explicit [`docs/THREAT_MODEL.md`](docs/THREAT_MODEL.md) + `apsis audit --tcb`, and 8 certification profiles (`freestanding`, `do178c_a`, `ecss_cat_b`, `nasa_class_a`, `iso26262_d`, `iec62304_c`, `en50128_sil4`, `iec61508_sil4`).
 
 </details>
 
@@ -242,7 +243,7 @@ All subsystems in [`docs/SPECIFICATION.md`](docs/SPECIFICATION.md) (§1–§13) 
 <summary><strong>4. 29 Embedded Standard Library Modules &amp; Sovereign CLI Tooling (<code>apsis-cli</code>)</strong></summary>
 
 - **29 Zero-Dependency `std.*` Modules:** `std.core`, `std.math`, `std.bits`, `std.simd`, `std.units`, `std.space`, `std.orbit`, `std.safety`, `std.control`, `std.dsp`, `std.os`, `std.arena`, `std.vec`, `std.sync`, `std.io`, `std.net`, `std.tx`, `std.nn`, `std.optim`, `std.world`, `std.quantum`, `std.crypto`, `std.dist`, `std.db`, `std.arrow`, `std.ui`, `std.fin`, `std.bio`, `std.chem`.
-- **CLI & Editor Suite:** `apsis new [--template]`, `check [--lock]`, `test`, `bench`, `fuzz`, `run [--native | --target all]`, `build [--cert | --prove-codegen | --emit-header]`, `verify-cert`, `verify-codegen`, `repair [--apply]`, `smt`, `ir`, `lift` (zero-Clang C11 & Mach-O/ELF64 binary lifter), `bindgen`, `fmt`, `doc`, `audit [--json]`, `snap`, `diff`, `repl`, `watch`, `playground`, and `lsp` (diagnostics, hover, go-to-def, symbols, completions, signature help, verified quick-fix code actions, and formatting), plus the [`editors/vscode`](editors/vscode/) extension.
+- **CLI, Agent Skills & Editor Suite:** `apsis new [--template]`, `check [--lock | --frozen]` (`SHA3-256` sealed transitive proof cache), `test`, `bench`, `fuzz`, `run [--native | --target all]`, `build [--cert | --prove-codegen | --emit-header]`, `verify-cert`, `verify-codegen` (multi-input `@test` + 16-vector `@fuzz` 5-ISA equivalence prover), `repair [--apply]`, `smt`, `ir`, `lift` (zero-Clang C11 & Mach-O/ELF64 binary lifter), `bindgen`, `fmt`, `doc`, `audit [--tcb] [--json]`, `snap`, `diff`, `repl`, `watch`, `playground`, and `lsp` (diagnostics, hover, go-to-def, symbols, completions, signature help, verified quick-fix code actions, and formatting), plus [`skills/apsis-lang`](skills/apsis-lang/SKILL.md), [`skills/apsis-proofs`](skills/apsis-proofs/SKILL.md), and the [`editors/vscode`](editors/vscode/) extension.
 
 </details>
 
@@ -259,10 +260,11 @@ apsis/
 │   ├── apsis-wasm/     # Zero-dependency WebAssembly compiler + 6-tab codegen/prover inspector bridge
 │   └── apsis-cli/      # Unified `apsis` CLI binary, project templates & Language Server (`apsis lsp`)
 ├── selfhost/           # Self-hosted Apsis lexer & ARM64 ELF64 compiler (`Stage-1 == Stage-2` SHA-256)
-├── examples/           # 68 verified golden `.apsis` programs across every target domain (`01`..`68`)
+├── examples/           # 69 verified golden `.apsis` programs across every target domain (`01`..`69`)
+├── skills/             # Official AI Agent Skills (`apsis-lang`, `apsis-proofs`)
 ├── benches/            # Reproducible native ARM64 benchmark suite vs `clang++ -O3` & `rustc -O`
 ├── editors/vscode/     # VS Code / Open VSX extension v0.2.0 (TextMate grammar + LSP client)
-└── docs/               # Formal Specification, Architecture, EBNF Grammar, Tour & SVG Diagrams
+└── docs/               # Formal Specification, Threat Model, Architecture, EBNF Grammar, Tour & SVGs
 ```
 
 ## License

@@ -157,15 +157,30 @@ fn compile_fn_rv64(
     let regalloc =
         crate::regalloc::allocate_registers(f, &[9, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27]);
     let saved_reg_qwords = regalloc.used_regs.len();
+    let mut spill_map = vec![0u32; f.ops.len()];
+    let mut num_spills = 0usize;
+    for (idx, op) in f.ops.iter().enumerate() {
+        let vid = idx as ValueId;
+        if regalloc.reg_of(vid).is_none()
+            && !matches!(
+                op.opcode,
+                OpCode::Nop | OpCode::Jump | OpCode::BranchIf | OpCode::Ret | OpCode::RetVoid
+            )
+        {
+            spill_map[idx] = num_spills as u32;
+            num_spills += 1;
+        }
+    }
     let total_qwords =
-        2 + saved_reg_qwords + (f.num_locals as usize) + f.ops.len() + extra_arena_qwords;
+        2 + saved_reg_qwords + (f.num_locals as usize) + num_spills + extra_arena_qwords;
     let frame_bytes = (total_qwords.div_ceil(2) * 16) as i32;
 
     let saved_reg_base = 16i32;
     let locals_base = saved_reg_base + (saved_reg_qwords as i32) * 8;
     let slot_off = |s: u32| -> i32 { locals_base + (s as i32) * 8 };
-    let val_off = |v: ValueId| -> i32 { locals_base + ((f.num_locals + v) as i32) * 8 };
-    let mut cur_arena_off: i32 = locals_base + (((f.num_locals as usize) + f.ops.len()) as i32) * 8;
+    let val_off =
+        |v: ValueId| -> i32 { locals_base + ((f.num_locals + spill_map[v as usize]) as i32) * 8 };
+    let mut cur_arena_off: i32 = locals_base + (((f.num_locals as usize) + num_spills) as i32) * 8;
 
     let load_val = |words: &mut Vec<u32>, rd: u8, v: ValueId| {
         if let Some(reg) = regalloc.reg_of(v) {

@@ -39,8 +39,16 @@ pub fn optimize_module(module: &mut IrModule) -> OptStats {
         total.eliminated_dead_ops += s.eliminated_dead_ops;
     }
 
-    // Pass 1: Inline small single-block pure leaf functions + small multi-block helpers
-    let inlined = inline_leaf_calls(module) + inline_multi_block_calls(module);
+    // Pass 1: Bottom-up inlining of pure leaf DAGs (up to 3 levels) + small multi-block helpers
+    let mut leaf_inlined = 0usize;
+    for _ in 0..3 {
+        let n = inline_leaf_calls(module);
+        if n == 0 {
+            break;
+        }
+        leaf_inlined += n;
+    }
+    let inlined = leaf_inlined + inline_multi_block_calls(module);
     total.inlined_calls += inlined;
     // Pass 1.5: Compile-Time Function Evaluation (CTFE) for `const fn` calls with constant args.
     let ctfe = eval_const_calls(module);

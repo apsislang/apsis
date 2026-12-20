@@ -137,6 +137,7 @@ pub struct IrFunction {
     pub is_bench: bool,
     pub is_fuzz: bool,
     pub is_const: bool,
+    pub max_stack_bytes: Option<u64>,
     pub crystallize_min_traces: Option<usize>,
     pub params: Vec<(String, IrType, bool)>,
     pub ret_ty: IrType,
@@ -395,6 +396,7 @@ pub fn lower_module(ast: &Module) -> IrModule {
     let mut alias_refinements: BTreeMap<String, (Expr, Expr)> = BTreeMap::new();
     let mut enum_variant_counts: BTreeMap<String, usize> = BTreeMap::new();
     let mut bitset_struct_fields: BTreeSet<(String, String)> = BTreeSet::new();
+    let mut array_struct_fields: BTreeMap<(String, String), (usize, IrType)> = BTreeMap::new();
     let mut fn_ret_bitsets: BTreeSet<String> = BTreeSet::new();
     let mut scalar_structs: BTreeMap<String, Vec<(String, IrType)>> = BTreeMap::new();
     scalar_structs.insert(
@@ -555,6 +557,27 @@ pub fn lower_module(ast: &Module) -> IrModule {
                 for f in fields {
                     if f.ty.name == "BitSet" {
                         bitset_struct_fields.insert((name.clone(), f.name.clone()));
+                    } else if f.ty.name == "Array" && f.ty.args.len() >= 2 {
+                        if let Some(n) = eval_type_arg_i64_ir(&f.ty.args[1], &consts) {
+                            if n >= 0 {
+                                let ety =
+                                    f.ty.args
+                                        .first()
+                                        .and_then(|a| match a {
+                                            TypeArg::Type(et) => Some(lower_ast_type_with_ctx(
+                                                et,
+                                                &layout_types,
+                                                &distinct_types,
+                                                &type_aliases,
+                                                &unit_enum_names,
+                                            )),
+                                            _ => None,
+                                        })
+                                        .unwrap_or(IrType::I64);
+                                array_struct_fields
+                                    .insert((name.clone(), f.name.clone()), (n as usize, ety));
+                            }
+                        }
                     }
                     let fty = lower_ast_type_with_ctx(
                         &f.ty,
@@ -563,7 +586,10 @@ pub fn lower_module(ast: &Module) -> IrModule {
                         &type_aliases,
                         &unit_enum_names,
                     );
-                    if !matches!(fty, IrType::I64 | IrType::F64 | IrType::Bool) {
+                    if !matches!(
+                        fty,
+                        IrType::I64 | IrType::F64 | IrType::Bool | IrType::Tensor
+                    ) {
                         all_scalar = false;
                         break;
                     }
@@ -689,6 +715,7 @@ pub fn lower_module(ast: &Module) -> IrModule {
             &fn_ret_fixed,
             &fn_ret_bitsets,
             &bitset_struct_fields,
+            &array_struct_fields,
             &alias_refinements,
             &enum_variant_counts,
             &struct_field_counts,
@@ -748,6 +775,7 @@ pub fn lower_module(ast: &Module) -> IrModule {
                     &fn_ret_fixed,
                     &fn_ret_bitsets,
                     &bitset_struct_fields,
+                    &array_struct_fields,
                     &alias_refinements,
                     &enum_variant_counts,
                     &struct_field_counts,
@@ -1440,6 +1468,7 @@ struct FnBuilder<'a> {
     fn_ret_fixed: &'a BTreeMap<String, u32>,
     fn_ret_bitsets: &'a BTreeSet<String>,
     bitset_struct_fields: &'a BTreeSet<(String, String)>,
+    array_struct_fields: &'a BTreeMap<(String, String), (usize, IrType)>,
     alias_refinements: &'a BTreeMap<String, (Expr, Expr)>,
     enum_variant_counts: &'a BTreeMap<String, usize>,
     struct_field_counts: &'a BTreeMap<String, usize>,
@@ -1555,6 +1584,31 @@ impl<'a> FnBuilder<'a> {
     }
 }
 
+fn extract_max_stack_bytes_attr(attrs: &[Attribute]) -> Option<u64> {
+    for a in attrs {
+        if a.name == "envelope" {
+            for (k, v) in &a.args {
+                if k.as_deref() == Some("max_stack") {
+                    let (num, unit) = match v {
+                        Expr::IntLit { value, unit, .. } => (*value as f64, unit.as_deref()),
+                        Expr::FloatLit { value, unit, .. } => (*value, unit.as_deref()),
+                        _ => continue,
+                    };
+                    if num >= 0.0 {
+                        let bytes = match unit {
+                            Some("KB") => (num * 1024.0) as u64,
+                            Some("MB") => (num * 1024.0 * 1024.0) as u64,
+                            _ => num as u64,
+                        };
+                        return Some(bytes);
+                    }
+                }
+            }
+        }
+    }
+    None
+}
+
 fn parse_fn_ir_attrs(attrs: &[Attribute]) -> (bool, bool, bool, bool, Option<usize>) {
     let mut is_shader = false;
     let mut is_test = false;
@@ -1598,6 +1652,7 @@ fn lower_fn(
     fn_ret_fixed: &BTreeMap<String, u32>,
     fn_ret_bitsets: &BTreeSet<String>,
     bitset_struct_fields: &BTreeSet<(String, String)>,
+    array_struct_fields: &BTreeMap<(String, String), (usize, IrType)>,
     alias_refinements: &BTreeMap<String, (Expr, Expr)>,
     enum_variant_counts: &BTreeMap<String, usize>,
     struct_field_counts: &BTreeMap<String, usize>,
@@ -1631,6 +1686,7 @@ fn lower_fn(
         parse_fn_ir_attrs(&f.attrs);
 
     let is_const = f.attrs.iter().any(|a| a.name == "const");
+    let max_stack_bytes = extract_max_stack_bytes_attr(&f.attrs);
 
     let func = IrFunction {
         name: f.name.clone(),
@@ -1639,6 +1695,7 @@ fn lower_fn(
         is_bench,
         is_fuzz,
         is_const,
+        max_stack_bytes,
         crystallize_min_traces,
         params: Vec::new(),
         ret_ty,
@@ -1688,6 +1745,7 @@ fn lower_fn(
         fn_ret_fixed,
         fn_ret_bitsets,
         bitset_struct_fields,
+        array_struct_fields,
         alias_refinements,
         enum_variant_counts,
         struct_field_counts,
@@ -5132,6 +5190,17 @@ fn lower_expr(b: &mut FnBuilder<'_>, expr: &Expr) -> (ValueId, IrType) {
                         let (iv, _) = lower_expr(b, index);
                         return (b.emit(OpCode::ArrayGet, ety, 0, rv, iv), ety);
                     }
+                } else if segments.len() == 2 {
+                    if let Some(sname) = b.struct_locals.get(&segments[0]).cloned() {
+                        if let Some(&(_, ety)) =
+                            b.array_struct_fields.get(&(sname, segments[1].clone()))
+                        {
+                            let slot_name = format!("{}__f_{}", segments[0], segments[1]);
+                            let (rv, _) = b.read_var(&slot_name);
+                            let (iv, _) = lower_expr(b, index);
+                            return (b.emit(OpCode::ArrayGet, ety, 0, rv, iv), ety);
+                        }
+                    }
                 }
             } else if matches!(receiver.as_ref(), Expr::Slice { .. }) {
                 if let Some(tmp_s) = lower_expr_to_temp_struct(b, receiver) {
@@ -6636,6 +6705,10 @@ fn lower_expr(b: &mut FnBuilder<'_>, expr: &Expr) -> (ValueId, IrType) {
                     &a.expr,
                     Expr::Call { .. }
                         | Expr::MethodCall { .. }
+                        | Expr::Slice { .. }
+                        | Expr::IfExpr { .. }
+                        | Expr::UnaryNeg { .. }
+                        | Expr::FieldAccess { .. }
                         | Expr::Binary {
                             op: BinOp::DotAdd | BinOp::DotSub | BinOp::DotMul | BinOp::DotDiv,
                             ..
@@ -9104,6 +9177,42 @@ fn try_lower_builtin_method_call(
         }
         let z = b.const_int(0);
         return Some((b.emit(OpCode::Eq, IrType::Bool, 0, lv, z), IrType::Bool));
+    }
+
+    // 2b. Built-in `.at(idx)` / `.at(r, c)` zero-bounds-check verified indexing
+    if method == "at" {
+        let user_impl_at = if let Expr::Path { segments, .. } = receiver {
+            segments.len() == 1
+                && b.struct_locals
+                    .get(&segments[0])
+                    .is_some_and(|sn| b.impl_methods.contains_key(&(sn.clone(), "at".to_string())))
+        } else {
+            infer_struct_return_type(b, receiver)
+                .is_some_and(|sn| b.impl_methods.contains_key(&(sn, "at".to_string())))
+        };
+        if !user_impl_at {
+            if args.len() == 1 {
+                let sp = receiver.span();
+                return Some(lower_expr(
+                    b,
+                    &Expr::Index {
+                        receiver: Box::new(receiver.clone()),
+                        index: Box::new(args[0].expr.clone()),
+                        span: sp,
+                    },
+                ));
+            } else if args.len() == 2 {
+                let sp = receiver.span();
+                return Some(lower_expr(
+                    b,
+                    &Expr::MultiIndex {
+                        receiver: Box::new(receiver.clone()),
+                        indices: vec![args[0].expr.clone(), args[1].expr.clone()],
+                        span: sp,
+                    },
+                ));
+            }
+        }
     }
 
     // 3. Fixed[Bits, Frac] scalar methods

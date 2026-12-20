@@ -111,6 +111,221 @@ impl Target {
     }
 }
 
+fn compute_fn_own_stack_bytes(f: &apsis_ir::IrFunction, target: Target) -> Result<usize, String> {
+    use apsis_ir::{OpCode, ValueId};
+
+    let arr_elems: usize = f.arrays.iter().map(Vec::len).sum();
+    let mut arena_qwords: usize = 0;
+    for op in &f.ops {
+        if matches!(op.opcode, OpCode::Call | OpCode::EffectCall) {
+            let c = &f.calls[op.a as usize];
+            if matches!(c.callee.as_str(), "arena_new" | "place_sram" | "place_dram")
+                && c.args.len() == 1
+            {
+                let cap_op = f.ops[c.args[0] as usize];
+                if cap_op.opcode == OpCode::ConstInt {
+                    let cap = f.int_pool[cap_op.a as usize].max(0) as usize;
+                    arena_qwords += 2 + cap;
+                }
+            } else if c.callee == "budget_new" && c.args.len() == 1 {
+                arena_qwords += 1;
+            }
+        }
+    }
+
+    let count_spills = |plan: &regalloc::RegAllocPlan| -> usize {
+        f.ops
+            .iter()
+            .enumerate()
+            .filter(|&(idx, op)| {
+                plan.reg_of(idx as ValueId).is_none()
+                    && !matches!(
+                        op.opcode,
+                        OpCode::Nop
+                            | OpCode::Jump
+                            | OpCode::BranchIf
+                            | OpCode::Ret
+                            | OpCode::RetVoid
+                    )
+            })
+            .count()
+    };
+
+    match target {
+        Target::MacosArm64
+        | Target::IosArm64
+        | Target::AndroidArm64
+        | Target::LinuxArm64
+        | Target::FreestandingArm64 => {
+            let has_calls = f.ops.iter().any(|op| match op.opcode {
+                OpCode::Call => {
+                    let callee = f.calls[op.a as usize].callee.as_str();
+                    !matches!(
+                        callee,
+                        "arena_new"
+                            | "arena_push"
+                            | "arena_get"
+                            | "arena_set"
+                            | "arena_len"
+                            | "arena_cap"
+                            | "arena_reset"
+                            | "arena_free"
+                            | "place_sram"
+                            | "place_dram"
+                            | "place_push"
+                            | "place_get"
+                            | "place_set"
+                            | "place_len"
+                            | "place_cap"
+                            | "place_reset"
+                            | "place_free"
+                            | "budget_new"
+                            | "budget_try_spend"
+                            | "budget_spend"
+                            | "budget_remaining"
+                            | "budget_close"
+                            | "i64_to_f64"
+                            | "f64_to_i64"
+                    )
+                }
+                OpCode::EffectCall | OpCode::VerifyOr | OpCode::PushHandler => true,
+                _ => false,
+            });
+            let max_param = f
+                .blocks
+                .first()
+                .and_then(|b0| {
+                    b0.insts
+                        .iter()
+                        .filter_map(|&vid| {
+                            let op = f.ops[vid as usize];
+                            (op.opcode == OpCode::Param).then_some(op.a)
+                        })
+                        .max()
+                })
+                .map(|m| (m + 1) as u8)
+                .unwrap_or(0);
+            let mut avail: Vec<u8> = Vec::with_capacity(20);
+            if !has_calls {
+                avail.extend_from_slice(&[12, 13, 14, 15]);
+                for r in max_param.max(1)..=7 {
+                    avail.push(r);
+                }
+            }
+            avail.extend_from_slice(&[19, 20, 21, 22, 23, 24, 25, 26, 27, 28]);
+            let plan = regalloc::allocate_registers_opts(f, &avail, true);
+            let saved = plan.used_regs.iter().filter(|&&r| r >= 19).count();
+            let spills = count_spills(&plan);
+            let qwords = 2 + saved + (f.num_locals as usize) + spills + arr_elems + arena_qwords;
+            Ok(qwords.div_ceil(2) * 16)
+        }
+        Target::LinuxX86_64 | Target::WindowsX86_64 => {
+            let plan = regalloc::allocate_registers(f, &[3, 12, 13, 14, 15]);
+            let saved = plan.used_regs.len();
+            let spills = count_spills(&plan);
+            // Include 16 bytes for x86_64 `call` return address (8 B) + `push rbp` (8 B).
+            let k0 = saved + (f.num_locals as usize) + spills;
+            let body_qwords = (k0 + arr_elems + arena_qwords).div_ceil(2) * 2;
+            Ok((2 + body_qwords) * 8)
+        }
+        Target::LinuxRiscv64 | Target::FreestandingRiscv64 => {
+            let plan =
+                regalloc::allocate_registers(f, &[9, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27]);
+            let saved = plan.used_regs.len();
+            let spills = count_spills(&plan);
+            let qwords = 2 + saved + (f.num_locals as usize) + spills + arr_elems + arena_qwords;
+            Ok(qwords.div_ceil(2) * 16)
+        }
+        _ => Ok(0),
+    }
+}
+
+/// Computes `(own_prologue_frame_bytes, max_transitive_call_stack_bytes)` for every function in
+/// `module` on `target`, and returns an `[E0414]` error if any function annotated with
+/// `@envelope(max_stack: N_B)` exceeds its declared hardware stack ceiling or enters recursion.
+pub fn compute_target_stack_usage(
+    module: &IrModule,
+    target: Target,
+) -> Result<std::collections::BTreeMap<String, (usize, usize)>, String> {
+    use apsis_ir::OpCode;
+    use std::collections::{BTreeMap, BTreeSet};
+
+    let mut own_map: BTreeMap<String, usize> = BTreeMap::new();
+    let mut callees_map: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+    let defined: BTreeSet<String> = module.functions.iter().map(|f| f.name.clone()).collect();
+
+    for f in &module.functions {
+        own_map.insert(f.name.clone(), compute_fn_own_stack_bytes(f, target)?);
+        let mut cs = BTreeSet::new();
+        for op in &f.ops {
+            if matches!(op.opcode, OpCode::Call | OpCode::EffectCall) {
+                let cname = &f.calls[op.a as usize].callee;
+                if defined.contains(cname) {
+                    cs.insert(cname.clone());
+                }
+            }
+        }
+        callees_map.insert(f.name.clone(), cs);
+    }
+
+    fn dfs_stack(
+        name: &str,
+        own_map: &BTreeMap<String, usize>,
+        callees_map: &BTreeMap<String, BTreeSet<String>>,
+        memo: &mut BTreeMap<String, Option<usize>>,
+        visiting: &mut BTreeSet<String>,
+    ) -> Option<usize> {
+        if let Some(&cached) = memo.get(name) {
+            return cached;
+        }
+        if !visiting.insert(name.to_string()) {
+            return None; // cycle -> unbounded stack
+        }
+        let own = own_map.get(name).copied().unwrap_or(0);
+        let mut max_child = 0usize;
+        if let Some(children) = callees_map.get(name) {
+            for ch in children {
+                let c_depth = dfs_stack(ch, own_map, callees_map, memo, visiting)?;
+                max_child = max_child.max(c_depth);
+            }
+        }
+        visiting.remove(name);
+        let total = own.saturating_add(max_child);
+        memo.insert(name.to_string(), Some(total));
+        Some(total)
+    }
+
+    let mut memo: BTreeMap<String, Option<usize>> = BTreeMap::new();
+    let mut out: BTreeMap<String, (usize, usize)> = BTreeMap::new();
+    for f in &module.functions {
+        let mut visiting = BTreeSet::new();
+        let own = own_map.get(&f.name).copied().unwrap_or(0);
+        match dfs_stack(&f.name, &own_map, &callees_map, &mut memo, &mut visiting) {
+            Some(trans) => {
+                if let Some(limit) = f.max_stack_bytes {
+                    if (trans as u64) > limit {
+                        return Err(format!(
+                            "[E0414] backend stack envelope exceeded on `{target:?}`: `{}` requires {trans} B worst-case machine stack (own prologue frame {own} B) > `@envelope(max_stack: {limit}_B)`",
+                            f.name
+                        ));
+                    }
+                }
+                out.insert(f.name.clone(), (own, trans));
+            }
+            None => {
+                if let Some(limit) = f.max_stack_bytes {
+                    return Err(format!(
+                        "[E0414] backend stack envelope violated on `{target:?}`: `{}` (`@envelope(max_stack: {limit}_B)`) participates in recursion (unbounded hardware stack)",
+                        f.name
+                    ));
+                }
+                out.insert(f.name.clone(), (own, usize::MAX));
+            }
+        }
+    }
+    Ok(out)
+}
+
 pub fn emit_target_binary(module: &IrModule, target: Target) -> Result<Vec<u8>, String> {
     if let Some(e) = module.lowering_errors.first() {
         return Err(e.clone());
@@ -118,34 +333,42 @@ pub fn emit_target_binary(module: &IrModule, target: Target) -> Result<Vec<u8>, 
     match target {
         Target::MacosArm64 => {
             let m = concurrency::lower_structured_concurrency(module)?;
+            compute_target_stack_usage(&m, target)?;
             macho::emit_macos_arm64_macho(&m)
         }
         Target::IosArm64 => {
             let m = concurrency::lower_structured_concurrency(module)?;
+            compute_target_stack_usage(&m, target)?;
             macho::emit_ios_arm64_macho(&m)
         }
         Target::AndroidArm64 | Target::LinuxArm64 => {
             let m = concurrency::lower_structured_concurrency(module)?;
+            compute_target_stack_usage(&m, target)?;
             elf::emit_linux_arm64_elf(&m)
         }
         Target::LinuxX86_64 => {
             let m = concurrency::lower_structured_concurrency(module)?;
+            compute_target_stack_usage(&m, target)?;
             x86_64::emit_linux_x86_64_elf(&m)
         }
         Target::WindowsX86_64 => {
             let m = concurrency::lower_structured_concurrency(module)?;
+            compute_target_stack_usage(&m, target)?;
             x86_64::emit_windows_x86_64_pe(&m)
         }
         Target::LinuxRiscv64 => {
             let m = concurrency::lower_structured_concurrency(module)?;
+            compute_target_stack_usage(&m, target)?;
             riscv64::emit_linux_riscv64_elf(&m)
         }
         Target::FreestandingArm64 => {
             let m = concurrency::lower_structured_concurrency(module)?;
+            compute_target_stack_usage(&m, target)?;
             arm64::emit_freestanding_arm64(&m)
         }
         Target::FreestandingRiscv64 => {
             let m = concurrency::lower_structured_concurrency(module)?;
+            compute_target_stack_usage(&m, target)?;
             riscv64::emit_freestanding_riscv64(&m)
         }
         Target::Wasm32 => {
@@ -4176,6 +4399,101 @@ mod tests {
         let wasm_bin = emit_target_binary(&ir, Target::Wasm32).expect("wasm32 emit");
         if let Some(out) = run_wasm_in_node(&wasm_bin, "console.log(e.main().toString());") {
             assert_eq!(out.trim(), "42", "Wasm32 Example 68 mismatch");
+        }
+    }
+
+    #[test]
+    fn proves_example69_and_enforces_backend_max_stack_envelope() {
+        let src = std::fs::read_to_string(
+            workspace_root().join("examples/69_rattle_totality_stack_and_at.apsis"),
+        )
+        .expect("read example 69");
+        let (ast, _) = apsis_core::check_source(&src).expect("check example 69");
+        let ir = lower_module(&ast);
+
+        // 1. ApsisVM (all @test functions + main)
+        for test_fn in [
+            "test_rattle_slice_and_telemetry_at",
+            "test_totality_loop_and_stack_envelope",
+        ] {
+            let mut vm = apsis_ir::vm::Vm::new(&ir, apsis_ir::vm::Timeline::new_live());
+            let (tret, _) = vm
+                .call_fn(test_fn, vec![])
+                .unwrap_or_else(|e| panic!("VM @test {test_fn} failed: {e}"));
+            assert_eq!(
+                tret,
+                apsis_ir::Val::Bool(true),
+                "@test {test_fn} returned false"
+            );
+        }
+        let mut vm = apsis_ir::vm::Vm::new(&ir, apsis_ir::vm::Timeline::new_live());
+        let (vm_ret, _) = vm.call_fn("main", vec![]).expect("vm run example 69");
+        assert_eq!(vm_ret.as_i64(), 42);
+
+        // 2. Linux x86_64 ELF64
+        let elf_x86 = emit_target_binary(&ir, Target::LinuxX86_64).expect("x86_64 emit");
+        let x86_res = x86_64_emu::run_linux_x86_64_elf(&elf_x86, 2_000_000).expect("x86_64 emu");
+        assert_eq!(x86_res.exit_code, 42, "x86_64 Example 69 mismatch");
+
+        // 3. Windows x86_64 PE32+
+        let pe_x86 = emit_target_binary(&ir, Target::WindowsX86_64).expect("pe32+ emit");
+        let pe_res = x86_64_emu::run_windows_x86_64_pe(&pe_x86, 2_000_000).expect("pe32+ emu");
+        assert_eq!(pe_res.exit_code, 42, "Windows PE32+ Example 69 mismatch");
+
+        // 4. Freestanding ARM64
+        let arm_bin = emit_target_binary(&ir, Target::FreestandingArm64).expect("arm64 emit");
+        let arm_ret =
+            arm64_emu::execute_freestanding_arm64(&arm_bin, 2_000_000).expect("arm64 emu");
+        assert_eq!(arm_ret, 42, "ARM64 Example 69 mismatch");
+
+        // 5. Freestanding RISC-V 64
+        let rv_bin = emit_target_binary(&ir, Target::FreestandingRiscv64).expect("rv64 emit");
+        let mut rv_cpu = rv64_emu::Rv64Emu::new(&rv_bin, 256 * 1024);
+        let rv_ret = rv_cpu.run(2_000_000).expect("rv64 emu");
+        assert_eq!(rv_ret, 42, "RISC-V Example 69 mismatch");
+
+        // 6. WebAssembly (Wasm32 in V8 / Node)
+        let wasm_bin = emit_target_binary(&ir, Target::Wasm32).expect("wasm32 emit");
+        if let Some(out) = run_wasm_in_node(&wasm_bin, "console.log(e.main().toString());") {
+            assert_eq!(out.trim(), "42", "Wasm32 Example 69 mismatch");
+        }
+
+        // 7. Backend `@envelope(max_stack: 32_B)` rejects transitive call-graph prologue overflow (`[E0414]`)
+        let stack_overflow_src = r#"
+            fn heavy_callee(n: i64) -> i64 {
+                mut i := 0
+                mut a := n
+                mut b := n + 1
+                while i < 4 {
+                    a = a * 3 + b
+                    b = b ^ a
+                    i += 1
+                }
+                return a + b
+            }
+
+            @envelope(max_stack: 32_B)
+            fn tight_caller(x: i64) -> i64 {
+                return heavy_callee(x) + heavy_callee(x + 1)
+            }
+
+            fn main() -> i64 {
+                return tight_caller(5)
+            }
+        "#;
+        let (s_ast, _) = apsis_core::check_source(stack_overflow_src).expect("frontend check ok");
+        let s_ir = lower_module(&s_ast);
+        for target in [
+            Target::LinuxX86_64,
+            Target::FreestandingArm64,
+            Target::FreestandingRiscv64,
+        ] {
+            let err = emit_target_binary(&s_ir, target)
+                .expect_err("expected backend E0414 max_stack violation");
+            assert!(
+                err.contains("[E0414]"),
+                "expected [E0414] on {target:?}, got: {err}"
+            );
         }
     }
 }

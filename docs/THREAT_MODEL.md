@@ -1,0 +1,51 @@
+# Apsis Security & Verification Threat Model
+
+This document defines **what the Apsis toolchain mechanically proves**, **what constitutes the Trusted Computing Base (TCB)**, and **how explicit trust boundaries are audited** via `apsis audit --tcb`, `apsis check --frozen`, and `apsis verify-codegen`.
+
+---
+
+## 1. Mechanically Enforced Guarantees
+
+When `apsis check --frozen` and `apsis verify-codegen` succeed with zero diagnostics, the following properties are checked statically and across target machine-code binaries:
+
+1. **Memory & Ownership Safety without GC or `'a` Lifetimes (`E0301`–`E0307`):**
+   - Mutable Value Semantics (`let`, `inout`, `take`) reject overlapping `inout` projections (`E0304`) and use-after-`take` (`E0301`).
+   - Linear types (`~Arena`, `~Budget`, `~Qubit`, `~Tx`, `~Grant`, and user-defined `linear type ~T[State]` typestate machines `E0431`) cannot be implicitly duplicated or dropped (`E0302`).
+2. **Mathematical Totality (`@total`, `E0432`, `E0501`, `E0507`, `E0508`, `E0512`):**
+   - Functions marked `@total` must be pure (`!Pure`), live in an acyclic call graph (`E0432`), attach a proven `decreases` measure to every `while` loop (`E0512`), constructively prove every `ensures` clause via `omega` / `grind` / `cc` / interval analysis (`E0501`), prove every array/slice/`BoundedVec` index in bounds (`E0508`), and require every caller to positively prove all `requires` clauses (`E0507`).
+3. **SPARK-Class Absence of Runtime Errors (AoRTE, `E0508`–`E0522`):**
+   - Static bounds proofs on `[N]T`, `Slice[T]`, `BoundedVec[T, Cap]` (`E0522`), `Grid[T, Rows, Cols]`, and `Fin[N]` (`E0331`); integer divide-by-zero (`E0509`); signed/sub-word overflow (`E0511`, `E0325`); ordinal `succ`/`pred` subrange bounds (`E0521`); and `type ... invariant` preservation across construction and `inout` mutations (`E0504`).
+4. **Epistemic, Capability & Constant-Time Isolation (`E0401`–`E0406`, `E0425`–`E0428`, `E0510`):**
+   - Probabilistic `Claim[T]` outputs cannot enter `!Actuator`, `!DB`, `!Net`, or `!MMIO` without `.verify_or(...)` (`E0402`/`E0403`).
+   - `Untrusted[T]` inputs cannot reach trusted sinks without `.sanitize()` / `.sanitize_with(pure_fn)` (`E0403`/`E0404`).
+   - `Secret[T]` values forbid secret-dependent control flow, memory indexing, variable-time `/` or `%`, and `!IO` leaks without `.declassify()` (`E0406`), complemented by `@depends(...)` non-interference (`E0510`).
+5. **Physical & Backend Machine-Stack Envelopes (`E0410`–`E0416`):**
+   - `@envelope(wcet: ...)` verifies static cycle budgets (`E0416`); `@envelope(max_heap: 0_B)` enforces zero dynamic allocation (`E0413`).
+   - `@envelope(max_stack: N_B)` is verified all the way down to **emitted `ARM64`, `x86_64`, and `RISC-V64` prologue `frame_bytes` summed across the worst-case transitive call graph** (`apsis_codegen::compute_target_stack_usage`, `E0414`).
+6. **Multi-ISA & Multi-Input Translation Validation (`apsis verify-codegen`):**
+   - Verifies byte-for-byte O3 build determinism (`emit_1 == emit_2`) and executes `main`, all pure `@test` entrypoints, and 16 deterministic boundary/SplitMix64 `@fuzz` input vectors across `ApsisVM`, `LinuxX86_64` ELF64, `WindowsX86_64` PE32+, `FreestandingArm64`, and `FreestandingRiscv64`, sealing all binaries under a `SHA3-256` digest.
+
+---
+
+## 2. Trusted Computing Base (TCB)
+
+Like any verified systems toolchain, Apsis relies on an explicit, auditable Trusted Computing Base:
+
+| Layer | Status | Trust Boundary & Mitigation |
+| :--- | :--- | :--- |
+| **Stage-0 Seed Compiler (`crates/*`)** | Trusted Rust (`0` external crates) | Zero third-party crates.io dependencies (`Cargo.lock` contains only workspace crates); Stage-1/Stage-2 `selfhost/` verifies a `SHA-256` fixed point on ARM64 ELF64 emission. |
+| **Surface AST -> `ApsisIR` Lowering** | Trusted Frontend | Mitigated by end-to-end `@test` / `@fuzz` execution parity across `ApsisVM` and 4 independent native CPU ISAs in `apsis verify-codegen`. |
+| **Tier-1 / Tier-2 Prover (`apsis-core::smt`)** | Trusted Proof Kernel | Small, deterministic `omega` + `grind` + `cc` + interval abstract interpreter; optional `apsis smt` exports standard SMT-LIB2 obligations for independent checking by Z3 or CVC5. |
+| **Foreign C Declarations (`@import_c`)** | Unverified Axiom Boundary | External C functions imported via `@import_c` are trusted to satisfy their declared Apsis signatures and effects. Enumerated by `apsis audit --tcb`. |
+| **Hardware & OS Environment** | Assumed Faithful | Proofs assume CPU instructions implement architectural `ARMv8-A`, `x86-64`, or `RV64IMFD` semantics, no hostile kernel/`/proc/self/mem` debugger mutates process memory, and physical stack pointers start with at least `@envelope(max_stack)` free bytes. |
+
+---
+
+## 3. Auditing Trust Boundaries & Defending Proof Caches
+
+- **Inspect Explicit Trust Boundaries (`apsis audit --tcb [--json]`):**
+  Enumerates every `@total` function alongside every explicit TCB escape hatch or authority transition in a workspace: `@import_c` FFI declarations, `!Unsafe` / `!MMIO` functions, `.declassify()` sites, `.sanitize()` sites, `Claim` `.verify_or(...)` gates, and open `proof_hole()` sites.
+- **Defend Against Forged or Stale Caches (`apsis check --lock --frozen`):**
+  `apsis.lock` hashes each module with **domain-separated `SHA3-256`** across `(compiler_version, source_bytes, transitive_local_imports)` and signs the entire sorted table with a root `seal = "<sha3-256>"`. Running `apsis check --frozen` in CI rejects missing, stale, or hand-edited `apsis.lock` files immediately.
+- **Offline Binary Attestation (`apsis build --cert` / `apsis verify-cert`):**
+  Binds the emitted native binary’s `SHA3-256` digest to the source semantic Merkle root and verified contract count for air-gapped deployment verification.

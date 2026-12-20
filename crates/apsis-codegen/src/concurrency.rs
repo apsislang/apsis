@@ -321,6 +321,7 @@ fn empty_fn(name: String, params: Vec<(String, IrType, bool)>, num_locals: u32) 
         is_bench: false,
         is_fuzz: false,
         is_const: false,
+        max_stack_bytes: None,
         crystallize_min_traces: None,
         params,
         ret_ty: IrType::I64,

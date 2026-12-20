@@ -1,0 +1,136 @@
+// 69_rattle_totality_stack_and_at.apsis — Rattle/AnTT-inspired totality, temporal contracts,
+// zero-bounds-check `.at(...)`, and exact backend prologue `max_stack` verification:
+//   1. `@total` attribute enforcing strict purity, acyclic call graphs (`E0432`), mandatory
+//      `decreases` loop measures (`E0512`), positive caller `requires` proofs (`E0507`),
+//      positive index-bounds proofs (`E0508`), and constructive `ensures` proofs (`E0501`).
+//   2. Rattle-style braced contracts (`requires { ... }` / `ensures { ... }`), curried
+//      `length xs.now` & `specs.IsAt xs.now index result.now`, and `.now` / `.old` projections.
+//   3. Zero-bounds-check `.at(index)` / `.at(r, c)` across `Slice[T]`, `[N]T`, `BoundedVec[T, Cap]`,
+//      `Grid[T, Rows, Cols]`, and user `impl` structs with `[N]T` SROA fields.
+//   4. Congruence-closure (`cc`) theorems over `v.at(i)` (`i == j => v.at(i) == v.at(j)`).
+//   5. Backend machine-stack call-graph verification (`@envelope(max_stack: ...)` -> exact
+//      `ARM64` / `x86_64` / `RISC-V64` prologue `frame_bytes`, `E0414`).
+
+type TelemetryVec = {
+    data: [4]i64,
+    used: usize in 0..=4,
+}
+
+impl TelemetryVec {
+    @total
+    fn at(self, index: usize) -> i64
+    requires { index < self.now.used }
+    ensures { specs.IsAt self.now.data index result.now }
+    {
+        return self.data.at(index)
+    }
+
+    @total
+    fn used_len(self) -> usize
+    ensures { result.now == self.now.used }
+    {
+        return self.used
+    }
+}
+
+@total
+fn slice_at(xs: Slice[i64], index: usize) -> i64
+requires { index < length xs.now }
+ensures { specs.IsAt xs.now index result.now }
+{
+    return xs.at(index)
+}
+
+@total
+fn twin_sample_sum(v: TelemetryVec, i: usize, j: usize) -> i64
+requires { i < v.now.used && i == j }
+ensures { result.now == v.at(i) + v.at(i) }
+{
+    return v.at(i) + v.at(j)
+}
+
+fn bump_clamped(inout counter: i64, step: i64 in 1..=10)
+requires { counter.now >= 0 && counter.now <= 1000 }
+ensures { counter.now == counter.old + step }
+{
+    counter += step
+}
+
+@total
+@envelope(wcet: 50_us, max_heap: 0_B, max_stack: 192_B, determinism: strict)
+fn triangular_sum(n: i64 in 0..=16) -> i64
+ensures { result.now >= 0 }
+{
+    mut i: i64 = 0
+    mut acc: i64 = 0
+    while i < n
+    invariant { 0 <= i && i <= n && acc >= 0 }
+    decreases { n - i }
+    {
+        i += 1
+        acc += i
+    }
+    return acc
+}
+
+@envelope(wcet: 100_us, max_heap: 0_B, max_stack: 320_B, determinism: strict)
+fn fast_envelope_step(seed: i64 in 0..=8) -> i64 {
+    tri := triangular_sum(4)
+    mut ctr: i64 = seed
+    bump_clamped(inout ctr, 3)
+    return tri + ctr
+}
+
+fn eval_rattle_totality_suite() -> i64 {
+    // 1. Rattle-style `@total` `slice_at` with `length xs.now` & `specs.IsAt` (`9`)
+    raw := [2, 5, 9, 14]
+    window := raw[1..4]
+    c1 := slice_at(window, 1)
+
+    // 2. User `TelemetryVec::at` + congruence-closure (`cc`) `twin_sample_sum` (`12`)
+    tv := TelemetryVec { data: [3, 6, 7, 12], used: 3 }
+    c2 := if tv.at(0) == 3 && tv.used_len() == 3 {
+        twin_sample_sum(tv, 1, 1)
+    } else {
+        0
+    }
+
+    // 3. `@total` loop + `.old` postcondition + backend `max_stack` envelope (`15`)
+    c3 := fast_envelope_step(2)
+
+    // 4. Verified zero-bounds-check `.at(...)` on `BoundedVec` and 2D `Grid` (`6`)
+    mut bv := BoundedVec[i64, 4]()
+    bv.push(2)
+    bv.push(4)
+    mut g := Grid[i64, 2, 3](0)
+    g[1, 2] = 2
+    c4 := bv.at(1) + g.at(1, 2)
+
+    return c1 + c2 + c3 + c4
+}
+
+@test
+fn test_rattle_slice_and_telemetry_at() -> bool {
+    raw := [10, 20, 30, 40]
+    sub := raw[1..4]
+    tv := TelemetryVec { data: [11, 22, 33, 44], used: 4 }
+    return slice_at(sub, 0) == 20 && slice_at(sub, 2) == 40 && tv.at(2) == 33 && twin_sample_sum(tv, 3, 3) == 88
+}
+
+@test
+fn test_totality_loop_and_stack_envelope() -> bool {
+    return triangular_sum(5) == 15 && fast_envelope_step(2) == 15 && eval_rattle_totality_suite() == 42
+}
+
+@fuzz
+fn fuzz_verified_at_indexing(a: i64, b: i64) -> bool {
+    idx: usize = a & 3
+    tv := TelemetryVec { data: [b, b +% 1, b +% 2, b +% 3], used: 4 }
+    got := tv.at(idx)
+    paired := twin_sample_sum(tv, idx, idx)
+    return paired == (got +% got)
+}
+
+fn main() -> i64 {
+    return eval_rattle_totality_suite()
+}

@@ -118,6 +118,7 @@ struct FnSigInfo {
     envelope: EnvelopeSpec,
     is_enclave: bool,
     is_ghost: bool,
+    is_total: bool,
     safety_profile: Option<String>,
     authorize_role: Option<String>,
 }
@@ -289,6 +290,7 @@ impl Checker {
                     caller_effects: BTreeSet::new(),
                     has_wcet: false,
                     has_zero_heap: true,
+                    is_total: false,
                     in_loop: false,
                     loop_labels: Vec::new(),
                     in_ghost: false,
@@ -454,30 +456,45 @@ impl Checker {
             }
         }
 
-        // Verify `@envelope(wcet: ...)` and safety-certified (`do178c_a` / `iso26262_d`) call graphs are strictly non-recursive
+        // Verify `@total`, `@envelope(wcet: ...)`, and safety-certified (`do178c_a` / `iso26262_d`) call graphs are strictly non-recursive
+        let mut all_checked_fns: Vec<&FnDecl> = Vec::new();
         for item in &module.items {
-            if let Item::FnDecl(f) = item {
-                if let Some(sig) = self.fns.get(&f.name).cloned() {
-                    if self.reaches_cycle(&f.name) {
-                        if let Some(prof) = &sig.safety_profile {
-                            self.diagnostics.push(Diagnostic::error(
-                                "E0421",
-                                format!(
-                                    "`@profile({prof})` function `{}` participates in recursion; safety certification requires an acyclic call graph",
-                                    f.name
-                                ),
-                                f.span,
-                            ));
-                        } else if sig.envelope.has_wcet {
-                            self.diagnostics.push(Diagnostic::error(
-                                "E0410",
-                                format!(
-                                    "`@envelope(wcet)` function `{}` participates in recursion; static WCET proof requires an acyclic call graph",
-                                    f.name
-                                ),
-                                f.span,
-                            ));
-                        }
+            match item {
+                Item::FnDecl(f) => all_checked_fns.push(f),
+                Item::ImplDecl { methods, .. } => all_checked_fns.extend(methods.iter()),
+                _ => {}
+            }
+        }
+        for f in all_checked_fns {
+            if let Some(sig) = self.fns.get(&f.name).cloned() {
+                if self.reaches_cycle(&f.name) {
+                    if sig.is_total {
+                        self.diagnostics.push(Diagnostic::error(
+                            "E0432",
+                            format!(
+                                "`@total` function `{}` participates in recursion; mathematical totality requires an acyclic call graph",
+                                f.name
+                            ),
+                            f.span,
+                        ));
+                    } else if let Some(prof) = &sig.safety_profile {
+                        self.diagnostics.push(Diagnostic::error(
+                            "E0421",
+                            format!(
+                                "`@profile({prof})` function `{}` participates in recursion; safety certification requires an acyclic call graph",
+                                f.name
+                            ),
+                            f.span,
+                        ));
+                    } else if sig.envelope.has_wcet {
+                        self.diagnostics.push(Diagnostic::error(
+                            "E0410",
+                            format!(
+                                "`@envelope(wcet)` function `{}` participates in recursion; static WCET proof requires an acyclic call graph",
+                                f.name
+                            ),
+                            f.span,
+                        ));
                     }
                 }
             }
@@ -794,6 +811,7 @@ impl Checker {
             .iter()
             .filter_map(|(g, _)| g.strip_prefix('!').map(str::to_string))
             .collect();
+        let is_total = f.attrs.iter().any(|a| a.name == "total");
         let authorize_role = extract_authorize_role(&f.attrs);
         let param_names = f.params.iter().map(|p| p.name.clone()).collect();
         let has_default = f.params.iter().map(|p| p.default.is_some()).collect();
@@ -809,6 +827,7 @@ impl Checker {
                 envelope,
                 is_enclave,
                 is_ghost: f.is_ghost,
+                is_total,
                 safety_profile,
                 authorize_role,
             },
@@ -1440,6 +1459,7 @@ impl Checker {
                         caller_effects: BTreeSet::new(),
                         has_wcet: false,
                         has_zero_heap: false,
+                        is_total: false,
                         in_loop: false,
                         loop_labels: Vec::new(),
                         in_ghost: true,
@@ -1701,6 +1721,18 @@ impl Checker {
             );
         }
 
+        let is_total = f.attrs.iter().any(|a| a.name == "total");
+        if is_total && f.effects.iter().any(|e| e != "Pure") {
+            self.diagnostics.push(Diagnostic::error(
+                "E0432",
+                format!(
+                    "`@total` function `{}` must be pure and cannot declare side effects (`with !{}`)",
+                    f.name,
+                    f.effects.join(", !")
+                ),
+                f.span,
+            ));
+        }
         let is_enclave = f.attrs.iter().any(|a| a.name == "enclave");
         let authorize_role = extract_authorize_role(&f.attrs);
         let ctx = FnCheckCtx {
@@ -1708,7 +1740,8 @@ impl Checker {
             expected_ret,
             caller_effects,
             has_wcet: envelope.has_wcet,
-            has_zero_heap: envelope.has_zero_heap,
+            has_zero_heap: envelope.has_zero_heap || is_total,
+            is_total,
             in_loop: false,
             loop_labels: Vec::new(),
             in_ghost: f.is_ghost,
@@ -2497,7 +2530,16 @@ impl Checker {
                     span,
                 } => {
                     self.verify_loop_contracts(attrs, None, None, body);
-                    if ctx.has_wcet && decreases.is_none() {
+                    if ctx.is_total && decreases.is_none() {
+                        self.diagnostics.push(Diagnostic::error(
+                            "E0512",
+                            format!(
+                                "`while` loop inside `@total` function `{}` must specify a proven `decreases` termination measure",
+                                ctx.fn_name
+                            ),
+                            *span,
+                        ));
+                    } else if ctx.has_wcet && decreases.is_none() {
                         self.diagnostics.push(Diagnostic::error(
                             "E0412",
                             format!(
@@ -3601,6 +3643,13 @@ impl Checker {
                 span,
             } => {
                 let rty = self.check_expr(receiver, scope, ctx);
+                if field == "now" {
+                    let has_real_now = matches!(&rty, Ty::Named { name } | Ty::Linear { name }
+                        if self.struct_fields.get(name).is_some_and(|m| m.contains_key("now")));
+                    if !has_real_now {
+                        return rty;
+                    }
+                }
                 if let Ty::Tuple(elems) = rty {
                     if let Ok(idx) = field.parse::<usize>() {
                         if let Some(et) = elems.get(idx) {
@@ -4384,7 +4433,42 @@ impl Checker {
                         }
                         _ => {}
                     }
-                } else if let Ty::Slice { .. } = &recv_ty {
+                } else if let Ty::Array { elem, .. } | Ty::EnumArray { elem, .. } = &recv_ty {
+                    match method.as_str() {
+                        "at" if arg_tys.len() == 1 => {
+                            if arg_tys[0].1.is_secret() {
+                                self.diagnostics.push(Diagnostic::error(
+                                    "E0406",
+                                    "Constant-Time violation: cannot index memory with `Secret` offset (cache-timing leak)",
+                                    arg_tys[0].0,
+                                ));
+                            }
+                            return (**elem).clone();
+                        }
+                        "len" if args.is_empty() => {
+                            return Ty::Scalar {
+                                base: "i64".to_string(),
+                                unit: UnitMap::new(),
+                            };
+                        }
+                        "is_empty" if args.is_empty() => {
+                            return Ty::Named {
+                                name: "bool".to_string(),
+                            };
+                        }
+                        _ => {}
+                    }
+                } else if let Ty::Slice { elem } = &recv_ty {
+                    if method == "at" && arg_tys.len() == 1 {
+                        if arg_tys[0].1.is_secret() {
+                            self.diagnostics.push(Diagnostic::error(
+                                "E0406",
+                                "Constant-Time violation: cannot index memory with `Secret` offset (cache-timing leak)",
+                                arg_tys[0].0,
+                            ));
+                        }
+                        return (**elem).clone();
+                    }
                     if args.is_empty() {
                         match method.as_str() {
                             "len" => {
@@ -4402,6 +4486,16 @@ impl Checker {
                         }
                     }
                 } else if let Ty::BoundedVec { elem, .. } = &recv_ty {
+                    if method == "at" && arg_tys.len() == 1 {
+                        if arg_tys[0].1.is_secret() {
+                            self.diagnostics.push(Diagnostic::error(
+                                "E0406",
+                                "Constant-Time violation: cannot index memory with `Secret` offset (cache-timing leak)",
+                                arg_tys[0].0,
+                            ));
+                        }
+                        return (**elem).clone();
+                    }
                     let check_mut = |this: &mut Self| {
                         if let Expr::Path { segments, .. } = receiver.as_ref() {
                             if segments.len() == 1 {
@@ -4473,7 +4567,17 @@ impl Checker {
                         }
                         _ => {}
                     }
-                } else if let Ty::Grid { .. } = &recv_ty {
+                } else if let Ty::Grid { elem, .. } = &recv_ty {
+                    if method == "at" && arg_tys.len() == 2 {
+                        if arg_tys[0].1.is_secret() || arg_tys[1].1.is_secret() {
+                            self.diagnostics.push(Diagnostic::error(
+                                "E0406",
+                                "Constant-Time violation: cannot index memory with `Secret` offset (cache-timing leak)",
+                                *span,
+                            ));
+                        }
+                        return (**elem).clone();
+                    }
                     if args.is_empty() && matches!(method.as_str(), "rows" | "cols" | "len") {
                         return Ty::Scalar {
                             base: "i64".to_string(),
@@ -4491,6 +4595,16 @@ impl Checker {
                         .get(&(name.clone(), method.clone()))
                         .cloned()
                     {
+                        self.call_graph
+                            .entry(ctx.fn_name.clone())
+                            .or_default()
+                            .insert(method.clone());
+                        for (idx, ((aspan, aty), _)) in arg_tys.iter().zip(args.iter()).enumerate()
+                        {
+                            if let Some((_, pty)) = sig.params.get(idx + 1) {
+                                self.verify_assignable(pty, aty, *aspan);
+                            }
+                        }
                         for eff in &sig.effects {
                             if !ctx.caller_effects.contains(eff) {
                                 self.diagnostics.push(Diagnostic::error(
@@ -4639,6 +4753,34 @@ impl Checker {
                     Expr::Path { segments, .. } => segments.join("."),
                     _ => String::new(),
                 };
+
+                if matches!(
+                    callee_name.as_str(),
+                    "is_at" | "specs.IsAt" | "specs.is_at" | "specs_is_at"
+                ) && args.len() == 3
+                {
+                    let seq_ty = self.check_call_arg(&args[0], scope, ctx);
+                    let _ = self.check_call_arg(&args[1], scope, ctx);
+                    let elem_ty = self.check_call_arg(&args[2], scope, ctx);
+                    if let Ty::Array { elem, .. }
+                    | Ty::EnumArray { elem, .. }
+                    | Ty::Slice { elem }
+                    | Ty::BoundedVec { elem, .. } = &seq_ty
+                    {
+                        self.verify_assignable(elem, &elem_ty, args[2].span);
+                    }
+                    return Ty::Named {
+                        name: "bool".to_string(),
+                    };
+                }
+
+                if callee_name == "length" && args.len() == 1 {
+                    let _ = self.check_call_arg(&args[0], scope, ctx);
+                    return Ty::Scalar {
+                        base: "i64".to_string(),
+                        unit: UnitMap::new(),
+                    };
+                }
 
                 if callee_name == "ghost_assert" {
                     let mut gctx = ctx.clone();
@@ -7328,6 +7470,7 @@ struct FnCheckCtx {
     caller_effects: BTreeSet<String>,
     has_wcet: bool,
     has_zero_heap: bool,
+    is_total: bool,
     in_loop: bool,
     loop_labels: Vec<Option<String>>,
     in_ghost: bool,
@@ -9009,12 +9152,31 @@ pub fn expand_static_constructs(module: &mut Module) -> Result<(), Vec<Diagnosti
     let mut diags = Vec::new();
     for item in &mut module.items {
         match item {
+            Item::TypeDecl { invariants, .. } => {
+                for inv in invariants {
+                    normalize_contract_expr(inv);
+                }
+            }
             Item::FnDecl(f) => {
+                for r in &mut f.requires {
+                    normalize_contract_expr(r);
+                }
+                for e in &mut f.ensures {
+                    normalize_contract_expr(e);
+                }
                 f.body = expand_static_in_stmts(std::mem::take(&mut f.body), &env, &mut diags);
+                normalize_contracts_in_stmts(&mut f.body);
             }
             Item::ImplDecl { methods, .. } => {
                 for m in methods {
+                    for r in &mut m.requires {
+                        normalize_contract_expr(r);
+                    }
+                    for e in &mut m.ensures {
+                        normalize_contract_expr(e);
+                    }
                     m.body = expand_static_in_stmts(std::mem::take(&mut m.body), &env, &mut diags);
+                    normalize_contracts_in_stmts(&mut m.body);
                 }
             }
             _ => {}
@@ -9024,6 +9186,279 @@ pub fn expand_static_constructs(module: &mut Module) -> Result<(), Vec<Diagnosti
         Ok(())
     } else {
         Err(diags)
+    }
+}
+
+fn normalize_contracts_in_stmts(stmts: &mut [Stmt]) {
+    for st in stmts {
+        match st {
+            Stmt::While {
+                invariant,
+                decreases,
+                body,
+                ..
+            } => {
+                if let Some(inv) = invariant {
+                    normalize_contract_expr(inv);
+                }
+                if let Some(dec) = decreases {
+                    normalize_contract_expr(dec);
+                }
+                normalize_contracts_in_stmts(body);
+            }
+            Stmt::If {
+                then_body,
+                else_body,
+                ..
+            } => {
+                normalize_contracts_in_stmts(then_body);
+                normalize_contracts_in_stmts(else_body);
+            }
+            Stmt::ForRange { body, .. } | Stmt::ForIn { body, .. } => {
+                normalize_contracts_in_stmts(body);
+            }
+            Stmt::Match { arms, .. } => {
+                for arm in arms {
+                    normalize_contracts_in_stmts(&mut arm.body);
+                }
+            }
+            Stmt::GhostBlock { body, .. } => {
+                for gs in body {
+                    match gs {
+                        Stmt::Let { init, .. } => normalize_contract_expr(init),
+                        Stmt::Expr { expr, .. } => normalize_contract_expr(expr),
+                        Stmt::Calc {
+                            start_expr, steps, ..
+                        } => {
+                            normalize_contract_expr(start_expr);
+                            for (_, rhs, _) in steps {
+                                normalize_contract_expr(rhs);
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            Stmt::Expr { expr, .. } => {
+                if let Expr::Call { callee, args, .. } = expr.as_mut() {
+                    if matches!(callee.as_ref(), Expr::Path { segments, .. } if segments.len() == 1 && matches!(segments[0].as_str(), "assert" | "ghost_assert"))
+                    {
+                        for a in args {
+                            normalize_contract_expr(&mut a.expr);
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+/// Normalizes Rattle/AnTT-style temporal & relational contract constructs into canonical Apsis AST:
+/// - `x.now` / `self.now.field` / `result.now` -> `x` / `self.field` / `result`
+/// - `x.old` / `x.old.field` -> `old(x)` / `old(x.field)`
+/// - `length(x)` -> `len(x)`
+/// - `is_at(seq, idx, val)` / `specs.IsAt(seq, idx, val)` -> `(0 <= idx && idx < len(seq)) && (val == seq[idx])`
+fn normalize_contract_expr(expr: &mut Expr) {
+    match expr {
+        Expr::Path { segments, span } => {
+            segments.retain(|s| s != "now");
+            if segments.len() >= 2 && segments[1] == "old" {
+                let mut target_segs = vec![segments[0].clone()];
+                target_segs.extend_from_slice(&segments[2..]);
+                let sp = *span;
+                *expr = Expr::Call {
+                    callee: Box::new(Expr::Path {
+                        segments: vec!["old".to_string()],
+                        span: sp,
+                    }),
+                    type_args: Vec::new(),
+                    args: vec![CallArg {
+                        label: None,
+                        mode: ArgMode::Let,
+                        expr: Expr::Path {
+                            segments: target_segs,
+                            span: sp,
+                        },
+                        span: sp,
+                    }],
+                    span: sp,
+                };
+            }
+        }
+        Expr::FieldAccess {
+            receiver,
+            field,
+            span,
+        } => {
+            normalize_contract_expr(receiver);
+            if field == "now" {
+                *expr = (**receiver).clone();
+            } else if field == "old" {
+                let sp = *span;
+                let inner = (**receiver).clone();
+                *expr = Expr::Call {
+                    callee: Box::new(Expr::Path {
+                        segments: vec!["old".to_string()],
+                        span: sp,
+                    }),
+                    type_args: Vec::new(),
+                    args: vec![CallArg {
+                        label: None,
+                        mode: ArgMode::Let,
+                        expr: inner,
+                        span: sp,
+                    }],
+                    span: sp,
+                };
+            }
+        }
+        Expr::UnaryNeg { inner, .. } | Expr::UnaryNot { inner, .. } | Expr::Try { inner, .. } => {
+            normalize_contract_expr(inner)
+        }
+        Expr::Binary { lhs, rhs, .. } => {
+            normalize_contract_expr(lhs);
+            normalize_contract_expr(rhs);
+        }
+        Expr::Index {
+            receiver, index, ..
+        } => {
+            normalize_contract_expr(receiver);
+            normalize_contract_expr(index);
+        }
+        Expr::MultiIndex {
+            receiver, indices, ..
+        } => {
+            normalize_contract_expr(receiver);
+            for ix in indices {
+                normalize_contract_expr(ix);
+            }
+        }
+        Expr::Slice {
+            receiver,
+            start,
+            end,
+            ..
+        } => {
+            normalize_contract_expr(receiver);
+            normalize_contract_expr(start);
+            normalize_contract_expr(end);
+        }
+        Expr::IfExpr {
+            cond,
+            then_expr,
+            else_expr,
+            ..
+        } => {
+            normalize_contract_expr(cond);
+            normalize_contract_expr(then_expr);
+            normalize_contract_expr(else_expr);
+        }
+        Expr::Closure { body, .. } => normalize_contract_expr(body),
+        Expr::MethodCall {
+            receiver,
+            method,
+            args,
+            span,
+        } => {
+            normalize_contract_expr(receiver);
+            for a in args.iter_mut() {
+                normalize_contract_expr(&mut a.expr);
+            }
+            if matches!(method.as_str(), "IsAt" | "is_at")
+                && args.len() == 3
+                && matches!(receiver.as_ref(), Expr::Path { segments, .. } if segments.len() == 1 && segments[0] == "specs")
+            {
+                let sp = *span;
+                let seq = args[0].expr.clone();
+                let idx = args[1].expr.clone();
+                let val = args[2].expr.clone();
+                *expr = build_is_at_predicate(seq, idx, val, sp);
+            }
+        }
+        Expr::Call {
+            callee, args, span, ..
+        } => {
+            normalize_contract_expr(callee);
+            for a in args.iter_mut() {
+                normalize_contract_expr(&mut a.expr);
+            }
+            let cname = match callee.as_ref() {
+                Expr::Path { segments, .. } => segments.join("."),
+                _ => String::new(),
+            };
+            if cname == "length" && args.len() == 1 {
+                if let Expr::Path { segments, .. } = callee.as_mut() {
+                    *segments = vec!["len".to_string()];
+                }
+            } else if matches!(
+                cname.as_str(),
+                "is_at" | "specs.IsAt" | "specs.is_at" | "specs_is_at"
+            ) && args.len() == 3
+            {
+                let sp = *span;
+                let seq = args[0].expr.clone();
+                let idx = args[1].expr.clone();
+                let val = args[2].expr.clone();
+                *expr = build_is_at_predicate(seq, idx, val, sp);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn build_is_at_predicate(seq: Expr, idx: Expr, val: Expr, sp: Span) -> Expr {
+    let ge_zero = Expr::Binary {
+        op: BinOp::GtEq,
+        lhs: Box::new(idx.clone()),
+        rhs: Box::new(Expr::IntLit {
+            value: 0,
+            unit: None,
+            span: sp,
+        }),
+        span: sp,
+    };
+    let seq_len = Expr::Call {
+        callee: Box::new(Expr::Path {
+            segments: vec!["len".to_string()],
+            span: sp,
+        }),
+        type_args: Vec::new(),
+        args: vec![CallArg {
+            label: None,
+            mode: ArgMode::Let,
+            expr: seq.clone(),
+            span: sp,
+        }],
+        span: sp,
+    };
+    let lt_len = Expr::Binary {
+        op: BinOp::Lt,
+        lhs: Box::new(idx.clone()),
+        rhs: Box::new(seq_len),
+        span: sp,
+    };
+    let in_bounds = Expr::Binary {
+        op: BinOp::And,
+        lhs: Box::new(ge_zero),
+        rhs: Box::new(lt_len),
+        span: sp,
+    };
+    let elem_eq = Expr::Binary {
+        op: BinOp::Eq,
+        lhs: Box::new(val),
+        rhs: Box::new(Expr::Index {
+            receiver: Box::new(seq),
+            index: Box::new(idx),
+            span: sp,
+        }),
+        span: sp,
+    };
+    Expr::Binary {
+        op: BinOp::And,
+        lhs: Box::new(in_bounds),
+        rhs: Box::new(elem_eq),
+        span: sp,
     }
 }
 

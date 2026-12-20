@@ -228,10 +228,24 @@ fn compile_fn_arm64(
         .filter(|&r| r >= 19)
         .collect();
     let saved_reg_qwords = callee_saved_used.len();
+    let mut spill_map = vec![0u32; f.ops.len()];
+    let mut num_spills = 0usize;
+    for (idx, op) in f.ops.iter().enumerate() {
+        let vid = idx as ValueId;
+        if regalloc.reg_of(vid).is_none()
+            && !matches!(
+                op.opcode,
+                OpCode::Nop | OpCode::Jump | OpCode::BranchIf | OpCode::Ret | OpCode::RetVoid
+            )
+        {
+            spill_map[idx] = num_spills as u32;
+            num_spills += 1;
+        }
+    }
     let total_qwords = 2
         + saved_reg_qwords
         + (f.num_locals as usize)
-        + f.ops.len()
+        + num_spills
         + extra_array_elems
         + extra_arena_qwords;
     let frame_bytes = total_qwords.div_ceil(2) * 16;
@@ -239,8 +253,8 @@ fn compile_fn_arm64(
     let saved_reg_base = 16u32;
     let locals_base = saved_reg_base + (saved_reg_qwords as u32) * 8;
     let slot_off = |s: u32| -> u32 { locals_base + s * 8 };
-    let val_off = |v: ValueId| -> u32 { locals_base + (f.num_locals + v) * 8 };
-    let arr_base_start = (locals_base as usize) + ((f.num_locals as usize) + f.ops.len()) * 8;
+    let val_off = |v: ValueId| -> u32 { locals_base + (f.num_locals + spill_map[v as usize]) * 8 };
+    let arr_base_start = (locals_base as usize) + ((f.num_locals as usize) + num_spills) * 8;
     let mut cur_arr_byte_off = arr_base_start as u32;
     let mut cur_arena_byte_off = (arr_base_start + extra_array_elems * 8) as u32;
 

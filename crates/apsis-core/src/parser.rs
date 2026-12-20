@@ -7,6 +7,7 @@ pub struct Parser {
     tokens: Vec<Token>,
     pos: usize,
     no_struct_lit: bool,
+    in_contract: bool,
 }
 
 impl Parser {
@@ -15,7 +16,27 @@ impl Parser {
             tokens,
             pos: 0,
             no_struct_lit: false,
+            in_contract: false,
         }
+    }
+
+    fn parse_contract_clause(&mut self, allow_closure: bool) -> Result<Expr, Diagnostic> {
+        let prev_c = self.in_contract;
+        self.in_contract = true;
+        let res = if self.eat(&TokenKind::LBrace) {
+            let e = self.parse_expr();
+            if e.is_ok() {
+                self.expect(&TokenKind::RBrace, "`}` after braced contract clause")?;
+            }
+            e
+        } else if allow_closure && matches!(self.peek().kind, TokenKind::Pipe | TokenKind::PipePipe)
+        {
+            self.parse_expr()
+        } else {
+            self.parse_expr_no_struct()
+        };
+        self.in_contract = prev_c;
+        res
     }
 
     fn parse_expr_no_struct(&mut self) -> Result<Expr, Diagnostic> {
@@ -651,9 +672,9 @@ impl Parser {
         let mut ensures = Vec::new();
         loop {
             if self.eat(&TokenKind::Requires) {
-                requires.push(self.parse_expr()?);
+                requires.push(self.parse_contract_clause(false)?);
             } else if self.eat(&TokenKind::Ensures) {
-                ensures.push(self.parse_expr()?);
+                ensures.push(self.parse_contract_clause(true)?);
             } else {
                 break;
             }
@@ -1242,9 +1263,9 @@ impl Parser {
             let mut decreases = None;
             loop {
                 if invariant.is_none() && self.eat(&TokenKind::Invariant) {
-                    invariant = Some(Box::new(self.parse_expr_no_struct()?));
+                    invariant = Some(Box::new(self.parse_contract_clause(false)?));
                 } else if decreases.is_none() && self.eat(&TokenKind::Decreases) {
-                    decreases = Some(Box::new(self.parse_expr_no_struct()?));
+                    decreases = Some(Box::new(self.parse_contract_clause(false)?));
                 } else {
                     break;
                 }
@@ -2727,6 +2748,74 @@ impl Parser {
                     }
                 }
                 _ => break,
+            }
+        }
+        if self.in_contract {
+            let can_juxtapose = matches!(
+                self.peek().kind,
+                TokenKind::Ident(_)
+                    | TokenKind::IntLit { .. }
+                    | TokenKind::LParen
+                    | TokenKind::LBracket
+            );
+            if can_juxtapose {
+                if let Expr::Path { segments, span } = &expr {
+                    let joined = segments.join(".");
+                    if joined == "length" {
+                        let arg = self.parse_postfix_expr()?;
+                        let aspan = arg.span();
+                        return Ok(Expr::Call {
+                            callee: Box::new(Expr::Path {
+                                segments: vec!["len".to_string()],
+                                span: *span,
+                            }),
+                            type_args: Vec::new(),
+                            args: vec![CallArg {
+                                label: None,
+                                mode: ArgMode::Let,
+                                expr: arg,
+                                span: aspan,
+                            }],
+                            span: Span::new(span.start, aspan.end, span.line, span.col),
+                        });
+                    }
+                    if matches!(joined.as_str(), "specs.IsAt" | "specs.is_at") {
+                        let a0 = self.parse_postfix_expr()?;
+                        let a1 = self.parse_postfix_expr()?;
+                        let a2 = self.parse_postfix_expr()?;
+                        let s0 = a0.span();
+                        let s1 = a1.span();
+                        let s2 = a2.span();
+                        return Ok(Expr::Call {
+                            callee: Box::new(Expr::Path {
+                                segments: vec!["is_at".to_string()],
+                                span: *span,
+                            }),
+                            type_args: Vec::new(),
+                            args: vec![
+                                CallArg {
+                                    label: None,
+                                    mode: ArgMode::Let,
+                                    expr: a0,
+                                    span: s0,
+                                },
+                                CallArg {
+                                    label: None,
+                                    mode: ArgMode::Let,
+                                    expr: a1,
+                                    span: s1,
+                                },
+                                CallArg {
+                                    label: None,
+                                    mode: ArgMode::Let,
+                                    expr: a2,
+                                    span: s2,
+                                },
+                            ],
+                            span: Span::new(span.start, s2.end, span.line, span.col),
+                        });
+                    }
+                }
             }
         }
         Ok(expr)

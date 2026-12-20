@@ -85,7 +85,7 @@
         },
         {
           "name": "keyword.contract.apsis",
-          "match": "\\b(requires|ensures|invariant|decreases|old|verify_or|sanitize|sanitize_with|declassify|freeze|consume_linear|simd_select|fixed_from_raw|char_from_u32|proof_hole|ghost_assert|assert)\\b"
+          "match": "\\b(requires|ensures|invariant|decreases|old|is_at|specs_is_at|length|verify_or|sanitize|sanitize_with|declassify|freeze|consume_linear|simd_select|fixed_from_raw|char_from_u32|proof_hole|ghost_assert|assert)\\b"
         },
         {
           "name": "storage.modifier.apsis",

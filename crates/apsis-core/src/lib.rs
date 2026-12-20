@@ -1494,6 +1494,7 @@ mod tests {
             "../../examples/66_orbital_safety_sim.apsis",
             "../../examples/67_dlang_and_delphi_seven.apsis",
             "../../examples/68_twelve_types_and_features.apsis",
+            "../../examples/69_rattle_totality_stack_and_at.apsis",
         ] {
             let src = std::fs::read_to_string(
                 std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(file),
@@ -3304,6 +3305,121 @@ mod tests {
         assert!(
             e12.iter().any(|e| e.kind == "E0322"),
             "expected E0322 on fields_of(i64), got: {e12:?}"
+        );
+    }
+
+    #[test]
+    fn enforces_rattle_totality_curried_contracts_and_sealed_lockfile() {
+        // 1. E0432: `@total` rejects effectful functions
+        let bad_total_eff = r#"
+            @total
+            fn impure_total(x: i64) -> i64 with !IO {
+                return x
+            }
+        "#;
+        let e1 = check_source(bad_total_eff).unwrap_err();
+        assert!(
+            e1.iter().any(|e| e.kind == "E0432"),
+            "expected E0432 on effectful @total, got: {e1:?}"
+        );
+
+        // 2. E0432: `@total` rejects recursive call graphs
+        let bad_total_rec = r#"
+            @total
+            fn rec_count(n: i64) -> i64 {
+                if n <= 0 {
+                    return 0
+                }
+                return rec_count(n - 1)
+            }
+        "#;
+        let e2 = check_source(bad_total_rec).unwrap_err();
+        assert!(
+            e2.iter().any(|e| e.kind == "E0432"),
+            "expected E0432 on recursive @total, got: {e2:?}"
+        );
+
+        // 3. E0512: `@total` requires `decreases` on `while` loops
+        let bad_total_while = r#"
+            @total
+            fn missing_dec(n: i64 in 0..=8) -> i64 {
+                mut i := 0
+                while i < n {
+                    i += 1
+                }
+                return i
+            }
+        "#;
+        let e3 = check_source(bad_total_while).unwrap_err();
+        assert!(
+            e3.iter().any(|e| e.kind == "E0512"),
+            "expected E0512 on @total while without decreases, got: {e3:?}"
+        );
+
+        // 4. E0507: calling a `@total` method/function without proving `requires` fails
+        let bad_total_call = r#"
+            type Vec4 = { data: [4]i64, used: usize in 0..=4 }
+            impl Vec4 {
+                @total
+                fn at(self, index: usize) -> i64
+                    requires { index < self.now.used }
+                    ensures { specs.IsAt self.now.data index result.now }
+                {
+                    return self.data.at(index)
+                }
+            }
+            fn unproved_caller(v: Vec4, idx: usize) -> i64 {
+                return v.at(idx)
+            }
+        "#;
+        let e4 = check_source(bad_total_call).unwrap_err();
+        assert!(
+            e4.iter().any(|e| e.kind == "E0507"),
+            "expected E0507 on unproved caller requires for @total .at(), got: {e4:?}"
+        );
+
+        // 5. E0508: unproved `.at(idx)` / `arr[idx]` inside `@total` fails even when not provably OOB
+        let bad_total_idx = r#"
+            @total
+            fn unproved_idx(arr: [4]i64, idx: usize) -> i64 {
+                return arr.at(idx)
+            }
+        "#;
+        let e5 = check_source(bad_total_idx).unwrap_err();
+        assert!(
+            e5.iter().any(|e| e.kind == "E0508"),
+            "expected E0508 on unproved .at(idx), got: {e5:?}"
+        );
+
+        // 6. E0501: `@total` rejects unproved `ensures`
+        let bad_total_ens = r#"
+            @total
+            fn wrong_spec(arr: [4]i64, index: usize) -> i64
+                requires { index < length arr.now }
+                ensures { result.now == 999 }
+            {
+                return arr.at(index)
+            }
+        "#;
+        let e6 = check_source(bad_total_ens).unwrap_err();
+        assert!(
+            e6.iter().any(|e| e.kind == "E0501"),
+            "expected E0501 on unproved @total ensures, got: {e6:?}"
+        );
+
+        // 7. Tamper-evident `SHA3-256` `Lockfile` rejects forged `seal` or edited `hash`
+        let mut lf = lockfile::Lockfile::new();
+        lf.record("mod.apsis", "fn main() -> i64 { return 1 }\n", 0, 1, 0);
+        assert!(lf.is_authentic());
+        let txt = lf.serialize();
+        let parsed = lockfile::Lockfile::parse(&txt);
+        assert!(parsed.is_authentic());
+        let tampered = txt.replace("\t0\t1\t0", "\t0\t99\t0");
+        assert_ne!(tampered, txt);
+        let forged = lockfile::Lockfile::parse(&tampered);
+        assert!(
+            !forged.is_authentic(),
+            "forged apsis.lock must fail SHA3-256 seal check"
         );
     }
 }
