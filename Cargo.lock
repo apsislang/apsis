@@ -4,7 +4,7 @@ version = 4
 
 [[package]]
 name = "apsis-cli"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "apsis-codegen",
  "apsis-core",
@@ -13,7 +13,7 @@ dependencies = [
 
 [[package]]
 name = "apsis-codegen"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "apsis-core",
  "apsis-ir",
@@ -21,18 +21,18 @@ dependencies = [
 
 [[package]]
 name = "apsis-core"
-version = "0.2.0"
+version = "0.3.0"
 
 [[package]]
 name = "apsis-ir"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "apsis-core",
 ]
 
 [[package]]
 name = "apsis-wasm"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "apsis-codegen",
  "apsis-core",

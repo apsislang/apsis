@@ -91,7 +91,7 @@ fn parallel_map<T: Sync, R: Send>(items: &[T], f: impl Fn(&T) -> R + Sync) -> Ve
 
 fn print_usage() {
     eprintln!(
-        "apsis 0.2.0 — Zero-LLVM Sovereign Compiler, LSP & Verifier (https://apsislang.org)\n\
+        "apsis 0.3.0 — Zero-LLVM Sovereign Compiler, LSP & Verifier (https://apsislang.org)\n\
          \n\
          USAGE:\n\
          \x20 apsis check [file | dir]... [--json] [-e <code> | --stdin] [--lock] [--frozen] Verify MVS, linearity, SI units, Pose frames, WCET & contracts\n\

@@ -36,7 +36,7 @@ pub fn handle_lsp_message(
         "initialize" => {
             let id = req_id.unwrap_or_else(|| "1".to_string());
             let body = format!(
-                "{{\"jsonrpc\":\"2.0\",\"id\":{id},\"result\":{{\"capabilities\":{{\"textDocumentSync\":1,\"hoverProvider\":true,\"definitionProvider\":true,\"documentSymbolProvider\":true,\"documentFormattingProvider\":true,\"inlayHintProvider\":true,\"codeActionProvider\":true,\"signatureHelpProvider\":{{\"triggerCharacters\":[\"(\",\",\"]}},\"completionProvider\":{{\"triggerCharacters\":[\".\",\"!\",\"@\"]}}}},\"serverInfo\":{{\"name\":\"apsis-lsp\",\"version\":\"0.2.0\"}}}}}}"
+                "{{\"jsonrpc\":\"2.0\",\"id\":{id},\"result\":{{\"capabilities\":{{\"textDocumentSync\":1,\"hoverProvider\":true,\"definitionProvider\":true,\"documentSymbolProvider\":true,\"documentFormattingProvider\":true,\"inlayHintProvider\":true,\"codeActionProvider\":true,\"signatureHelpProvider\":{{\"triggerCharacters\":[\"(\",\",\"]}},\"completionProvider\":{{\"triggerCharacters\":[\".\",\"!\",\"@\"]}}}},\"serverInfo\":{{\"name\":\"apsis-lsp\",\"version\":\"0.3.0\"}}}}}}"
             );
             write_lsp_frame(out, &body)?;
         }

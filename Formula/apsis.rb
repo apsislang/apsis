@@ -2,20 +2,20 @@ class Apsis < Formula
   desc "Zero-LLVM sovereign systems, smart-contract & verified intelligence compiler"
   homepage "https://apsislang.org"
   license "Apache-2.0"
-  version "0.2.0"
+  version "0.3.0"
   head "https://github.com/apsislang/apsis.git", branch: "main"
 
   on_macos do
     if Hardware::CPU.arm?
-      url "https://github.com/apsislang/apsis/releases/download/v0.2.0/apsis-macos-arm64.tar.gz"
+      url "https://github.com/apsislang/apsis/releases/download/v0.3.0/apsis-macos-arm64.tar.gz"
     end
   end
 
   on_linux do
     if Hardware::CPU.arm?
-      url "https://github.com/apsislang/apsis/releases/download/v0.2.0/apsis-linux-arm64.tar.gz"
+      url "https://github.com/apsislang/apsis/releases/download/v0.3.0/apsis-linux-arm64.tar.gz"
     else
-      url "https://github.com/apsislang/apsis/releases/download/v0.2.0/apsis-linux-x86_64.tar.gz"
+      url "https://github.com/apsislang/apsis/releases/download/v0.3.0/apsis-linux-x86_64.tar.gz"
     end
   end
 

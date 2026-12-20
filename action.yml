@@ -7,7 +7,7 @@ branding:
 
 inputs:
   version:
-    description: "Apsis release tag (e.g. `v0.2.0`) or `latest`."
+    description: "Apsis release tag (e.g. `v0.3.0`) or `latest`."
     required: false
     default: "latest"
   check:

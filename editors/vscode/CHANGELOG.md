@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.3.0
+
+- Aligned with Apsis v0.3.0 (Stage-2 pure-Apsis self-hosted compiler & prover release).
+- Added zero-dependency `.vsix` packaging (`build_vsix.py`) and one-line CLI/UI installation across VS Code, Cursor, Antigravity, Windsurf, and VSCodium.
+
 ## 0.1.0
 
 - Initial release of Apsis Language Support for VS Code.

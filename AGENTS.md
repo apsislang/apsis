@@ -1,4 +1,4 @@
-# AGENTS.md — AI Coding Agent Guide for Apsis (`apsis` v0.2.0)
+# AGENTS.md — AI Coding Agent Guide for Apsis (`apsis` v0.3.0)
 
 **Apsis** (`.apsis`) is a zero-GC, zero-LLVM, formally verified systems, smart-contract, and intelligence language implemented in 100% pure Rust (`std`-only, **0 external crates** in `Cargo.toml` / `Cargo.lock`).
 
