@@ -120,9 +120,9 @@ Reproducible locally via [`bash benches/run_bench.sh`](benches/run_bench.sh) (me
 curl -fsSL https://apsislang.org/install.sh | sh
 # Or via Homebrew (Formula/apsis.rb) or GitHub Actions (`uses: apsislang/apsis@main`)
 
-# Install the VS Code / Cursor / Windsurf / VSCodium / Antigravity extension (`apsis lsp` + syntax):
-curl -fsSL https://apsislang.org/assets/apsis-lang-0.3.0.vsix -o /tmp/apsis-lang-0.3.0.vsix
-code --install-extension /tmp/apsis-lang-0.3.0.vsix   # or `cursor` / `agy` / `windsurf` / `codium`
+# Install the VS Code / Cursor / Windsurf / VSCodium / Antigravity extension (offline hover docs, completions and `apsis lsp`):
+curl -fsSL https://apsislang.org/assets/apsis-lang-0.3.1.vsix -o /tmp/apsis-lang-0.3.1.vsix
+code --install-extension /tmp/apsis-lang-0.3.1.vsix   # or `cursor` / `agy` / `windsurf` / `codium`
 ```
 
 ### 2. Scaffold a Domain Project & Pin Git Packages (`apsis new` / `apsis add`)
@@ -295,7 +295,7 @@ apsis/
 ├── skills/             # Official AI Agent Skills (`apsis-lang`, `apsis-proofs`)
 ├── Formula/            # Official Homebrew formula (`Formula/apsis.rb`) + root GitHub Action (`action.yml`)
 ├── benches/            # Reproducible native ARM64 benchmark suite vs `clang++ -O3` & `rustc -O`
-├── editors/vscode/     # VS Code / Open VSX extension v0.3.0 (TextMate grammar + LSP client + VSIX)
+├── editors/vscode/     # VS Code / Open VSX extension v0.3.1 (hover docs, signatures, completions, LSP + VSIX)
 └── docs/               # Formal Specification, Threat Model, Architecture, EBNF Grammar, Tour & SVGs
 ```
 

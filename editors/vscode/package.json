@@ -1,10 +1,10 @@
 {
   "name": "apsis-lang",
   "displayName": "Apsis Language",
-  "description": "Syntax highlighting, language configuration, and Language Server Protocol (LSP) support for the Apsis programming language.",
-  "version": "0.3.0",
+  "description": "Apsis signatures, documentation, completions, navigation and snippets, with compiler diagnostics, inlay hints and formatting.",
+  "version": "0.3.1",
   "publisher": "apsislang",
-  "license": "Apache-2.0",
+  "license": "Apache-2.0 WITH LLVM-exception",
   "homepage": "https://apsislang.org",
   "repository": {
     "type": "git",
@@ -42,7 +42,11 @@
         "extensions": [
           ".apsis"
         ],
-        "configuration": "./language-configuration.json"
+        "configuration": "./language-configuration.json",
+        "icon": {
+          "light": "./icon.png",
+          "dark": "./icon.png"
+        }
       }
     ],
     "grammars": [
@@ -58,9 +62,53 @@
         "apsis.server.path": {
           "type": "string",
           "default": "apsis",
-          "description": "Path to the `apsis` compiler binary (launched with `apsis lsp`)."
+          "description": "Apsis executable for diagnostics, formatting and inlay hints. Supports ~/ paths. The default checks PATH and common install directories.",
+          "scope": "machine"
         }
       }
+    },
+    "snippets": [
+      {
+        "language": "apsis",
+        "path": "./snippets.json"
+      }
+    ],
+    "commands": [
+      {
+        "command": "apsis.restartServer",
+        "title": "Apsis: Restart Language Server"
+      },
+      {
+        "command": "apsis.showOutput",
+        "title": "Apsis: Show Output"
+      }
+    ]
+  },
+  "icon": "icon.png",
+  "galleryBanner": {
+    "color": "#070B18",
+    "theme": "dark"
+  },
+  "capabilities": {
+    "untrustedWorkspaces": {
+      "supported": "limited",
+      "description": "Hover, navigation, completions and snippets work without running the compiler.",
+      "restrictedConfigurations": [
+        "apsis.server.path"
+      ]
     }
-  }
+  },
+  "scripts": {
+    "test": "node --test test/*.test.js"
+  },
+  "files": [
+    "extension.js",
+    "language.js",
+    "client.js",
+    "snippets.json",
+    "language-configuration.json",
+    "icon.png",
+    "std-reference.json",
+    "syntaxes/apsis.tmLanguage.json"
+  ]
 }

@@ -1,0 +1,28 @@
+{
+  "Apsis entry point": {
+    "prefix": "main",
+    "body": ["fn main() -> i64 {", "    return $0", "}"],
+    "description": "Create an Apsis entry point"
+  },
+  "Function": {
+    "prefix": "fn",
+    "body": ["fn $1(${2:x}: ${3:i64}) -> ${4:i64} {", "    return ${0:$2}", "}"]
+  },
+  "Total function with contract": {
+    "prefix": "total",
+    "body": ["@total", "fn ${1:boost}(${2:throttle}: i64) -> i64", "requires { $2 >= 0 && $2 <= ${3:90} }", "ensures { result.now <= ${4:100} }", "{", "    return $2 + ${5:10}", "}$0"]
+  },
+  "Test function": {
+    "prefix": "test",
+    "body": ["@test", "fn test_${1:name}() -> bool {", "    return ${0:true}", "}"]
+  },
+  "Resource envelope": {
+    "prefix": "envelope",
+    "body": "@envelope(wcet: ${1:50_us}, max_heap: ${2:0_B}, max_stack: ${3:256_B})$0"
+  },
+  "Proof inspection": {
+    "prefix": "proof",
+    "body": "proof_hole()$0",
+    "description": "Inspect proof goals and known facts (E0518)"
+  }
+}

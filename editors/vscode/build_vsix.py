@@ -5,6 +5,7 @@ import json
 import pathlib
 import sys
 import zipfile
+from xml.sax.saxutils import escape
 
 HERE = pathlib.Path(__file__).resolve().parent
 ROOT = HERE.parent.parent
@@ -16,11 +17,13 @@ def build_vsix(out_path: pathlib.Path) -> None:
     publisher = pkg["publisher"]
     ext_id = pkg["name"]
     display_name = pkg["displayName"]
-    desc = pkg["description"]
+    desc = escape(pkg["description"])
+    icon = pkg["icon"]
     engine = pkg["engines"]["vscode"]
 
     content_types = """<?xml version="1.0" encoding="utf-8"?>
 <Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">
+  <Default Extension=".png" ContentType="image/png"/>
   <Default Extension=".json" ContentType="application/json"/>
   <Default Extension=".js" ContentType="application/javascript"/>
   <Default Extension=".md" ContentType="text/markdown"/>
@@ -49,6 +52,7 @@ def build_vsix(out_path: pathlib.Path) -> None:
       <Property Id="Microsoft.VisualStudio.Services.Links.Support" Value="https://github.com/apsislang/apsis/issues" />
       <Property Id="Microsoft.VisualStudio.Services.Links.Learn" Value="https://apsislang.org/docs/" />
     </Properties>
+    <Icon>extension/{icon}</Icon>
     <License>extension/LICENSE.txt</License>
   </Metadata>
   <Installation>
@@ -56,6 +60,7 @@ def build_vsix(out_path: pathlib.Path) -> None:
   </Installation>
   <Dependencies/>
   <Assets>
+    <Asset Type="Microsoft.VisualStudio.Services.Icons.Default" Path="extension/{icon}" Addressable="true" />
     <Asset Type="Microsoft.VisualStudio.Code.Manifest" Path="extension/package.json" Addressable="true" />
     <Asset Type="Microsoft.VisualStudio.Services.Content.Details" Path="extension/README.md" Addressable="true" />
     <Asset Type="Microsoft.VisualStudio.Services.Content.Changelog" Path="extension/CHANGELOG.md" Addressable="true" />
@@ -64,14 +69,9 @@ def build_vsix(out_path: pathlib.Path) -> None:
 </PackageManifest>
 """
 
-    files = [
-        "package.json",
-        "extension.js",
-        "language-configuration.json",
-        "README.md",
-        "CHANGELOG.md",
-        "syntaxes/apsis.tmLanguage.json",
-    ]
+    files = ["package.json", "README.md", "CHANGELOG.md", *pkg["files"]]
+    if icon not in files:
+        raise ValueError("Extension icon must be included in package.json files")
 
     out_path.parent.mkdir(parents=True, exist_ok=True)
     with zipfile.ZipFile(out_path, "w", compression=zipfile.ZIP_DEFLATED) as zf:

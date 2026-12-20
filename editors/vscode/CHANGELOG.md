@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.3.1
+
+- Added the Apsis icon, hover documentation, signature help, navigation, completions and snippets.
+- Bundled the standard library reference for offline use.
+- Added in-memory formatting, type hints, server status and restart controls.
+- Kept language features available when the compiler is missing or the workspace is untrusted.
+
 ## 0.3.0
 
 - Aligned with Apsis v0.3.0 (Stage-2 pure-Apsis self-hosted compiler & prover release).

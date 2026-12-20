@@ -46,6 +46,11 @@ pub fn handle_lsp_message(
             write_lsp_frame(out, &body)?;
         }
         "exit" => return Ok(Some(true)),
+        "textDocument/didClose" => {
+            if let Some(uri) = extract_json_str(msg, "uri") {
+                docs.remove(&uri);
+            }
+        }
         "textDocument/didOpen" | "textDocument/didChange" => {
             if let (Some(uri), Some(text)) =
                 (extract_json_str(msg, "uri"), extract_json_str(msg, "text"))
@@ -788,6 +793,14 @@ mod tests {
             resp.contains("publishDiagnostics") && resp.contains("E0205"),
             "got: {resp}"
         );
+        assert!(docs.contains_key("file:///drone.apsis"));
+        handle_lsp_message(
+            r#"{"method":"textDocument/didClose","params":{"textDocument":{"uri":"file:///drone.apsis"}}}"#,
+            &mut docs,
+            &mut Vec::new(),
+        )
+        .unwrap();
+        assert!(docs.is_empty());
     }
 
     #[test]
