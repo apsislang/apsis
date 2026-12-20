@@ -338,10 +338,14 @@ pub fn build_diagnostics_notification(uri: &str, text: &str) -> String {
                 let line = d.span.line.saturating_sub(1);
                 let col = d.span.col.saturating_sub(1);
                 let end_col = col + d.span.end.saturating_sub(d.span.start).max(1);
+                let full_msg = match d.effective_help() {
+                    Some(h) => format!("{}\nhelp: {h}", d.message),
+                    None => d.message.clone(),
+                };
                 format!(
                     "{{\"range\":{{\"start\":{{\"line\":{line},\"character\":{col}}},\"end\":{{\"line\":{line},\"character\":{end_col}}}}},\"severity\":1,\"code\":\"{}\",\"source\":\"apsisc\",\"message\":\"{}\"}}",
                     escape_json(d.kind),
-                    escape_json(&d.message)
+                    escape_json(&full_msg)
                 )
             })
             .collect::<Vec<_>>()

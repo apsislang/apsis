@@ -2350,9 +2350,41 @@ fn enforce_import_capability_firewall(
     }
 }
 
+fn collect_type_expr_names(te: &crate::ast::TypeExpr, out: &mut BTreeSet<String>) {
+    out.insert(te.name.clone());
+    for arg in &te.args {
+        match arg {
+            crate::ast::TypeArg::Type(inner) => collect_type_expr_names(inner, out),
+            crate::ast::TypeArg::Unit(umap) => {
+                for u in umap.keys() {
+                    out.insert(u.clone());
+                }
+            }
+            crate::ast::TypeArg::FrameTransform { from, to } => {
+                out.insert(from.clone());
+                out.insert(to.clone());
+            }
+            _ => {}
+        }
+    }
+}
+
 fn filter_imported_items(items: Vec<Item>, members: &[String]) -> Vec<Item> {
     if members.is_empty() {
         return items;
+    }
+    let mut referenced = BTreeSet::new();
+    for it in &items {
+        if let Item::FnDecl(f) = it {
+            if members.iter().any(|m| m == &f.name) {
+                for p in &f.params {
+                    collect_type_expr_names(&p.ty, &mut referenced);
+                }
+                if let Some(rt) = &f.ret_ty {
+                    collect_type_expr_names(rt, &mut referenced);
+                }
+            }
+        }
     }
     items
         .into_iter()
@@ -2361,8 +2393,10 @@ fn filter_imported_items(items: Vec<Item>, members: &[String]) -> Vec<Item> {
             | Item::SpaceDecl { name, .. }
             | Item::TypeDecl { name, .. }
             | Item::EnumDecl { name, .. }
-            | Item::TraitDecl { name, .. }
-            | Item::ConstDecl { name, .. } => members.iter().any(|m| m == name),
+            | Item::TraitDecl { name, .. } => {
+                members.iter().any(|m| m == name) || referenced.contains(name)
+            }
+            Item::ConstDecl { name, .. } => members.iter().any(|m| m == name),
             Item::FnDecl(f) => members.iter().any(|m| m == &f.name),
             _ => true,
         })

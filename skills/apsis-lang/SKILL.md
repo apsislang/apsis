@@ -40,14 +40,18 @@ Apsis (`.apsis`) is a zero-GC, zero-LLVM systems, smart-contract, and intelligen
   - 1-word enum bitsets `BitSet[Flag]` (`[.Armed, .GpsFix]`, `in`, `!in`, `|`, `&`, `-`, `^`, `<=`).
 - **Compile-Time Introspection:** `typeof(expr)`, `static if COND { ... }`, `static for f in fields_of(Struct) { pkt.(f) ... }`, `field_count(Struct)`.
 
-## 3. Effects, Epistemic Safety & CLI Loop
+## 3. Effects, Epistemic Safety, Typed Holes & Agent CLI / MCP Loop
 
 - Side effects must be declared on the signature: `fn log(msg: str) with !IO { println(msg) }`.
 - Probabilistic `Claim[T]` values require `.verify_or(|v| ..., fallback)` before reaching `!Actuator`, `!DB`, `!Net`, or `!MMIO`.
-- Fast verification loop (~3 ms):
+- **Polyglot Agent Tolerance:** `let [mut] x = ...`, `pub fn` / `pub struct`, `#[total]`, `use std::chain`, `Enum::Variant`, `&self` / `&mut self`, `/* ... */` block comments, and implicit tail-expression returns (`{ a + b }`) are accepted natively alongside canonical `:=` / `type` / `@attr`.
+- **Sketch-First Typed Expression Holes (`[E0523]`):** Place `?goal`, `???`, or `todo("goal")` in any expression to query the compiler for the exact expected type/SI unit/frame, `*`-starred type-matching locals in scope, and enclosing `ensures` postcondition.
+- **Fast Agent Loop (~2 ms JSON + Self-Healing Repair + MCP):**
   ```bash
-  apsis fmt path/to/file.apsis
-  apsis check path/to/file.apsis
-  apsis test path/to/file.apsis
-  apsis run path/to/file.apsis --target all
+  apsis context --search <keyword> --json          # Search all 31 std.* modules
+  apsis run -e 'fn main() -> i64 { 21 * 2 }' --json # Zero-tempfile inline execution
+  apsis check path/to/file.apsis --json            # Structured diagnostics + `help` fix hints
+  apsis repair path/to/file.apsis --apply --json   # Auto-fix missing `import std.*`, `inout`, `take` & `clamp_*`
+  apsis test path/to/file.apsis --json
+  apsis run path/to/file.apsis --target all --json
   ```

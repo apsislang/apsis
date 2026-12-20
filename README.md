@@ -136,7 +136,7 @@ apsis run src/main.apsis --target solana-sbpf
 ### 3. Build, Prove, and Cross-Compile Across Silicon & Verifiable VMs
 
 ```bash
-# Verify all 70 golden examples in parallel with a SHA3-256 sealed proof cache (~3 ms)
+# Verify all 71 golden examples in parallel with a SHA3-256 sealed proof cache (~3 ms)
 apsis check examples --lock && apsis check examples --frozen && apsis test examples
 
 # Execute bit-identically across 9 ISAs & VMs in-process (VM, x86_64, PE32+, ARM64, RV64, Solana sBPF, Linux eBPF, EVM, zkVM-RV64)
@@ -148,6 +148,21 @@ apsis verify-codegen examples/70_solana_ebpf_evm_and_chain.apsis
 # Emit native Mach-O/ELF64/PE32+, Solana .so, Kernel eBPF .o, EVM + ABI, Wasm, GPU, Quantum, or ZK R1CS
 apsis build examples/70_solana_ebpf_evm_and_chain.apsis --target solana-sbpf -o /tmp/vault.so
 apsis build examples/70_solana_ebpf_evm_and_chain.apsis --target ebpf        -o /tmp/xdp_fw.o
+```
+
+### 4. AI Coding Agent & Built-In MCP Server (`apsis mcp` / `apsis context`)
+
+Apsis ships a zero-dependency **Model Context Protocol (MCP)** stdio server, structured `--json` / `-e` / `--stdin` CLI flags, sketch-first typed expression holes (`?goal` / `todo("goal")` → `[E0523]`), multi-pass self-healing (`apsis repair --apply`), and polyglot syntax tolerance (`let`, `pub`, `struct`, `#[total]`, `::`, `&self`/`&mut self`, `/* ... */`, implicit tail returns):
+
+```bash
+# Start stdio MCP server or emit .mcp.json for Claude Code / Antigravity / Cursor / Codex
+apsis context --mcp-config > .mcp.json
+apsis context --search lamports --json
+
+# Instant zero-tempfile verification & 9-target execution + self-healing repair
+apsis run -e 'pub fn main() -> i64 { let x = 21; x * 2 }' --target all --json
+apsis repair path/to/file.apsis --apply --json
+```
 apsis build examples/70_solana_ebpf_evm_and_chain.apsis --target evm --emit-header -o /tmp/vault.evm.bin
 apsis build examples/66_orbital_safety_sim.apsis --target macos-arm64 -o /tmp/orbital_sim
 apsis build examples/66_orbital_safety_sim.apsis --target wasm32      -o /tmp/orbital_sim.wasm

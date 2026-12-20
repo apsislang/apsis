@@ -1,4 +1,5 @@
 mod lsp;
+mod mcp;
 mod playground;
 mod repl;
 
@@ -93,16 +94,18 @@ fn print_usage() {
         "apsis 0.2.0 — Zero-LLVM Sovereign Compiler, LSP & Verifier (https://apsislang.org)\n\
          \n\
          USAGE:\n\
-         \x20 apsis check [file | dir]... [--lock] [--frozen]           Verify MVS, linearity, SI units, Pose frames, WCET & contracts (SHA3-256 lock)\n\
-         \x20 apsis test [file | dir]...                                Execute `@test` functions across .apsis modules\n\
+         \x20 apsis check [file | dir]... [--json] [-e <code> | --stdin] [--lock] [--frozen] Verify MVS, linearity, SI units, Pose frames, WCET & contracts\n\
+         \x20 apsis test [file | dir]... [--json] [-e <code> | --stdin] Execute `@test` functions across .apsis modules\n\
          \x20 apsis bench [file | dir]... [--iters N]                   Benchmark `@bench` functions (`ns/op` & throughput)\n\
          \x20 apsis fuzz [file | dir]... [--iters N]                    Fuzz `@fuzz` functions with edge-case + mutated inputs\n\
          \x20 apsis watch [file | dir]... [--test] [--once]             Watch .apsis files and re-verify (or re-test) on save\n\
-         \x20 apsis init | new <project_dir> [--template <kind>]        Scaffold a new Apsis workspace (`default`, `baremetal`, `robotics`, `ai`, `quantum`, `solana`, `ebpf`)\n\
+         \x20 apsis init | new <project_dir> [--template <kind>]        Scaffold a new Apsis workspace (`default`, `baremetal`, `robotics`, `ai`, `quantum`, `solana`, `ebpf`) + `AGENTS.md` & `.mcp.json`\n\
          \x20 apsis add <git_url | github.com/u/pkg[@rev]> [--name <n>] Pin a Git dependency into `apsis.toml` with SHA3-256 Merkle integrity\n\
          \x20 apsis fetch                                               Hydrate and verify all `git` dependencies in `apsis.toml`\n\
          \x20 apsis fmt [file | dir]... [--check]                       Format .apsis source files deterministically\n\
-         \x20 apsis run <file.apsis> [--record <trace.apsislog>]        Compile to ApsisIR (with autodiff & @crystallize) and run `main`\n\
+         \x20 apsis run [file.apsis] [--json] [-e <code> | --stdin] [--target <t|all>] [--record <trace.apsislog>] Compile & run `main`\n\
+         \x20 apsis mcp                                                 Start zero-dependency stdio MCP server (`apsis_check`, `apsis_run`, `apsis_test`, `apsis_repair`, `apsis_search_std`, `apsis_context`)\n\
+         \x20 apsis context [--compact] [--search <query>] [--mcp-config] Emit token-dense LLM/agent cheat-sheet, search 31 `std.*` modules, or print `.mcp.json`\n\
          \x20 apsis replay <trace.apsislog> <file.apsis>                Deterministically replay & verify hash-chained flight log\n\
          \x20 apsis replay --verify <trace.apsislog>                    Verify SHA-256 hash chain integrity of a flight log standalone\n\
          \x20 apsis build <file.apsis> [-o <out>] [--target <target>] [--cert] [--prove-codegen] [--emit-header] Emit Zero-LLVM binary (`macos-arm64`, `ios-arm64`, `android-arm64`, `linux-arm64`, `linux-x86_64`, `windows-x86_64`, `linux-riscv64`, `freestanding-arm64`, `freestanding-riscv64`, `wasm32`, `wasip1`, `wasm-contract`, `solana-sbpf`, `ebpf`, `evm`, `zkvm-rv64`, `ptx`, `metal`, `spirv`, `wgsl`, `qasm3`, `qir`, `r1cs`) + optional `.apsiscert` & C/Swift/JNI/EVM-ABI\n\
@@ -162,6 +165,14 @@ fn main() -> ExitCode {
                 ExitCode::FAILURE
             }
         },
+        "mcp" => match mcp::run_stdio_mcp() {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(e) => {
+                eprintln!("mcp error: {e}");
+                ExitCode::FAILURE
+            }
+        },
+        "context" => cmd_context(&args[1..]),
         "repl" => match repl::run_interactive_repl() {
             Ok(()) => ExitCode::SUCCESS,
             Err(e) => {
@@ -244,19 +255,166 @@ fn cmd_watch(args: &[String]) -> ExitCode {
     }
 }
 
+fn extract_inline_or_stdin(args: &[String]) -> Result<Option<(String, String)>, String> {
+    let mut i = 0usize;
+    while i < args.len() {
+        match args[i].as_str() {
+            "-e" | "--eval" => {
+                let Some(code) = args.get(i + 1) else {
+                    return Err("`-e` / `--eval` requires an inline Apsis code string".to_string());
+                };
+                return Ok(Some(("<inline>".to_string(), code.clone())));
+            }
+            "--stdin" | "-" => {
+                let src = std::io::read_to_string(std::io::stdin())
+                    .map_err(|e| format!("failed to read stdin: {e}"))?;
+                return Ok(Some(("<stdin>".to_string(), src)));
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    Ok(None)
+}
+
+fn cmd_context(args: &[String]) -> ExitCode {
+    let mut include_std = true;
+    let mut mcp_cfg = false;
+    let mut json_mode = false;
+    let mut search_q: Option<String> = None;
+    let mut i = 0usize;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--compact" | "--no-std" => include_std = false,
+            "--mcp-config" => mcp_cfg = true,
+            "--json" => json_mode = true,
+            "--search" | "-s" => {
+                search_q = args.get(i + 1).cloned();
+                i += 2;
+                continue;
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    if mcp_cfg {
+        println!(
+            "{{\n  \"mcpServers\": {{\n    \"apsis\": {{\n      \"command\": \"apsis\",\n      \"args\": [\"mcp\"]\n    }}\n  }}\n}}"
+        );
+        return ExitCode::SUCCESS;
+    }
+    if let Some(q) = search_q {
+        let hits = docgen::search_std_symbols(&q, 30);
+        if json_mode {
+            let items: Vec<String> = hits
+                .into_iter()
+                .map(|(m, sym, sig, doc)| {
+                    format!(
+                        "{{\"module\":\"{}\",\"import\":\"import {}\",\"symbol\":\"{}\",\"signature\":\"{}\",\"doc\":\"{}\"}}",
+                        mcp::json_esc(&m),
+                        mcp::json_esc(&m),
+                        mcp::json_esc(&sym),
+                        mcp::json_esc(&sig),
+                        mcp::json_esc(&doc)
+                    )
+                })
+                .collect();
+            println!(
+                "{{\"ok\":true,\"query\":\"{}\",\"count\":{},\"results\":[{}]}}",
+                mcp::json_esc(&q),
+                items.len(),
+                items.join(",")
+            );
+        } else if hits.is_empty() {
+            println!("No `std.*` symbols matching `{q}`.");
+        } else {
+            for (m, _sym, sig, doc) in hits {
+                println!("  import {m:<12} | {sig}\n    {doc}");
+            }
+        }
+        return ExitCode::SUCCESS;
+    }
+    let proj = env::current_dir()
+        .ok()
+        .and_then(|cwd| apsis_core::loader::find_workspace_manifest(&cwd))
+        .and_then(|(_, m)| {
+            let s = fs::read_to_string(&m.entry).ok()?;
+            let ast = parse_source(&s).ok()?;
+            Some((m.entry.to_string_lossy().into_owned(), ast))
+        });
+    print!(
+        "{}",
+        docgen::render_agent_context(include_std, proj.as_ref().map(|(l, a)| (l.as_str(), a)))
+    );
+    ExitCode::SUCCESS
+}
+
 fn cmd_check(args: &[String]) -> ExitCode {
     let mut use_lock = false;
     let mut frozen = false;
+    let mut json_mode = false;
     let mut paths = Vec::new();
-    for a in args {
-        if a == "--lock" {
-            use_lock = true;
-        } else if a == "--frozen" {
-            use_lock = true;
-            frozen = true;
-        } else {
-            paths.push(PathBuf::from(a));
+    let mut i = 0usize;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--lock" => use_lock = true,
+            "--frozen" => {
+                use_lock = true;
+                frozen = true;
+            }
+            "--json" => json_mode = true,
+            "-e" | "--eval" => {
+                i += 2;
+                continue;
+            }
+            "--stdin" | "-" => {}
+            other => paths.push(PathBuf::from(other)),
         }
+        i += 1;
+    }
+
+    match extract_inline_or_stdin(args) {
+        Ok(Some((label, src))) => {
+            if json_mode {
+                let (ok, json) = mcp::eval_check_inline_json(&label, &src);
+                println!("{json}");
+                return if ok {
+                    ExitCode::SUCCESS
+                } else {
+                    ExitCode::FAILURE
+                };
+            }
+            let t0 = Instant::now();
+            return match apsis_core::check_source(&src) {
+                Ok((_, s)) => {
+                    println!(
+                        "  \x1b[32m✓\x1b[0m {label} ({} types, {} fns, {} units, {} spaces, {} contracts) in {:.2} ms",
+                        s.types,
+                        s.functions,
+                        s.units,
+                        s.spaces,
+                        s.contracts_verified,
+                        t0.elapsed().as_secs_f64() * 1000.0
+                    );
+                    ExitCode::SUCCESS
+                }
+                Err(diags) => {
+                    for d in diags {
+                        eprint!("{}", d.render(&label, &src));
+                    }
+                    ExitCode::FAILURE
+                }
+            };
+        }
+        Err(e) => {
+            if json_mode {
+                println!("{{\"ok\":false,\"error\":\"{}\"}}", mcp::json_esc(&e));
+            } else {
+                eprintln!("error: {e}");
+            }
+            return ExitCode::FAILURE;
+        }
+        Ok(None) => {}
     }
     if paths.is_empty() {
         if let Ok(cwd) = env::current_dir() {
@@ -397,11 +555,20 @@ fn cmd_check(args: &[String]) -> ExitCode {
     let mut total_types = 0usize;
     let mut total_contracts = 0usize;
     let mut cache_hits = 0usize;
+    let mut json_diags: Vec<String> = Vec::new();
 
     for outcome in outcomes {
         match outcome {
             CheckFileOutcome::ReadErr { disp, err } => {
-                eprintln!("error: failed to read `{disp}`: {err}");
+                if json_mode {
+                    json_diags.push(format!(
+                        "{{\"file\":\"{}\",\"code\":\"E0000\",\"message\":\"{}\",\"line\":1,\"col\":1,\"start\":0,\"end\":0,\"help\":null,\"replacement\":null}}",
+                        mcp::json_esc(&disp),
+                        mcp::json_esc(&err)
+                    ));
+                } else {
+                    eprintln!("error: failed to read `{disp}`: {err}");
+                }
                 failed += 1;
             }
             CheckFileOutcome::Cached {
@@ -414,10 +581,12 @@ fn cmd_check(args: &[String]) -> ExitCode {
                 total_fns += functions;
                 total_types += types;
                 total_contracts += contracts;
-                println!(
-                    "  \x1b[36m⚡\x1b[0m {} (cached in apsis.lock: {} types, {} fns, {} contracts)",
-                    disp, types, functions, contracts
-                );
+                if !json_mode {
+                    println!(
+                        "  \x1b[36m⚡\x1b[0m {} (cached in apsis.lock: {} types, {} fns, {} contracts)",
+                        disp, types, functions, contracts
+                    );
+                }
             }
             CheckFileOutcome::Checked {
                 disp,
@@ -434,30 +603,60 @@ fn cmd_check(args: &[String]) -> ExitCode {
                 if use_lock {
                     lock.record(&disp, &src, types, functions, contracts);
                 }
-                println!(
-                    "  \x1b[32m✓\x1b[0m {} ({} types, {} fns, {} units, {} spaces, {} contracts)",
-                    disp, types, functions, units, spaces, contracts
-                );
+                if !json_mode {
+                    println!(
+                        "  \x1b[32m✓\x1b[0m {} ({} types, {} fns, {} units, {} spaces, {} contracts)",
+                        disp, types, functions, units, spaces, contracts
+                    );
+                }
             }
             CheckFileOutcome::CheckErr { disp, src, diags } => {
                 failed += 1;
-                for d in diags {
-                    eprint!("{}", d.render(&disp, &src));
+                if json_mode {
+                    for d in &diags {
+                        json_diags.push(d.to_json(Some(&disp)));
+                    }
+                } else {
+                    for d in diags {
+                        eprint!("{}", d.render(&disp, &src));
+                    }
                 }
             }
         }
     }
 
     if frozen && cache_hits != files.len() {
-        eprintln!(
-            "error: `--frozen` lockfile drift: {} of {} file(s) were missing or modified relative to `apsis.lock`",
+        let msg = format!(
+            "`--frozen` lockfile drift: {} of {} file(s) were missing or modified relative to `apsis.lock`",
             files.len().saturating_sub(cache_hits),
             files.len()
         );
+        if json_mode {
+            println!("{{\"ok\":false,\"error\":\"{}\"}}", mcp::json_esc(&msg));
+        } else {
+            eprintln!("error: {msg}");
+        }
         return ExitCode::FAILURE;
     }
 
     let elapsed = t0.elapsed();
+    if json_mode {
+        if failed == 0 && use_lock && !frozen {
+            let _ = fs::write(lock_path, lock.serialize());
+        }
+        let ok = failed == 0;
+        println!(
+            "{{\"ok\":{ok},\"files\":{},\"failed_files\":{failed},\"types\":{total_types},\"functions\":{total_fns},\"contracts\":{total_contracts},\"cache_hits\":{cache_hits},\"diagnostics\":[{}],\"elapsed_ms\":{:.2}}}",
+            files.len(),
+            json_diags.join(","),
+            elapsed.as_secs_f64() * 1000.0
+        );
+        return if ok {
+            ExitCode::SUCCESS
+        } else {
+            ExitCode::FAILURE
+        };
+    }
     if failed == 0 {
         if use_lock && !frozen {
             let _ = fs::write(lock_path, lock.serialize());
@@ -550,34 +749,125 @@ fn resolve_manifest_entry_path() -> Option<String> {
 }
 
 fn cmd_run(args: &[String]) -> ExitCode {
-    let (path_owned, start_idx) = match args.first() {
-        Some(first) if !first.starts_with('-') => (first.clone(), 1usize),
-        _ => match resolve_manifest_entry_path() {
-            Some(entry) => (entry, 0usize),
-            None => {
-                print_usage();
-                return ExitCode::FAILURE;
-            }
-        },
-    };
-    let path = &path_owned;
     let mut record_path: Option<String> = None;
     let mut target_name: Option<String> = None;
     let mut run_native = false;
-    let mut i = start_idx;
+    let mut json_mode = false;
+    let mut pos_path: Option<String> = None;
+    let mut i = 0usize;
     while i < args.len() {
-        if args[i] == "--record" {
-            record_path = args.get(i + 1).cloned();
-            i += 2;
-        } else if args[i] == "--target" {
-            target_name = args.get(i + 1).cloned();
-            i += 2;
-        } else if args[i] == "--native" {
-            run_native = true;
-            i += 1;
-        } else {
-            i += 1;
+        match args[i].as_str() {
+            "--record" => {
+                record_path = args.get(i + 1).cloned();
+                i += 2;
+                continue;
+            }
+            "--target" => {
+                target_name = args.get(i + 1).cloned();
+                i += 2;
+                continue;
+            }
+            "-e" | "--eval" => {
+                i += 2;
+                continue;
+            }
+            "--stdin" | "-" => {}
+            "--native" => run_native = true,
+            "--json" => json_mode = true,
+            other if !other.starts_with('-') && pos_path.is_none() => {
+                pos_path = Some(other.to_string());
+            }
+            _ => {}
         }
+        i += 1;
+    }
+
+    match extract_inline_or_stdin(args) {
+        Ok(Some((label, src))) => {
+            let tgt = target_name.as_deref().unwrap_or("vm");
+            if json_mode {
+                let (ok, json) = mcp::eval_run_source_json(&label, &src, None, tgt);
+                println!("{json}");
+                return if ok {
+                    ExitCode::SUCCESS
+                } else {
+                    ExitCode::FAILURE
+                };
+            }
+            let (ast, _) = match apsis_core::check_source(&src) {
+                Ok(v) => v,
+                Err(diags) => {
+                    for d in diags {
+                        eprint!("{}", d.render(&label, &src));
+                    }
+                    return ExitCode::FAILURE;
+                }
+            };
+            if tgt == "all" {
+                let (ok, json) = mcp::eval_run_source_json(&label, &src, None, "all");
+                println!("{json}");
+                return if ok {
+                    ExitCode::SUCCESS
+                } else {
+                    ExitCode::FAILURE
+                };
+            }
+            let ir = lower_module(&ast);
+            let mut vm = Vm::new(&ir, Timeline::new_live());
+            return match vm.call_fn("main", Vec::new()) {
+                Ok((val, _)) => {
+                    if !vm.timeline.stdout_log.is_empty() {
+                        println!("{}", vm.timeline.stdout_log.join("\n"));
+                    }
+                    println!("main() -> {}", mcp::format_vm_val(&val));
+                    ExitCode::SUCCESS
+                }
+                Err(e) => {
+                    eprintln!("VM error: {e}");
+                    ExitCode::FAILURE
+                }
+            };
+        }
+        Err(e) => {
+            if json_mode {
+                println!("{{\"ok\":false,\"error\":\"{}\"}}", mcp::json_esc(&e));
+            } else {
+                eprintln!("error: {e}");
+            }
+            return ExitCode::FAILURE;
+        }
+        Ok(None) => {}
+    }
+
+    let path_owned = match pos_path.or_else(resolve_manifest_entry_path) {
+        Some(p) => p,
+        None => {
+            print_usage();
+            return ExitCode::FAILURE;
+        }
+    };
+    let path = &path_owned;
+
+    if json_mode && !run_native && record_path.is_none() {
+        let src = match fs::read_to_string(path) {
+            Ok(s) => s,
+            Err(e) => {
+                println!(
+                    "{{\"ok\":false,\"error\":\"cannot read `{}`: {}\"}}",
+                    mcp::json_esc(path),
+                    mcp::json_esc(&e.to_string())
+                );
+                return ExitCode::FAILURE;
+            }
+        };
+        let tgt = target_name.as_deref().unwrap_or("vm");
+        let (ok, json) = mcp::eval_run_source_json(path, &src, Some(Path::new(path)), tgt);
+        println!("{json}");
+        return if ok {
+            ExitCode::SUCCESS
+        } else {
+            ExitCode::FAILURE
+        };
     }
 
     let src = match fs::read_to_string(path) {
@@ -2197,8 +2487,51 @@ fn cmd_audit(args: &[String]) -> ExitCode {
 }
 
 fn cmd_test(args: &[String]) -> ExitCode {
-    let targets = if !args.is_empty() {
-        args.iter().map(PathBuf::from).collect::<Vec<_>>()
+    let mut json_mode = false;
+    let mut raw_paths = Vec::new();
+    let mut i = 0usize;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--json" => json_mode = true,
+            "-e" | "--eval" => {
+                i += 2;
+                continue;
+            }
+            "--stdin" | "-" => {}
+            other => raw_paths.push(PathBuf::from(other)),
+        }
+        i += 1;
+    }
+
+    match extract_inline_or_stdin(args) {
+        Ok(Some((label, src))) => {
+            let (ok, json) = mcp::eval_test_source_json(&label, &src, None);
+            if json_mode {
+                println!("{json}");
+            } else if ok {
+                println!("  \x1b[32m✓\x1b[0m {label} -> {json}");
+            } else {
+                eprintln!("  \x1b[31m✗\x1b[0m {label} -> {json}");
+            }
+            return if ok {
+                ExitCode::SUCCESS
+            } else {
+                ExitCode::FAILURE
+            };
+        }
+        Err(e) => {
+            if json_mode {
+                println!("{{\"ok\":false,\"error\":\"{}\"}}", mcp::json_esc(&e));
+            } else {
+                eprintln!("error: {e}");
+            }
+            return ExitCode::FAILURE;
+        }
+        Ok(None) => {}
+    }
+
+    let targets = if !raw_paths.is_empty() {
+        raw_paths
     } else if let Some((root, manifest)) = env::current_dir()
         .ok()
         .and_then(|d| apsis_core::loader::find_workspace_manifest(&d))
@@ -2271,12 +2604,20 @@ fn cmd_test(args: &[String]) -> ExitCode {
 
     let mut passed = 0usize;
     let mut failed = 0usize;
+    let mut json_tests = Vec::new();
+    let mut json_diags = Vec::new();
 
     for outcome in outcomes {
         match outcome {
             TestFileOutcome::CheckErr { disp, src, diags } => {
-                for d in diags {
-                    eprint!("{}", d.render(&disp, &src));
+                if json_mode {
+                    for d in &diags {
+                        json_diags.push(d.to_json(Some(&disp)));
+                    }
+                } else {
+                    for d in diags {
+                        eprint!("{}", d.render(&disp, &src));
+                    }
                 }
                 failed += 1;
             }
@@ -2284,11 +2625,28 @@ fn cmd_test(args: &[String]) -> ExitCode {
                 for (tname, res) in results {
                     match res {
                         Ok(()) => {
-                            println!("  \x1b[32m✓\x1b[0m {disp}::{tname}");
+                            if json_mode {
+                                json_tests.push(format!(
+                                    "{{\"file\":\"{}\",\"name\":\"{}\",\"ok\":true}}",
+                                    mcp::json_esc(&disp),
+                                    mcp::json_esc(&tname)
+                                ));
+                            } else {
+                                println!("  \x1b[32m✓\x1b[0m {disp}::{tname}");
+                            }
                             passed += 1;
                         }
                         Err(msg) => {
-                            eprintln!("  \x1b[31m✗\x1b[0m {disp}::{tname} ({msg})");
+                            if json_mode {
+                                json_tests.push(format!(
+                                    "{{\"file\":\"{}\",\"name\":\"{}\",\"ok\":false,\"error\":\"{}\"}}",
+                                    mcp::json_esc(&disp),
+                                    mcp::json_esc(&tname),
+                                    mcp::json_esc(&msg)
+                                ));
+                            } else {
+                                eprintln!("  \x1b[31m✗\x1b[0m {disp}::{tname} ({msg})");
+                            }
                             failed += 1;
                         }
                     }
@@ -2298,6 +2656,19 @@ fn cmd_test(args: &[String]) -> ExitCode {
     }
 
     let ms = t0.elapsed().as_secs_f64() * 1000.0;
+    if json_mode {
+        let ok = failed == 0;
+        println!(
+            "{{\"ok\":{ok},\"passed\":{passed},\"failed\":{failed},\"tests\":[{}],\"diagnostics\":[{}],\"elapsed_ms\":{ms:.2}}}",
+            json_tests.join(","),
+            json_diags.join(",")
+        );
+        return if ok {
+            ExitCode::SUCCESS
+        } else {
+            ExitCode::FAILURE
+        };
+    }
     if failed == 0 {
         println!(
             "\n\x1b[1;32mTest suite passed:\x1b[0m {passed} `@test` function(s) verified & executed in {ms:.2} ms."
@@ -2637,6 +3008,25 @@ fn cmd_init(args: &[String]) -> ExitCode {
     let _ = fs::write(root.join("apsis.toml"), toml);
     let _ = fs::write(root.join(".gitignore"), "/target/\n/.apsis/\n*.apsislog\n");
     let _ = fs::write(root.join("src/main.apsis"), main_src);
+    if !args.iter().any(|a| a == "--no-agents") {
+        let agents_md = format!(
+            "# AGENTS.md — AI Coding Agent Guide for `{name}` (Apsis 0.2)\n\n\
+             ## Rapid Verification & Self-Healing Commands\n\
+             - Verify types, SI units, MVS/linearity & formal contracts (JSON): `apsis check --json`\n\
+             - Run `@test` suite (JSON): `apsis test --json`\n\
+             - Test inline snippet without temp files: `apsis run -e 'fn main() -> i64 {{ 42 }}' --json`\n\
+             - Self-heal missing `std.*` imports, `inout`/`take` call modes & `ensures` bounds: `apsis repair src/main.apsis --apply`\n\
+             - Search all 31 embedded `std.*` modules: `apsis context --search <keyword>`\n\
+             - Full syntax & 23-target cheat-sheet: `apsis context`\n\n\
+             ## Key Apsis Rules\n\
+             - Generics use `[T]` (`Option[i64]`, `Result[i64, i64]`, `Slice[i64]`, `Fixed[32, 16]`).\n\
+             - Mutable Value Semantics: pass `inout x` to mutate in place (`mut x := ...`) and `take r` to move linear `~T` resources (`~Lamports`, `~Tx`, `~Arena`, `~Qubit`).\n\
+             - Sketch-first holes: use `?goal` or `todo(\"goal\")` in any expression to query expected types, in-scope locals & `ensures` goals (`[E0523]`), or `proof_hole()` for SMT intervals (`[E0518]`).\n"
+        );
+        let mcp_json = "{\n  \"mcpServers\": {\n    \"apsis\": {\n      \"command\": \"apsis\",\n      \"args\": [\"mcp\"]\n    }\n  }\n}\n";
+        let _ = fs::write(root.join("AGENTS.md"), agents_md);
+        let _ = fs::write(root.join(".mcp.json"), mcp_json);
+    }
     println!(
         "\x1b[1;32m✓ Initialized Apsis `{template}` project `{name}`\x1b[0m in `{}`",
         root.display()
@@ -3568,24 +3958,64 @@ fn cmd_lift(args: &[String]) -> ExitCode {
 fn cmd_repair(args: &[String]) -> ExitCode {
     let mut input: Option<String> = None;
     let mut apply = false;
-    for a in args {
-        if a == "--apply" {
-            apply = true;
-        } else {
-            input = Some(a.clone());
+    let mut json_mode = false;
+    let mut i = 0usize;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--apply" => apply = true,
+            "--json" => json_mode = true,
+            "-e" | "--eval" => {
+                i += 2;
+                continue;
+            }
+            "--stdin" | "-" => {}
+            other => input = Some(other.to_string()),
         }
+        i += 1;
     }
+
+    if let Ok(Some((_, src))) = extract_inline_or_stdin(args) {
+        let (ok, json) = mcp::eval_repair_json(&src, None, false);
+        if json_mode {
+            println!("{json}");
+        } else if let Ok(res) = repair_source(&src) {
+            print!("{}", res.patched_source);
+        }
+        return if ok {
+            ExitCode::SUCCESS
+        } else {
+            ExitCode::FAILURE
+        };
+    }
+
     let Some(path) = input else {
-        eprintln!("usage: apsis repair <file.apsis> [--apply]");
+        eprintln!("usage: apsis repair <file.apsis> [--apply] [--json]");
         return ExitCode::FAILURE;
     };
     let src = match fs::read_to_string(&path) {
         Ok(s) => s,
         Err(e) => {
-            eprintln!("error: cannot read `{path}`: {e}");
+            if json_mode {
+                println!(
+                    "{{\"ok\":false,\"error\":\"cannot read `{}`: {}\"}}",
+                    mcp::json_esc(&path),
+                    mcp::json_esc(&e.to_string())
+                );
+            } else {
+                eprintln!("error: cannot read `{path}`: {e}");
+            }
             return ExitCode::FAILURE;
         }
     };
+    if json_mode {
+        let (ok, json) = mcp::eval_repair_json(&src, Some(&path), apply);
+        println!("{json}");
+        return if ok {
+            ExitCode::SUCCESS
+        } else {
+            ExitCode::FAILURE
+        };
+    }
     let res = match repair_source(&src) {
         Ok(r) => r,
         Err(e) => {

@@ -63,17 +63,29 @@ pub fn check_and_run_json(source: &str) -> String {
         Err(diags) => {
             let rendered: Vec<String> = diags
                 .iter()
-                .map(|d| format!("[{}] line {}: {}", d.kind, d.span.line, d.message))
+                .map(|d| match d.effective_help() {
+                    Some(h) => {
+                        format!(
+                            "[{}] line {}: {}\n  = help: {h}",
+                            d.kind,
+                            d.span.line.max(1),
+                            d.message
+                        )
+                    }
+                    None => format!("[{}] line {}: {}", d.kind, d.span.line.max(1), d.message),
+                })
                 .collect();
             let diag_objs: Vec<String> = diags
                 .iter()
                 .map(|d| {
+                    let help_str = d.effective_help().unwrap_or_default();
                     format!(
-                        "{{\"code\":\"{}\",\"line\":{},\"col\":{},\"message\":\"{}\"}}",
+                        "{{\"code\":\"{}\",\"line\":{},\"col\":{},\"message\":\"{}\",\"help\":\"{}\"}}",
                         escape_json(d.kind),
                         d.span.line.max(1),
                         d.span.col.max(1),
-                        escape_json(&d.message)
+                        escape_json(&d.message),
+                        escape_json(&help_str)
                     )
                 })
                 .collect();

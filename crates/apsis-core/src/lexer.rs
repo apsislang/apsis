@@ -63,10 +63,12 @@ pub enum TokenKind {
 
     // Punctuation & Operators
     At,           // @
+    HashLBracket, // #[
     Tilde,        // ~
     Bang,         // !
     Question,     // ?
     Colon,        // :
+    ColonColon,   // ::
     ColonEq,      // :=
     Semi,         // ;
     Comma,        // ,
@@ -140,6 +142,14 @@ pub fn tokenize(src: &str) -> Result<Vec<Token>, Diagnostic> {
     let mut col = 1;
     let mut tokens = Vec::new();
 
+    // Allow executable script shebang on line 1 (`#!/usr/bin/env apsis`)
+    if bytes.starts_with(b"#!") {
+        while i < bytes.len() && bytes[i] != b'\n' {
+            i += 1;
+            col += 1;
+        }
+    }
+
     while i < bytes.len() {
         let ch = bytes[i] as char;
 
@@ -158,6 +168,43 @@ pub fn tokenize(src: &str) -> Result<Vec<Token>, Diagnostic> {
             while i < bytes.len() && bytes[i] != b'\n' {
                 i += 1;
                 col += 1;
+            }
+            continue;
+        }
+
+        // Nested multi-line block comments: `/* ... */`
+        if ch == '/' && i + 1 < bytes.len() && bytes[i + 1] == b'*' {
+            let cstart = i;
+            let cline = line;
+            let ccol = col;
+            i += 2;
+            col += 2;
+            let mut depth = 1usize;
+            while i < bytes.len() && depth > 0 {
+                if i + 1 < bytes.len() && bytes[i] == b'/' && bytes[i + 1] == b'*' {
+                    depth += 1;
+                    i += 2;
+                    col += 2;
+                } else if i + 1 < bytes.len() && bytes[i] == b'*' && bytes[i + 1] == b'/' {
+                    depth -= 1;
+                    i += 2;
+                    col += 2;
+                } else {
+                    if bytes[i] == b'\n' {
+                        line += 1;
+                        col = 1;
+                    } else {
+                        col += 1;
+                    }
+                    i += 1;
+                }
+            }
+            if depth > 0 {
+                return Err(Diagnostic::error(
+                    "E0001",
+                    "unterminated `/* ... */` block comment",
+                    Span::new(cstart, i, cline, ccol),
+                ));
             }
             continue;
         }
@@ -625,6 +672,8 @@ pub fn tokenize(src: &str) -> Result<Vec<Token>, Diagnostic> {
             ('.', Some('-'), _) => (TokenKind::DotMinus, 2),
             ('.', Some('*'), _) => (TokenKind::DotStar, 2),
             ('.', Some('/'), _) => (TokenKind::DotSlash, 2),
+            ('#', Some('['), _) => (TokenKind::HashLBracket, 2),
+            (':', Some(':'), _) => (TokenKind::ColonColon, 2),
             (':', Some('='), _) => (TokenKind::ColonEq, 2),
             ('-', Some('>'), _) => (TokenKind::Arrow, 2),
             ('=', Some('>'), _) => (TokenKind::FatArrow, 2),

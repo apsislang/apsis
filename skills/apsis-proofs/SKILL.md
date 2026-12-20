@@ -40,7 +40,10 @@ impl TelemetryVec {
   - `x.now` (or `x`) refers to the current/post-state value (`self.now`, `result.now`).
   - `x.old` (or `old(x)`) refers to the entry pre-state of an `inout` parameter.
   - `is_at(seq, idx, val)` (or `specs.IsAt(seq, idx, val)`) asserts `0 <= idx < len(seq) && val == seq[idx]`.
-- **Interactive Goal Inspection (`E0518`):** Drop `proof_hole()` inside a function body and run `apsis check file.apsis` to print all live interval bounds, path facts, and the active `ensures` obligation at that program point. Remove `proof_hole()` once discharged.
+- **Interactive Goal & Typed Hole Inspection (`E0518` & `E0523`):**
+  - Drop `proof_hole()` at statement level (`E0518`) to print all live interval bounds, path facts, and the active `ensures` obligation at that program point.
+  - Drop `?goal` or `todo("goal")` inside any expression (`E0523`) to inspect the expected type/SI unit/frame, type-matching locals in scope (`*name: Type`), effects, and `ensures` goal via `apsis check file.apsis --json`.
+  - Run `apsis repair file.apsis --apply --json` to auto-heal missing `import std.*`, `inout`/`take` call-site modifiers, and bounded `ensures` return clamps.
 - **Equational / Inequality Chains (`E0519`) & `@lemma`:**
   ```apsis
   @lemma

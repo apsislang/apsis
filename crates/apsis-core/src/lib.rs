@@ -3505,4 +3505,95 @@ mod tests {
         );
         let _ = std::fs::remove_dir_all(&tmp);
     }
+
+    #[test]
+    fn verifies_agent_polyglot_tolerance_typed_holes_and_self_healing_repair() {
+        // 1. Polyglot agent syntax (`#!`, `/* ... */`, `use`, `::`, `#[total]`, `pub struct`, `let`, `&self`, tail returns)
+        let poly_src = r#"#!/usr/bin/env apsis
+            /* Outer /* nested */ comment */
+            use std::math::{abs_i64}
+            pub enum Mode { Fast, Safe }
+            pub struct Counter { val: i64 }
+            impl Counter {
+                pub fn bump(&mut self, d: i64) { self.val += d }
+                #[total]
+                pub fn get(&self) -> i64 { self.val }
+            }
+            #[total]
+            pub fn pick(m: Mode, x: i64) -> i64
+                ensures { result.now >= 0 }
+            {
+                match m {
+                    Mode::Fast => if x >= 0 { x } else { -x },
+                    Mode::Safe => 10,
+                }
+            }
+            pub fn main() -> i64 {
+                let mut c = Counter { val: 30 }
+                c.bump(2)
+                let (a, b) = (4, 6)
+                c.get() + pick(Mode::Safe, -5) + std::math::abs_i64(a - b) - 2
+            }
+        "#;
+        check_source(poly_src).expect("polyglot agent syntax must verify cleanly");
+
+        // 2. Typed expression holes (`?goal`, `todo("...")`, `???`) emit `[E0523]` with expected type, locals & ensures
+        let hole_src = r#"
+            unit m
+            unit s
+            fn compute_speed(v_nom: f64[m / s], dt: f64[s]) -> f64[m / s]
+                ensures { result.now >= 0.0 }
+            {
+                let candidate: f64[m / s] = ?speed_hole
+                return candidate
+            }
+        "#;
+        let hole_diags = check_source(hole_src).expect_err("typed hole must report E0523");
+        let h = hole_diags
+            .iter()
+            .find(|d| d.kind == "E0523")
+            .expect("expected E0523 diagnostic");
+        assert!(
+            h.message.contains("speed_hole")
+                && h.message.contains("f64[m / s]")
+                && h.message.contains("*v_nom: f64[m / s]")
+                && h.message.contains("ensures:"),
+            "unexpected E0523 message: {}",
+            h.message
+        );
+        assert!(
+            h.effective_help()
+                .as_deref()
+                .unwrap_or("")
+                .contains("v_nom"),
+            "expected matching local in E0523 help hint: {:?}",
+            h.effective_help()
+        );
+
+        // 3. Self-healing `repair_source` auto-imports `std.chain`, prefixes `inout` & `take`, and clamps Rattle `result.now`
+        let broken_agent_src = r#"fn clamp_pct(x: i64) -> i64
+    ensures { result.now >= 0 && result.now <= 100 }
+{
+    return x * 3
+}
+
+fn main() -> i64 {
+    mut vault: ~Lamports = lamports_mint(100)
+    fee: ~Lamports = lamports_split(vault, 25)
+    return lamports_settle(vault) + lamports_settle(fee) + clamp_pct(14)
+}
+"#;
+        let pre_diags = check_source(broken_agent_src).expect_err("unrepaired code must fail");
+        assert!(pre_diags.iter().any(|d| d.kind == "E0215"));
+        let repaired = repair::repair_source(broken_agent_src).expect("repair runs");
+        assert!(
+            repaired.verified,
+            "self-healed code must pass check_source: {}",
+            repaired.patched_source
+        );
+        assert!(repaired.patched_source.contains("import std.chain"));
+        assert!(repaired.patched_source.contains("inout vault"));
+        assert!(repaired.patched_source.contains("take vault"));
+        assert!(repaired.patched_source.contains("clamp_i64(x * 3, 0, 100)"));
+    }
 }

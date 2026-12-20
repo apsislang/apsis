@@ -2662,6 +2662,101 @@ fn eval_stmts_interval(
                 refine_interval_env(inv, true, env);
                 refine_interval_env(cond, false, env);
             }
+            Stmt::Match {
+                scrutinee, arms, ..
+            } => {
+                if arms.is_empty() {
+                    return None;
+                }
+                let siv =
+                    eval_expr_interval_inner(scrutinee, env, ctx).unwrap_or_else(Interval::top);
+                let mut arm_rets: Option<Interval> = None;
+                let mut all_arms_returned = true;
+                let mut merged_env: Option<BTreeMap<String, Interval>> = None;
+                for arm in arms {
+                    let mut arm_env = env.clone();
+                    match &arm.pattern {
+                        Pattern::Ident(name, _) => {
+                            arm_env.insert(name.clone(), siv);
+                        }
+                        Pattern::IntLit(v, _) => {
+                            if let Expr::Path { segments, .. } = scrutinee.as_ref() {
+                                if segments.len() == 1 {
+                                    arm_env.insert(segments[0].clone(), Interval::point(*v as f64));
+                                }
+                            }
+                        }
+                        Pattern::Range {
+                            start,
+                            end,
+                            inclusive,
+                            ..
+                        } => {
+                            if let Expr::Path { segments, .. } = scrutinee.as_ref() {
+                                if segments.len() == 1 {
+                                    let hi = if *inclusive {
+                                        *end as f64
+                                    } else {
+                                        (*end - 1) as f64
+                                    };
+                                    let cur = arm_env
+                                        .get(&segments[0])
+                                        .copied()
+                                        .unwrap_or_else(Interval::top);
+                                    arm_env.insert(
+                                        segments[0].clone(),
+                                        cur.meet(Interval {
+                                            lo: *start as f64,
+                                            hi,
+                                        }),
+                                    );
+                                }
+                            }
+                        }
+                        _ => {}
+                    }
+                    if let Some(g) = &arm.guard {
+                        refine_interval_env(g, true, &mut arm_env);
+                    }
+                    match eval_stmts_interval(&arm.body, &mut arm_env, ctx) {
+                        Some(riv) => {
+                            arm_rets = Some(match arm_rets {
+                                Some(prev) => prev.join(riv),
+                                None => riv,
+                            });
+                        }
+                        None => {
+                            all_arms_returned = false;
+                        }
+                    }
+                    merged_env = Some(match merged_env {
+                        None => arm_env,
+                        Some(mut acc) => {
+                            for (k, v) in &arm_env {
+                                let m = acc.get(k).map(|p| p.join(*v)).unwrap_or(*v);
+                                acc.insert(k.clone(), m);
+                            }
+                            acc
+                        }
+                    });
+                }
+                if let Some(me) = merged_env {
+                    *env = me;
+                }
+                if all_arms_returned {
+                    if let Some(r) = arm_rets {
+                        return Some(match joined_ret {
+                            Some(prev) => prev.join(r),
+                            None => r,
+                        });
+                    }
+                } else if let Some(r) = arm_rets {
+                    joined_ret = Some(match joined_ret {
+                        Some(prev) => prev.join(r),
+                        None => r,
+                    });
+                }
+            }
             Stmt::While { .. }
             | Stmt::ForRange { .. }
             | Stmt::ForIn { .. }
@@ -2670,8 +2765,7 @@ fn eval_stmts_interval(
             | Stmt::BitLet { .. }
             | Stmt::IndexAssign { .. }
             | Stmt::MultiIndexAssign { .. }
-            | Stmt::DynamicFieldAssign { .. }
-            | Stmt::Match { .. } => return None,
+            | Stmt::DynamicFieldAssign { .. } => return None,
             Stmt::Calc { .. } => {}
         }
     }

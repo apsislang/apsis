@@ -40,7 +40,18 @@ fn extract_num(e: &Expr) -> Option<f64> {
 }
 
 fn is_ident(e: &Expr, name: &str) -> bool {
-    matches!(e, Expr::Path { segments, .. } if segments.len() == 1 && segments[0] == name)
+    match e {
+        Expr::Path { segments, .. } => {
+            (segments.len() == 1 && segments[0] == name)
+                || (segments.len() == 2 && segments[0] == name && segments[1] == "now")
+        }
+        Expr::FieldAccess {
+            receiver, field, ..
+        } if field == "now" => {
+            matches!(receiver.as_ref(), Expr::Path { segments, .. } if segments.len() == 1 && segments[0] == name)
+        }
+        _ => false,
+    }
 }
 
 fn collect_bounds(e: &Expr, ret_var: &str, out: &mut RetBounds) {
@@ -121,9 +132,40 @@ fn find_last_return_expr(stmts: &[Stmt]) -> Option<&Expr> {
     None
 }
 
-/// Analyzes `source`, synthesizes auditable repairs for failing `ensures` contracts
-/// or `@synthesize` stubs, and verifies the resulting `.apsis` code with `check_source`.
+/// Analyzes `source`, synthesizes auditable repairs (up to 3 fixed-point passes:
+/// missing `std.*` imports -> missing `inout`/`take` call-site modes -> failing `ensures` bounds),
+/// and verifies the resulting `.apsis` code with `check_source`.
 pub fn repair_source(source: &str) -> Result<RepairResult, String> {
+    let mut current = source.to_string();
+    let mut all_patches = Vec::new();
+    for _pass in 0..3 {
+        let step = repair_single_pass(&current)?;
+        if step.patches.is_empty() {
+            return Ok(RepairResult {
+                verified: check_source(&current).is_ok(),
+                patched_source: current,
+                patches: all_patches,
+            });
+        }
+        current = step.patched_source;
+        all_patches.extend(step.patches);
+        if step.verified {
+            return Ok(RepairResult {
+                patched_source: current,
+                patches: all_patches,
+                verified: true,
+            });
+        }
+    }
+    let verified = check_source(&current).is_ok();
+    Ok(RepairResult {
+        patched_source: current,
+        patches: all_patches,
+        verified,
+    })
+}
+
+fn repair_single_pass(source: &str) -> Result<RepairResult, String> {
     let module = parse_source(source).map_err(|d| format!("parse error: {}", d.message))?;
     let failing_diags = match check_source(source) {
         Ok(_) => Vec::new(),
@@ -206,6 +248,60 @@ pub fn repair_source(source: &str) -> Result<RepairResult, String> {
         }
     }
 
+    // Agent self-healing repairs: missing `inout` / `take` call-site argument prefixes (`E0305` / `E0303`)
+    for d in &failing_diags {
+        if d.kind == "E0305"
+            && d.message.contains("requires `inout` at call site")
+            && d.span.start < d.span.end
+            && d.span.end <= source.len()
+        {
+            let orig = &source[d.span.start..d.span.end];
+            if !orig.trim_start().starts_with("inout ")
+                && !edits
+                    .iter()
+                    .any(|(s, e, _, _)| *s <= d.span.end && d.span.start <= *e)
+            {
+                let repl = format!("inout {orig}");
+                edits.push((
+                    d.span.start,
+                    d.span.end,
+                    repl.clone(),
+                    RepairPatch {
+                        fn_name: "<call-site>".to_string(),
+                        reason: d.message.clone(),
+                        before: orig.to_string(),
+                        after: repl,
+                    },
+                ));
+            }
+        } else if d.kind == "E0303"
+            && d.message
+                .contains("requires `take` ownership transfer at call site")
+            && d.span.start < d.span.end
+            && d.span.end <= source.len()
+        {
+            let orig = &source[d.span.start..d.span.end];
+            if !orig.trim_start().starts_with("take ")
+                && !edits
+                    .iter()
+                    .any(|(s, e, _, _)| *s <= d.span.end && d.span.start <= *e)
+            {
+                let repl = format!("take {orig}");
+                edits.push((
+                    d.span.start,
+                    d.span.end,
+                    repl.clone(),
+                    RepairPatch {
+                        fn_name: "<call-site>".to_string(),
+                        reason: d.message.clone(),
+                        before: orig.to_string(),
+                        after: repl,
+                    },
+                ));
+            }
+        }
+    }
+
     // Apply edits from back to front so byte offsets stay valid
     edits.sort_by_key(|b| std::cmp::Reverse(b.0));
     let mut patched = source.to_string();
@@ -215,6 +311,52 @@ pub fn repair_source(source: &str) -> Result<RepairResult, String> {
         patches.push(patch);
     }
     patches.reverse();
+
+    // Agent self-healing imports: insert missing `import std.<mod>` lines for `E0215`
+    let mut missing_std_mods = std::collections::BTreeSet::new();
+    for d in &failing_diags {
+        if d.kind == "E0215" {
+            if let Some(after) = d.message.split("is defined in `").nth(1) {
+                if let Some(mod_name) = after.split('`').next() {
+                    if mod_name.starts_with("std.") {
+                        missing_std_mods.insert(mod_name.to_string());
+                    }
+                }
+            }
+        }
+    }
+    if !missing_std_mods.is_empty() {
+        let mut import_block = String::new();
+        for m in &missing_std_mods {
+            let line = format!("import {m}");
+            if !patched.lines().any(|l| l.trim() == line) {
+                import_block.push_str(&line);
+                import_block.push('\n');
+                patches.insert(
+                    0,
+                    RepairPatch {
+                        fn_name: "<module>".to_string(),
+                        reason: format!("auto-import `{m}` for unresolved standard library symbol"),
+                        before: String::new(),
+                        after: line,
+                    },
+                );
+            }
+        }
+        if !import_block.is_empty() {
+            // Keep `#!` shebang on line 1 if present
+            if patched.starts_with("#!") {
+                if let Some(nl) = patched.find('\n') {
+                    patched.insert_str(nl + 1, &import_block);
+                } else {
+                    patched.push('\n');
+                    patched.push_str(&import_block);
+                }
+            } else {
+                patched = format!("{import_block}{patched}");
+            }
+        }
+    }
 
     let verified = check_source(&patched).is_ok();
     Ok(RepairResult {

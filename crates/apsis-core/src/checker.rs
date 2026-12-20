@@ -287,6 +287,8 @@ impl Checker {
                 let const_ctx = FnCheckCtx {
                     fn_name: format!("const {name}"),
                     expected_ret: declared_ty.clone(),
+                    expected_expr_ty: Some(declared_ty.clone()),
+                    ensures_summary: None,
                     caller_effects: BTreeSet::new(),
                     has_wcet: false,
                     has_zero_heap: true,
@@ -1456,6 +1458,8 @@ impl Checker {
                     let probe_ctx = FnCheckCtx {
                         fn_name: "typeof".to_string(),
                         expected_ret: Ty::Unknown,
+                        expected_expr_ty: None,
+                        ensures_summary: None,
                         caller_effects: BTreeSet::new(),
                         has_wcet: false,
                         has_zero_heap: false,
@@ -1735,9 +1739,22 @@ impl Checker {
         }
         let is_enclave = f.attrs.iter().any(|a| a.name == "enclave");
         let authorize_role = extract_authorize_role(&f.attrs);
+        let ensures_summary = if f.ensures.is_empty() {
+            None
+        } else {
+            Some(
+                f.ensures
+                    .iter()
+                    .map(fmt_contract_brief_for_agent)
+                    .collect::<Vec<_>>()
+                    .join(" && "),
+            )
+        };
         let ctx = FnCheckCtx {
             fn_name: f.name.clone(),
             expected_ret,
+            expected_expr_ty: None,
+            ensures_summary,
             caller_effects,
             has_wcet: envelope.has_wcet,
             has_zero_heap: envelope.has_zero_heap || is_total,
@@ -1848,9 +1865,12 @@ impl Checker {
                         }
                     }
 
+                    let declared_opt = ty
+                        .as_ref()
+                        .map(|ann| self.lower_type_in_scope(ann, scope, &init_ctx));
+                    init_ctx.expected_expr_ty = declared_opt.clone();
                     let inferred = self.check_expr(init, scope, &init_ctx);
-                    let final_ty = if let Some(ann) = ty {
-                        let declared = self.lower_type_in_scope(ann, scope, &init_ctx);
+                    let final_ty = if let Some(declared) = declared_opt {
                         if let (
                             Ty::EnumArray {
                                 enum_name,
@@ -2158,11 +2178,20 @@ impl Checker {
                         }
                         self.verify_assignable(&b.ty, &rhs_ty, *span);
                     } else {
-                        self.diagnostics.push(Diagnostic::error(
-                            "E0306",
-                            format!("assignment to undeclared variable `{target}`"),
-                            *span,
-                        ));
+                        let typo_hint =
+                            crate::docgen::closest_symbol(target, scope.keys().map(String::as_str))
+                                .map(|cand| format!("did you mean `{cand}`? Or "))
+                                .unwrap_or_default();
+                        self.diagnostics.push(
+                            Diagnostic::error(
+                                "E0306",
+                                format!("assignment to undeclared variable `{target}`"),
+                                *span,
+                            )
+                            .with_help(format!(
+                                "{typo_hint}to declare a new variable, write `{target} := expr` (or `mut {target} := expr` if mutable)"
+                            )),
+                        );
                     }
                 }
                 Stmt::IndexAssign {
@@ -2766,9 +2795,11 @@ impl Checker {
                     }
                 }
                 Stmt::Return { expr, span } => {
+                    let mut ret_ctx = ctx.clone();
+                    ret_ctx.expected_expr_ty = Some(ctx.expected_ret.clone());
                     let actual = expr
                         .as_ref()
-                        .map(|e| self.check_expr(e, scope, ctx))
+                        .map(|e| self.check_expr(e, scope, &ret_ctx))
                         .unwrap_or(Ty::UnitVoid);
                     if ctx.expected_ret.is_linear() {
                         if let Some(Expr::Path { segments, .. }) = expr.as_deref() {
@@ -3490,6 +3521,22 @@ impl Checker {
                     }
                     if let Some(cty) = self.consts.get(&segments[0]) {
                         return cty.clone();
+                    }
+                    if let Some((std_mod, sig, _)) = crate::docgen::lookup_std_symbol(&segments[0])
+                    {
+                        self.diagnostics.push(
+                            Diagnostic::error(
+                                "E0215",
+                                format!(
+                                    "unresolved standard library symbol `{}` (`{sig}` is defined in `{std_mod}`)",
+                                    segments[0]
+                                ),
+                                *span,
+                            )
+                            .with_help(format!(
+                                "add `import {std_mod}` at the top of the file (or run `apsis repair <file.apsis> --apply`)"
+                            )),
+                        );
                     }
                 } else if segments.len() == 2 {
                     if self.enums.contains_key(&segments[0]) {
@@ -5072,8 +5119,121 @@ impl Checker {
                     return gty;
                 }
 
+                if callee_name == "clamp_i64" && args.len() == 3 {
+                    let t0 = self.check_call_arg(&args[0], scope, ctx);
+                    let t1 = self.check_call_arg(&args[1], scope, ctx);
+                    let t2 = self.check_call_arg(&args[2], scope, ctx);
+                    let i64_ty = Ty::Scalar {
+                        base: "i64".to_string(),
+                        unit: UnitMap::new(),
+                    };
+                    self.verify_assignable(&i64_ty, &t0, args[0].span);
+                    self.verify_assignable(&i64_ty, &t1, args[1].span);
+                    self.verify_assignable(&i64_ty, &t2, args[2].span);
+                    return i64_ty;
+                }
+                if callee_name == "clamp_f64" && args.len() == 3 {
+                    let t0 = self.check_call_arg(&args[0], scope, ctx);
+                    let t1 = self.check_call_arg(&args[1], scope, ctx);
+                    let t2 = self.check_call_arg(&args[2], scope, ctx);
+                    let f64_ty = Ty::Scalar {
+                        base: "f64".to_string(),
+                        unit: UnitMap::new(),
+                    };
+                    self.verify_assignable(&f64_ty, &t0, args[0].span);
+                    self.verify_assignable(&f64_ty, &t1, args[1].span);
+                    self.verify_assignable(&f64_ty, &t2, args[2].span);
+                    return f64_ty;
+                }
+
                 if callee_name == "proof_hole" && args.is_empty() {
                     return Ty::UnitVoid;
+                }
+
+                // Typed expression hole (`todo()`, `todo("goal")`, `?goal`, `???`) -> `[E0523]`
+                if callee_name == "todo" && args.len() <= 1 {
+                    let hole_label = args
+                        .first()
+                        .and_then(|a| match &a.expr {
+                            Expr::StringLit { value, .. } => Some(value.as_str()),
+                            _ => None,
+                        })
+                        .unwrap_or("?");
+                    let target_ty = ctx.expected_expr_ty.as_ref().unwrap_or(&ctx.expected_ret);
+                    let target_str = ctx
+                        .expected_expr_ty
+                        .as_ref()
+                        .map(format_ty_for_agent)
+                        .unwrap_or_else(|| {
+                            format!(
+                                "(inferred; `{}` returns `{}`)",
+                                ctx.fn_name,
+                                format_ty_for_agent(&ctx.expected_ret)
+                            )
+                        });
+                    let mut matching_locals = Vec::new();
+                    let mut other_locals = Vec::new();
+                    for (vname, vb) in scope.iter() {
+                        if vname.starts_with("__") || vb.consumed_at.is_some() {
+                            continue;
+                        }
+                        let vty_str = format_ty_for_agent(&vb.ty);
+                        let entry = format!("{vname}: {vty_str}");
+                        if !matches!(target_ty, Ty::Unknown | Ty::UnitVoid) && &vb.ty == target_ty {
+                            matching_locals.push(vname.clone());
+                            other_locals.insert(0, format!("*{entry}"));
+                        } else {
+                            other_locals.push(entry);
+                        }
+                    }
+                    let locals_str = if other_locals.is_empty() {
+                        "(none)".to_string()
+                    } else {
+                        other_locals.join(", ")
+                    };
+                    let eff_str = if ctx.is_total {
+                        "@total (pure)".to_string()
+                    } else if ctx.caller_effects.is_empty() {
+                        "pure".to_string()
+                    } else {
+                        format!(
+                            "with !{}",
+                            ctx.caller_effects
+                                .iter()
+                                .cloned()
+                                .collect::<Vec<_>>()
+                                .join(", !")
+                        )
+                    };
+                    let goal_part = ctx
+                        .ensures_summary
+                        .as_deref()
+                        .map(|g| format!(" | ensures: {g}"))
+                        .unwrap_or_default();
+                    let candidate_help = if !matching_locals.is_empty() {
+                        format!(
+                            "replace hole with an expression of type `{}` (type-matching locals in scope: `{}`)",
+                            format_ty_for_agent(target_ty),
+                            matching_locals.join("`, `")
+                        )
+                    } else {
+                        format!(
+                            "replace hole with an expression of type `{}`",
+                            format_ty_for_agent(target_ty)
+                        )
+                    };
+                    self.diagnostics.push(
+                        Diagnostic::error(
+                            "E0523",
+                            format!(
+                                "typed hole `{hole_label}` in `{}` — expected: {target_str} | locals: {{{locals_str}}} | effects: {eff_str}{goal_part}",
+                                ctx.fn_name
+                            ),
+                            *span,
+                        )
+                        .with_help(candidate_help),
+                    );
+                    return ctx.expected_expr_ty.clone().unwrap_or(Ty::Unknown);
                 }
 
                 if callee_name == "freeze" && args.len() == 1 {
@@ -6184,13 +6344,19 @@ impl Checker {
                             match sig.param_names.iter().position(|n| n == lbl) {
                                 Some(pos) => pos,
                                 None => {
-                                    self.diagnostics.push(Diagnostic::error(
-                                        "E0312",
-                                        format!(
-                                            "unknown named argument `{lbl}` in call to `{callee_name}`"
-                                        ),
-                                        *aspan,
-                                    ));
+                                    self.diagnostics.push(
+                                        Diagnostic::error(
+                                            "E0312",
+                                            format!(
+                                                "unknown named argument `{lbl}` in call to `{callee_name}`"
+                                            ),
+                                            *aspan,
+                                        )
+                                        .with_help(format!(
+                                            "valid parameter names for `{callee_name}`: ({})",
+                                            sig.param_names.join(", ")
+                                        )),
+                                    );
                                     continue;
                                 }
                             }
@@ -6234,6 +6400,44 @@ impl Checker {
                             .get(pidx)
                             .map(|(_, pty)| pty.is_secret())
                             .unwrap_or(false);
+                        if let Some((pmode, pty)) = sig.params.get(pidx) {
+                            let pname = sig
+                                .param_names
+                                .get(pidx)
+                                .map(String::as_str)
+                                .unwrap_or("param");
+                            if *pmode == ParamMode::Inout && call_arg.mode != ArgMode::Inout {
+                                self.diagnostics.push(
+                                    Diagnostic::error(
+                                        "E0305",
+                                        format!(
+                                            "parameter `{pname}` of `{callee_name}` requires `inout` at call site"
+                                        ),
+                                        *aspan,
+                                    )
+                                    .with_help(format!(
+                                        "prefix argument with `inout ` in call to `{callee_name}` (or run `apsis repair <file.apsis> --apply`)"
+                                    )),
+                                );
+                            } else if *pmode == ParamMode::Take
+                                && pty.is_linear()
+                                && call_arg.mode != ArgMode::Take
+                            {
+                                self.diagnostics.push(
+                                    Diagnostic::error(
+                                        "E0303",
+                                        format!(
+                                            "linear parameter `{pname}` of `{callee_name}` requires `take` ownership transfer at call site"
+                                        ),
+                                        *aspan,
+                                    )
+                                    .with_help(format!(
+                                        "prefix argument with `take ` in call to `{callee_name}` (or run `apsis repair <file.apsis> --apply`)"
+                                    )),
+                                );
+                            }
+                        }
+
                         if aty.is_secret() && !param_expects_secret {
                             self.diagnostics.push(Diagnostic::error(
                                 "E0406",
@@ -6263,6 +6467,55 @@ impl Checker {
                     }
 
                     return sig.ret;
+                }
+
+                // Helpful missing-import (`std.*`) and `@total` / typo diagnostics for agents
+                if !callee_name.is_empty() && !callee_name.starts_with("__") {
+                    if let Some((std_mod, sig_str, _)) =
+                        crate::docgen::lookup_std_symbol(&callee_name)
+                    {
+                        self.diagnostics.push(
+                            Diagnostic::error(
+                                "E0215",
+                                format!(
+                                    "unresolved standard library function `{callee_name}` (`{sig_str}` is defined in `{std_mod}`)"
+                                ),
+                                *span,
+                            )
+                            .with_help(format!(
+                                "add `import {std_mod}` at the top of the file (or run `apsis repair <file.apsis> --apply`)"
+                            )),
+                        );
+                    } else if ctx.is_total {
+                        let suggestion = crate::docgen::closest_symbol(
+                            &callee_name,
+                            self.fns.keys().map(String::as_str),
+                        )
+                        .map(|c| format!("did you mean `{c}`?"))
+                        .or_else(|| {
+                            crate::docgen::search_std_symbols(&callee_name, 1)
+                                .into_iter()
+                                .next()
+                                .map(|(m, sym, _, _)| {
+                                    format!("did you mean `{sym}` from `{m}` (`import {m}`)?")
+                                })
+                        })
+                        .unwrap_or_else(|| {
+                            "`@total` functions can only call verified functions in scope"
+                                .to_string()
+                        });
+                        self.diagnostics.push(
+                            Diagnostic::error(
+                                "E0215",
+                                format!(
+                                    "unresolved function `{callee_name}` called inside `@total` function `{}`",
+                                    ctx.fn_name
+                                ),
+                                *span,
+                            )
+                            .with_help(suggestion),
+                        );
+                    }
                 }
 
                 Ty::Unknown
@@ -7467,6 +7720,8 @@ impl EnvelopeSpec {
 struct FnCheckCtx {
     fn_name: String,
     expected_ret: Ty,
+    expected_expr_ty: Option<Ty>,
+    ensures_summary: Option<String>,
     caller_effects: BTreeSet<String>,
     has_wcet: bool,
     has_zero_heap: bool,
@@ -7477,6 +7732,139 @@ struct FnCheckCtx {
     is_enclave: bool,
     authorize_role: Option<String>,
     envelope: EnvelopeSpec,
+}
+
+fn format_ty_for_agent(ty: &Ty) -> String {
+    match ty {
+        Ty::Unknown => "_".to_string(),
+        Ty::UnitVoid => "()".to_string(),
+        Ty::Never => "never".to_string(),
+        Ty::Scalar { base, unit } => {
+            if unit.is_empty() {
+                base.clone()
+            } else {
+                let mut pos = Vec::new();
+                let mut neg = Vec::new();
+                for (u, &e) in unit {
+                    if e > 1 {
+                        pos.push(format!("{u}^{e}"));
+                    } else if e == 1 {
+                        pos.push(u.clone());
+                    } else if e == -1 {
+                        neg.push(u.clone());
+                    } else if e < -1 {
+                        neg.push(format!("{u}^{}", -e));
+                    }
+                }
+                let lhs = if pos.is_empty() {
+                    "1".to_string()
+                } else {
+                    pos.join(" * ")
+                };
+                if neg.is_empty() {
+                    format!("{base}[{lhs}]")
+                } else {
+                    format!("{base}[{lhs} / {}]", neg.join(" * "))
+                }
+            }
+        }
+        Ty::Fixed { bits, frac, .. } => format!("Fixed[{bits}, {frac}]"),
+        Ty::Complex { elem } => format!("Complex[{elem}]"),
+        Ty::Quaternion { elem } => format!("Quaternion[{elem}]"),
+        Ty::Named { name } => name.clone(),
+        Ty::DynTrait { name } => format!("dyn {name}"),
+        Ty::Linear { name } => format!("~{}", format_typestate_name(name)),
+        Ty::Claim(inner) => format!("Claim[{}]", format_ty_for_agent(inner)),
+        Ty::Untrusted(inner) => format!("Untrusted[{}]", format_ty_for_agent(inner)),
+        Ty::Secret(inner) => format!("Secret[{}]", format_ty_for_agent(inner)),
+        Ty::Option(inner) => format!("Option[{}]", format_ty_for_agent(inner)),
+        Ty::Result(ok, err) => format!(
+            "Result[{}, {}]",
+            format_ty_for_agent(ok),
+            format_ty_for_agent(err)
+        ),
+        Ty::Tuple(elems) => format!(
+            "({})",
+            elems
+                .iter()
+                .map(format_ty_for_agent)
+                .collect::<Vec<_>>()
+                .join(", ")
+        ),
+        Ty::Array { elem, len } => match len {
+            Some(n) => format!("[{n}]{}", format_ty_for_agent(elem)),
+            None => format!("[]{}", format_ty_for_agent(elem)),
+        },
+        Ty::Slice { elem } => format!("Slice[{}]", format_ty_for_agent(elem)),
+        Ty::BoundedVec { elem, cap } => {
+            format!("BoundedVec[{}, {cap}]", format_ty_for_agent(elem))
+        }
+        Ty::Fin { bound } => format!("Fin[{bound}]"),
+        Ty::Simd { elem, lanes } => format!("Simd[{elem}, {lanes}]"),
+        Ty::Grid { elem, rows, cols } => {
+            format!("Grid[{}, {rows}, {cols}]", format_ty_for_agent(elem))
+        }
+        Ty::EnumArray { enum_name, elem } => {
+            format!("[{enum_name}]{}", format_ty_for_agent(elem))
+        }
+        Ty::BitSet { enum_name } => format!("BitSet[{enum_name}]"),
+        Ty::Pose { from, to, .. } => format!("Pose[{from} -> {to}]"),
+        Ty::SpatialVec { kind, space, .. } => format!("{kind}[{space}]"),
+        Ty::Tensor { dtype, shape } => format!("Tensor[{dtype}, [{}]]", shape.join(", ")),
+    }
+}
+
+fn fmt_contract_brief_for_agent(e: &Expr) -> String {
+    match e {
+        Expr::IntLit { value, .. } => value.to_string(),
+        Expr::FloatLit { value, .. } => format!("{value}"),
+        Expr::BoolLit { value, .. } => value.to_string(),
+        Expr::Path { segments, .. } => segments.join("."),
+        Expr::FieldAccess {
+            receiver, field, ..
+        } => format!("{}.{field}", fmt_contract_brief_for_agent(receiver)),
+        Expr::UnaryNeg { inner, .. } => format!("-{}", fmt_contract_brief_for_agent(inner)),
+        Expr::UnaryNot { inner, .. } => format!("!{}", fmt_contract_brief_for_agent(inner)),
+        Expr::Closure { params, body, .. } => {
+            format!(
+                "|{}| {}",
+                params.join(", "),
+                fmt_contract_brief_for_agent(body)
+            )
+        }
+        Expr::Binary { op, lhs, rhs, .. } => {
+            let sym = match op {
+                BinOp::Add => "+",
+                BinOp::Sub => "-",
+                BinOp::Mul => "*",
+                BinOp::Div => "/",
+                BinOp::Rem => "%",
+                BinOp::Eq => "==",
+                BinOp::NotEq => "!=",
+                BinOp::Lt => "<",
+                BinOp::LtEq => "<=",
+                BinOp::Gt => ">",
+                BinOp::GtEq => ">=",
+                BinOp::And => "&&",
+                BinOp::Or => "||",
+                _ => "?",
+            };
+            format!(
+                "{} {sym} {}",
+                fmt_contract_brief_for_agent(lhs),
+                fmt_contract_brief_for_agent(rhs)
+            )
+        }
+        Expr::Call { callee, args, .. } => {
+            let a = args
+                .iter()
+                .map(|x| fmt_contract_brief_for_agent(&x.expr))
+                .collect::<Vec<_>>()
+                .join(", ");
+            format!("{}({a})", fmt_contract_brief_for_agent(callee))
+        }
+        _ => "<expr>".to_string(),
+    }
 }
 
 fn extract_authorize_role(attrs: &[Attribute]) -> Option<String> {

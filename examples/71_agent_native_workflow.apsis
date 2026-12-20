@@ -1,0 +1,87 @@
+// 71_agent_native_workflow.apsis — Agent-Native Polyglot Ergonomics & First-Try Verification:
+//   • Nested `/* ... */` block comments & Rust/TS/Go muscle-memory forms (`pub`, `struct`, `use`, `::`, `#[...]`, `let`, `&self`/`&mut self`)
+//   • Implicit tail-expression returns across functions, `if/else` branches, and `match` arms
+//   • Paired with `todo("goal")` / `?goal` (`[E0523]`), `apsis repair --apply`, `apsis check --json`, `apsis run -e`, and `apsis mcp`
+
+/* Nested /* multi-line */ block comments work cleanly for coding agents */
+use std::chain::{lamports_mint, lamports_split, lamports_settle}
+
+pub enum AgentStage {
+    Sketch,
+    Verify,
+    Ship,
+}
+
+pub struct ScoreAccumulator {
+    total: i64,
+    steps: i64,
+}
+
+impl ScoreAccumulator {
+    #[total]
+    pub fn read_total(&self) -> i64 {
+        self.total
+    }
+
+    pub fn add_step(&mut self, delta: i64) {
+        self.total += delta
+        self.steps += 1
+    }
+}
+
+#[total]
+pub fn stage_weight(s: AgentStage) -> i64
+ensures { result.now >= 4 && result.now <= 20 }
+{
+    match s {
+        AgentStage::Sketch => 4,
+        AgentStage::Verify => 12,
+        AgentStage::Ship => 16,
+    }
+}
+
+#[total]
+pub fn verified_abs(x: i64) -> i64
+ensures { result.now >= 0 }
+{
+    if x >= 0 {
+        x
+    } else {
+        -x
+    }
+}
+
+pub fn run_agent_pipeline() -> i64 {
+    let mut acc = ScoreAccumulator { total: 0, steps: 0 }
+    acc.add_step(stage_weight(AgentStage::Verify))
+    acc.add_step(stage_weight(AgentStage::Ship))
+
+    let (dx, dy) = (-5, 5)
+    let [first, ..] = [4, 8, 12]
+    let { total, steps } = acc
+
+    let mut coin: ~Lamports = lamports_mint(10)
+    let fee: ~Lamports = lamports_split(inout coin, 3)
+    let conserved = lamports_settle(take coin) + lamports_settle(take fee)
+
+    if conserved == 10 && steps == 2 {
+        total + verified_abs(dx) + dy + first // 28 + 5 + 5 + 4 == 42
+    } else {
+        0
+    }
+}
+
+#[test]
+pub fn test_agent_polyglot_ergonomics() -> bool {
+    run_agent_pipeline() == 42 && stage_weight(AgentStage::Sketch) == 4
+}
+
+#[fuzz]
+pub fn fuzz_agent_abs_and_stage(x: i64) -> bool {
+    let clipped = x & 1023
+    verified_abs(-clipped) == clipped
+}
+
+pub fn main() -> i64 {
+    run_agent_pipeline()
+}

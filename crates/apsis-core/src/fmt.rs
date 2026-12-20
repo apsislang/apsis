@@ -7,6 +7,7 @@ pub fn format_source(src: &str) -> String {
     let mut out = String::with_capacity(src.len() + 64);
     let mut indent: usize = 0;
     let mut prev_blank = false;
+    let mut block_comment_depth: usize = 0;
 
     for raw_line in src.lines() {
         let trimmed = raw_line.trim();
@@ -19,9 +20,9 @@ pub fn format_source(src: &str) -> String {
         }
         prev_blank = false;
 
-        // Dedent before lines starting with closing delimiters
-        let starts_closing =
-            trimmed.starts_with('}') || trimmed.starts_with(')') || trimmed.starts_with(']');
+        // Dedent before lines starting with closing delimiters (outside block comments)
+        let starts_closing = block_comment_depth == 0
+            && (trimmed.starts_with('}') || trimmed.starts_with(')') || trimmed.starts_with(']'));
         if starts_closing {
             indent = indent.saturating_sub(1);
         }
@@ -32,12 +33,12 @@ pub fn format_source(src: &str) -> String {
         out.push_str(trimmed);
         out.push('\n');
 
-        // Count net delimiter delta outside strings and `//` comments
-        let delta = net_brace_delta(trimmed);
+        // Count net delimiter delta outside strings, `//`, and `/* ... */` comments
+        let delta = net_brace_delta(trimmed, &mut block_comment_depth);
         if starts_closing {
-            // Already accounted for leading close delimiter; apply remaining opens
+            let mut tmp_depth = block_comment_depth;
             let rest = &trimmed[1..];
-            let rest_delta = net_brace_delta(rest);
+            let rest_delta = net_brace_delta(rest, &mut tmp_depth);
             if rest_delta > 0 {
                 indent += rest_delta as usize;
             }
@@ -57,15 +58,31 @@ pub fn format_source(src: &str) -> String {
     out
 }
 
-fn net_brace_delta(line: &str) -> i32 {
+fn net_brace_delta(line: &str, block_comment_depth: &mut usize) -> i32 {
     let bytes = line.as_bytes();
     let mut i = 0;
     let mut in_str = false;
     let mut delta = 0i32;
 
     while i < bytes.len() {
-        if !in_str && i + 1 < bytes.len() && bytes[i] == b'/' && bytes[i + 1] == b'/' {
-            break;
+        if !in_str {
+            if i + 1 < bytes.len() && bytes[i] == b'/' && bytes[i + 1] == b'*' {
+                *block_comment_depth += 1;
+                i += 2;
+                continue;
+            }
+            if *block_comment_depth > 0 {
+                if i + 1 < bytes.len() && bytes[i] == b'*' && bytes[i + 1] == b'/' {
+                    *block_comment_depth -= 1;
+                    i += 2;
+                    continue;
+                }
+                i += 1;
+                continue;
+            }
+            if i + 1 < bytes.len() && bytes[i] == b'/' && bytes[i + 1] == b'/' {
+                break;
+            }
         }
         // Skip character literals (`'{'`, `'\''`, `'\n'`, `'\x7B'`, `'\u{03BB}'`, `'λ'`) without confusing `'label:` loop labels
         if !in_str && bytes[i] == b'\'' {

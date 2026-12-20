@@ -581,3 +581,311 @@ pub fn lookup_std_fn_doc(fn_name: &str) -> Option<(String, String, String)> {
     }
     None
 }
+
+/// Looks up any symbol (function, constant, type, enum, SI unit, or coordinate space)
+/// across all embedded `std.*` modules, returning `(module_path, signature, doc_or_summary)`.
+pub fn lookup_std_symbol(sym_name: &str) -> Option<(String, String, String)> {
+    for &(mod_path, _, summary) in crate::loader::STD_MODULES {
+        let segs: Vec<String> = mod_path.split('.').map(str::to_string).collect();
+        let src = crate::loader::builtin_std_module(&segs)?;
+        let Ok(module) = crate::parse_source(src) else {
+            continue;
+        };
+        for item in &module.items {
+            match item {
+                Item::FnDecl(f) if f.name == sym_name => {
+                    let sig = fmt_fn_sig(f);
+                    let doc = extract_doc_comment(src, f.span.line);
+                    return Some((
+                        mod_path.to_string(),
+                        sig,
+                        if doc.is_empty() {
+                            summary.to_string()
+                        } else {
+                            doc
+                        },
+                    ));
+                }
+                Item::ConstDecl { name, ty, .. } if name == sym_name => {
+                    return Some((
+                        mod_path.to_string(),
+                        format!("const {name}: {}", fmt_type(ty)),
+                        summary.to_string(),
+                    ));
+                }
+                Item::TypeDecl {
+                    is_linear,
+                    is_distinct,
+                    name,
+                    ..
+                } if name == sym_name => {
+                    let prefix = if *is_linear {
+                        "linear type"
+                    } else if *is_distinct {
+                        "distinct type"
+                    } else {
+                        "type"
+                    };
+                    return Some((
+                        mod_path.to_string(),
+                        format!("{prefix} {name}"),
+                        summary.to_string(),
+                    ));
+                }
+                Item::EnumDecl { name, .. } if name == sym_name => {
+                    return Some((
+                        mod_path.to_string(),
+                        format!("enum {name}"),
+                        summary.to_string(),
+                    ));
+                }
+                Item::UnitDecl { name, .. } if name == sym_name => {
+                    return Some((
+                        mod_path.to_string(),
+                        format!("unit {name}"),
+                        summary.to_string(),
+                    ));
+                }
+                Item::SpaceDecl { name, .. } if name == sym_name => {
+                    return Some((
+                        mod_path.to_string(),
+                        format!("space {name}"),
+                        summary.to_string(),
+                    ));
+                }
+                _ => {}
+            }
+        }
+    }
+    None
+}
+
+/// Computes bounded Levenshtein edit distance between two identifier strings.
+pub fn edit_distance(a: &str, b: &str) -> usize {
+    let ac: Vec<char> = a.chars().collect();
+    let bc: Vec<char> = b.chars().collect();
+    let m = ac.len();
+    let n = bc.len();
+    if m == 0 {
+        return n;
+    }
+    if n == 0 {
+        return m;
+    }
+    let mut prev: Vec<usize> = (0..=n).collect();
+    let mut curr = vec![0usize; n + 1];
+    for i in 1..=m {
+        curr[0] = i;
+        for j in 1..=n {
+            let cost = usize::from(ac[i - 1] != bc[j - 1]);
+            curr[j] = (prev[j] + 1).min(curr[j - 1] + 1).min(prev[j - 1] + cost);
+        }
+        std::mem::swap(&mut prev, &mut curr);
+    }
+    prev[n]
+}
+
+/// Finds the closest identifier match within edit distance `<= 2` (or `<= 3` for longer identifiers).
+pub fn closest_symbol<'a>(
+    needle: &str,
+    candidates: impl IntoIterator<Item = &'a str>,
+) -> Option<String> {
+    if needle.len() < 2 {
+        return None;
+    }
+    let max_dist = if needle.len() >= 7 { 3 } else { 2 };
+    let needle_low = needle.to_ascii_lowercase();
+    let mut best: Option<(usize, String)> = None;
+    for cand in candidates {
+        if cand == needle || cand.starts_with("__") {
+            continue;
+        }
+        let d = edit_distance(&needle_low, &cand.to_ascii_lowercase());
+        if d <= max_dist && best.as_ref().is_none_or(|(bd, _)| d < *bd) {
+            best = Some((d, cand.to_string()));
+        }
+    }
+    best.map(|(_, s)| s)
+}
+
+/// Fuzzy-searches all 31 embedded `std.*` modules by substring or edit distance,
+/// returning `(module_path, symbol_name, signature, doc_or_summary)` tuples for agents & MCP.
+pub fn search_std_symbols(query: &str, limit: usize) -> Vec<(String, String, String, String)> {
+    let q = query.trim().to_ascii_lowercase();
+    let mut exact_or_sub = Vec::new();
+    let mut fuzzy = Vec::new();
+
+    for &(mod_path, category, summary) in crate::loader::STD_MODULES {
+        let segs: Vec<String> = mod_path.split('.').map(str::to_string).collect();
+        let Some(src) = crate::loader::builtin_std_module(&segs) else {
+            continue;
+        };
+        let Ok(module) = crate::parse_source(src) else {
+            continue;
+        };
+        if !q.is_empty()
+            && (mod_path.to_ascii_lowercase().contains(&q)
+                || category.to_ascii_lowercase().contains(&q)
+                || summary.to_ascii_lowercase().contains(&q))
+        {
+            exact_or_sub.push((
+                mod_path.to_string(),
+                mod_path.to_string(),
+                format!("import {mod_path}"),
+                summary.to_string(),
+            ));
+        }
+        for item in &module.items {
+            match item {
+                Item::FnDecl(f) => {
+                    let sig = fmt_fn_sig(f);
+                    let doc = extract_doc_comment(src, f.span.line);
+                    let hay = format!("{} {} {}", f.name, sig, doc).to_ascii_lowercase();
+                    if q.is_empty() || hay.contains(&q) {
+                        exact_or_sub.push((
+                            mod_path.to_string(),
+                            f.name.clone(),
+                            sig,
+                            if doc.is_empty() {
+                                summary.to_string()
+                            } else {
+                                doc
+                            },
+                        ));
+                    } else if q.len() >= 3 && edit_distance(&q, &f.name.to_ascii_lowercase()) <= 2 {
+                        fuzzy.push((
+                            mod_path.to_string(),
+                            f.name.clone(),
+                            sig,
+                            if doc.is_empty() {
+                                summary.to_string()
+                            } else {
+                                doc
+                            },
+                        ));
+                    }
+                }
+                Item::TypeDecl {
+                    is_linear,
+                    is_distinct,
+                    name,
+                    ..
+                } => {
+                    let prefix = if *is_linear {
+                        "linear type"
+                    } else if *is_distinct {
+                        "distinct type"
+                    } else {
+                        "type"
+                    };
+                    if q.is_empty() || name.to_ascii_lowercase().contains(&q) {
+                        exact_or_sub.push((
+                            mod_path.to_string(),
+                            name.clone(),
+                            format!("{prefix} {name}"),
+                            summary.to_string(),
+                        ));
+                    }
+                }
+                Item::ConstDecl { name, ty, .. }
+                    if q.is_empty() || name.to_ascii_lowercase().contains(&q) =>
+                {
+                    exact_or_sub.push((
+                        mod_path.to_string(),
+                        name.clone(),
+                        format!("const {name}: {}", fmt_type(ty)),
+                        summary.to_string(),
+                    ));
+                }
+                _ => {}
+            }
+        }
+    }
+    exact_or_sub.extend(fuzzy);
+    exact_or_sub.truncate(limit.max(1));
+    exact_or_sub
+}
+
+/// Renders a token-dense, LLM-optimized Apsis language, verification, stdlib, and CLI cheat-sheet
+/// (`apsis context`) so coding agents can write verified `.apsis` on the first turn.
+pub fn render_agent_context(include_std: bool, project_module: Option<(&str, &Module)>) -> String {
+    let mut out = String::from(
+        "# Apsis Agent Context Cheat-Sheet (v0.2.0 — Zero-GC, Zero-LLVM, Formally Verified)\n\n\
+         ## 1. Fast Agent Feedback Loop (CLI & MCP)\n\
+         - Inline one-liner check/run (no temp file): `apsis run -e 'fn main() -> i64 { 21 * 2 }' --json`\n\
+         - Machine-readable diagnostics + fix hints: `apsis check <file.apsis> --json`\n\
+         - Auto-repair missing `std.*` imports, `inout`/`take` call modes & `ensures` clamps: `apsis repair <file.apsis> --apply`\n\
+         - Run `@test` + 9-target cross-VM equivalence (`VM`/`x86_64`/`PE32+`/`ARM64`/`RV64`/`solana-sbpf`/`ebpf`/`evm`/`zkvm-rv64`): `apsis test <path> --json && apsis verify-codegen <file.apsis> --json`\n\
+         - Start stdio MCP server for Claude Code / Antigravity / Cursor / Codex: `apsis mcp`\n\n\
+         ## 2. Core Syntax & Polyglot Agent Tolerance\n\
+         - Canonical bindings: `x := 42`, `mut acc: i64 = 0`, `(a, b) := pair`, `[h, ..] := arr`, `{ x, y } := pt`.\n\
+           (Rust/TS habits `let x = 42`, `let mut x: i64 = 0`, `pub fn`, `struct Foo { ... }`, `#[total]`, `Enum::Variant`, `use std::math`, `/* ... */`, and tail-return `{ a + b }` are also accepted and normalized by `apsis fmt`.)\n\
+         - Generics use square brackets `[T]` (not `<T>`): `Option[i64]`, `Result[i64, i64]`, `Slice[i64]`, `BoundedVec[i64, 8]`, `Fin[4]`, `Fixed[32, 16]`, `Simd[i64, 4]`, `Grid[i64, 2, 3]`.\n\
+         - Mutable Value Semantics (no `&`/`&mut`/`'a` lifetimes): parameters default to immutable `let`; use `inout p: T` for exclusive in-place mutation (`foo(inout x)`) and `take r: ~T` for ownership transfer (`bar(take coin)`).\n\
+         - Linear resources (`~Arena`, `~Lamports`, `~Tx`, `~Qubit`, `~Budget`, `~Grant`, `linear type Foo = { ... }`): MUST be consumed exactly once (`E0301`/`E0302`); retire user linear structs with `consume_linear(take v)`.\n\
+         - Epistemic & security wrappers:\n\
+           - `Claim[T]` (AI/sensor output) -> `proposal.verify_or(|v| v >= 0 && v <= 100, fallback)` before `!Actuator`/`!DB`/`!Net`/`!MMIO` (`E0402`).\n\
+           - `Untrusted[T]` (external input) -> `raw.sanitize(|v| v >= 0, 0)` (`E0403`).\n\
+           - `Secret[T]` (constant-time crypto) -> no secret branches/indexing/`/`/`%`/`!IO` without `.declassify()` (`E0406`).\n\
+         - Interactive holes for sketch-first coding:\n\
+           - Expression hole: `todo()` / `todo(\"goal\")` / `?goal` emits `[E0523]` with expected type/unit/frame, type-matched in-scope locals, and enclosing `ensures` goal.\n\
+           - Proof-state hole: `proof_hole()` emits `[E0518]` with live interval bounds, path facts, and postcondition goals.\n\n\
+         ## 3. Formal Contracts, `@total` & Envelopes\n\
+         ```apsis\n\
+         @total\n\
+         @envelope(wcet: 40_us, max_heap: 0_B, max_stack: 256_B, determinism: strict)\n\
+         fn sum_prefix(xs: Slice[i64], n: usize) -> i64\n\
+             requires { n <= length xs.now }\n\
+             ensures { result.now >= 0 || result.now < 0 }\n\
+         {\n\
+             mut i: usize = 0\n\
+             mut acc: i64 = 0\n\
+             while i < n\n\
+                 invariant { i <= n }\n\
+                 decreases { n - i }\n\
+             {\n\
+                 acc += xs.at(i) // zero-bounds-check verified by `i < n <= length xs.now`!\n\
+                 i += 1\n\
+             }\n\
+             return acc\n\
+         }\n\
+         ```\n\n\
+         ## 4. 23 Zero-LLVM Compilation Targets (`apsis build <file> --target <t> -o <out>`)\n\
+         - Native/Mobile/Bare-Metal CPU: `macos-arm64`, `ios-arm64`, `linux-arm64`, `android-arm64`, `freestanding-arm64`, `linux-x86_64`, `windows-x86_64`, `linux-riscv64`, `freestanding-riscv64`\n\
+         - Verifiable On-Chain & Kernel VMs (float-free `E0433` — use `i64` / `Fixed[32, 16]`): `solana-sbpf` (`.so`, 4 KB frame), `ebpf` (`.o`, 512 B stack), `evm` (`.bin` + `--emit-header` Keccak-256 `.abi.json`), `zkvm-rv64` (PolkaVM/SP1/RISC0), `wasm-contract` (Soroban/CosmWasm)\n\
+         - Web/WASI, GPU, Quantum & ZK: `wasm32`, `wasip1`, `ptx`, `metal`, `spirv`, `wgsl`, `qasm3`, `qir`, `r1cs`\n",
+    );
+
+    if include_std {
+        out.push_str("\n## 5. Embedded Standard Library (`31 std.*` Modules)\n");
+        for &(mod_path, category, summary) in crate::loader::STD_MODULES {
+            out.push_str(&format!(
+                "- `import {mod_path}` (*{category}*): {summary}\n"
+            ));
+        }
+    }
+
+    if let Some((label, module)) = project_module {
+        out.push_str(&format!("\n## 6. Current Workspace Module (`{label}`)\n"));
+        for item in &module.items {
+            match item {
+                Item::TypeDecl {
+                    is_linear, name, ..
+                } => {
+                    let p = if *is_linear { "linear type" } else { "type" };
+                    out.push_str(&format!("- `{p} {name}`\n"));
+                }
+                Item::EnumDecl { name, variants, .. } => {
+                    let vs: Vec<&str> = variants.iter().map(|v| v.name.as_str()).collect();
+                    out.push_str(&format!("- `enum {name} {{ {} }}`\n", vs.join(", ")));
+                }
+                Item::FnDecl(f) => {
+                    out.push_str(&format!("- `{}`\n", fmt_fn_sig(f)));
+                }
+                _ => {}
+            }
+        }
+    }
+
+    out
+}
