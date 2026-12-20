@@ -1,0 +1,109 @@
+// 70_solana_ebpf_evm_and_chain.apsis — Zero-LLVM Verifiable Smart-Contract & Kernel VM Showcase:
+//   1. Solana sBPF (`--target solana-sbpf`, `.so` `EM_SBPF = 0x0107`, 4 KB frame ceiling, CU metering)
+//   2. Linux Kernel eBPF (`--target ebpf`, `.o` `EM_BPF = 247`, 512 B stack ceiling, XDP packet verdicts)
+//   3. Ethereum EVM (`--target evm`, `.evm.bin` + Keccak-256 4-byte ABI selector dispatch & gas metering)
+//   4. PolkaVM / SP1 / RISC Zero zkVM (`--target zkvm-rv64`, float-free `RV64IM` ELF64)
+//   5. Soroban / CosmWasm / NEAR (`--target wasm-contract`, deterministic `contractmetav0` Wasm32)
+//   6. `std.chain` (linear `~Lamports` conservation, rent-exemption, basis-point fees, AMM `xy = k`, signer gates)
+//   7. `std.bpf` (`@layout` `XdpFlowKey`, `@total` `xdp_filter_port`, token-bucket rate limiter, RFC 1071 checksum)
+
+import std.chain
+import std.bpf
+
+@total
+@envelope(wcet: 40_us, max_heap: 0_B, max_stack: 256_B, determinism: strict)
+fn quote_amm_swap(dx: i64 in 0..=100000) -> i64
+ensures { result.now >= 0 }
+{
+    return amm_quote_out(10000, 10000, dx, 30)
+}
+
+@envelope(wcet: 50_us, max_heap: 0_B, max_stack: 512_B, determinism: strict)
+fn eval_linear_lamports_vault() -> i64 {
+    mut treasury: ~Lamports = lamports_mint(1000)
+    fee_amt := chain_fee_bps(1000, 30)
+    fee_coin: ~Lamports = lamports_split(inout treasury, fee_amt)
+    payout_coin: ~Lamports = lamports_split(inout treasury, 247)
+    remerged: ~Lamports = lamports_merge(take treasury, take fee_coin)
+    rem_bal := lamports_settle(take remerged)
+    paid_bal := lamports_settle(take payout_coin)
+    rent_min := solana_rent_exempt_min(0)
+    if (rem_bal + paid_bal) == 1000 && rem_bal == 753 && rent_min == 890880 {
+        return 14
+    }
+    return 0
+}
+
+@envelope(wcet: 50_us, max_heap: 0_B, max_stack: 512_B, determinism: strict)
+fn eval_signer_gate_and_fixed_amm(raw_dx: Untrusted[i64]) -> i64 {
+    clean_dx := raw_dx.sanitize(|v| v >= 0 && v <= 100000, 0)
+    gate_ok := verify_account_gate(0x501A, 0x501A, 1, 0xABCD, 0xABCD)
+    missing_signer := verify_account_gate(0x501A, 0x501A, 0, 0xABCD, 0xABCD)
+    dy := if clean_dx >= 0 && clean_dx <= 100000 {
+        quote_amm_swap(clean_dx)
+    } else {
+        0
+    }
+    // Deterministic Q16.16 fixed-point oracle (zero FPU instructions on sBPF / eBPF / EVM)
+    oracle_px := Fixed[32, 16](2.5) * Fixed[32, 16](4)
+    if gate_ok == 1 && missing_signer == 0 && dy == 474 && oracle_px.to_i64() == 10 {
+        return 13
+    }
+    return 0
+}
+
+@total
+@envelope(wcet: 25_us, max_heap: 0_B, max_stack: 512_B, determinism: strict)
+fn eval_xdp_ebpf_firewall() -> i64
+ensures { result.now >= 0 && result.now <= 15 }
+{
+    flow := XdpFlowKey {
+        ethertype: 2048,
+        proto: 6,
+        flags: 2,
+        src_port: 51234,
+        dst_port: 443,
+    }
+    v_pass := xdp_filter_port(flow.ethertype, flow.dst_port, 23)
+    v_drop := xdp_filter_port(flow.ethertype, 23, 23)
+    rem_tok := bpf_token_bucket_step(100, 25, 120, 20)
+    csum := bpf_csum_fold16(65535)
+    slot := bpf_ring_slot(19, 7)
+    if v_pass == XDP_PASS && v_drop == XDP_DROP && rem_tok == 100 && csum == 0 && slot == 3 {
+        return 15
+    }
+    return 0
+}
+
+fn eval_verifiable_chain_and_bpf_suite() -> i64 {
+    s1 := eval_linear_lamports_vault()
+    s2 := eval_signer_gate_and_fixed_amm(untrusted(500))
+    s3 := eval_xdp_ebpf_firewall()
+    return s1 + s2 + s3
+}
+
+@test
+fn test_solana_lamports_conservation_and_amm() -> bool {
+    return eval_linear_lamports_vault() == 14 && eval_signer_gate_and_fixed_amm(untrusted(500)) == 13
+}
+
+@test
+fn test_linux_ebpf_xdp_and_full_suite() -> bool {
+    return eval_xdp_ebpf_firewall() == 15 && eval_verifiable_chain_and_bpf_suite() == 42
+}
+
+@fuzz
+fn fuzz_lamports_and_xdp_conservation(a: i64, b: i64) -> bool {
+    gross := (a & 1023)
+    split_req := (b & 511)
+    mut vault: ~Lamports = lamports_mint(gross)
+    carved: ~Lamports = lamports_split(inout vault, split_req)
+    left := lamports_settle(take vault)
+    right := lamports_settle(take carved)
+    verdict := xdp_filter_port(2048, b & 65535, 23)
+    return (left + right) == gross && verdict >= 1 && verdict <= 2
+}
+
+fn main() -> i64 {
+    return eval_verifiable_chain_and_bpf_suite()
+}

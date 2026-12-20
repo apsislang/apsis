@@ -251,7 +251,7 @@ Apsis models hybrid classical-quantum programs *directly* from its core linear t
 
 | Module | Domain | Key Capabilities |
 | :--- | :--- | :--- |
-| **`std.core` / `std.os`** | Systems & Kernels | Freestanding primitives, `Arena`/`Pool` allocators, atomics, `@layout` MMIO, `@isr`, RTOS scheduler |
+| **`std.core` / `std.os` / `std.bpf`** | Systems, Kernels & eBPF | Freestanding primitives, `Arena`/`Pool` allocators, `@layout` MMIO & XDP packet headers, `@isr`, RTOS scheduler, 512 B verified kernel eBPF helpers |
 | **`std.sync`** | Concurrency | Structured `task.scope`, zero-copy `take` `Chan[T]`, lock-free `RingBuf` |
 | **`std.units` / `std.space`** | Physics & Geometry | SI units, rigid-body `Pose[A -> B]`, twists/wrenches, quaternions, camera intrinsics |
 | **`std.nn` / `std.optim`** | Machine Learning | Shape-checked `Linear`, `FlashAttention`, `RMSNorm`, `MoE`, functional `AdamW`, `@shard`, `mxfp4`/`i4` |
@@ -259,7 +259,7 @@ Apsis models hybrid classical-quantum programs *directly* from its core linear t
 | **`std.ui`** | Spatial & 2D/3D UI | Zero-GC scene graph, GPU SDF text, `@shader` 120+ Hz rendering |
 | **`std.db` / `std.arrow`** | Data & Graph Systems | Schema-checked `sql"..."`, zero-copy Arrow columnar tensors, GPU graph analytics |
 | **`std.bio` / `std.chem`** | Life Sciences | 2-bit packed `dna"..."`, SIMD alignment, FM-index, molecular graph tensors |
-| **`std.crypto` / `std.dist`** | Security & Consensus | Constant-time `@enclave` post-quantum crypto, verified ZKP gadgets, deterministic Raft |
+| **`std.crypto` / `std.chain` / `std.dist`** | Security, Blockchain & Consensus | Constant-time `@enclave` PQC, linear `~Lamports` conservation, Solana sBPF / EVM / zkVM AMM & signer gates, BN254 ZKP gadgets, Raft |
 | **`std.fin`** | Quantitative Finance | Exact decimal/currency `unit` algebra, functional `grad` PDEs, kernel-bypass wire codecs |
 | **`std.quantum`** | Quantum Computing | Linear `~Qubit` gates, automatic `with_ancilla` `adjoint`, OpenQASM 3 / QIR & GPU sim |
 
@@ -277,7 +277,7 @@ Apsis is explicitly designed so that its entire compiler (`apsisc`), multi-level
 
 ## 13. Stage-0 Implementation Status & Extensions
 
-Stage-0 of this specification is **feature-complete** in the pure-Rust seed toolchain (`apsis-core`, `apsis-ir`, `apsis-codegen`, `apsis-wasm`, `apsis-cli`) across **69 golden examples**, **18 codegen targets**, and **150+ automated tests** (see [THREAT_MODEL.md](THREAT_MODEL.md) for the formal verification scope and Trusted Computing Base):
+Stage-0 of this specification is **feature-complete** in the pure-Rust seed toolchain (`apsis-core`, `apsis-ir`, `apsis-codegen`, `apsis-wasm`, `apsis-cli`) across **70 golden examples**, **23 codegen targets**, and **155+ automated tests** (see [THREAT_MODEL.md](THREAT_MODEL.md) for the formal verification scope and Trusted Computing Base):
 
 | Spec Section | Status | Notes |
 | :--- | :---: | :--- |
@@ -290,5 +290,5 @@ Stage-0 of this specification is **feature-complete** in the pure-Rust seed tool
 | §8 `~Qubit`, `adjoint_*`, `with_ancilla`, OpenQASM 3.0, QIR 1.0 & $2^n$ state-vector simulator | ✅ Implemented | Automatic `with_ancilla(|inout anc| { ... })` adjoint uncomputation + direct `--target qasm3` and `--target qir` (QIR 1.0 Base Profile) emitters; GPU tensor-network backend remains roadmap. |
 | §9 `@literal` (10 domains), `@soa`, `@rewrite` | ✅ Implemented | Compile-time `dna`/`rna`/`sql`/`ip`/`ipv6`/`hex`/`uuid`/`json`/`semver`/`regex`/`smiles`. |
 | §10 `@import_c`, `apsis lift`, `apsis repair` | ✅ Implemented | Zero-Clang C11 header import, C11 lifting, and Mach-O ARM64 / ELF64 (ARM64 & `x86_64`) binary disassembler lifting with `--verify` equivalence proofs. |
-| §11 `std.*` Modular Standard Library | ✅ Implemented | 29 embedded `std.*` modules (`std.core`, `std.vec`, `std.simd`, `std.orbit`, `std.crypto`, `std.tx`, etc.) + native `!FS` syscalls on macOS ARM64 & Linux `x86_64`. |
+| §11 `std.*` Modular Standard Library & Git Packages | ✅ Implemented | 31 embedded `std.*` modules (`std.core`, `std.bpf`, `std.chain`, `std.orbit`, `std.crypto`, `std.tx`, etc.), zero-server `SHA3-256` Merkle-pinned Git packages (`apsis add` / `apsis fetch`, `E0024`), and 5 verifiable VM targets (`solana-sbpf`, `ebpf`, `evm`, `zkvm-rv64`, `wasm-contract`, `E0433`). |
 | §12 Self-Hosting (`apsisc` in Apsis) | ✅ Implemented | Multi-file self-hosted compiler (`selfhost/lexer.apsis` + `selfhost/compiler.apsis`) compiles multi-function recursive `.apsis` programs (`if/else`, `while`, comparisons, `BL` recursion) via `<<...>>` ARMv8-A bitstring encoders into runnable Linux ARM64 ELF64 binaries, with a verified byte-identical `SHA-256` fixed point between Stage-1 (VM) and Stage-2 (native Zero-LLVM Mach-O ARM64 `apsisc`). |

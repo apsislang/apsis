@@ -215,7 +215,15 @@ fn hash_module_rec(
             continue;
         }
         let rel = format!("{}.apsis", path_part.replace('.', "/"));
-        let candidate = parent.join(&rel);
+        let mut candidate = parent.join(&rel);
+        if !candidate.is_file() {
+            let segs: Vec<String> = path_part.split('.').map(str::to_string).collect();
+            if let Ok(Some(dep_file)) =
+                crate::loader::resolve_dep_module_file(parent, &segs, crate::diag::Span::default())
+            {
+                candidate = dep_file;
+            }
+        }
         if candidate.is_file() {
             let key = fs::canonicalize(&candidate).unwrap_or_else(|_| candidate.clone());
             if visited.insert(key) {

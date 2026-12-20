@@ -228,20 +228,7 @@ fn compile_fn_arm64(
         .filter(|&r| r >= 19)
         .collect();
     let saved_reg_qwords = callee_saved_used.len();
-    let mut spill_map = vec![0u32; f.ops.len()];
-    let mut num_spills = 0usize;
-    for (idx, op) in f.ops.iter().enumerate() {
-        let vid = idx as ValueId;
-        if regalloc.reg_of(vid).is_none()
-            && !matches!(
-                op.opcode,
-                OpCode::Nop | OpCode::Jump | OpCode::BranchIf | OpCode::Ret | OpCode::RetVoid
-            )
-        {
-            spill_map[idx] = num_spills as u32;
-            num_spills += 1;
-        }
-    }
+    let (spill_map, num_spills) = crate::build_live_spill_map(f, &regalloc);
     let total_qwords = 2
         + saved_reg_qwords
         + (f.num_locals as usize)

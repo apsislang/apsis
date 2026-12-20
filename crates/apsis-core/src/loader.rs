@@ -30,6 +30,7 @@ pub const STD_MODULES: &[(&str, &str, &str)] = &[
     ("std.io", "Systems & Bare Metal", "Wire-format framing: ZigZag encoding, LEB128 varint lengths, and RFC 1071 16-bit checksums."),
     ("std.net", "Systems & Bare Metal", "Networking primitives: IPv4 CIDR subnetting, TCP flag masks, and hton16/hton32 byte-order."),
     ("std.dsp", "Systems & Bare Metal", "Real-time digital signal processing: EMA, 3-tap FIR, biquad IIR, RMS, and zero-crossing."),
+    ("std.bpf", "Systems & Bare Metal", "Linux kernel eBPF & XDP packet filtering: XDP action verdicts, @layout flow headers, token-bucket rate limiters, and RFC 1071 checksum folding."),
     ("std.tx", "Data & Distributed", "JADE-inspired deterministic transaction helpers paired with linear ~Tx handles."),
     ("std.db", "Data & Distributed", "Storage engine primitives: 64-bit hash mixer, B-tree fanout, MVCC visibility, WAL & Bloom probes."),
     ("std.arrow", "Data & Distributed", "Columnar memory layout: 64-byte SIMD alignment, validity bitmaps, and slice lengths."),
@@ -43,6 +44,7 @@ pub const STD_MODULES: &[(&str, &str, &str)] = &[
     ("std.bio", "Security & Domains", "Bioinformatics & genomic helpers paired with 2-bit @literal DNA/RNA sequences."),
     ("std.chem", "Security & Domains", "Cheminformatics: CHNO molecular weight, Lipinski Rule of 5, ideal gas law, and pH/pOH."),
     ("std.ui", "Security & Domains", "Zero-GC native GUI layout, bounding-box hit-testing, RGBA8888 packing, and GPU SDF helpers."),
+    ("std.chain", "Security & Domains", "Solana sBPF, EVM & zkVM smart-contract primitives: linear ~Lamports conservation, rent-exemption math, basis-point fees, constant-product AMM quotes, and signer/owner gates."),
 ];
 
 /// Returns built-in Apsis source text for embedded `std.*` modules.
@@ -1510,17 +1512,257 @@ pub fn builtin_std_module(path: &[String]) -> Option<&'static str> {
             }
             "#,
         ),
+        "std.bpf" => Some(
+            r#"
+            const XDP_ABORTED: i64 = 0
+            const XDP_DROP: i64 = 1
+            const XDP_PASS: i64 = 2
+            const XDP_TX: i64 = 3
+            const XDP_REDIRECT: i64 = 4
+
+            const ETH_P_IPV4: i64 = 2048
+            const ETH_P_IPV6: i64 = 34525
+            const IPPROTO_ICMP: i64 = 1
+            const IPPROTO_TCP: i64 = 6
+            const IPPROTO_UDP: i64 = 17
+
+            @layout(bits: 64, endian: Big, align: 8)
+            type XdpFlowKey = {
+                ethertype: u16 @ 0..16,
+                proto:     u8  @ 16..24,
+                flags:     u8  @ 24..32,
+                src_port:  u16 @ 32..48,
+                dst_port:  u16 @ 48..64,
+            }
+
+            /// Statically total XDP classifier: drops (`XDP_DROP = 1`) non-IP traffic or `blocked_port`, passes (`XDP_PASS = 2`) clean flows.
+            @total
+            fn xdp_filter_port(ethertype: i64, dst_port: i64, blocked_port: i64) -> i64
+                ensures { result.now >= 1 && result.now <= 2 }
+            {
+                if ethertype != 2048 && ethertype != 34525 {
+                    return 1
+                }
+                if dst_port == blocked_port {
+                    return 1
+                }
+                return 2
+            }
+
+            /// Advances an eBPF token-bucket rate limiter, returning remaining tokens (`>= 0`) or `-1` when the packet must be dropped.
+            @total
+            fn bpf_token_bucket_step(
+                tokens: i64 in 0..=1000000,
+                refill: i64 in 0..=100000,
+                burst_cap: i64 in 1..=1000000,
+                cost: i64 in 1..=10000,
+            ) -> i64
+                ensures { result.now >= -1 && result.now <= 1000000 }
+            {
+                sum := tokens + refill
+                avail := if sum > burst_cap { burst_cap } else { sum }
+                if avail < cost {
+                    return -1
+                }
+                return avail - cost
+            }
+
+            /// Folds a 32-bit ones'-complement accumulator into a 16-bit RFC 1071 IPv4/TCP checksum.
+            @total
+            fn bpf_csum_fold16(sum32: i64 in 0..=4294967295) -> i64
+                ensures { result.now >= 0 && result.now <= 65535 }
+            {
+                s1 := (sum32 & 65535) + ((sum32 >> 16) & 65535)
+                s2 := (s1 & 65535) + ((s1 >> 16) & 65535)
+                return 65535 - (s2 & 65535)
+            }
+
+            /// Computes a power-of-two masked eBPF ring-buffer slot index `seq & ring_mask`.
+            @total
+            fn bpf_ring_slot(seq: i64, ring_mask: i64 in 0..=65535) -> i64
+                ensures { result.now >= 0 && result.now <= 65535 }
+            {
+                return seq & ring_mask
+            }
+            "#,
+        ),
+        "std.chain" => Some(
+            r#"
+            const LAMPORTS_PER_SOL: i64 = 1000000000
+            const SOLANA_RENT_PER_BYTE_YEAR: i64 = 3480
+            const SOLANA_ACCOUNT_OVERHEAD_BYTES: i64 = 128
+            const EVM_WEI_PER_GWEI: i64 = 1000000000
+            const BPS_DENOM: i64 = 10000
+
+            linear type Lamports = {
+                amount: i64,
+            }
+
+            /// Mints a linear `~Lamports` bundle holding `amount` lamports (`amount >= 0`).
+            fn lamports_mint(amount: i64) -> ~Lamports
+                requires { amount >= 0 }
+            {
+                return Lamports { amount: amount }
+            }
+
+            /// Merges two linear `~Lamports` bundles into one conserved bundle (`a.amount + b.amount`).
+            fn lamports_merge(take a: ~Lamports, take b: ~Lamports) -> ~Lamports {
+                total := a.amount + b.amount
+                consume_linear(take a)
+                consume_linear(take b)
+                return Lamports { amount: total }
+            }
+
+            /// Splits up to `send_amt` lamports out of `vault` (`inout ~Lamports`) into a new conserved `~Lamports` bundle.
+            fn lamports_split(inout vault: ~Lamports, send_amt: i64) -> ~Lamports
+                requires { send_amt >= 0 }
+            {
+                actual := if send_amt <= vault.amount { send_amt } else { 0 }
+                vault.amount = vault.amount - actual
+                return Lamports { amount: actual }
+            }
+
+            /// Settles and consumes a linear `~Lamports` bundle at contract exit, returning its integer balance.
+            fn lamports_settle(take coin: ~Lamports) -> i64 {
+                amt := coin.amount
+                consume_linear(take coin)
+                return amt
+            }
+
+            /// Computes the 2-year rent-exempt minimum balance in lamports for a Solana account with `data_bytes` storage.
+            @total
+            fn solana_rent_exempt_min(data_bytes: i64 in 0..=10485760) -> i64
+                ensures { result.now >= 890880 }
+            {
+                return (data_bytes + 128) * 3480 * 2
+            }
+
+            /// Computes an exact integer basis-point fee `(amount * fee_bps) / 10000` with zero floating-point instructions.
+            @total
+            fn chain_fee_bps(amount: i64 in 0..=1000000000000, fee_bps: i64 in 0..=10000) -> i64
+                ensures { result.now >= 0 }
+            {
+                return (amount * fee_bps) / 10000
+            }
+
+            /// Computes a constant-product AMM (`x * y = k`) swap output after deducting `fee_bps` basis points.
+            @total
+            fn amm_quote_out(
+                x_reserve: i64 in 1..=1000000000,
+                y_reserve: i64 in 1..=1000000000,
+                dx_in: i64 in 0..=100000000,
+                fee_bps: i64 in 0..=1000,
+            ) -> i64
+                ensures { result.now >= 0 }
+            {
+                dx_net := (dx_in * (10000 - fee_bps)) / 10000
+                denom := x_reserve + dx_net
+                return (y_reserve * dx_net) / denom
+            }
+
+            /// Verifies on-chain account owner ID, signer flag (`1`), and 8-byte discriminator (`1` if valid, `0` otherwise).
+            @total
+            fn verify_account_gate(
+                expected_owner: i64,
+                actual_owner: i64,
+                is_signer: i64,
+                expected_disc: i64,
+                actual_disc: i64,
+            ) -> i64
+                ensures { result.now >= 0 && result.now <= 1 }
+            {
+                if expected_owner == actual_owner && is_signer == 1 && expected_disc == actual_disc {
+                    return 1
+                }
+                return 0
+            }
+            "#,
+        ),
         _ => None,
     }
 }
 
-/// Parsed `apsis.toml` workspace manifest supporting `[package]` and local `[dependencies]`.
+/// Pinned zero-server Git dependency entry declared in `apsis.toml`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GitDepSpec {
+    pub git_url: String,
+    pub rev: Option<String>,
+    pub sha3: Option<String>,
+    pub cache_dir: PathBuf,
+}
+
+/// Parsed `apsis.toml` workspace manifest supporting `[package]`, local `path`, and pinned `git` `[dependencies]`.
 #[derive(Debug, Clone)]
 pub struct WorkspaceManifest {
     pub name: String,
     pub version: String,
     pub entry: PathBuf,
     pub deps: BTreeMap<String, PathBuf>,
+    pub git_deps: BTreeMap<String, GitDepSpec>,
+}
+
+/// Computes a deterministic `SHA3-256` Merkle digest across all `.apsis` files in `pkg_dir`
+/// (sorted by normalized relative path, excluding `.git/` and `.apsis/`).
+pub fn compute_package_merkle_sha3(pkg_dir: &Path) -> Result<String, String> {
+    fn walk(root: &Path, cur: &Path, out: &mut Vec<(String, Vec<u8>)>) -> Result<(), String> {
+        let entries =
+            fs::read_dir(cur).map_err(|e| format!("cannot read `{}`: {e}", cur.display()))?;
+        let mut sorted: Vec<_> = entries
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|e| format!("directory entry error in `{}`: {e}", cur.display()))?;
+        sorted.sort_by_key(|e| e.path());
+        for ent in sorted {
+            let p = ent.path();
+            let fname = p.file_name().and_then(|s| s.to_str()).unwrap_or("");
+            if matches!(fname, ".git" | ".apsis" | "target") {
+                continue;
+            }
+            if p.is_dir() {
+                walk(root, &p, out)?;
+            } else if p.extension().and_then(|s| s.to_str()) == Some("apsis") {
+                let rel = p
+                    .strip_prefix(root)
+                    .unwrap_or(&p)
+                    .to_string_lossy()
+                    .replace('\\', "/");
+                let bytes =
+                    fs::read(&p).map_err(|e| format!("cannot read `{}`: {e}", p.display()))?;
+                out.push((rel, bytes));
+            }
+        }
+        Ok(())
+    }
+
+    let mut files = Vec::new();
+    walk(pkg_dir, pkg_dir, &mut files)?;
+    files.sort_by(|a, b| a.0.cmp(&b.0));
+    let mut payload = String::from("apsis-pkg-merkle-v1\n");
+    for (rel, bytes) in files {
+        let file_digest = crate::sha3::sha3_256_hex(&bytes);
+        payload.push_str(&format!("{rel}\t{file_digest}\n"));
+    }
+    Ok(crate::sha3::sha3_256_hex(payload.as_bytes()))
+}
+
+pub fn default_pkg_cache_root(workspace_root: &Path) -> PathBuf {
+    if let Ok(custom) = std::env::var("APSIS_PKG_CACHE") {
+        if !custom.trim().is_empty() {
+            return PathBuf::from(custom);
+        }
+    }
+    workspace_root.join(".apsis").join("deps")
+}
+
+pub fn git_dep_cache_dir(workspace_root: &Path, pkg_name: &str, rev: Option<&str>) -> PathBuf {
+    let base = default_pkg_cache_root(workspace_root);
+    if let Some(r) = rev {
+        let short = &r[..r.len().min(12)];
+        let pinned = base.join(format!("{pkg_name}-{short}"));
+        if pinned.exists() || !base.join(pkg_name).exists() {
+            return pinned;
+        }
+    }
+    base.join(pkg_name)
 }
 
 /// Searches `start_dir` and its ancestors for an `apsis.toml` manifest.
@@ -1556,6 +1798,7 @@ fn parse_workspace_manifest(text: &str, root: &Path) -> WorkspaceManifest {
     let mut version = "0.1.0".to_string();
     let mut entry = root.join("src/main.apsis");
     let mut deps = BTreeMap::new();
+    let mut git_deps = BTreeMap::new();
     let mut section = String::new();
 
     for raw_line in text.lines() {
@@ -1580,21 +1823,42 @@ fn parse_workspace_manifest(text: &str, root: &Path) -> WorkspaceManifest {
                 _ => {}
             },
             "dependencies" => {
-                // Supports `foo = { path = "../foo" }` or `foo = "../foo"`
-                let rel_path = if val.starts_with('{') && val.ends_with('}') {
-                    val[1..val.len() - 1].split(',').find_map(|kv| {
-                        let (dk, dv) = kv.split_once('=')?;
-                        if dk.trim() == "path" {
-                            Some(strip_toml_quotes(dv))
-                        } else {
-                            None
+                // Supports:
+                // - `foo = "../foo"` or `foo = { path = "../foo" }`
+                // - `foo = { git = "https://github.com/org/foo.git", rev = "...", sha3 = "..." }`
+                if val.starts_with('{') && val.ends_with('}') {
+                    let mut rel_path: Option<String> = None;
+                    let mut git_url: Option<String> = None;
+                    let mut rev: Option<String> = None;
+                    let mut sha3: Option<String> = None;
+                    for kv in val[1..val.len() - 1].split(',') {
+                        if let Some((dk, dv)) = kv.split_once('=') {
+                            match dk.trim() {
+                                "path" => rel_path = Some(strip_toml_quotes(dv)),
+                                "git" => git_url = Some(strip_toml_quotes(dv)),
+                                "rev" | "tag" | "branch" => rev = Some(strip_toml_quotes(dv)),
+                                "sha3" => sha3 = Some(strip_toml_quotes(dv)),
+                                _ => {}
+                            }
                         }
-                    })
+                    }
+                    if let Some(p) = rel_path {
+                        deps.insert(key.to_string(), root.join(p));
+                    } else if let Some(gurl) = git_url {
+                        let cdir = git_dep_cache_dir(root, key, rev.as_deref());
+                        deps.insert(key.to_string(), cdir.clone());
+                        git_deps.insert(
+                            key.to_string(),
+                            GitDepSpec {
+                                git_url: gurl,
+                                rev,
+                                sha3,
+                                cache_dir: cdir,
+                            },
+                        );
+                    }
                 } else {
-                    Some(strip_toml_quotes(val))
-                };
-                if let Some(p) = rel_path {
-                    deps.insert(key.to_string(), root.join(p));
+                    deps.insert(key.to_string(), root.join(strip_toml_quotes(val)));
                 }
             }
             _ => {}
@@ -1606,24 +1870,72 @@ fn parse_workspace_manifest(text: &str, root: &Path) -> WorkspaceManifest {
         version,
         entry,
         deps,
+        git_deps,
     }
 }
 
-fn resolve_dep_module_file(dir: &Path, path: &[String]) -> Option<PathBuf> {
-    let (_, manifest) = find_workspace_manifest(dir)?;
-    let dep_root = manifest.deps.get(path.first()?)?;
+pub fn resolve_dep_module_file(
+    dir: &Path,
+    path: &[String],
+    span: Span,
+) -> Result<Option<PathBuf>, Vec<Diagnostic>> {
+    let Some((_, manifest)) = find_workspace_manifest(dir) else {
+        return Ok(None);
+    };
+    let Some(pkg) = path.first() else {
+        return Ok(None);
+    };
+    if let Some(gspec) = manifest.git_deps.get(pkg) {
+        if !gspec.cache_dir.is_dir() {
+            return Err(vec![Diagnostic::error(
+                "E0024",
+                format!(
+                    "unfetched Git dependency `{pkg}` (`{}`): run `apsis fetch` or `apsis add {}` to populate `{}`",
+                    gspec.git_url,
+                    gspec.git_url,
+                    gspec.cache_dir.display()
+                ),
+                span,
+            )]);
+        }
+        if let Some(expected_sha3) = &gspec.sha3 {
+            match compute_package_merkle_sha3(&gspec.cache_dir) {
+                Ok(actual_sha3) if &actual_sha3 == expected_sha3 => {}
+                Ok(actual_sha3) => {
+                    return Err(vec![Diagnostic::error(
+                        "E0024",
+                        format!(
+                            "Git package integrity failure on `{pkg}`: expected SHA3-256 `{expected_sha3}`, found `{actual_sha3}` in `{}`",
+                            gspec.cache_dir.display()
+                        ),
+                        span,
+                    )]);
+                }
+                Err(e) => {
+                    return Err(vec![Diagnostic::error(
+                        "E0024",
+                        format!("failed verifying Git dependency `{pkg}`: {e}"),
+                        span,
+                    )]);
+                }
+            }
+        }
+    }
+    let Some(dep_root) = manifest.deps.get(pkg) else {
+        return Ok(None);
+    };
     if path.len() == 1 {
         let lib = dep_root.join("src/lib.apsis");
         if lib.is_file() {
-            return Some(lib);
+            return Ok(Some(lib));
         }
         let main = dep_root.join("src/main.apsis");
         if main.is_file() {
-            return Some(main);
+            return Ok(Some(main));
         }
         let direct = dep_root.join(format!("{}.apsis", path[0]));
         if direct.is_file() {
-            return Some(direct);
+            return Ok(Some(direct));
         }
     } else {
         let mut in_src = dep_root.join("src");
@@ -1632,7 +1944,7 @@ fn resolve_dep_module_file(dir: &Path, path: &[String]) -> Option<PathBuf> {
         }
         in_src.set_extension("apsis");
         if in_src.is_file() {
-            return Some(in_src);
+            return Ok(Some(in_src));
         }
         let mut flat = dep_root.to_path_buf();
         for seg in &path[1..] {
@@ -1640,10 +1952,10 @@ fn resolve_dep_module_file(dir: &Path, path: &[String]) -> Option<PathBuf> {
         }
         flat.set_extension("apsis");
         if flat.is_file() {
-            return Some(flat);
+            return Ok(Some(flat));
         }
     }
-    None
+    Ok(None)
 }
 
 /// Parses `entry_file` and recursively splices imported `std.*` and sibling `.apsis` declarations.
@@ -1712,7 +2024,7 @@ pub fn resolve_source_with_imports(
                 rel.set_extension("apsis");
 
                 if !rel.exists() {
-                    if let Some(dep_file) = resolve_dep_module_file(dir, path) {
+                    if let Some(dep_file) = resolve_dep_module_file(dir, path, *span)? {
                         rel = dep_file;
                     }
                 }

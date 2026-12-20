@@ -1495,6 +1495,7 @@ mod tests {
             "../../examples/67_dlang_and_delphi_seven.apsis",
             "../../examples/68_twelve_types_and_features.apsis",
             "../../examples/69_rattle_totality_stack_and_at.apsis",
+            "../../examples/70_solana_ebpf_evm_and_chain.apsis",
         ] {
             let src = std::fs::read_to_string(
                 std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(file),
@@ -3421,5 +3422,87 @@ mod tests {
             !forged.is_authentic(),
             "forged apsis.lock must fail SHA3-256 seal check"
         );
+    }
+
+    #[test]
+    fn verifies_keccak256_std_chain_std_bpf_and_git_pkg_merkle_e0024() {
+        // 1. Official Ethereum Keccak-256 & 4-byte selector vectors
+        assert_eq!(
+            sha3::keccak_256_hex(b""),
+            "c5d2460186f7233c927e7db2dcc703c0e500b653ca82273b7bfad8045d85a470"
+        );
+        assert_eq!(
+            sha3::evm_selector4("transfer(address,uint256)"),
+            [0xa9, 0x05, 0x9c, 0xbb]
+        );
+
+        // 2. `std.chain` linear `~Lamports` prevents silent token leaks (`E0302`) and double-spend (`E0301`)
+        let leaked_lamports = r#"
+            import std.chain
+            fn leaky_tx() -> i64 {
+                _lost: ~Lamports = lamports_mint(500)
+                return 0
+            }
+        "#;
+        let el = check_source(leaked_lamports).unwrap_err();
+        assert!(
+            el.iter().any(|d| d.kind == "E0302"),
+            "expected E0302 on leaked ~Lamports, got: {el:?}"
+        );
+
+        let double_spend = r#"
+            import std.chain
+            fn dup_tx() -> i64 {
+                c: ~Lamports = lamports_mint(500)
+                a := lamports_settle(take c)
+                b := lamports_settle(take c)
+                return a + b
+            }
+        "#;
+        let ed = check_source(double_spend).unwrap_err();
+        assert!(
+            ed.iter().any(|d| matches!(d.kind, "E0301" | "E0303")),
+            "expected E0301/E0303 on double-spent ~Lamports, got: {ed:?}"
+        );
+
+        // 3. `apsis.toml` Git package `SHA3-256` Merkle integrity catches tampered dependency (`E0024`)
+        let tmp = std::env::temp_dir().join(format!("apsis_git_merkle_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        let cache_dir = tmp.join(".apsis/deps/math_pkg-a1b2c3d4e5f6");
+        std::fs::create_dir_all(cache_dir.join("src")).unwrap();
+        std::fs::create_dir_all(tmp.join("src")).unwrap();
+        std::fs::write(
+            cache_dir.join("src/lib.apsis"),
+            "@total\nfn pkg_triple(x: i64 in 0..=100) -> i64 { return x * 3 }\n",
+        )
+        .unwrap();
+        let good_sha3 = loader::compute_package_merkle_sha3(&cache_dir).unwrap();
+        std::fs::write(
+            tmp.join("apsis.toml"),
+            format!(
+                "[package]\nname = \"consumer\"\nversion = \"0.1.0\"\n\n[dependencies]\nmath_pkg = {{ git = \"https://github.com/example/math_pkg.git\", rev = \"a1b2c3d4e5f6\", sha3 = \"{good_sha3}\" }}\n"
+            ),
+        )
+        .unwrap();
+        let app_file = tmp.join("src/main.apsis");
+        std::fs::write(
+            &app_file,
+            "import math_pkg\nfn main() -> i64 { return pkg_triple(14) }\n",
+        )
+        .unwrap();
+        check_file(&app_file).expect("authentic SHA3-256 Git package must verify");
+
+        // Tamper with cached package source -> must fail with `E0024`!
+        std::fs::write(
+            cache_dir.join("src/lib.apsis"),
+            "fn pkg_triple(x: i64) -> i64 { return x * 999 }\n",
+        )
+        .unwrap();
+        let tamper_err = check_file(&app_file).expect_err("tampered Git package must fail E0024");
+        assert!(
+            tamper_err.iter().any(|d| d.kind == "E0024"),
+            "expected E0024 on tampered Git package, got: {tamper_err:?}"
+        );
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }

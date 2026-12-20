@@ -141,3 +141,20 @@ pub fn shake256(data: &[u8], out_len: usize) -> Vec<u8> {
 pub fn shake256_hex(data: &[u8], out_len: usize) -> String {
     hex_encode(&shake256(data, out_len))
 }
+
+/// Computes pre-FIPS Ethereum `Keccak-256` (rate = 136 bytes, domain separator `0x01`).
+pub fn keccak_256(data: &[u8]) -> [u8; 32] {
+    let v = sponge(136, 0x01, data, 32);
+    v.try_into().unwrap()
+}
+
+pub fn keccak_256_hex(data: &[u8]) -> String {
+    hex_encode(&keccak_256(data))
+}
+
+/// Computes the canonical 4-byte Ethereum ABI function selector `keccak256(sig)[0..4]`,
+/// e.g. `evm_selector4("transfer(address,uint256)") == [0xa9, 0x05, 0x9c, 0xbb]`.
+pub fn evm_selector4(canonical_sig: &str) -> [u8; 4] {
+    let h = keccak_256(canonical_sig.as_bytes());
+    [h[0], h[1], h[2], h[3]]
+}

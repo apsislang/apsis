@@ -1,0 +1,86 @@
+name: "Setup & Verify Apsis"
+description: "Install the zero-LLVM Apsis compiler & formal prover (`apsis`) and optionally run `check --frozen`, `test`, and `verify-codegen` in < 5s."
+author: "Apsis Contributors"
+branding:
+  icon: "shield"
+  color: "blue"
+
+inputs:
+  version:
+    description: "Apsis release tag (e.g. `v0.2.0`) or `latest`."
+    required: false
+    default: "latest"
+  check:
+    description: "Optional path to verify with `apsis check` (e.g. `.` or `src`)."
+    required: false
+    default: ""
+  frozen:
+    description: "Require an authentic `SHA3-256` sealed `apsis.lock` when `check` is set (`true` / `false`)."
+    required: false
+    default: "false"
+  test:
+    description: "Optional path to execute `@test` suites with `apsis test`."
+    required: false
+    default: ""
+  verify-codegen:
+    description: "Optional `.apsis` file to run multi-ISA `apsis verify-codegen` translation validation."
+    required: false
+    default: ""
+
+runs:
+  using: "composite"
+  steps:
+    - name: Install Apsis binary
+      shell: bash
+      env:
+        APSIS_VERSION: ${{ inputs.version }}
+      run: |
+        set -euo pipefail
+        OS="$(uname -s)"
+        ARCH="$(uname -m)"
+        case "${OS}-${ARCH}" in
+          Darwin-arm64)        ARTIFACT="apsis-macos-arm64.tar.gz" ;;
+          Linux-x86_64)        ARTIFACT="apsis-linux-x86_64.tar.gz" ;;
+          Linux-aarch64|Linux-arm64) ARTIFACT="apsis-linux-arm64.tar.gz" ;;
+          *)
+            echo "::error::Unsupported runner platform: ${OS}-${ARCH}"
+            exit 1
+            ;;
+        esac
+
+        INSTALL_DIR="${RUNNER_TEMP:-/tmp}/apsis-bin"
+        mkdir -p "${INSTALL_DIR}"
+        if [ "${APSIS_VERSION}" = "latest" ]; then
+          BASE_URL="https://github.com/apsislang/apsis/releases/latest/download"
+        else
+          BASE_URL="https://github.com/apsislang/apsis/releases/download/${APSIS_VERSION}"
+        fi
+
+        curl -fsSL "${BASE_URL}/${ARTIFACT}" -o "${INSTALL_DIR}/${ARTIFACT}"
+        if curl -fsSL "${BASE_URL}/SHA256SUMS.txt" -o "${INSTALL_DIR}/SHA256SUMS.txt" 2>/dev/null; then
+          (cd "${INSTALL_DIR}" && grep " ${ARTIFACT}\$" SHA256SUMS.txt | shasum -a 256 -c -)
+        fi
+        tar -xzf "${INSTALL_DIR}/${ARTIFACT}" -C "${INSTALL_DIR}"
+        chmod +x "${INSTALL_DIR}/apsis"
+        echo "${INSTALL_DIR}" >> "${GITHUB_PATH}"
+        "${INSTALL_DIR}/apsis" --help | head -n 1
+
+    - name: Run apsis check
+      if: ${{ inputs.check != '' }}
+      shell: bash
+      run: |
+        if [ "${{ inputs.frozen }}" = "true" ]; then
+          apsis check "${{ inputs.check }}" --frozen
+        else
+          apsis check "${{ inputs.check }}"
+        fi
+
+    - name: Run apsis test
+      if: ${{ inputs.test != '' }}
+      shell: bash
+      run: apsis test "${{ inputs.test }}"
+
+    - name: Run apsis verify-codegen
+      if: ${{ inputs.verify-codegen != '' }}
+      shell: bash
+      run: apsis verify-codegen "${{ inputs.verify-codegen }}"

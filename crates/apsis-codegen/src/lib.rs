@@ -1,8 +1,10 @@
 pub mod arm64;
 pub mod arm64_emu;
 pub mod bin_lift;
+pub mod bpf;
 pub mod concurrency;
 pub mod elf;
+pub mod evm;
 pub mod gpu;
 pub mod macho;
 pub mod qasm;
@@ -38,6 +40,11 @@ pub enum Target {
     OpenQasm3,
     Qir,
     ZkR1cs,
+    SolanaSbpf,
+    LinuxEbpf,
+    Evm,
+    ZkvmRiscv64,
+    WasmContract,
 }
 
 impl Target {
@@ -61,6 +68,11 @@ impl Target {
             "qasm3" | "qasm" | "openqasm" => Some(Self::OpenQasm3),
             "qir" | "qir1" | "qir-ll" => Some(Self::Qir),
             "r1cs" | "zk" | "zk-r1cs" => Some(Self::ZkR1cs),
+            "solana-sbpf" | "solana" | "sbpf" | "sbf" => Some(Self::SolanaSbpf),
+            "ebpf" | "linux-ebpf" | "bpf" | "xdp" => Some(Self::LinuxEbpf),
+            "evm" | "ethereum" | "evm-bin" => Some(Self::Evm),
+            "zkvm-rv64" | "polkavm" | "sp1" | "risc0" | "zkvm" => Some(Self::ZkvmRiscv64),
+            "wasm-contract" | "soroban" | "cosmwasm" | "near-wasm" => Some(Self::WasmContract),
             _ => None,
         }
     }
@@ -95,6 +107,11 @@ impl Target {
             Self::OpenQasm3 => "qasm",
             Self::Qir => "ll",
             Self::ZkR1cs => "r1cs.json",
+            Self::SolanaSbpf => "so",
+            Self::LinuxEbpf => "o",
+            Self::Evm => "evm.bin",
+            Self::ZkvmRiscv64 => "zkvm.elf",
+            Self::WasmContract => "contract.wasm",
         }
     }
 
@@ -111,8 +128,44 @@ impl Target {
     }
 }
 
-fn compute_fn_own_stack_bytes(f: &apsis_ir::IrFunction, target: Target) -> Result<usize, String> {
+pub(crate) fn build_live_spill_map(
+    f: &apsis_ir::IrFunction,
+    plan: &regalloc::RegAllocPlan,
+) -> (Vec<u32>, usize) {
     use apsis_ir::{OpCode, ValueId};
+    let mut is_live = vec![false; f.ops.len()];
+    for bb in &f.blocks {
+        for &vid in &bb.insts {
+            if let Some(slot) = is_live.get_mut(vid as usize) {
+                *slot = true;
+            }
+        }
+    }
+    let mut spill_map = vec![0u32; f.ops.len()];
+    let mut num_spills = 0usize;
+    for (idx, op) in f.ops.iter().enumerate() {
+        let vid = idx as ValueId;
+        if is_live[idx]
+            && plan.reg_of(vid).is_none()
+            && !matches!(
+                op.opcode,
+                OpCode::Nop
+                    | OpCode::Jump
+                    | OpCode::BranchIf
+                    | OpCode::Ret
+                    | OpCode::RetVoid
+                    | OpCode::ConstStr
+            )
+        {
+            spill_map[idx] = num_spills as u32;
+            num_spills += 1;
+        }
+    }
+    (spill_map, num_spills)
+}
+
+fn compute_fn_own_stack_bytes(f: &apsis_ir::IrFunction, target: Target) -> Result<usize, String> {
+    use apsis_ir::OpCode;
 
     let arr_elems: usize = f.arrays.iter().map(Vec::len).sum();
     let mut arena_qwords: usize = 0;
@@ -133,23 +186,7 @@ fn compute_fn_own_stack_bytes(f: &apsis_ir::IrFunction, target: Target) -> Resul
         }
     }
 
-    let count_spills = |plan: &regalloc::RegAllocPlan| -> usize {
-        f.ops
-            .iter()
-            .enumerate()
-            .filter(|&(idx, op)| {
-                plan.reg_of(idx as ValueId).is_none()
-                    && !matches!(
-                        op.opcode,
-                        OpCode::Nop
-                            | OpCode::Jump
-                            | OpCode::BranchIf
-                            | OpCode::Ret
-                            | OpCode::RetVoid
-                    )
-            })
-            .count()
-    };
+    let count_spills = |plan: &regalloc::RegAllocPlan| -> usize { build_live_spill_map(f, plan).1 };
 
     match target {
         Target::MacosArm64
@@ -228,7 +265,7 @@ fn compute_fn_own_stack_bytes(f: &apsis_ir::IrFunction, target: Target) -> Resul
             let body_qwords = (k0 + arr_elems + arena_qwords).div_ceil(2) * 2;
             Ok((2 + body_qwords) * 8)
         }
-        Target::LinuxRiscv64 | Target::FreestandingRiscv64 => {
+        Target::LinuxRiscv64 | Target::FreestandingRiscv64 | Target::ZkvmRiscv64 => {
             let plan =
                 regalloc::allocate_registers(f, &[9, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27]);
             let saved = plan.used_regs.len();
@@ -236,6 +273,7 @@ fn compute_fn_own_stack_bytes(f: &apsis_ir::IrFunction, target: Target) -> Resul
             let qwords = 2 + saved + (f.num_locals as usize) + spills + arr_elems + arena_qwords;
             Ok(qwords.div_ceil(2) * 16)
         }
+        Target::SolanaSbpf | Target::LinuxEbpf => bpf::compute_bpf_fn_frame_bytes(f),
         _ => Ok(0),
     }
 }
@@ -386,6 +424,29 @@ pub fn emit_target_binary(module: &IrModule, target: Target) -> Result<Vec<u8>, 
         Target::OpenQasm3 => Ok(qasm::emit_openqasm3(module).into_bytes()),
         Target::Qir => Ok(qir::emit_qir(module).into_bytes()),
         Target::ZkR1cs => r1cs::emit_zk_r1cs(module).map(String::into_bytes),
+        Target::SolanaSbpf => {
+            let m = concurrency::lower_structured_concurrency(module)?;
+            compute_target_stack_usage(&m, target)?;
+            bpf::emit_solana_sbpf_elf(&m)
+        }
+        Target::LinuxEbpf => {
+            let m = concurrency::lower_structured_concurrency(module)?;
+            compute_target_stack_usage(&m, target)?;
+            bpf::emit_linux_ebpf_obj(&m)
+        }
+        Target::Evm => {
+            let m = concurrency::lower_structured_concurrency(module)?;
+            evm::emit_evm_bytecode(&m)
+        }
+        Target::ZkvmRiscv64 => {
+            let m = concurrency::lower_structured_concurrency(module)?;
+            compute_target_stack_usage(&m, target)?;
+            riscv64::emit_zkvm_riscv64_elf(&m)
+        }
+        Target::WasmContract => {
+            let m = concurrency::lower_structured_concurrency(module)?;
+            wasm::emit_wasm_contract_module(&m)
+        }
     }
 }
 
@@ -4495,5 +4556,143 @@ mod tests {
                 "expected [E0414] on {target:?}, got: {err}"
             );
         }
+    }
+
+    #[test]
+    fn proves_example70_across_solana_sbpf_ebpf_evm_zkvm_wasm_contract_and_cpus() {
+        let src = std::fs::read_to_string(
+            workspace_root().join("examples/70_solana_ebpf_evm_and_chain.apsis"),
+        )
+        .expect("read example 70");
+        let (_, ast, _) = apsis_core::check_file(
+            &workspace_root().join("examples/70_solana_ebpf_evm_and_chain.apsis"),
+        )
+        .expect("check example 70");
+        let _ = src;
+        let ir = lower_module(&ast);
+
+        // 1. ApsisVM (@test functions + main)
+        for test_fn in [
+            "test_solana_lamports_conservation_and_amm",
+            "test_linux_ebpf_xdp_and_full_suite",
+        ] {
+            let mut vm = apsis_ir::vm::Vm::new(&ir, apsis_ir::vm::Timeline::new_live());
+            let (tret, _) = vm.call_fn(test_fn, vec![]).expect("vm @test");
+            assert_eq!(tret, apsis_ir::Val::Bool(true));
+        }
+        let mut vm = apsis_ir::vm::Vm::new(&ir, apsis_ir::vm::Timeline::new_live());
+        let (vm_ret, _) = vm.call_fn("main", vec![]).expect("vm main");
+        assert_eq!(vm_ret.as_i64(), 42);
+
+        // 2. Solana sBPF (.so ELF64 `EM_SBPF = 0x0107`)
+        let sbpf_so = emit_target_binary(&ir, Target::SolanaSbpf).expect("solana-sbpf emit");
+        let sbpf_res =
+            bpf::execute_solana_sbpf_elf(&sbpf_so, &[], 1_400_000).expect("solana-sbpf run");
+        assert_eq!(sbpf_res.return_code, 42, "Solana sBPF mismatch");
+        assert!(
+            sbpf_res.max_frame_bytes <= bpf::SOLANA_MAX_FRAME_BYTES,
+            "Solana frame exceeded 4096 B"
+        );
+        assert!(sbpf_res.compute_units > 0 && sbpf_res.compute_units < 50_000);
+
+        // 3. Linux Kernel eBPF (.o relocatable ELF64 `EM_BPF = 247`)
+        let ebpf_obj = emit_target_binary(&ir, Target::LinuxEbpf).expect("linux-ebpf emit");
+        let ebpf_res =
+            bpf::execute_linux_ebpf_obj(&ebpf_obj, &[], 500_000).expect("linux-ebpf run");
+        assert_eq!(ebpf_res.return_code, 42, "Linux eBPF mismatch");
+        assert!(ebpf_res.max_frame_bytes <= bpf::LINUX_EBPF_MAX_STACK_BYTES);
+
+        // 4. Ethereum EVM (256-bit runtime bytecode + Keccak-256 4-byte ABI selector call)
+        let evm_bin = emit_target_binary(&ir, Target::Evm).expect("evm emit");
+        let evm_main = evm::execute_evm_bytecode(&evm_bin, &[], 5_000_000).expect("evm main");
+        assert_eq!(evm_main.return_code, 42, "EVM main() mismatch");
+
+        let swap_cd = evm::encode_evm_call("quote_amm_swap(int256)", &[500]);
+        let evm_swap =
+            evm::execute_evm_bytecode(&evm_bin, &swap_cd, 5_000_000).expect("evm ABI call");
+        assert_eq!(
+            evm_swap.return_code, 474,
+            "EVM Keccak-256 selector call mismatch"
+        );
+
+        // Unknown 4-byte selector must cleanly `REVERT`
+        assert!(
+            evm::execute_evm_bytecode(&evm_bin, &[0xDE, 0xAD, 0xBE, 0xEF], 500_000).is_err(),
+            "unknown EVM selector must revert"
+        );
+        let abi_json = evm::emit_evm_abi_json(&ir);
+        assert!(abi_json.contains("\"name\":\"quote_amm_swap\""));
+
+        // 5. PolkaVM / SP1 / RISC Zero zkVM (`RV64IM` ELF64)
+        let zkvm_elf = emit_target_binary(&ir, Target::ZkvmRiscv64).expect("zkvm-rv64 emit");
+        assert_eq!(
+            &zkvm_elf[48..52],
+            &[0, 0, 0, 0],
+            "zkvm-rv64 must clear float ABI flag"
+        );
+        let mut zk_cpu = rv64_emu::Rv64Emu::from_elf(&zkvm_elf, 256 * 1024).expect("load zkvm");
+        assert_eq!(zk_cpu.run(2_000_000).expect("run zkvm"), 42);
+
+        // 6. Soroban / CosmWasm / NEAR (`wasm-contract` with `contractmetav0` custom section)
+        let wc_bin = emit_target_binary(&ir, Target::WasmContract).expect("wasm-contract emit");
+        assert!(
+            wc_bin
+                .windows(b"contractmetav0".len())
+                .any(|w| w == b"contractmetav0"),
+            "missing contractmetav0 section"
+        );
+        if let Some(out) = run_wasm_in_node(&wc_bin, "console.log(e.main().toString());") {
+            assert_eq!(out.trim(), "42", "WasmContract V8 mismatch");
+        }
+
+        // 7–10. Native x86_64 ELF64, Windows PE32+, Bare-Metal ARM64, Bare-Metal RV64
+        let elf_x86 = emit_target_binary(&ir, Target::LinuxX86_64).expect("x86_64 emit");
+        assert_eq!(
+            x86_64_emu::run_linux_x86_64_elf(&elf_x86, 2_000_000)
+                .unwrap()
+                .exit_code,
+            42
+        );
+        let pe_x86 = emit_target_binary(&ir, Target::WindowsX86_64).expect("pe32+ emit");
+        assert_eq!(
+            x86_64_emu::run_windows_x86_64_pe(&pe_x86, 2_000_000)
+                .unwrap()
+                .exit_code,
+            42
+        );
+        let arm_bin = emit_target_binary(&ir, Target::FreestandingArm64).expect("arm64 emit");
+        assert_eq!(
+            arm64_emu::execute_freestanding_arm64(&arm_bin, 2_000_000).unwrap(),
+            42
+        );
+        let rv_bin = emit_target_binary(&ir, Target::FreestandingRiscv64).expect("rv64 emit");
+        let mut rv_cpu = rv64_emu::Rv64Emu::new(&rv_bin, 256 * 1024);
+        assert_eq!(rv_cpu.run(2_000_000).unwrap(), 42);
+
+        // 11. Floating-point rejection (`[E0433]`) on all 5 deterministic contract/kernel targets
+        let float_src = "fn main() -> i64 { x := 1.5 + 2.5\n return f64_to_i64(x) }\n";
+        let (f_ast, _) = apsis_core::check_source(float_src).unwrap();
+        let f_ir = lower_module(&f_ast);
+        for t in [
+            Target::SolanaSbpf,
+            Target::LinuxEbpf,
+            Target::Evm,
+            Target::ZkvmRiscv64,
+            Target::WasmContract,
+        ] {
+            let err = emit_target_binary(&f_ir, t).expect_err("expected E0433 float rejection");
+            assert!(
+                err.contains("[E0433]"),
+                "expected [E0433] on {t:?}, got: {err}"
+            );
+        }
+
+        // 12. Linux Kernel eBPF 512-byte stack ceiling enforcement (`[E0414]`)
+        let big_ebpf_src = "fn main() -> i64 {\n a := arena_new(80)\n _0 := arena_push(inout a, 1)\n r := arena_len(a)\n arena_free(take a)\n return r\n}\n";
+        let (b_ast, _) = apsis_core::check_source(big_ebpf_src).unwrap();
+        let b_ir = lower_module(&b_ast);
+        let ebpf_err =
+            emit_target_binary(&b_ir, Target::LinuxEbpf).expect_err("expected eBPF 512 B E0414");
+        assert!(ebpf_err.contains("[E0414]"), "got: {ebpf_err}");
     }
 }

@@ -95,6 +95,16 @@ pub fn emit_linux_riscv64_elf(module: &IrModule) -> Result<Vec<u8>, String> {
     Ok(elf)
 }
 
+/// Emits a deterministic, float-free `RV64IM` `ELF64` guest binary (`EM_RISCV = 243`, soft-float
+/// `e_flags = 0x0`) suitable for Polkadot `PolkaVM` (JAM/Revive), Succinct `SP1`, and `RISC Zero` zkVMs.
+pub fn emit_zkvm_riscv64_elf(module: &IrModule) -> Result<Vec<u8>, String> {
+    crate::bpf::validate_no_floats(module, "zkvm-rv64")?;
+    let mut elf = emit_linux_riscv64_elf(module)?;
+    // Clear `EF_RISCV_FLOAT_ABI_DOUBLE` (`0x0004`) at `e_flags` (offset 48..52) for pure RV64IM guest ISA
+    elf[48..52].copy_from_slice(&0u32.to_le_bytes());
+    Ok(elf)
+}
+
 fn compile_rv64_words(module: &IrModule) -> Result<(Vec<u32>, BTreeMap<String, usize>), String> {
     let mut pruned;
     let module = if module.functions.iter().any(|f| f.name == "main") {
@@ -157,20 +167,7 @@ fn compile_fn_rv64(
     let regalloc =
         crate::regalloc::allocate_registers(f, &[9, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27]);
     let saved_reg_qwords = regalloc.used_regs.len();
-    let mut spill_map = vec![0u32; f.ops.len()];
-    let mut num_spills = 0usize;
-    for (idx, op) in f.ops.iter().enumerate() {
-        let vid = idx as ValueId;
-        if regalloc.reg_of(vid).is_none()
-            && !matches!(
-                op.opcode,
-                OpCode::Nop | OpCode::Jump | OpCode::BranchIf | OpCode::Ret | OpCode::RetVoid
-            )
-        {
-            spill_map[idx] = num_spills as u32;
-            num_spills += 1;
-        }
-    }
+    let (spill_map, num_spills) = crate::build_live_spill_map(f, &regalloc);
     let total_qwords =
         2 + saved_reg_qwords + (f.num_locals as usize) + num_spills + extra_arena_qwords;
     let frame_bytes = (total_qwords.div_ceil(2) * 16) as i32;

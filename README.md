@@ -10,7 +10,7 @@
     <a href="https://github.com/apsislang/apsis/actions"><img src="https://img.shields.io/github/actions/workflow/status/apsislang/apsis/ci.yml?branch=main&style=flat-square&label=CI%20%26%20Prover" alt="CI & Prover" /></a>
     <a href="https://apsislang.org/playground/"><img src="https://img.shields.io/badge/playground-Godbolt%20%2B%20SMT%20Live-a78bfa?style=flat-square" alt="Live WebAssembly Playground" /></a>
     <a href="docs/SPECIFICATION.md"><img src="https://img.shields.io/badge/dependencies-0%20crates%20%C2%B7%200%20LLVM-f59e0b?style=flat-square" alt="Zero External Dependencies & Zero LLVM" /></a>
-    <a href="#18-direct-compilation-targets"><img src="https://img.shields.io/badge/targets-18%20(CPU%20%C2%B7%20GPU%20%C2%B7%20QPU%20%C2%B7%20Wasm%20%C2%B7%20ZK)-34d399?style=flat-square" alt="18 Targets" /></a>
+    <a href="#23-direct-compilation-targets"><img src="https://img.shields.io/badge/targets-23%20(CPU%20%C2%B7%20BPF%20%C2%B7%20Solana%20%C2%B7%20EVM%20%C2%B7%20GPU%20%C2%B7%20QPU%20%C2%B7%20ZK)-34d399?style=flat-square" alt="23 Targets" /></a>
     <a href="LICENSE"><img src="https://img.shields.io/badge/license-Apache--2.0%20WITH%20LLVM--exception-64748b?style=flat-square" alt="License" /></a>
   </p>
 
@@ -33,7 +33,7 @@ In orbital mechanics, an **apsis** marks the two extreme points of a single orbi
 - **Periapsis (Bare Silicon)** — `@profile(freestanding)`, bit-exact `@layout` MMIO hardware registers, zero-heap `~Arena` regions, interrupt service routines (`@isr`), and static `@envelope(wcet, max_heap, watts)` cycle/power bounds.
 - **Apoapsis (Verified Intelligence)** — compile-time shape-checked `Tensor` algebra, stateless 1st- and 2nd-order `value_and_grad` autodiff, chain-canceling 3D `Pose[A -> B]` coordinate frames, linear `~Qubit` quantum circuits, and `Claim[T]` epistemic safety gates.
 
-Apsis unifies both extremes under **one conserved mathematical type system**—and compiles directly to **18 native CPU, GPU, Quantum, WebAssembly, and Zero-Knowledge targets** with **zero external Rust crates, zero C++, zero LLVM, zero Clang, zero NVCC, and zero system linker dependency**.
+Apsis unifies both extremes under **one conserved mathematical type system**—and compiles directly to **23 native CPU, Solana sBPF, Linux Kernel eBPF, Ethereum EVM, PolkaVM/zkVM, GPU, Quantum, WebAssembly, and Zero-Knowledge targets** with **zero external Rust crates, zero C++, zero LLVM, zero Clang, zero NVCC, and zero system linker dependency**.
 
 ---
 
@@ -117,32 +117,38 @@ Reproducible locally via [`bash benches/run_bench.sh`](benches/run_bench.sh) (me
 
 ```bash
 curl -fsSL https://apsislang.org/install.sh | sh
+# Or via Homebrew (Formula/apsis.rb) or GitHub Actions (`uses: apsislang/apsis@main`)
 ```
 
-### 2. Scaffold a Domain Project (`apsis new --template`)
+### 2. Scaffold a Domain Project & Pin Git Packages (`apsis new` / `apsis add`)
 
 ```bash
-# Choose from: default | baremetal | robotics | ai | quantum
-apsis new lander-gnc --template robotics
-cd lander-gnc
-apsis check .
+# Choose from: default | baremetal | robotics | ai | quantum | solana | ebpf
+apsis new vault-amm --template solana
+cd vault-amm
+# Optional zero-server Git dependency (pins commit SHA + SHA3-256 Merkle digest in apsis.toml)
+# apsis add github.com/org/apsis-math
+apsis check . --lock
 apsis test .
-apsis run src/main.apsis --native
+apsis run src/main.apsis --target solana-sbpf
 ```
 
-### 3. Build, Prove, and Cross-Compile Across Silicon
+### 3. Build, Prove, and Cross-Compile Across Silicon & Verifiable VMs
 
 ```bash
-# Verify all 69 golden examples in parallel with a SHA3-256 sealed proof cache (~3 ms)
+# Verify all 70 golden examples in parallel with a SHA3-256 sealed proof cache (~3 ms)
 apsis check examples --lock && apsis check examples --frozen && apsis test examples
 
-# Execute bit-identically across 5 CPU ISAs in-process (VM, Linux x86_64, Windows PE32+, ARM64, RV64IMFD)
-apsis run examples/69_rattle_totality_stack_and_at.apsis --target all
+# Execute bit-identically across 9 ISAs & VMs in-process (VM, x86_64, PE32+, ARM64, RV64, Solana sBPF, Linux eBPF, EVM, zkVM-RV64)
+apsis run examples/70_solana_ebpf_evm_and_chain.apsis --target all
 
-# Prove O3 SHA-256 determinism + multi-input (@test + 16-vector @fuzz) 5-ISA semantic equivalence
-apsis verify-codegen examples/69_rattle_totality_stack_and_at.apsis
+# Prove O3 SHA-256 determinism + multi-input (@test + 16-vector @fuzz) 8-ISA semantic equivalence
+apsis verify-codegen examples/70_solana_ebpf_evm_and_chain.apsis
 
-# Emit native Mach-O/ELF64/PE32+, WebAssembly, GPU shaders, Quantum circuits, or BN254 ZK R1CS
+# Emit native Mach-O/ELF64/PE32+, Solana .so, Kernel eBPF .o, EVM + ABI, Wasm, GPU, Quantum, or ZK R1CS
+apsis build examples/70_solana_ebpf_evm_and_chain.apsis --target solana-sbpf -o /tmp/vault.so
+apsis build examples/70_solana_ebpf_evm_and_chain.apsis --target ebpf        -o /tmp/xdp_fw.o
+apsis build examples/70_solana_ebpf_evm_and_chain.apsis --target evm --emit-header -o /tmp/vault.evm.bin
 apsis build examples/66_orbital_safety_sim.apsis --target macos-arm64 -o /tmp/orbital_sim
 apsis build examples/66_orbital_safety_sim.apsis --target wasm32      -o /tmp/orbital_sim.wasm
 apsis build examples/08_gpu_shader_kernel.apsis  --target ptx         -o /tmp/spring.ptx
@@ -181,7 +187,7 @@ In CI (`executes_stage1_selfhost_compiler`), Stage-0 compiles `selfhost/compiler
 
 ---
 
-## Mission-Critical Domains & Golden Examples (`01`–`69`)
+## Mission-Critical Domains & Golden Examples (`01`–`70`)
 
 | Domain | Static Guarantees & Embedded `std.*` Modules | Canonical Runnable Examples |
 | :--- | :--- | :--- |
@@ -190,19 +196,20 @@ In CI (`executes_stage1_selfhost_compiler`), Stage-0 compiles `selfhost/compiler
 | **Frontier AI & GPU Compute** | Static `Tensor` shapes, 1st/2nd-order `value_and_grad`, FlashAttention, OCP MXFP4, `@shard(tp, dp)`, `@crystallize`, direct PTX/Metal/SPIR-V/WGSL | [`02_epistemic_triage.apsis`](examples/02_epistemic_triage.apsis), [`08_gpu_shader_kernel.apsis`](examples/08_gpu_shader_kernel.apsis), [`61_stage0_complete_flash_attn_smt_wcet.apsis`](examples/61_stage0_complete_flash_attn_smt_wcet.apsis) |
 | **Medical, Rail & Industrial SIL-4** | `@profile(iec62304_c \| en50128_sil4 \| iec61508_sil4)`, thermal `@envelope(watts, max_temp)`, Hamming(7,4) ECC, real-time `std.dsp` FIR/biquad IIR | [`31_safety_medical_rail_space.apsis`](examples/31_safety_medical_rail_space.apsis), [`39_dsp_net_and_ir_opt.apsis`](examples/39_dsp_net_and_ir_opt.apsis) |
 | **Bare-Metal Silicon & Kernels** | `@profile(freestanding)`, bit-exact `@layout` & Erlang `<<...>>` bitstrings, `@isr(irq)`, lock-free SPSC rings, EDF RTOS scheduler, linear `~Arena` | [`01_uart_mmio.apsis`](examples/01_uart_mmio.apsis), [`38_baremetal_arm64_sync_arena_io.apsis`](examples/38_baremetal_arm64_sync_arena_io.apsis) |
-| **Post-Quantum, ZK & Quantum** | Constant-time `Secret[T]`, NIST FIPS 203 ML-KEM NTT, `@enclave` TEEs, BN254 R1CS ZK circuits, linear `~Qubit` OpenQASM 3.0 / QIR 1.0 & `adjoint_*` | [`14_pqc_and_envelopes.apsis`](examples/14_pqc_and_envelopes.apsis), [`26_zk_r1cs_circuit.apsis`](examples/26_zk_r1cs_circuit.apsis), [`05_quantum_vqe.apsis`](examples/05_quantum_vqe.apsis) |
+| **Post-Quantum, Solana/EVM, ZK & Quantum** | Linear `~Lamports` conservation (`std.chain`), Solana 4 KB sBPF / Linux 512 B eBPF (`std.bpf`) / EVM Keccak-256 ABI, constant-time `Secret[T]`, ML-KEM NTT, `@enclave`, BN254 R1CS, linear `~Qubit` QASM3/QIR | [`70_solana_ebpf_evm_and_chain.apsis`](examples/70_solana_ebpf_evm_and_chain.apsis), [`14_pqc_and_envelopes.apsis`](examples/14_pqc_and_envelopes.apsis), [`26_zk_r1cs_circuit.apsis`](examples/26_zk_r1cs_circuit.apsis), [`05_quantum_vqe.apsis`](examples/05_quantum_vqe.apsis) |
 
 ---
 
-## 18 Direct Compilation Targets
+## 23 Direct Compilation Targets
 
-Every executable container, instruction encoder, shader backend, and circuit emitter lives directly inside [`crates/apsis-codegen`](crates/apsis-codegen) with **zero external assembler or linker**:
+Every executable container, instruction encoder, sBPF/eBPF/EVM bytecode compiler, shader backend, and circuit emitter lives directly inside [`crates/apsis-codegen`](crates/apsis-codegen) with **zero external assembler or linker**:
 
 | Category | Targets | Automated Verification Level | Key Capabilities |
 | :--- | :--- | :--- | :--- |
 | **Native Apple / Mobile** | `macos-arm64`, `ios-arm64`, `android-arm64` | **Native Apple Silicon execution** + Mach-O `PLATFORM_IOS` / ELF64 `EM_AARCH64` tests | Ad-hoc signed Mach-O & zero-libc ELF64, linear-scan regalloc, `MADD`/`FMADD`/`UBFX`/`TST`/`CSEL`, 128-bit NEON 2D & `LDP`/`STP`, `!FS` syscalls, `--emit-header` (C11/Swift/JNI) |
 | **Native Linux / Windows** | `linux-arm64`, `linux-x86_64`, `windows-x86_64`, `linux-riscv64` | **In-repo `x86_64`+SSE2, ARM64 & RV64IMFD emulators** + Linux VM differential tests | Zero-linker ELF64 & Windows PE32+ (`.exe`), SSE2 NaN-safe `ucomisd`, `CMOVcc` diamonds, RV64D `FMADD.D`, `~Arena`, `@layout`, `verify_or` |
-| **Bare-Metal Silicon** | `freestanding-arm64`, `freestanding-riscv64` | **In-repo cycle-stepped ARMv8-A & RV64IMFD emulators** | Zero-OS reset vector (`bl main` + `wfi`/`ebreak`), `@isr`, MMIO `@layout`, FP64 autodiff, zero-op erased `ghost` proofs |
+| **Bare-Metal & Kernel eBPF** | `freestanding-arm64`, `freestanding-riscv64`, `ebpf` | **In-repo cycle-stepped ARMv8-A, RV64IMFD & eBPF verifiers/emulators** | Zero-OS reset vector (`bl main`), `@isr`, MMIO `@layout`, and Linux Kernel `ET_REL` `.o` (`EM_BPF = 247`, static 512 B stack ceiling & XDP `std.bpf`) |
+| **Solana, EVM, zkVM & Chain** | `solana-sbpf`, `evm`, `zkvm-rv64`, `wasm-contract` | **In-repo CU-metered sBPF VM, gas-metered 256-bit EVM, RV64IM & V8** | Solana `ET_DYN` `.so` (`EM_SBPF = 0x0107`, 4 KB frame limit, `sol_log_64_`), EVM Cancun bytecode + Keccak-256 ABI JSON, PolkaVM/SP1 `RV64IM`, Soroban/CosmWasm `contractmetav0`, float-free `[E0433]` |
 | **Web & Cloud Sandboxes** | `wasm32`, `wasip1` | **Executed in V8 (`node`)** with WASI Preview 1 shim + 60 FPS browser canvas sim | Standalone `.wasm` modules, linear-memory `~Arena`, `fd_write`/`proc_exit`, powers `apsislang.org` & `#live-sim` |
 | **GPU Compute Shaders** | `ptx`, `metal`, `spirv`, `wgsl` | **Apple `xcrun metal`**, `ptxas -arch=sm_90`, `spirv-val --target-env vulkan1.3`, structural WGSL tests | Structured CFG (`OpLoopMerge` / `loop-switch`), reverse-mode `grad_*`/`grad2_*` kernels, `@shader(workgroup: 64)` storage buffers |
 | **Quantum & Zero-Knowledge** | `qasm3`, `qir`, `r1cs` | **2^n state-vector equivalence**, QIR 1.0 Base Profile & BN254 R1CS witness tamper tests | OpenQASM 3.0 & QIR 1.0 with recursive subcircuits & `adjoint_*` inverses; Groth16/Plonk-ready BN254 $F_r$ R1CS constraints |
@@ -240,10 +247,10 @@ All subsystems in [`docs/SPECIFICATION.md`](docs/SPECIFICATION.md) (§1–§13) 
 </details>
 
 <details>
-<summary><strong>4. 29 Embedded Standard Library Modules &amp; Sovereign CLI Tooling (<code>apsis-cli</code>)</strong></summary>
+<summary><strong>4. 31 Embedded Standard Library Modules, Git Package Manager &amp; Sovereign CLI Tooling (<code>apsis-cli</code>)</strong></summary>
 
-- **29 Zero-Dependency `std.*` Modules:** `std.core`, `std.math`, `std.bits`, `std.simd`, `std.units`, `std.space`, `std.orbit`, `std.safety`, `std.control`, `std.dsp`, `std.os`, `std.arena`, `std.vec`, `std.sync`, `std.io`, `std.net`, `std.tx`, `std.nn`, `std.optim`, `std.world`, `std.quantum`, `std.crypto`, `std.dist`, `std.db`, `std.arrow`, `std.ui`, `std.fin`, `std.bio`, `std.chem`.
-- **CLI, Agent Skills & Editor Suite:** `apsis new [--template]`, `check [--lock | --frozen]` (`SHA3-256` sealed transitive proof cache), `test`, `bench`, `fuzz`, `run [--native | --target all]`, `build [--cert | --prove-codegen | --emit-header]`, `verify-cert`, `verify-codegen` (multi-input `@test` + 16-vector `@fuzz` 5-ISA equivalence prover), `repair [--apply]`, `smt`, `ir`, `lift` (zero-Clang C11 & Mach-O/ELF64 binary lifter), `bindgen`, `fmt`, `doc`, `audit [--tcb] [--json]`, `snap`, `diff`, `repl`, `watch`, `playground`, and `lsp` (diagnostics, hover, go-to-def, symbols, completions, signature help, verified quick-fix code actions, and formatting), plus [`skills/apsis-lang`](skills/apsis-lang/SKILL.md), [`skills/apsis-proofs`](skills/apsis-proofs/SKILL.md), and the [`editors/vscode`](editors/vscode/) extension.
+- **31 Zero-Dependency `std.*` Modules:** `std.core`, `std.math`, `std.bits`, `std.simd`, `std.units`, `std.space`, `std.orbit`, `std.safety`, `std.control`, `std.dsp`, `std.bpf`, `std.os`, `std.arena`, `std.vec`, `std.sync`, `std.io`, `std.net`, `std.tx`, `std.nn`, `std.optim`, `std.world`, `std.quantum`, `std.crypto`, `std.chain`, `std.dist`, `std.db`, `std.arrow`, `std.ui`, `std.fin`, `std.bio`, `std.chem`.
+- **CLI, Zero-Server Git Packages, CI Action & Editor Suite:** `apsis new [--template]`, `add <github.com/org/pkg[@rev]>` & `fetch` (`SHA3-256` Merkle-pinned Git packages `E0024`), `check [--lock | --frozen]` (`SHA3-256` sealed transitive proof cache), `test`, `bench`, `fuzz`, `run [--native | --target all]`, `build [--cert | --prove-codegen | --emit-header]`, `verify-cert`, `verify-codegen` (multi-input `@test` + 16-vector `@fuzz` 8-ISA equivalence prover), `repair [--apply]`, `smt`, `ir`, `lift`, `bindgen`, `fmt`, `doc`, `audit [--tcb] [--json]`, `snap`, `diff`, `repl`, `watch`, `playground`, and `lsp`, plus [`action.yml`](action.yml), [`Formula/apsis.rb`](Formula/apsis.rb), [`skills/apsis-lang`](skills/apsis-lang/SKILL.md), [`skills/apsis-proofs`](skills/apsis-proofs/SKILL.md), and [`editors/vscode`](editors/vscode/).
 
 </details>
 
@@ -260,8 +267,9 @@ apsis/
 │   ├── apsis-wasm/     # Zero-dependency WebAssembly compiler + 6-tab codegen/prover inspector bridge
 │   └── apsis-cli/      # Unified `apsis` CLI binary, project templates & Language Server (`apsis lsp`)
 ├── selfhost/           # Self-hosted Apsis lexer & ARM64 ELF64 compiler (`Stage-1 == Stage-2` SHA-256)
-├── examples/           # 69 verified golden `.apsis` programs across every target domain (`01`..`69`)
+├── examples/           # 70 verified golden `.apsis` programs across every target domain (`01`..`70`)
 ├── skills/             # Official AI Agent Skills (`apsis-lang`, `apsis-proofs`)
+├── Formula/            # Official Homebrew formula (`Formula/apsis.rb`) + root GitHub Action (`action.yml`)
 ├── benches/            # Reproducible native ARM64 benchmark suite vs `clang++ -O3` & `rustc -O`
 ├── editors/vscode/     # VS Code / Open VSX extension v0.2.0 (TextMate grammar + LSP client)
 └── docs/               # Formal Specification, Threat Model, Architecture, EBNF Grammar, Tour & SVGs

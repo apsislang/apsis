@@ -5,7 +5,8 @@
 //! `cargo build -p apsis-wasm --target wasm32-unknown-unknown --release`
 
 use apsis_codegen::{
-    arm64_emu, bin_lift, emit_target_binary, gpu, qasm, qir, r1cs, rv64_emu, x86_64_emu, Target,
+    arm64_emu, bin_lift, bpf, emit_target_binary, evm, gpu, qasm, qir, r1cs, rv64_emu, x86_64_emu,
+    Target,
 };
 use apsis_core::{ast::Item, check_source, sha256::sha256};
 use apsis_ir::{lower_module, IrModule, Timeline, Val, Vm};
@@ -33,10 +34,11 @@ pub fn check_and_run_json(source: &str) -> String {
             let native_dump = render_native_inspector(&ir, has_main);
             let gpu_dump = render_gpu_inspector(&ir);
             let qasm_dump = render_quantum_and_wasm_inspector(&ast, &ir);
+            let chain_dump = render_onchain_and_bpf_inspector(&ir, has_main);
             let smt_dump = render_smt_inspector(&ast, &summary);
 
             format!(
-                "{{\"ok\":{},\"types\":{},\"functions\":{},\"contracts\":{},\"units\":{},\"spaces\":{},\"result\":\"{}\",\"stdout\":\"{}\",\"error\":\"\",\"ir\":\"{}\",\"native\":\"{}\",\"gpu\":\"{}\",\"qasm\":\"{}\",\"smt\":\"{}\"}}",
+                "{{\"ok\":{},\"types\":{},\"functions\":{},\"contracts\":{},\"units\":{},\"spaces\":{},\"result\":\"{}\",\"stdout\":\"{}\",\"error\":\"\",\"diagnostics\":[],\"ir\":\"{}\",\"native\":\"{}\",\"gpu\":\"{}\",\"qasm\":\"{}\",\"chain\":\"{}\",\"smt\":\"{}\"}}",
                 run_err.is_none(),
                 summary.types,
                 summary.functions,
@@ -49,6 +51,7 @@ pub fn check_and_run_json(source: &str) -> String {
                 escape_json(&native_dump),
                 escape_json(&gpu_dump),
                 escape_json(&qasm_dump),
+                escape_json(&chain_dump),
                 escape_json(&smt_dump),
             )
             .replacen(
@@ -62,9 +65,22 @@ pub fn check_and_run_json(source: &str) -> String {
                 .iter()
                 .map(|d| format!("[{}] line {}: {}", d.kind, d.span.line, d.message))
                 .collect();
+            let diag_objs: Vec<String> = diags
+                .iter()
+                .map(|d| {
+                    format!(
+                        "{{\"code\":\"{}\",\"line\":{},\"col\":{},\"message\":\"{}\"}}",
+                        escape_json(d.kind),
+                        d.span.line.max(1),
+                        d.span.col.max(1),
+                        escape_json(&d.message)
+                    )
+                })
+                .collect();
             format!(
-                "{{\"ok\":false,\"types\":0,\"functions\":0,\"contracts\":0,\"units\":0,\"spaces\":0,\"result\":\"\",\"stdout\":\"\",\"error\":\"{}\",\"ir\":\"\",\"native\":\"\",\"gpu\":\"\",\"qasm\":\"\",\"smt\":\"\"}}",
-                escape_json(&rendered.join("\n"))
+                "{{\"ok\":false,\"types\":0,\"functions\":0,\"contracts\":0,\"units\":0,\"spaces\":0,\"result\":\"\",\"stdout\":\"\",\"error\":\"{}\",\"diagnostics\":[{}],\"ir\":\"\",\"native\":\"\",\"gpu\":\"\",\"qasm\":\"\",\"chain\":\"\",\"smt\":\"\"}}",
+                escape_json(&rendered.join("\n")),
+                diag_objs.join(",")
             )
         }
     }
@@ -294,6 +310,111 @@ fn render_smt_inspector(
     out
 }
 
+fn render_onchain_and_bpf_inspector(ir: &IrModule, has_main: bool) -> String {
+    use std::fmt::Write;
+    let mut out =
+        String::from("; === Zero-LLVM Verifiable Smart-Contract & Kernel VM Synthesis ===\n");
+
+    if let Err(reason) = bpf::validate_no_floats(ir, "on-chain/eBPF") {
+        let _ = writeln!(&mut out, "; Note: {reason}");
+        let _ = writeln!(
+            &mut out,
+            "; Tip : Replace `f64` with `Fixed[32, 16]` / `Fixed[64, 18]` or `i64` for Solana sBPF, Linux eBPF, EVM, PolkaVM & Soroban."
+        );
+        return out;
+    }
+
+    let sbpf = emit_target_binary(ir, Target::SolanaSbpf);
+    let ebpf = emit_target_binary(ir, Target::LinuxEbpf);
+    let evm_bin = emit_target_binary(ir, Target::Evm);
+    let zkvm = emit_target_binary(ir, Target::ZkvmRiscv64);
+    let wcontract = emit_target_binary(ir, Target::WasmContract);
+
+    if let Ok(b) = &sbpf {
+        let _ = writeln!(
+            &mut out,
+            "; Solana sBPF (.so)     : {:>5} bytes | EM_SBPF 0x0107 | sha256: {}...",
+            b.len(),
+            &hex_digest(b)[..20]
+        );
+    }
+    if let Ok(b) = &ebpf {
+        let _ = writeln!(
+            &mut out,
+            "; Linux Kernel eBPF (.o): {:>5} bytes | EM_BPF 247     | sha256: {}...",
+            b.len(),
+            &hex_digest(b)[..20]
+        );
+    }
+    if let Ok(b) = &evm_bin {
+        let _ = writeln!(
+            &mut out,
+            "; Ethereum EVM (.bin)   : {:>5} bytes | Cancun 256-bit | sha256: {}...",
+            b.len(),
+            &hex_digest(b)[..20]
+        );
+    }
+    if let Ok(b) = &zkvm {
+        let _ = writeln!(
+            &mut out,
+            "; PolkaVM / SP1 zkVM    : {:>5} bytes | RV64IM ELF64   | sha256: {}...",
+            b.len(),
+            &hex_digest(b)[..20]
+        );
+    }
+    if let Ok(b) = &wcontract {
+        let _ = writeln!(
+            &mut out,
+            "; Soroban / CosmWasm    : {:>5} bytes | contractmetav0 | sha256: {}...",
+            b.len(),
+            &hex_digest(b)[..20]
+        );
+    }
+
+    if has_main {
+        let mut live = Vec::new();
+        if let Ok(b) = &sbpf {
+            if let Ok(r) = bpf::execute_solana_sbpf_elf(b, &[], 500_000) {
+                live.push(format!(
+                    "Solana sBPF={} ({} CUs, frame {}/4096 B)",
+                    r.return_code, r.compute_units, r.max_frame_bytes
+                ));
+            }
+        }
+        if let Ok(b) = &ebpf {
+            if let Ok(r) = bpf::execute_linux_ebpf_obj(b, &[], 500_000) {
+                live.push(format!(
+                    "eBPF={} (frame {}/512 B)",
+                    r.return_code, r.max_frame_bytes
+                ));
+            }
+        }
+        if let Ok(b) = &evm_bin {
+            if let Ok(r) = evm::execute_evm_bytecode(b, &[], 5_000_000) {
+                live.push(format!("EVM={} ({} gas)", r.return_code, r.gas_used));
+            }
+        }
+        if !live.is_empty() {
+            let _ = writeln!(&mut out, "; Live In-Browser VMs   : {}", live.join(" | "));
+        }
+    }
+
+    if let Ok(b) = &sbpf {
+        if let Ok(dis) = bpf::disassemble_bpf_elf(b, 28) {
+            out.push('\n');
+            out.push_str(&dis);
+        }
+    }
+    if let Ok(b) = &evm_bin {
+        out.push('\n');
+        out.push_str(&evm::disassemble_evm_bytecode(b, 22));
+        out.push_str("\n; Keccak-256 ABI JSON:\n");
+        out.push_str(&evm::emit_evm_abi_json(ir));
+    }
+
+    out
+}
+
 fn format_val(v: &Val) -> String {
     match v {
         Val::Int(n) => n.to_string(),
@@ -392,6 +513,10 @@ mod tests {
             out.contains("SMT-LIB2 Obligation"),
             "missing smt tab: {out}"
         );
+        assert!(
+            out.contains("Solana sBPF (.so)") && out.contains("Ethereum EVM (.bin)"),
+            "missing chain tab: {out}"
+        );
     }
 
     #[test]
@@ -403,5 +528,9 @@ mod tests {
         let out = check_and_run_json(src);
         assert!(out.contains("\"ok\":false"), "got {out}");
         assert!(out.contains("E0507"), "got {out}");
+        assert!(
+            out.contains("\"diagnostics\":[{\"code\":\"E0507\",\"line\":"),
+            "missing structured diagnostics: {out}"
+        );
     }
 }

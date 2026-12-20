@@ -21,9 +21,10 @@ When `apsis check --frozen` and `apsis verify-codegen` succeed with zero diagnos
    - `Secret[T]` values forbid secret-dependent control flow, memory indexing, variable-time `/` or `%`, and `!IO` leaks without `.declassify()` (`E0406`), complemented by `@depends(...)` non-interference (`E0510`).
 5. **Physical & Backend Machine-Stack Envelopes (`E0410`–`E0416`):**
    - `@envelope(wcet: ...)` verifies static cycle budgets (`E0416`); `@envelope(max_heap: 0_B)` enforces zero dynamic allocation (`E0413`).
-   - `@envelope(max_stack: N_B)` is verified all the way down to **emitted `ARM64`, `x86_64`, and `RISC-V64` prologue `frame_bytes` summed across the worst-case transitive call graph** (`apsis_codegen::compute_target_stack_usage`, `E0414`).
-6. **Multi-ISA & Multi-Input Translation Validation (`apsis verify-codegen`):**
-   - Verifies byte-for-byte O3 build determinism (`emit_1 == emit_2`) and executes `main`, all pure `@test` entrypoints, and 16 deterministic boundary/SplitMix64 `@fuzz` input vectors across `ApsisVM`, `LinuxX86_64` ELF64, `WindowsX86_64` PE32+, `FreestandingArm64`, and `FreestandingRiscv64`, sealing all binaries under a `SHA3-256` digest.
+   - `@envelope(max_stack: N_B)` is verified all the way down to **emitted `ARM64`, `x86_64`, `RISC-V64`, `Solana sBPF` (4,096 B/frame limit), and `Linux Kernel eBPF` (512 B total limit) prologue `frame_bytes` summed across the worst-case transitive call graph** (`apsis_codegen::compute_target_stack_usage`, `E0414`), while deterministic on-chain/kernel targets (`solana-sbpf`, `ebpf`, `evm`, `zkvm-rv64`, `wasm-contract`) statically forbid floating-point non-determinism (`E0433`).
+6. **Multi-ISA & Multi-Input Translation Validation (`apsis verify-codegen`) & Supply-Chain Integrity (`E0024`):**
+   - Verifies byte-for-byte O3 build determinism (`emit_1 == emit_2`) and executes `main`, all pure `@test` entrypoints, and 16 deterministic boundary/SplitMix64 `@fuzz` input vectors across `ApsisVM`, `LinuxX86_64` ELF64, `WindowsX86_64` PE32+, `FreestandingArm64`, `FreestandingRiscv64`, `SolanaSbpf`, `LinuxEbpf`, `Evm`, and `ZkvmRiscv64`, sealing all binaries under a `SHA3-256` digest.
+   - External Git dependencies added via `apsis add` are pinned by both Git commit `rev` and a `SHA3-256` Merkle digest across all package `.apsis` sources (`E0024`).
 
 ---
 

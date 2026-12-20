@@ -98,12 +98,14 @@ fn print_usage() {
          \x20 apsis bench [file | dir]... [--iters N]                   Benchmark `@bench` functions (`ns/op` & throughput)\n\
          \x20 apsis fuzz [file | dir]... [--iters N]                    Fuzz `@fuzz` functions with edge-case + mutated inputs\n\
          \x20 apsis watch [file | dir]... [--test] [--once]             Watch .apsis files and re-verify (or re-test) on save\n\
-         \x20 apsis init | new <project_dir> [--template <kind>]        Scaffold a new Apsis workspace (`default`, `baremetal`, `robotics`, `ai`, `quantum`)\n\
+         \x20 apsis init | new <project_dir> [--template <kind>]        Scaffold a new Apsis workspace (`default`, `baremetal`, `robotics`, `ai`, `quantum`, `solana`, `ebpf`)\n\
+         \x20 apsis add <git_url | github.com/u/pkg[@rev]> [--name <n>] Pin a Git dependency into `apsis.toml` with SHA3-256 Merkle integrity\n\
+         \x20 apsis fetch                                               Hydrate and verify all `git` dependencies in `apsis.toml`\n\
          \x20 apsis fmt [file | dir]... [--check]                       Format .apsis source files deterministically\n\
          \x20 apsis run <file.apsis> [--record <trace.apsislog>]        Compile to ApsisIR (with autodiff & @crystallize) and run `main`\n\
          \x20 apsis replay <trace.apsislog> <file.apsis>                Deterministically replay & verify hash-chained flight log\n\
          \x20 apsis replay --verify <trace.apsislog>                    Verify SHA-256 hash chain integrity of a flight log standalone\n\
-         \x20 apsis build <file.apsis> [-o <out>] [--target <target>] [--cert] [--prove-codegen] [--emit-header] Emit Zero-LLVM binary (`macos-arm64`, `ios-arm64`, `android-arm64`, `linux-arm64`, `linux-x86_64`, `windows-x86_64`, `linux-riscv64`, `freestanding-arm64`, `freestanding-riscv64`, `wasm32`, `wasip1`, `ptx`, `metal`, `spirv`, `wgsl`, `qasm3`, `qir`, `r1cs`) + optional `.apsiscert` & C/Swift/JNI `.h`\n\
+         \x20 apsis build <file.apsis> [-o <out>] [--target <target>] [--cert] [--prove-codegen] [--emit-header] Emit Zero-LLVM binary (`macos-arm64`, `ios-arm64`, `android-arm64`, `linux-arm64`, `linux-x86_64`, `windows-x86_64`, `linux-riscv64`, `freestanding-arm64`, `freestanding-riscv64`, `wasm32`, `wasip1`, `wasm-contract`, `solana-sbpf`, `ebpf`, `evm`, `zkvm-rv64`, `ptx`, `metal`, `spirv`, `wgsl`, `qasm3`, `qir`, `r1cs`) + optional `.apsiscert` & C/Swift/JNI/EVM-ABI\n\
          \x20 apsis verify-codegen <file.apsis>                         Prove O3 byte-determinism, stack bounds & multi-input @test/@fuzz ISA equivalence\n\
          \x20 apsis verify-cert <binary> <file.apsiscert>               Verify SHA3-256 Proof-Carrying Binary certificate offline\n\
          \x20 apsis audit [file | dir]... [--tcb] [--json]              Run static security, constant-time, enclave, envelope & TCB boundary audit\n\
@@ -139,6 +141,8 @@ fn main() -> ExitCode {
         "fuzz" => cmd_fuzz(&args[1..]),
         "watch" => cmd_watch(&args[1..]),
         "init" | "new" => cmd_init(&args[1..]),
+        "add" => cmd_add(&args[1..]),
+        "fetch" => cmd_fetch(&args[1..]),
         "fmt" => cmd_fmt(&args[1..]),
         "run" => cmd_run(&args[1..]),
         "replay" => cmd_replay(&args[1..]),
@@ -675,7 +679,7 @@ fn cmd_run(args: &[String]) -> ExitCode {
             };
             results.push(("vm", vm_code, t_vm.elapsed().as_secs_f64() * 1000.0));
 
-            let native_targets: [(&str, Result<i64, String>); 4] = [
+            let mut native_targets: Vec<(&str, Result<i64, String>)> = vec![
                 (
                     "linux-x86_64",
                     emit_target_binary(&ir, Target::LinuxX86_64).and_then(|bin| {
@@ -704,6 +708,36 @@ fn cmd_run(args: &[String]) -> ExitCode {
                     }),
                 ),
             ];
+            if apsis_codegen::bpf::validate_no_floats(&ir, "on-chain").is_ok() {
+                native_targets.push((
+                    "solana-sbpf",
+                    emit_target_binary(&ir, Target::SolanaSbpf).and_then(|bin| {
+                        apsis_codegen::bpf::execute_solana_sbpf_elf(&bin, &[], 1_400_000)
+                            .map(|r| r.return_code)
+                    }),
+                ));
+                if let Ok(ebpf_bin) = emit_target_binary(&ir, Target::LinuxEbpf) {
+                    native_targets.push((
+                        "linux-ebpf",
+                        apsis_codegen::bpf::execute_linux_ebpf_obj(&ebpf_bin, &[], 1_000_000)
+                            .map(|r| r.return_code),
+                    ));
+                }
+                native_targets.push((
+                    "evm",
+                    emit_target_binary(&ir, Target::Evm).and_then(|bin| {
+                        apsis_codegen::evm::execute_evm_bytecode(&bin, &[], 10_000_000)
+                            .map(|r| r.return_code)
+                    }),
+                ));
+                native_targets.push((
+                    "zkvm-rv64",
+                    emit_target_binary(&ir, Target::ZkvmRiscv64).and_then(|bin| {
+                        let mut cpu = apsis_codegen::rv64_emu::Rv64Emu::from_elf(&bin, 256 * 1024)?;
+                        cpu.run(2_000_000)
+                    }),
+                ));
+            }
             let mut mismatch = false;
             for (label, res) in native_targets {
                 let ts = Instant::now();
@@ -776,8 +810,48 @@ fn cmd_run(args: &[String]) -> ExitCode {
                         Ok((code, out, "linux-riscv64 (ELF64 emu)"))
                     })
                 }
+                "solana-sbpf" | "solana" | "sbpf" => {
+                    emit_target_binary(&ir, Target::SolanaSbpf).and_then(|bin| {
+                        let r = apsis_codegen::bpf::execute_solana_sbpf_elf(&bin, &[], 1_400_000)?;
+                        let log_txt = if r.logs.is_empty() {
+                            String::new()
+                        } else {
+                            format!("{}\n", r.logs.join("\n"))
+                        };
+                        Ok((r.return_code, log_txt, "solana-sbpf (sBPF .so VM)"))
+                    })
+                }
+                "ebpf" | "linux-ebpf" | "bpf" | "xdp" => {
+                    emit_target_binary(&ir, Target::LinuxEbpf).and_then(|bin| {
+                        let r = apsis_codegen::bpf::execute_linux_ebpf_obj(&bin, &[], 1_000_000)?;
+                        let log_txt = if r.logs.is_empty() {
+                            String::new()
+                        } else {
+                            format!("{}\n", r.logs.join("\n"))
+                        };
+                        Ok((r.return_code, log_txt, "linux-ebpf (Kernel eBPF .o VM)"))
+                    })
+                }
+                "evm" | "ethereum" => emit_target_binary(&ir, Target::Evm).and_then(|bin| {
+                    let r = apsis_codegen::evm::execute_evm_bytecode(&bin, &[], 10_000_000)?;
+                    let log_txt = if r.logs.is_empty() {
+                        String::new()
+                    } else {
+                        format!("{}\n", r.logs.join("\n"))
+                    };
+                    Ok((r.return_code, log_txt, "evm (Ethereum 256-bit VM)"))
+                }),
+                "zkvm-rv64" | "polkavm" | "sp1" | "risc0" => {
+                    emit_target_binary(&ir, Target::ZkvmRiscv64).and_then(|bin| {
+                        let mut cpu =
+                            apsis_codegen::rv64_emu::Rv64Emu::from_elf(&bin, 256 * 1024)?;
+                        let code = cpu.run(2_000_000)?;
+                        let out = String::from_utf8_lossy(&cpu.stdout).into_owned();
+                        Ok((code, out, "zkvm-rv64 (PolkaVM / SP1 RV64IM emu)"))
+                    })
+                }
                 other => Err(format!(
-                    "unsupported `--target {other}` for `apsis run` (expected vm, linux-x86_64, windows-x86_64, freestanding-arm64, freestanding-riscv64, or linux-riscv64)"
+                    "unsupported `--target {other}` for `apsis run` (expected vm, all, linux-x86_64, windows-x86_64, freestanding-arm64, freestanding-riscv64, linux-riscv64, solana-sbpf, ebpf, evm, or zkvm-rv64)"
                 )),
             };
             return match emu_res {
@@ -1058,16 +1132,29 @@ fn cmd_build(args: &[String]) -> ExitCode {
     }
 
     if emit_header {
-        let hdr_path = PathBuf::from(format!("{}.h", out.display()));
-        let hdr_text = emit_c_ffi_header(path, &ir);
-        if let Err(e) = fs::write(&hdr_path, &hdr_text) {
-            eprintln!("error: failed to write `{}`: {e}", hdr_path.display());
-            return ExitCode::FAILURE;
+        if target == Target::Evm {
+            let abi_path = PathBuf::from(format!("{}.abi.json", out.display()));
+            let abi_text = apsis_codegen::evm::emit_evm_abi_json(&ir);
+            if let Err(e) = fs::write(&abi_path, &abi_text) {
+                eprintln!("error: failed to write `{}`: {e}", abi_path.display());
+                return ExitCode::FAILURE;
+            }
+            println!(
+                "\x1b[1;36m✓ Emitted Solidity/Ethers Keccak-256 ABI JSON\x1b[0m -> `{}`",
+                abi_path.display()
+            );
+        } else {
+            let hdr_path = PathBuf::from(format!("{}.h", out.display()));
+            let hdr_text = emit_c_ffi_header(path, &ir);
+            if let Err(e) = fs::write(&hdr_path, &hdr_text) {
+                eprintln!("error: failed to write `{}`: {e}", hdr_path.display());
+                return ExitCode::FAILURE;
+            }
+            println!(
+                "\x1b[1;36m✓ Emitted C11/Swift/JNI FFI Header\x1b[0m -> `{}`",
+                hdr_path.display()
+            );
         }
-        println!(
-            "\x1b[1;36m✓ Emitted C11/Swift/JNI FFI Header\x1b[0m -> `{}`",
-            hdr_path.display()
-        );
     }
 
     ExitCode::SUCCESS
@@ -1386,13 +1473,76 @@ fn run_translation_validation(
             ));
         }
 
-        let sub_seal = format!(
+        let mut sub_seal = format!(
             "{label}={vm_ret}|x64={}|pe={}|arm64={}|rv64={}",
             apsis_core::sha3::sha3_256_hex(&x64_elf),
             apsis_core::sha3::sha3_256_hex(&pe_bin),
             apsis_core::sha3::sha3_256_hex(&arm_bin),
             apsis_core::sha3::sha3_256_hex(&rv_bin),
         );
+
+        if apsis_codegen::bpf::validate_no_floats(m, "on-chain").is_ok() {
+            let sbpf_bin = emit_target_binary(m, Target::SolanaSbpf)?;
+            if sbpf_bin != emit_target_binary(m, Target::SolanaSbpf)? {
+                return Err("non-deterministic Solana sBPF emission".to_string());
+            }
+            let sbpf_res = apsis_codegen::bpf::execute_solana_sbpf_elf(&sbpf_bin, &[], 5_000_000)?;
+            if sbpf_res.return_code != vm_ret {
+                return Err(format!(
+                    "Solana sBPF semantic mismatch in `{label}`: vm={vm_ret}, sbpf={}",
+                    sbpf_res.return_code
+                ));
+            }
+            sub_seal.push_str(&format!(
+                "|sbpf={}",
+                apsis_core::sha3::sha3_256_hex(&sbpf_bin)
+            ));
+
+            if let Ok(ebpf_bin) = emit_target_binary(m, Target::LinuxEbpf) {
+                let ebpf_res =
+                    apsis_codegen::bpf::execute_linux_ebpf_obj(&ebpf_bin, &[], 5_000_000)?;
+                if ebpf_res.return_code != vm_ret {
+                    return Err(format!(
+                        "Linux eBPF semantic mismatch in `{label}`: vm={vm_ret}, ebpf={}",
+                        ebpf_res.return_code
+                    ));
+                }
+                sub_seal.push_str(&format!(
+                    "|ebpf={}",
+                    apsis_core::sha3::sha3_256_hex(&ebpf_bin)
+                ));
+            }
+
+            let evm_bin = emit_target_binary(m, Target::Evm)?;
+            if evm_bin != emit_target_binary(m, Target::Evm)? {
+                return Err("non-deterministic EVM bytecode emission".to_string());
+            }
+            let evm_res = apsis_codegen::evm::execute_evm_bytecode(&evm_bin, &[], 50_000_000)?;
+            if evm_res.return_code != vm_ret {
+                return Err(format!(
+                    "EVM semantic mismatch in `{label}`: vm={vm_ret}, evm={}",
+                    evm_res.return_code
+                ));
+            }
+            sub_seal.push_str(&format!(
+                "|evm={}",
+                apsis_core::sha3::sha3_256_hex(&evm_bin)
+            ));
+
+            let zkvm_bin = emit_target_binary(m, Target::ZkvmRiscv64)?;
+            let mut zk_cpu = apsis_codegen::rv64_emu::Rv64Emu::from_elf(&zkvm_bin, 256 * 1024)?;
+            let zk_ret = zk_cpu.run(5_000_000)?;
+            if zk_ret != vm_ret {
+                return Err(format!(
+                    "PolkaVM/zkVM-RV64 semantic mismatch in `{label}`: vm={vm_ret}, zkvm={zk_ret}"
+                ));
+            }
+            sub_seal.push_str(&format!(
+                "|zkvm={}",
+                apsis_core::sha3::sha3_256_hex(&zkvm_bin)
+            ));
+        }
+
         Ok((vm_ret, sub_seal))
     };
 
@@ -1457,8 +1607,17 @@ fn cmd_verify_codegen(args: &[String]) -> ExitCode {
                         .max()
                 })
                 .unwrap_or(0);
+            let extra_targets = if apsis_codegen::bpf::validate_no_floats(&ir, "on-chain").is_ok() {
+                if emit_target_binary(&ir, Target::LinuxEbpf).is_ok() {
+                    ", SolanaSbpf, LinuxEbpf, Evm, ZkvmRiscv64"
+                } else {
+                    ", SolanaSbpf, Evm, ZkvmRiscv64"
+                }
+            } else {
+                ""
+            };
             println!(
-                "\x1b[1;32m✓ Proven End-to-End Codegen Equivalence, Stack Bounds & O3 Byte-Determinism\x1b[0m (`{path}`, {} fns, {} contracts, {} @test, {} @fuzz vectors, peak stack {} B) in {:.2} ms\n  targets:  {host:?}, LinuxX86_64, WindowsX86_64, FreestandingArm64, FreestandingRiscv64\n  sha3-256: {seal}",
+                "\x1b[1;32m✓ Proven End-to-End Codegen Equivalence, Stack Bounds & O3 Byte-Determinism\x1b[0m (`{path}`, {} fns, {} contracts, {} @test, {} @fuzz vectors, peak stack {} B) in {:.2} ms\n  targets:  {host:?}, LinuxX86_64, WindowsX86_64, FreestandingArm64, FreestandingRiscv64{extra_targets}\n  sha3-256: {seal}",
                 summary.functions, summary.contracts_verified, n_tests, n_fuzz, peak_stack, ms
             );
             ExitCode::SUCCESS
@@ -2441,13 +2600,21 @@ fn cmd_init(args: &[String]) -> ExitCode {
             "default",
             "@quantum\nfn reversible_bell_check() -> f64 with !QPU {\n    mut q: ~Qubit = alloc_zero_qubit()\n    h_gate(inout q)\n    with_ancilla(|inout anc| {\n        cnot_gate(inout q, inout anc)\n        rz_gate(0.5, inout anc)\n    })\n    return measure_z_expectation(take q)\n}\n\nfn main() -> i64 with !QPU {\n    z := reversible_bell_check()\n    return f64_to_i64(z * 1000.0)\n}\n",
         ),
+        "solana" | "chain" => (
+            "freestanding",
+            "import std.chain\n\n@total\n@envelope(wcet: 50_us, max_heap: 0_B, max_stack: 512_B, determinism: strict)\nfn quote_swap(dx: i64 in 0..=1000000) -> i64\n    ensures { result.now >= 0 }\n{\n    return amm_quote_out(100000, 100000, dx, 30)\n}\n\n@test\nfn test_linear_lamports_and_amm() -> bool {\n    mut vault: ~Lamports = lamports_mint(1000)\n    payout: ~Lamports = lamports_split(inout vault, 250)\n    rem := lamports_settle(take vault)\n    sent := lamports_settle(take payout)\n    return (rem + sent) == 1000 && quote_swap(1000) > 0\n}\n\nfn main() -> i64 {\n    return quote_swap(1000)\n}\n",
+        ),
+        "ebpf" | "xdp" => (
+            "freestanding",
+            "import std.bpf\n\n@total\n@envelope(wcet: 10_us, max_heap: 0_B, max_stack: 256_B, determinism: strict)\nfn xdp_ingress(ethertype: i64, dst_port: i64) -> i64\n    ensures { result.now >= XDP_DROP && result.now <= XDP_PASS }\n{\n    return xdp_filter_port(ethertype, dst_port, 23)\n}\n\n@test\nfn test_xdp_firewall() -> bool {\n    return xdp_ingress(ETH_P_IPV4, 443) == XDP_PASS && xdp_ingress(ETH_P_IPV4, 23) == XDP_DROP\n}\n\nfn main() -> i64 {\n    return xdp_ingress(ETH_P_IPV4, 443)\n}\n",
+        ),
         "default" => (
             "default",
             "import std.units\n\nfn verified_span(hi: i64, mid: i64, lo: i64) -> i64\n    requires hi - mid >= 3\n    requires mid - lo >= 5\n    ensures |r| r >= 8\n{\n    ghost calc {\n        hi - lo\n        == (hi - mid) + (mid - lo);\n        >= 3 + 5;\n        == 8\n    }\n    return hi - lo\n}\n\n@test\nfn test_transducer_and_proof() {\n    s := (1..=6) |> filter(|x| x % 2 == 0) |> map(|x| x * 3) |> sum()\n    assert(s == 36 && verified_span(20, 14, 8) == 12)\n}\n\nfn main() -> i64 with !IO {\n    println(\"Hello from Apsis 0.2!\")\n    return verified_span(50, 25, 8)\n}\n",
         ),
         other => {
             eprintln!(
-                "error: unknown template `{other}` (expected `default`, `baremetal`, `robotics`, `ai`, or `quantum`)"
+                "error: unknown template `{other}` (expected `default`, `baremetal`, `robotics`, `ai`, `quantum`, `solana`, or `ebpf`)"
             );
             return ExitCode::FAILURE;
         }
@@ -2468,12 +2635,307 @@ fn cmd_init(args: &[String]) -> ExitCode {
     );
 
     let _ = fs::write(root.join("apsis.toml"), toml);
-    let _ = fs::write(root.join(".gitignore"), "/target/\n*.apsislog\n");
+    let _ = fs::write(root.join(".gitignore"), "/target/\n/.apsis/\n*.apsislog\n");
     let _ = fs::write(root.join("src/main.apsis"), main_src);
     println!(
         "\x1b[1;32m✓ Initialized Apsis `{template}` project `{name}`\x1b[0m in `{}`",
         root.display()
     );
+    ExitCode::SUCCESS
+}
+
+fn normalize_git_package_spec(raw: &str) -> (String, String, Option<String>) {
+    let (base, inline_rev) = match raw.split_once('@') {
+        Some((b, r)) if !b.contains("://") || !b.ends_with(".git") && !b.starts_with("git@") => {
+            if b.starts_with("git@") {
+                (raw.to_string(), None)
+            } else {
+                (b.to_string(), Some(r.to_string()))
+            }
+        }
+        _ => (raw.to_string(), None),
+    };
+
+    let url = if base.starts_with("https://")
+        || base.starts_with("http://")
+        || base.starts_with("git@")
+        || base.starts_with("file://")
+        || Path::new(&base).exists()
+    {
+        base.clone()
+    } else if base.starts_with("github.com/")
+        || base.starts_with("gitlab.com/")
+        || base.starts_with("codeberg.org/")
+    {
+        if base.ends_with(".git") {
+            format!("https://{base}")
+        } else {
+            format!("https://{base}.git")
+        }
+    } else {
+        format!("https://github.com/{base}.git")
+    };
+
+    let inferred_name = base
+        .trim_end_matches('/')
+        .trim_end_matches(".git")
+        .rsplit('/')
+        .next()
+        .unwrap_or("pkg")
+        .replace('-', "_");
+
+    (inferred_name, url, inline_rev)
+}
+
+fn clone_and_verify_git_dep(
+    workspace_root: &Path,
+    pkg_name: &str,
+    git_url: &str,
+    requested_rev: Option<&str>,
+    expected_sha3: Option<&str>,
+) -> Result<(String, String, PathBuf), String> {
+    let cache_root = apsis_core::loader::default_pkg_cache_root(workspace_root);
+    fs::create_dir_all(&cache_root)
+        .map_err(|e| format!("cannot create `{}`: {e}", cache_root.display()))?;
+
+    let staging = cache_root.join(format!(".staging_{pkg_name}_{}", std::process::id()));
+    let _ = fs::remove_dir_all(&staging);
+
+    let clone_out = std::process::Command::new("git")
+        .args(["clone", "--quiet", git_url])
+        .arg(&staging)
+        .output()
+        .map_err(|e| format!("failed invoking `git clone`: {e}"))?;
+    if !clone_out.status.success() {
+        let _ = fs::remove_dir_all(&staging);
+        return Err(format!(
+            "`git clone {git_url}` failed: {}",
+            String::from_utf8_lossy(&clone_out.stderr).trim()
+        ));
+    }
+
+    if let Some(rev) = requested_rev {
+        let co_out = std::process::Command::new("git")
+            .arg("-C")
+            .arg(&staging)
+            .args(["checkout", "--quiet", rev])
+            .output()
+            .map_err(|e| format!("failed invoking `git checkout {rev}`: {e}"))?;
+        if !co_out.status.success() {
+            let _ = fs::remove_dir_all(&staging);
+            return Err(format!(
+                "`git checkout {rev}` failed in `{git_url}`: {}",
+                String::from_utf8_lossy(&co_out.stderr).trim()
+            ));
+        }
+    }
+
+    let head_out = std::process::Command::new("git")
+        .arg("-C")
+        .arg(&staging)
+        .args(["rev-parse", "HEAD"])
+        .output()
+        .map_err(|e| format!("failed invoking `git rev-parse HEAD`: {e}"))?;
+    if !head_out.status.success() {
+        let _ = fs::remove_dir_all(&staging);
+        return Err("`git rev-parse HEAD` failed".to_string());
+    }
+    let commit_sha = String::from_utf8_lossy(&head_out.stdout).trim().to_string();
+    let merkle_sha3 = apsis_core::loader::compute_package_merkle_sha3(&staging)?;
+    if let Some(exp) = expected_sha3 {
+        if exp != merkle_sha3 {
+            let _ = fs::remove_dir_all(&staging);
+            return Err(format!(
+                "[E0024] Git package `{pkg_name}` SHA3-256 mismatch: expected `{exp}`, got `{merkle_sha3}`"
+            ));
+        }
+    }
+
+    let final_dir =
+        apsis_core::loader::git_dep_cache_dir(workspace_root, pkg_name, Some(&commit_sha));
+    if final_dir.exists() {
+        let _ = fs::remove_dir_all(&final_dir);
+    }
+    fs::rename(&staging, &final_dir).map_err(|e| {
+        format!(
+            "cannot move `{}` to `{}`: {e}",
+            staging.display(),
+            final_dir.display()
+        )
+    })?;
+
+    Ok((commit_sha, merkle_sha3, final_dir))
+}
+
+/// Zero-server Git package manager: `apsis add <git_url | github.com/org/pkg[@rev]> [--rev <rev>] [--name <alias>]`
+pub(crate) fn cmd_add_in_dir(workspace_dir: &Path, args: &[String]) -> Result<String, String> {
+    let mut raw_spec: Option<&str> = None;
+    let mut explicit_rev: Option<String> = None;
+    let mut explicit_name: Option<String> = None;
+    let mut i = 0usize;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--rev" | "--tag" | "--branch" => {
+                if let Some(v) = args.get(i + 1) {
+                    explicit_rev = Some(v.clone());
+                    i += 2;
+                    continue;
+                }
+            }
+            "--name" => {
+                if let Some(v) = args.get(i + 1) {
+                    explicit_name = Some(v.clone());
+                    i += 2;
+                    continue;
+                }
+            }
+            s if !s.starts_with('-') && raw_spec.is_none() => {
+                raw_spec = Some(s);
+            }
+            other => return Err(format!("unknown `apsis add` argument `{other}`")),
+        }
+        i += 1;
+    }
+    let Some(spec) = raw_spec else {
+        return Err(
+            "usage: `apsis add <github.com/org/pkg[@rev] | git_url> [--rev <sha|tag>] [--name <alias>]`"
+                .to_string(),
+        );
+    };
+
+    let (root, _) =
+        apsis_core::loader::find_workspace_manifest(workspace_dir).ok_or_else(|| {
+            format!(
+                "no `apsis.toml` found in `{}` (run `apsis new <dir>` first)",
+                workspace_dir.display()
+            )
+        })?;
+
+    let (inferred_name, git_url, inline_rev) = normalize_git_package_spec(spec);
+    let pkg_name = explicit_name.unwrap_or(inferred_name);
+    let rev_req = explicit_rev.or(inline_rev);
+
+    let (commit_sha, merkle_sha3, cache_dir) =
+        clone_and_verify_git_dep(&root, &pkg_name, &git_url, rev_req.as_deref(), None)?;
+
+    let toml_path = root.join("apsis.toml");
+    let existing = fs::read_to_string(&toml_path)
+        .map_err(|e| format!("cannot read `{}`: {e}", toml_path.display()))?;
+    let dep_line = format!(
+        "{pkg_name} = {{ git = \"{git_url}\", rev = \"{commit_sha}\", sha3 = \"{merkle_sha3}\" }}"
+    );
+
+    let mut out_lines: Vec<String> = Vec::new();
+    let mut in_deps = false;
+    let mut saw_deps_section = false;
+    let mut replaced = false;
+    for line in existing.lines() {
+        let trimmed = line.trim();
+        if trimmed.starts_with('[') && trimmed.ends_with(']') {
+            if in_deps && !replaced {
+                out_lines.push(dep_line.clone());
+                replaced = true;
+            }
+            in_deps = trimmed == "[dependencies]";
+            if in_deps {
+                saw_deps_section = true;
+            }
+            out_lines.push(line.to_string());
+            continue;
+        }
+        if in_deps {
+            if let Some((k, _)) = trimmed.split_once('=') {
+                if k.trim() == pkg_name {
+                    out_lines.push(dep_line.clone());
+                    replaced = true;
+                    continue;
+                }
+            }
+        }
+        out_lines.push(line.to_string());
+    }
+    if !saw_deps_section {
+        out_lines.push(String::new());
+        out_lines.push("[dependencies]".to_string());
+        out_lines.push(dep_line);
+    } else if !replaced {
+        out_lines.push(dep_line);
+    }
+    let mut updated = out_lines.join("\n");
+    if !updated.ends_with('\n') {
+        updated.push('\n');
+    }
+    fs::write(&toml_path, updated)
+        .map_err(|e| format!("cannot write `{}`: {e}", toml_path.display()))?;
+
+    Ok(format!(
+        "Added `{pkg_name}` @ {} (sha3: {}...) -> `{}`",
+        &commit_sha[..commit_sha.len().min(12)],
+        &merkle_sha3[..16],
+        cache_dir.display()
+    ))
+}
+
+fn cmd_add(args: &[String]) -> ExitCode {
+    let cwd = env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+    match cmd_add_in_dir(&cwd, args) {
+        Ok(msg) => {
+            println!("\x1b[1;32m✓ {msg}\x1b[0m");
+            ExitCode::SUCCESS
+        }
+        Err(e) => {
+            eprintln!("error: {e}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+fn cmd_fetch(_args: &[String]) -> ExitCode {
+    let cwd = env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+    let Some((root, manifest)) = apsis_core::loader::find_workspace_manifest(&cwd) else {
+        eprintln!("error: no `apsis.toml` found in current directory or ancestors");
+        return ExitCode::FAILURE;
+    };
+    if manifest.git_deps.is_empty() {
+        println!("\x1b[1;32m✓ No `git` dependencies declared in `apsis.toml`\x1b[0m");
+        return ExitCode::SUCCESS;
+    }
+    for (pkg_name, spec) in &manifest.git_deps {
+        if spec.cache_dir.is_dir() {
+            if let Some(exp) = &spec.sha3 {
+                match apsis_core::loader::compute_package_merkle_sha3(&spec.cache_dir) {
+                    Ok(actual) if &actual == exp => {
+                        println!(
+                            "  \x1b[1;32m✓\x1b[0m {pkg_name} cached & verified (sha3: {}...)",
+                            &actual[..16]
+                        );
+                        continue;
+                    }
+                    _ => {}
+                }
+            }
+        }
+        match clone_and_verify_git_dep(
+            &root,
+            pkg_name,
+            &spec.git_url,
+            spec.rev.as_deref(),
+            spec.sha3.as_deref(),
+        ) {
+            Ok((sha, merkle, dir)) => {
+                println!(
+                    "  \x1b[1;32m✓\x1b[0m Fetched {pkg_name} @ {} (sha3: {}...) -> `{}`",
+                    &sha[..sha.len().min(12)],
+                    &merkle[..16],
+                    dir.display()
+                );
+            }
+            Err(e) => {
+                eprintln!("error: {e}");
+                return ExitCode::FAILURE;
+            }
+        }
+    }
     ExitCode::SUCCESS
 }
 
@@ -3231,5 +3693,67 @@ mod tests {
         let checked = verify_c_lift_equivalence(&prog, &apsis_src)
             .expect("lifted Apsis must match C bit-for-bit");
         assert!(checked >= 60, "expected >= 60 test vectors, got {checked}");
+    }
+
+    #[test]
+    fn git_package_manager_apsis_add_pins_commit_and_sha3_merkle_digest() {
+        let base = std::env::temp_dir().join(format!("apsis_pkg_mgr_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let remote_repo = base.join("vault_math");
+        let consumer = base.join("app");
+        fs::create_dir_all(remote_repo.join("src")).unwrap();
+        fs::create_dir_all(consumer.join("src")).unwrap();
+
+        fs::write(
+            remote_repo.join("src/lib.apsis"),
+            "@total\nfn vault_bonus(x: i64 in 0..=100) -> i64\n    ensures { result.now >= x }\n{\n    return x + 12\n}\n",
+        )
+        .unwrap();
+
+        // Initialize a real local Git repository for offline zero-network `apsis add` testing
+        let run_git = |args: &[&str]| {
+            let status = std::process::Command::new("git")
+                .arg("-C")
+                .arg(&remote_repo)
+                .args(args)
+                .status()
+                .expect("invoke git");
+            assert!(status.success(), "git {args:?} failed");
+        };
+        run_git(&["init", "--quiet"]);
+        run_git(&["config", "user.email", "ci@apsislang.org"]);
+        run_git(&["config", "user.name", "Apsis CI"]);
+        run_git(&["add", "-A"]);
+        run_git(&["commit", "--quiet", "-m", "initial package"]);
+
+        fs::write(
+            consumer.join("apsis.toml"),
+            "[package]\nname = \"app\"\nversion = \"0.1.0\"\nentry = \"src/main.apsis\"\n\n[dependencies]\n",
+        )
+        .unwrap();
+        fs::write(
+            consumer.join("src/main.apsis"),
+            "import vault_math\nfn main() -> i64 { return vault_bonus(30) }\n",
+        )
+        .unwrap();
+
+        let msg = cmd_add_in_dir(&consumer, &[remote_repo.to_string_lossy().into_owned()])
+            .expect("apsis add local git repo");
+        assert!(msg.contains("Added `vault_math`"), "got: {msg}");
+
+        let toml_after = fs::read_to_string(consumer.join("apsis.toml")).unwrap();
+        assert!(
+            toml_after.contains("rev = \"") && toml_after.contains("sha3 = \""),
+            "apsis.toml missing pinned rev/sha3:\n{toml_after}"
+        );
+
+        let (_, ast, _) =
+            check_file(&consumer.join("src/main.apsis")).expect("consumer check_file ok");
+        let ir = lower_module(&ast);
+        let mut vm = Vm::new(&ir, Timeline::new_live());
+        let (ret, _) = vm.call_fn("main", vec![]).expect("run consumer main");
+        assert_eq!(ret, Val::Int(42));
+
+        let _ = fs::remove_dir_all(&base);
     }
 }

@@ -15,6 +15,47 @@ pub fn emit_wasip1_module(module: &IrModule) -> Result<Vec<u8>, String> {
     emit_wasm_inner(module, true)
 }
 
+/// Emits a deterministic, float-free Smart-Contract WebAssembly module (`wasm-contract`)
+/// compatible with Stellar Soroban, CosmWasm, and NEAR deterministic consensus:
+/// - Statically rejects all `f32`/`f64` floating-point ops (`[E0433]`) and non-deterministic host I/O.
+/// - Appends a WebAssembly Custom Section (`id = 0`, name `"contractmetav0"`) encoding the
+///   exported contract entrypoints and `SHA3-256` verification seal.
+pub fn emit_wasm_contract_module(module: &IrModule) -> Result<Vec<u8>, String> {
+    crate::bpf::validate_no_floats(module, "wasm-contract")?;
+    for f in &module.functions {
+        for op in &f.ops {
+            if op.opcode == OpCode::EffectCall {
+                let cname = &f.calls[op.a as usize].callee;
+                return Err(format!(
+                    "[E0433] `wasm-contract` forbids non-deterministic host effect `{cname}` in `{}`",
+                    f.name
+                ));
+            }
+        }
+    }
+    let mut wasm = emit_wasm_inner(module, false)?;
+    let exports: Vec<&str> = module
+        .functions
+        .iter()
+        .filter(|f| !f.is_shader && !f.is_test && !f.name.starts_with("__"))
+        .map(|f| f.name.as_str())
+        .collect();
+    let seal = apsis_core::sha3::sha3_256_hex(&wasm);
+    let meta_payload = format!(
+        "apsis-contract-v1|exports={}|sha3={seal}",
+        exports.join(",")
+    );
+    let sec_name = b"contractmetav0";
+    let mut custom_sec = Vec::new();
+    push_leb_u32(&mut custom_sec, sec_name.len() as u32);
+    custom_sec.extend_from_slice(sec_name);
+    custom_sec.extend_from_slice(meta_payload.as_bytes());
+    wasm.push(0x00); // WebAssembly Custom Section ID = 0
+    push_leb_u32(&mut wasm, custom_sec.len() as u32);
+    wasm.extend_from_slice(&custom_sec);
+    Ok(wasm)
+}
+
 struct WasiRodata {
     /// Maps `(fn_name, str_pool_idx)` -> `(mem_offset, byte_len)` for `print_str` (with `\n`).
     str_slices: BTreeMap<(String, u32), (u32, u32)>,
