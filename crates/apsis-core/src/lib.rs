@@ -1493,6 +1493,7 @@ mod tests {
             "../../examples/65_clojure_and_polyglot_ten.apsis",
             "../../examples/66_orbital_safety_sim.apsis",
             "../../examples/67_dlang_and_delphi_seven.apsis",
+            "../../examples/68_twelve_types_and_features.apsis",
         ] {
             let src = std::fs::read_to_string(
                 std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(file),
@@ -3062,6 +3063,247 @@ mod tests {
         assert!(
             e7.iter().any(|e| e.kind == "E0504"),
             "expected E0504 on inout invariant violation, got: {e7:?}"
+        );
+    }
+
+    #[test]
+    fn enforces_all_twelve_types_and_polyglot_diagnostics() {
+        // 1. E0325: invalid arbitrary integer width (`u0`, `u65`, `@layout` field wider than slice)
+        let bad_arb_int = r#"
+            fn f() -> u65 {
+                return 0
+            }
+        "#;
+        let e1 = check_source(bad_arb_int).unwrap_err();
+        assert!(
+            e1.iter().any(|e| e.kind == "E0325"),
+            "expected E0325 on u65, got: {e1:?}"
+        );
+
+        let bad_layout_width = r#"
+            @layout(bits: 16)
+            type Reg = {
+                wide: u16 @ 0..8,
+            }
+            fn main() -> i64 { return 0 }
+        "#;
+        let e1b = check_source(bad_layout_width).unwrap_err();
+        assert!(
+            e1b.iter().any(|e| e.kind == "E0325"),
+            "expected E0325 on layout slice overflow, got: {e1b:?}"
+        );
+
+        // 2. E0326: `char` UTF-16 surrogate rejection, `char` arithmetic rejection, & non-diverging `-> never`
+        let bad_surrogate = "fn f() -> char { return '\\u{D800}' }";
+        let e2a = check_source(bad_surrogate).unwrap_err();
+        assert!(
+            e2a.iter().any(|e| e.kind == "E0326"),
+            "expected E0326 on UTF-16 surrogate char literal, got: {e2a:?}"
+        );
+
+        let bad_char_arith = r#"
+            fn f(c: char) -> char {
+                return c + 1
+            }
+        "#;
+        let e2b = check_source(bad_char_arith).unwrap_err();
+        assert!(
+            e2b.iter().any(|e| e.kind == "E0326"),
+            "expected E0326 on char + i64, got: {e2b:?}"
+        );
+
+        let bad_never_fallthrough = r#"
+            fn not_diverging(flag: bool) -> never {
+                if flag {
+                    while true {}
+                }
+            }
+        "#;
+        let e2c = check_source(bad_never_fallthrough).unwrap_err();
+        assert!(
+            e2c.iter().any(|e| e.kind == "E0326"),
+            "expected E0326 on non-diverging `-> never`, got: {e2c:?}"
+        );
+
+        // 3. E0327: invalid `Fixed[Bits, Frac]` parameters & mismatched scales
+        let bad_fixed = r#"
+            fn f() -> i64 {
+                a := Fixed[32, 16](1.5)
+                b := Fixed[32, 8](1.5)
+                c := a + b
+                return c.to_i64()
+            }
+        "#;
+        let e3 = check_source(bad_fixed).unwrap_err();
+        assert!(
+            e3.iter().any(|e| e.kind == "E0327"),
+            "expected E0327 on Fixed scale mismatch, got: {e3:?}"
+        );
+
+        // 4. E0328: `Complex` / `Quaternion` element mismatch & invalid `<` ordering on Complex
+        let bad_complex_ord = r#"
+            fn f() -> bool {
+                a := 3 + 4i
+                b := 1 + 2i
+                return a < b
+            }
+        "#;
+        let e4 = check_source(bad_complex_ord).unwrap_err();
+        assert!(
+            e4.iter().any(|e| e.kind == "E0328"),
+            "expected E0328 on Complex `<` ordering, got: {e4:?}"
+        );
+
+        // 5. E0329 & E0508: `Slice[T]` read-only mutation rejection + static OOB slice range
+        let bad_slice_mut = r#"
+            fn f() -> i64 {
+                arr := [10, 20, 30, 40]
+                mut s: Slice[i64] = arr[1..3]
+                s[0] = 99
+                return s[0]
+            }
+        "#;
+        let e5a = check_source(bad_slice_mut).unwrap_err();
+        assert!(
+            e5a.iter().any(|e| e.kind == "E0329"),
+            "expected E0329 on read-only Slice write, got: {e5a:?}"
+        );
+
+        let bad_slice_oob = r#"
+            fn f() -> i64 {
+                arr := [10, 20, 30, 40]
+                s := arr[1..6]
+                return s[0]
+            }
+        "#;
+        let e5b = check_source(bad_slice_oob).unwrap_err();
+        assert!(
+            e5b.iter().any(|e| e.kind == "E0508"),
+            "expected E0508 on OOB slice range, got: {e5b:?}"
+        );
+
+        // 6. E0330 & E0522: `BoundedVec` invalid capacity, push overflow, and empty pop underflow
+        let bad_bvec_push = r#"
+            fn f() -> i64 {
+                mut v := BoundedVec[i64, 2]()
+                v.push(1)
+                v.push(2)
+                v.push(3)
+                return v.len()
+            }
+        "#;
+        let e6a = check_source(bad_bvec_push).unwrap_err();
+        assert!(
+            e6a.iter().any(|e| e.kind == "E0522"),
+            "expected E0522 on BoundedVec push overflow, got: {e6a:?}"
+        );
+
+        let bad_bvec_pop = r#"
+            fn f() -> i64 {
+                mut v := BoundedVec[i64, 4]()
+                return v.pop()
+            }
+        "#;
+        let e6b = check_source(bad_bvec_pop).unwrap_err();
+        assert!(
+            e6b.iter().any(|e| e.kind == "E0522"),
+            "expected E0522 on empty BoundedVec pop, got: {e6b:?}"
+        );
+
+        // 7. E0331 & E0503: `Fin[N]` narrowing subtyping rejection & out-of-range construction
+        let bad_fin_narrow = r#"
+            fn f(wide: Fin[8]) -> Fin[4] {
+                return wide
+            }
+        "#;
+        let e7a = check_source(bad_fin_narrow).unwrap_err();
+        assert!(
+            e7a.iter().any(|e| e.kind == "E0331"),
+            "expected E0331 on Fin[8] -> Fin[4], got: {e7a:?}"
+        );
+
+        let bad_fin_oob = r#"
+            fn f() -> Fin[4] {
+                return Fin[4](4)
+            }
+        "#;
+        let e7b = check_source(bad_fin_oob).unwrap_err();
+        assert!(
+            e7b.iter().any(|e| e.kind == "E0503"),
+            "expected E0503 on Fin[4](4), got: {e7b:?}"
+        );
+
+        // 8. E0332: `Simd[T, Lanes]` invalid lane count & out-of-range swizzle `.w` on 2-lane vector
+        let bad_simd_swiz = r#"
+            fn f() -> i64 {
+                v := Simd[i64, 2](10, 20)
+                return v.w
+            }
+        "#;
+        let e8 = check_source(bad_simd_swiz).unwrap_err();
+        assert!(
+            e8.iter().any(|e| e.kind == "E0332"),
+            "expected E0332 on .w swizzle of 2-lane Simd, got: {e8:?}"
+        );
+
+        // 10. E0431: Linear typestate transition violation (`~Valve[Closed]` passed to `~Valve[Armed]`)
+        let bad_typestate = r#"
+            type Closed = { tag: i64 }
+            type Armed = { tag: i64 }
+            linear type Valve[State] = { id: i64 }
+            fn fire(take v: ~Valve[Armed]) -> i64 {
+                return v.id
+            }
+            fn main() -> i64 {
+                v: ~Valve[Closed] = Valve[Closed] { id: 1 }
+                return fire(take v)
+            }
+        "#;
+        let e10 = check_source(bad_typestate).unwrap_err();
+        assert!(
+            e10.iter().any(|e| e.kind == "E0431"),
+            "expected E0431 on linear typestate mismatch, got: {e10:?}"
+        );
+
+        // 11. E0333 & E0508: `Grid` 1D index arity error & static 2D column OOB
+        let bad_grid_arity = r#"
+            fn f() -> i64 {
+                g := Grid[i64, 2, 3](0)
+                return g[0, 1, 2]
+            }
+        "#;
+        let e11a = check_source(bad_grid_arity).unwrap_err();
+        assert!(
+            e11a.iter().any(|e| e.kind == "E0333"),
+            "expected E0333 on 3D index of 2D Grid, got: {e11a:?}"
+        );
+
+        let bad_grid_oob = r#"
+            fn f() -> i64 {
+                g := Grid[i64, 2, 3](0)
+                return g[1, 3]
+            }
+        "#;
+        let e11b = check_source(bad_grid_oob).unwrap_err();
+        assert!(
+            e11b.iter().any(|e| e.kind == "E0508"),
+            "expected E0508 on OOB 2D Grid column index, got: {e11b:?}"
+        );
+
+        // 12. E0322: `fields_of(NonStruct)` rejection
+        let bad_fields_of = r#"
+            fn f() -> i64 {
+                mut s := 0
+                static for fld in fields_of(i64) {
+                    s += 1
+                }
+                return s
+            }
+        "#;
+        let e12 = check_source(bad_fields_of).unwrap_err();
+        assert!(
+            e12.iter().any(|e| e.kind == "E0322"),
+            "expected E0322 on fields_of(i64), got: {e12:?}"
         );
     }
 }

@@ -159,10 +159,62 @@ impl RefinementCtx {
         }
     }
 
+    pub fn eval_type_arg_const(&self, arg: &TypeArg) -> Option<i64> {
+        match arg {
+            TypeArg::ConstInt(v) => Some(*v),
+            TypeArg::Type(t) if t.args.is_empty() => {
+                self.const_vals.get(&t.name).map(|v| *v as i64)
+            }
+            TypeArg::Expr(e) => eval_expr(e, &self.const_vals).map(|v| v as i64),
+            _ => None,
+        }
+    }
+
+    pub fn extract_bvec_cap(&self, ty: &TypeExpr) -> Option<usize> {
+        if ty.name == "BoundedVec" && ty.args.len() == 2 {
+            let c = self.eval_type_arg_const(&ty.args[1])?;
+            if c >= 1 {
+                return Some(c as usize);
+            }
+        }
+        None
+    }
+
+    pub fn extract_grid_dims(&self, ty: &TypeExpr) -> Option<(usize, usize)> {
+        if matches!(ty.name.as_str(), "Grid" | "Matrix") && ty.args.len() == 3 {
+            let r = self.eval_type_arg_const(&ty.args[1])?;
+            let c = self.eval_type_arg_const(&ty.args[2])?;
+            if r >= 1 && c >= 1 {
+                return Some((r as usize, c as usize));
+            }
+        }
+        None
+    }
+
     pub fn resolve_type_range(&self, ty: &TypeExpr) -> Option<(f64, f64)> {
         if let Some((lo_e, hi_e)) = ty.refinement.as_deref() {
-            if let (Some(lo), Some(hi)) = (eval_const_f64(lo_e), eval_const_f64(hi_e)) {
+            if let (Some(lo), Some(hi)) = (
+                eval_expr(lo_e, &self.const_vals),
+                eval_expr(hi_e, &self.const_vals),
+            ) {
                 return Some((lo, hi));
+            }
+        }
+        if ty.name == "Fin" && ty.args.len() == 1 {
+            if let Some(n) = self.eval_type_arg_const(&ty.args[0]) {
+                if n >= 1 {
+                    return Some((0.0, (n - 1) as f64));
+                }
+            }
+        }
+        if ty.name == "char" {
+            return Some((0.0, 0x10FFFF as f64));
+        }
+        if let Some((_, bits)) = crate::checker::parse_arb_int_type(&ty.name) {
+            if bits <= 52 {
+                if let Some((lo, hi)) = crate::checker::bounded_int_min_max_i64(&ty.name) {
+                    return Some((lo as f64, hi as f64));
+                }
             }
         }
         if let Some(vs) = self.unit_enums.get(&ty.name) {
@@ -476,12 +528,15 @@ fn eval_stmts(stmts: &[Stmt], env: &mut BTreeMap<String, f64>) -> Option<f64> {
             | Stmt::ArrayLet { .. }
             | Stmt::BitLet { .. }
             | Stmt::IndexAssign { .. }
+            | Stmt::MultiIndexAssign { .. }
+            | Stmt::DynamicFieldAssign { .. }
             | Stmt::Match { .. } => return None,
         }
     }
     None
 }
 
+#[allow(dead_code)]
 fn eval_const_f64(expr: &Expr) -> Option<f64> {
     eval_expr(expr, &BTreeMap::new())
 }
@@ -489,6 +544,7 @@ fn eval_const_f64(expr: &Expr) -> Option<f64> {
 fn eval_expr(expr: &Expr, env: &BTreeMap<String, f64>) -> Option<f64> {
     match expr {
         Expr::IntLit { value, .. } => Some(*value as f64),
+        Expr::CharLit { value, .. } => Some(*value as f64),
         Expr::FloatLit { value, .. } => Some(*value),
         Expr::BoolLit { value, .. } => Some(if *value { 1.0 } else { 0.0 }),
         Expr::Path { segments, .. } if segments.len() == 1 => env.get(&segments[0]).copied(),
@@ -576,6 +632,9 @@ fn eval_expr(expr: &Expr, env: &BTreeMap<String, f64>) -> Option<f64> {
         Expr::Call { callee, args, .. } => {
             if let Expr::Path { segments, .. } = callee.as_ref() {
                 let name = segments.join(".");
+                if name == "Fin" && args.len() == 1 {
+                    return eval_expr(&args[0].expr, env);
+                }
                 if name == "old" && args.len() == 1 {
                     let mut old_env = env.clone();
                     for (k, &v) in env {
@@ -2313,6 +2372,8 @@ fn eval_stmts_interval(
             | Stmt::ArrayLet { .. }
             | Stmt::BitLet { .. }
             | Stmt::IndexAssign { .. }
+            | Stmt::MultiIndexAssign { .. }
+            | Stmt::DynamicFieldAssign { .. }
             | Stmt::Match { .. } => return None,
             Stmt::Calc { .. } => {}
         }
@@ -2331,6 +2392,7 @@ fn eval_expr_interval_inner(
 ) -> Option<Interval> {
     match expr {
         Expr::IntLit { value, .. } => Some(Interval::point(*value as f64)),
+        Expr::CharLit { value, .. } => Some(Interval::point(*value as f64)),
         Expr::FloatLit { value, .. } => Some(Interval::point(*value)),
         Expr::Path { segments, .. } if segments.len() == 1 => env.get(&segments[0]).copied(),
         Expr::Path { segments, .. } if segments.len() == 2 => {
@@ -2352,9 +2414,53 @@ fn eval_expr_interval_inner(
             }
             None
         }
-        Expr::MethodCall { method, .. } => ctx
-            .and_then(|c| c.fn_ret_ranges.get(method))
-            .map(|&(lo, hi)| Interval { lo, hi }),
+        Expr::MethodCall {
+            receiver,
+            method,
+            args,
+            ..
+        } => {
+            if args.is_empty() {
+                if let Expr::Path { segments, .. } = receiver.as_ref() {
+                    if segments.len() == 1 {
+                        let rname = &segments[0];
+                        match method.as_str() {
+                            "len" => {
+                                if let Some(iv) = env.get(&format!("__bvec_len__{rname}")).copied()
+                                {
+                                    return Some(iv);
+                                }
+                                if let Some(iv) = env.get(&format!("__arr_len__{rname}")).copied() {
+                                    return Some(iv);
+                                }
+                            }
+                            "capacity" => {
+                                if let Some(iv) = env.get(&format!("__bvec_cap__{rname}")).copied()
+                                {
+                                    return Some(iv);
+                                }
+                            }
+                            "rows" => {
+                                if let Some(iv) = env.get(&format!("__grid_r__{rname}")).copied() {
+                                    return Some(iv);
+                                }
+                            }
+                            "cols" => {
+                                if let Some(iv) = env.get(&format!("__grid_c__{rname}")).copied() {
+                                    return Some(iv);
+                                }
+                            }
+                            "to_u32" => {
+                                return eval_expr_interval_inner(receiver, env, ctx);
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+            }
+            ctx.and_then(|c| c.fn_ret_ranges.get(method))
+                .map(|&(lo, hi)| Interval { lo, hi })
+        }
         Expr::UnaryNeg { inner, .. } => {
             let iv = eval_expr_interval_inner(inner, env, ctx)?;
             Some(Interval {
@@ -2407,9 +2513,70 @@ fn eval_expr_interval_inner(
             }
             joined
         }
-        Expr::Call { callee, args, .. } => {
+        Expr::Call {
+            callee,
+            type_args,
+            args,
+            ..
+        } => {
             if let Expr::Path { segments, .. } = callee.as_ref() {
                 let name = segments.join(".");
+                if name == "Fin" && type_args.len() == 1 && args.len() == 1 {
+                    let bound = match &type_args[0] {
+                        TypeArg::ConstInt(v) => Some(*v),
+                        other => ctx.and_then(|c| c.eval_type_arg_const(other)),
+                    };
+                    if let Some(n) = bound {
+                        if n >= 1 {
+                            let cap = Interval {
+                                lo: 0.0,
+                                hi: (n - 1) as f64,
+                            };
+                            return Some(
+                                eval_expr_interval_inner(&args[0].expr, env, ctx)
+                                    .map(|iv| iv.meet(cap))
+                                    .unwrap_or(cap),
+                            );
+                        }
+                    }
+                }
+                if name == "Fin.of_mod" && type_args.len() == 1 && args.len() == 1 {
+                    let bound = match &type_args[0] {
+                        TypeArg::ConstInt(v) => Some(*v),
+                        other => ctx.and_then(|c| c.eval_type_arg_const(other)),
+                    };
+                    if let Some(n) = bound {
+                        if n >= 1 {
+                            if let Some(aiv) = eval_expr_interval_inner(&args[0].expr, env, ctx) {
+                                if (aiv.lo - aiv.hi).abs() < 1e-9 && aiv.lo.is_finite() {
+                                    let m = (aiv.lo as i64).rem_euclid(n);
+                                    return Some(Interval::point(m as f64));
+                                }
+                            }
+                            return Some(Interval {
+                                lo: 0.0,
+                                hi: (n - 1) as f64,
+                            });
+                        }
+                    }
+                }
+                if name == "__dim_len" && args.len() == 2 {
+                    if let (Expr::Path { segments: rseg, .. }, Some(axis_iv)) = (
+                        &args[0].expr,
+                        eval_expr_interval_inner(&args[1].expr, env, ctx),
+                    ) {
+                        if rseg.len() == 1 && (axis_iv.lo - axis_iv.hi).abs() < 1e-9 {
+                            let key = if (axis_iv.lo - 0.0).abs() < 1e-9 {
+                                format!("__grid_r__{}", rseg[0])
+                            } else {
+                                format!("__grid_c__{}", rseg[0])
+                            };
+                            if let Some(iv) = env.get(&key).copied() {
+                                return Some(iv);
+                            }
+                        }
+                    }
+                }
                 if name == "old" && args.len() == 1 {
                     let mut old_env = env.clone();
                     for (k, &v) in env {
@@ -2437,11 +2604,50 @@ fn eval_expr_interval_inner(
                             .sub(Interval::point(1.0)),
                     );
                 }
+                if matches!(name.as_str(), "low" | "high")
+                    && type_args.len() == 1
+                    && args.is_empty()
+                {
+                    let is_low = name == "low";
+                    if let TypeArg::Type(te) = &type_args[0] {
+                        if let Some(c) = ctx {
+                            if let Some((lo, hi)) = c.resolve_type_range(te) {
+                                return Some(Interval::point(if is_low { lo } else { hi }));
+                            }
+                        }
+                    }
+                }
                 if matches!(name.as_str(), "low" | "high") && args.len() == 1 {
                     let is_low = name == "low";
                     match &args[0].expr {
+                        Expr::Index {
+                            receiver: irecv,
+                            index: iidx,
+                            ..
+                        } if matches!(
+                            irecv.as_ref(),
+                            Expr::Path { segments, .. } if segments.len() == 1 && segments[0] == "Fin"
+                        ) =>
+                        {
+                            if let Some(niv) = eval_expr_interval_inner(iidx, env, ctx) {
+                                if (niv.lo - niv.hi).abs() < 1e-9 && niv.lo >= 1.0 {
+                                    return Some(Interval::point(if is_low {
+                                        0.0
+                                    } else {
+                                        niv.hi - 1.0
+                                    }));
+                                }
+                            }
+                        }
                         Expr::Path { segments: tseg, .. } if tseg.len() == 1 => {
                             let tname = &tseg[0];
+                            if tname == "char" {
+                                return Some(Interval::point(if is_low {
+                                    0.0
+                                } else {
+                                    0x10FFFF as f64
+                                }));
+                            }
                             if let Some(c) = ctx {
                                 if let Some(vs) = c.unit_enums.get(tname) {
                                     if !vs.is_empty() {
@@ -2502,9 +2708,28 @@ fn eval_expr_interval_inner(
                             return Some(Interval::point(value.len() as f64));
                         }
                         Expr::Path { segments: aseg, .. } if aseg.len() == 1 => {
+                            if let Some(iv) = env.get(&format!("__bvec_len__{}", aseg[0])).copied()
+                            {
+                                return Some(iv);
+                            }
                             if let Some(iv) = env.get(&format!("__arr_len__{}", aseg[0])).copied() {
                                 return Some(iv);
                             }
+                        }
+                        Expr::Slice {
+                            start,
+                            end,
+                            inclusive,
+                            ..
+                        } => {
+                            let s_iv = eval_expr_interval_inner(start, env, ctx)?;
+                            let e_iv = eval_expr_interval_inner(end, env, ctx)?;
+                            let e_eff = if *inclusive {
+                                e_iv.add(Interval::point(1.0))
+                            } else {
+                                e_iv
+                            };
+                            return Some(e_eff.sub(s_iv));
                         }
                         _ => {}
                     }
@@ -2760,9 +2985,33 @@ fn check_expr_call_refinements(
     diagnostics: &mut Vec<Diagnostic>,
 ) {
     match expr {
-        Expr::Call { callee, args, .. } => {
+        Expr::Call {
+            callee,
+            type_args,
+            args,
+            ..
+        } => {
             if let Expr::Path { segments, .. } = callee.as_ref() {
                 let callee_name = segments.join(".");
+                if callee_name == "Fin" && type_args.len() == 1 && args.len() == 1 {
+                    if let Some(n) = ctx.eval_type_arg_const(&type_args[0]) {
+                        if n >= 1 {
+                            let hi = (n - 1) as f64;
+                            let arg_iv = eval_expr_interval_ctx(&args[0].expr, env, ctx)
+                                .unwrap_or_else(Interval::top);
+                            if arg_iv.lo < 0.0 || arg_iv.hi > hi {
+                                diagnostics.push(Diagnostic::error(
+                                    "E0503",
+                                    format!(
+                                        "dependent `Fin[{n}]` bounds violation: value interval `[{}, {}]` is not statically proven within `0..={hi}`",
+                                        arg_iv.lo, arg_iv.hi
+                                    ),
+                                    args[0].span,
+                                ));
+                            }
+                        }
+                    }
+                }
                 if let Some(pranges) = ctx.fn_param_ranges.get(&callee_name) {
                     for (idx, a) in args.iter().enumerate() {
                         if let Some(Some((lo, hi))) = pranges.get(idx) {
@@ -2848,6 +3097,27 @@ fn check_expr_call_refinements(
             for (_, fexpr) in fields {
                 check_expr_call_refinements(fexpr, env, ctx, diagnostics);
             }
+        }
+        Expr::Slice {
+            receiver,
+            start,
+            end,
+            ..
+        } => {
+            check_expr_call_refinements(receiver, env, ctx, diagnostics);
+            check_expr_call_refinements(start, env, ctx, diagnostics);
+            check_expr_call_refinements(end, env, ctx, diagnostics);
+        }
+        Expr::MultiIndex {
+            receiver, indices, ..
+        } => {
+            check_expr_call_refinements(receiver, env, ctx, diagnostics);
+            for idx in indices {
+                check_expr_call_refinements(idx, env, ctx, diagnostics);
+            }
+        }
+        Expr::DynamicField { receiver, .. } => {
+            check_expr_call_refinements(receiver, env, ctx, diagnostics);
         }
         _ => {}
     }
@@ -3067,6 +3337,15 @@ fn verify_refinement_stmts(
             }
             Stmt::IndexAssign { index, value, .. } => {
                 check_expr_call_refinements(index, env, ctx, diagnostics);
+                check_expr_call_refinements(value, env, ctx, diagnostics);
+            }
+            Stmt::MultiIndexAssign { indices, value, .. } => {
+                for idx in indices {
+                    check_expr_call_refinements(idx, env, ctx, diagnostics);
+                }
+                check_expr_call_refinements(value, env, ctx, diagnostics);
+            }
+            Stmt::DynamicFieldAssign { value, .. } => {
                 check_expr_call_refinements(value, env, ctx, diagnostics);
             }
             Stmt::While { cond, body, .. } => {
@@ -3445,6 +3724,8 @@ fn check_stmts_loop_invariants(
             | Stmt::ArrayLet { .. }
             | Stmt::BitLet { .. }
             | Stmt::IndexAssign { .. }
+            | Stmt::MultiIndexAssign { .. }
+            | Stmt::DynamicFieldAssign { .. }
             | Stmt::Match { .. } => return false,
         }
     }
@@ -3454,69 +3735,57 @@ fn check_stmts_loop_invariants(
 /// Integer type bit-width and exact signed/unsigned bounds for SPARK AoRTE overflow checks (`E0511`).
 #[derive(Debug, Clone, Copy)]
 struct IntTypeInfo {
-    name: &'static str,
     bits: u32,
+    signed: bool,
+    is_char: bool,
     min: i128,
     max: i128,
 }
 
-fn int_type_info(name: &str) -> Option<IntTypeInfo> {
-    match name {
-        "i8" => Some(IntTypeInfo {
-            name: "i8",
-            bits: 8,
-            min: i8::MIN as i128,
-            max: i8::MAX as i128,
-        }),
-        "i16" => Some(IntTypeInfo {
-            name: "i16",
-            bits: 16,
-            min: i16::MIN as i128,
-            max: i16::MAX as i128,
-        }),
-        "i32" => Some(IntTypeInfo {
-            name: "i32",
-            bits: 32,
-            min: i32::MIN as i128,
-            max: i32::MAX as i128,
-        }),
-        "i64" => Some(IntTypeInfo {
-            name: "i64",
-            bits: 64,
-            min: i64::MIN as i128,
-            max: i64::MAX as i128,
-        }),
-        "u8" => Some(IntTypeInfo {
-            name: "u8",
-            bits: 8,
-            min: 0,
-            max: u8::MAX as i128,
-        }),
-        "u16" => Some(IntTypeInfo {
-            name: "u16",
-            bits: 16,
-            min: 0,
-            max: u16::MAX as i128,
-        }),
-        "u32" => Some(IntTypeInfo {
-            name: "u32",
-            bits: 32,
-            min: 0,
-            max: u32::MAX as i128,
-        }),
-        "u64" | "usize" => Some(IntTypeInfo {
-            name: "u64",
-            bits: 64,
-            min: 0,
-            max: u64::MAX as i128,
-        }),
-        _ => None,
+impl IntTypeInfo {
+    fn display_name(self) -> String {
+        if self.is_char {
+            "char".to_string()
+        } else if self.signed {
+            format!("i{}", self.bits)
+        } else {
+            format!("u{}", self.bits)
+        }
     }
+}
+
+fn int_type_info(name: &str) -> Option<IntTypeInfo> {
+    if name == "char" {
+        return Some(IntTypeInfo {
+            bits: 21,
+            signed: false,
+            is_char: true,
+            min: 0,
+            max: 0x10FFFF,
+        });
+    }
+    let (signed, bits) = crate::checker::parse_arb_int_type(name)?;
+    let (min, max) = match (signed, bits) {
+        (false, 128) => (0, i128::MAX),
+        (true, 128) => (i128::MIN, i128::MAX),
+        (false, 64) => (0, u64::MAX as i128),
+        (true, 64) => (i64::MIN as i128, i64::MAX as i128),
+        (false, b) => (0, ((1u128 << b) - 1) as i128),
+        (true, b) => (-(1i128 << (b - 1)), (1i128 << (b - 1)) - 1),
+    };
+    Some(IntTypeInfo {
+        bits,
+        signed,
+        is_char: false,
+        min,
+        max,
+    })
 }
 
 fn infer_int_type(expr: &Expr, int_types: &BTreeMap<String, IntTypeInfo>) -> Option<IntTypeInfo> {
     match expr {
         Expr::Path { segments, .. } if segments.len() == 1 => int_types.get(&segments[0]).copied(),
+        Expr::CharLit { .. } => int_type_info("char"),
         Expr::UnaryNeg { inner, .. } => infer_int_type(inner, int_types),
         Expr::Binary { lhs, rhs, .. } => {
             infer_int_type(lhs, int_types).or_else(|| infer_int_type(rhs, int_types))
@@ -3530,6 +3799,7 @@ fn infer_int_type(expr: &Expr, int_types: &BTreeMap<String, IntTypeInfo>) -> Opt
 fn eval_const_i128(expr: &Expr) -> Option<i128> {
     match expr {
         Expr::IntLit { value, .. } => Some(*value as i128),
+        Expr::CharLit { value, .. } => Some(*value as i128),
         Expr::UnaryNeg { inner, .. } => eval_const_i128(inner)?.checked_neg(),
         Expr::Binary { op, lhs, rhs, .. } => {
             let l = eval_const_i128(lhs)?;
@@ -3561,7 +3831,9 @@ fn check_int_interval_overflow(
                 "E0511",
                 format!(
                     "SPARK AoRTE integer overflow: {context} evaluates to `{val}`, outside `{}` range [{}, {}]",
-                    info.name, info.min, info.max
+                    info.display_name(),
+                    info.min,
+                    info.max
                 ),
                 span,
             ));
@@ -3589,7 +3861,11 @@ fn check_int_interval_overflow(
                 "E0511",
                 format!(
                     "SPARK AoRTE integer overflow: {context} has interval [{}, {}], outside `{}` range [{}, {}]",
-                    iv.lo, iv.hi, info.name, info.min, info.max
+                    iv.lo,
+                    iv.hi,
+                    info.display_name(),
+                    info.min,
+                    info.max
                 ),
                 span,
             ));
@@ -3632,6 +3908,14 @@ fn verify_callsite_preconditions_and_bounds(
                 );
             }
         }
+        if p.ty.name == "Array" && p.ty.args.len() >= 2 {
+            if let Some(n) = ctx.eval_type_arg_const(&p.ty.args[1]) {
+                if n >= 0 {
+                    array_lens.insert(p.name.clone(), n as usize);
+                    env.insert(format!("__arr_len__{}", p.name), Interval::point(n as f64));
+                }
+            }
+        }
         if p.ty.name == "EnumArray" {
             if let Some(TypeArg::Type(k)) = p.ty.args.first() {
                 if let Some(vs) = ctx.unit_enums.get(&k.name) {
@@ -3642,6 +3926,43 @@ fn verify_callsite_preconditions_and_bounds(
                     );
                 }
             }
+        }
+        if p.ty.name == "Fin" && p.ty.args.len() == 1 {
+            if let Some(n) = ctx.eval_type_arg_const(&p.ty.args[0]) {
+                if n >= 1 {
+                    env.insert(
+                        format!("__enum_max__{}", p.name),
+                        Interval::point((n - 1) as f64),
+                    );
+                }
+            }
+        }
+        if let Some(cap) = ctx.extract_bvec_cap(&p.ty) {
+            env.insert(
+                format!("__bvec_cap__{}", p.name),
+                Interval::point(cap as f64),
+            );
+            env.insert(
+                format!("__bvec_len__{}", p.name),
+                Interval {
+                    lo: 0.0,
+                    hi: cap as f64,
+                },
+            );
+        }
+        if let Some((rows, cols)) = ctx.extract_grid_dims(&p.ty) {
+            env.insert(
+                format!("__grid_r__{}", p.name),
+                Interval::point(rows as f64),
+            );
+            env.insert(
+                format!("__grid_c__{}", p.name),
+                Interval::point(cols as f64),
+            );
+            env.insert(
+                format!("__arr_len__{}", p.name),
+                Interval::point((rows * cols) as f64),
+            );
         }
         if let Some((lo, hi)) = ctx.resolve_type_range(&p.ty) {
             env.insert(p.name.clone(), Interval { lo, hi });
@@ -3784,6 +4105,22 @@ fn check_stmts_precond_bounds(
                         format!("__arr_len__{name}"),
                         Interval::point(elements.len() as f64),
                     );
+                    if let Some(Expr::ArrayLit {
+                        elements: inner_cols,
+                        ..
+                    }) = elements.first()
+                    {
+                        if !elements.is_empty() && !inner_cols.is_empty() {
+                            env.insert(
+                                format!("__grid_r__{name}"),
+                                Interval::point(elements.len() as f64),
+                            );
+                            env.insert(
+                                format!("__grid_c__{name}"),
+                                Interval::point(inner_cols.len() as f64),
+                            );
+                        }
+                    }
                 } else if let Expr::EnumArrayLit { entries, .. } = init.as_ref() {
                     array_lens.insert(name.clone(), entries.len());
                     env.insert(
@@ -3795,14 +4132,138 @@ fn check_stmts_precond_bounds(
                         format!("__arr_len__{name}"),
                         Interval::point(value.len() as f64),
                     );
+                } else if let Expr::Slice {
+                    start,
+                    end,
+                    inclusive,
+                    ..
+                } = init.as_ref()
+                {
+                    if let (Some(s_iv), Some(e_iv)) = (
+                        eval_expr_interval_ctx(start, env, ctx),
+                        eval_expr_interval_ctx(end, env, ctx),
+                    ) {
+                        let e_eff = if *inclusive {
+                            e_iv.add(Interval::point(1.0))
+                        } else {
+                            e_iv
+                        };
+                        let len_iv = e_eff.sub(s_iv);
+                        env.insert(format!("__arr_len__{name}"), len_iv);
+                        if (len_iv.lo - len_iv.hi).abs() < 1e-9 && len_iv.lo >= 0.0 {
+                            array_lens.insert(name.clone(), len_iv.lo.round() as usize);
+                        }
+                    }
                 } else if let Some(iv) = eval_expr_interval_ctx(init, env, ctx) {
                     env.insert(name.clone(), iv);
                 }
+                // Track `BoundedVec[T, Cap]` capacity & exact length, and `Grid[T, Rows, Cols]` dimensions
+                let mut bvec_cap_init: Option<(usize, usize)> = None;
+                if let Expr::Call {
+                    callee,
+                    type_args,
+                    args,
+                    ..
+                } = init.as_ref()
+                {
+                    if let Expr::Path { segments, .. } = callee.as_ref() {
+                        if segments.len() == 1
+                            && segments[0] == "BoundedVec"
+                            && type_args.len() == 2
+                        {
+                            if let Some(c) = ctx.eval_type_arg_const(&type_args[1]) {
+                                if c >= 1 {
+                                    let ilen = match args.first().map(|a| &a.expr) {
+                                        Some(Expr::ArrayLit { elements, .. }) => elements.len(),
+                                        _ => 0,
+                                    };
+                                    bvec_cap_init = Some((c as usize, ilen));
+                                }
+                            }
+                        } else if segments.len() == 1
+                            && matches!(segments[0].as_str(), "Grid" | "Matrix")
+                            && type_args.len() == 3
+                        {
+                            if let (Some(r), Some(c)) = (
+                                ctx.eval_type_arg_const(&type_args[1]),
+                                ctx.eval_type_arg_const(&type_args[2]),
+                            ) {
+                                if r >= 1 && c >= 1 {
+                                    env.insert(
+                                        format!("__grid_r__{name}"),
+                                        Interval::point(r as f64),
+                                    );
+                                    env.insert(
+                                        format!("__grid_c__{name}"),
+                                        Interval::point(c as f64),
+                                    );
+                                    env.insert(
+                                        format!("__arr_len__{name}"),
+                                        Interval::point((r * c) as f64),
+                                    );
+                                }
+                            }
+                        }
+                    }
+                }
+                if bvec_cap_init.is_none() {
+                    if let Some(t) = ty.as_deref() {
+                        if let Some(c) = ctx.extract_bvec_cap(t) {
+                            bvec_cap_init = Some((c, 0));
+                        }
+                        if let Some((r, c)) = ctx.extract_grid_dims(t) {
+                            env.insert(format!("__grid_r__{name}"), Interval::point(r as f64));
+                            env.insert(format!("__grid_c__{name}"), Interval::point(c as f64));
+                            env.insert(
+                                format!("__arr_len__{name}"),
+                                Interval::point((r * c) as f64),
+                            );
+                        }
+                    }
+                }
+                if let Some((cap, ilen)) = bvec_cap_init {
+                    env.insert(format!("__bvec_cap__{name}"), Interval::point(cap as f64));
+                    env.insert(format!("__bvec_len__{name}"), Interval::point(ilen as f64));
+                }
+                // Decrement BoundedVec length on `let x := v.pop()`
+                if let Expr::MethodCall {
+                    receiver,
+                    method,
+                    args,
+                    ..
+                } = init.as_ref()
+                {
+                    if method == "pop" && args.is_empty() {
+                        if let Expr::Path { segments, .. } = receiver.as_ref() {
+                            if segments.len() == 1 {
+                                let lkey = format!("__bvec_len__{}", segments[0]);
+                                if let Some(cur) = env.get(&lkey).copied() {
+                                    env.insert(
+                                        lkey,
+                                        Interval {
+                                            lo: (cur.lo - 1.0).max(0.0),
+                                            hi: (cur.hi - 1.0).max(0.0),
+                                        },
+                                    );
+                                }
+                            }
+                        }
+                    }
+                }
                 if let Some(emax) = ty
                     .as_deref()
-                    .and_then(|t| ctx.unit_enums.get(&t.name))
-                    .filter(|vs| !vs.is_empty())
-                    .map(|vs| (vs.len() - 1) as f64)
+                    .and_then(|t| {
+                        if t.name == "Fin" && t.args.len() == 1 {
+                            ctx.eval_type_arg_const(&t.args[0])
+                                .filter(|&n| n >= 1)
+                                .map(|n| (n - 1) as f64)
+                        } else {
+                            ctx.unit_enums
+                                .get(&t.name)
+                                .filter(|vs| !vs.is_empty())
+                                .map(|vs| (vs.len() - 1) as f64)
+                        }
+                    })
                     .or_else(|| infer_expr_unit_enum_max(init, env, ctx))
                 {
                     env.insert(format!("__enum_max__{name}"), Interval::point(emax));
@@ -3910,6 +4371,46 @@ fn check_stmts_precond_bounds(
                 );
                 check_array_bounds(target, index, *span, env, array_lens, ctx, diagnostics);
             }
+            Stmt::MultiIndexAssign {
+                target,
+                indices,
+                value,
+                span,
+                ..
+            } => {
+                for idx in indices {
+                    check_expr_precond_bounds(
+                        idx,
+                        env,
+                        array_lens,
+                        float_vars,
+                        int_types,
+                        ctx,
+                        diagnostics,
+                    );
+                }
+                check_expr_precond_bounds(
+                    value,
+                    env,
+                    array_lens,
+                    float_vars,
+                    int_types,
+                    ctx,
+                    diagnostics,
+                );
+                check_grid_bounds(target, indices, *span, env, ctx, diagnostics);
+            }
+            Stmt::DynamicFieldAssign { value, .. } => {
+                check_expr_precond_bounds(
+                    value,
+                    env,
+                    array_lens,
+                    float_vars,
+                    int_types,
+                    ctx,
+                    diagnostics,
+                );
+            }
             Stmt::Expr { expr: v, span } => {
                 check_expr_precond_bounds(
                     v,
@@ -3920,6 +4421,56 @@ fn check_stmts_precond_bounds(
                     ctx,
                     diagnostics,
                 );
+                if let Expr::MethodCall {
+                    receiver,
+                    method,
+                    args,
+                    ..
+                } = v.as_ref()
+                {
+                    if let Expr::Path { segments, .. } = receiver.as_ref() {
+                        if segments.len() == 1 {
+                            let bname = &segments[0];
+                            let ckey = format!("__bvec_cap__{bname}");
+                            let lkey = format!("__bvec_len__{bname}");
+                            if let Some(cap_iv) = env.get(&ckey).copied() {
+                                let cur = env.get(&lkey).copied().unwrap_or(Interval {
+                                    lo: 0.0,
+                                    hi: cap_iv.hi,
+                                });
+                                if method == "push" && args.len() == 1 {
+                                    if cur.hi >= cap_iv.hi {
+                                        diagnostics.push(Diagnostic::error(
+                                            "E0522",
+                                            format!(
+                                                "static `BoundedVec` capacity overflow: `{bname}.push(...)` on capacity `{}` with length interval [{}, {}]",
+                                                cap_iv.hi as usize, cur.lo, cur.hi
+                                            ),
+                                            *span,
+                                        ));
+                                    }
+                                    env.insert(
+                                        lkey,
+                                        Interval {
+                                            lo: (cur.lo + 1.0).min(cap_iv.hi),
+                                            hi: (cur.hi + 1.0).min(cap_iv.hi),
+                                        },
+                                    );
+                                } else if method == "pop" && args.is_empty() {
+                                    env.insert(
+                                        lkey,
+                                        Interval {
+                                            lo: (cur.lo - 1.0).max(0.0),
+                                            hi: (cur.hi - 1.0).max(0.0),
+                                        },
+                                    );
+                                } else if method == "clear" && args.is_empty() {
+                                    env.insert(lkey, Interval::point(0.0));
+                                }
+                            }
+                        }
+                    }
+                }
                 widen_expr_inout_mutations(v, env, ctx);
                 if let Expr::Call { callee, args, .. } = v.as_ref() {
                     if let Expr::Path { segments, .. } = callee.as_ref() {
@@ -4318,6 +4869,27 @@ fn widen_expr_inout_mutations(
             widen_expr_inout_mutations(then_expr, env, ctx);
             widen_expr_inout_mutations(else_expr, env, ctx);
         }
+        Expr::Slice {
+            receiver,
+            start,
+            end,
+            ..
+        } => {
+            widen_expr_inout_mutations(receiver, env, ctx);
+            widen_expr_inout_mutations(start, env, ctx);
+            widen_expr_inout_mutations(end, env, ctx);
+        }
+        Expr::MultiIndex {
+            receiver, indices, ..
+        } => {
+            widen_expr_inout_mutations(receiver, env, ctx);
+            for idx in indices {
+                widen_expr_inout_mutations(idx, env, ctx);
+            }
+        }
+        Expr::DynamicField { receiver, .. } => {
+            widen_expr_inout_mutations(receiver, env, ctx);
+        }
         _ => {}
     }
 }
@@ -4344,10 +4916,28 @@ fn widen_loop_mutated(stmts: &[Stmt], env: &mut BTreeMap<String, Interval>) {
                         }
                     }
                 }
-                Expr::MethodCall { receiver, args, .. } => {
+                Expr::MethodCall {
+                    receiver,
+                    method,
+                    args,
+                    ..
+                } => {
                     if let Expr::Path { segments, .. } = receiver.as_ref() {
                         if !segments.is_empty() {
                             env.insert(segments[0].clone(), top);
+                            if matches!(method.as_str(), "push" | "pop" | "clear") {
+                                if let Some(cap_iv) =
+                                    env.get(&format!("__bvec_cap__{}", segments[0])).copied()
+                                {
+                                    env.insert(
+                                        format!("__bvec_len__{}", segments[0]),
+                                        Interval {
+                                            lo: 0.0,
+                                            hi: cap_iv.hi,
+                                        },
+                                    );
+                                }
+                            }
                         }
                     }
                     for a in args {
@@ -4392,21 +4982,81 @@ fn check_array_bounds(
     ctx: &RefinementCtx,
     diagnostics: &mut Vec<Diagnostic>,
 ) {
-    let Some(&len) = array_lens.get(arr_name) else {
-        return;
-    };
     let Some(iv) = eval_expr_interval_ctx(index, env, ctx) else {
         return;
     };
-    if iv.hi < 0.0 || iv.lo >= (len as f64) {
-        diagnostics.push(Diagnostic::error(
-            "E0508",
-            format!(
-                "static array bounds violation: `{arr_name}` has length {len}, but index interval [{}, {}] is out of bounds",
-                iv.lo, iv.hi
-            ),
-            span,
-        ));
+    if let Some(&len) = array_lens.get(arr_name) {
+        if iv.hi < 0.0 || iv.lo >= (len as f64) {
+            diagnostics.push(Diagnostic::error(
+                "E0508",
+                format!(
+                    "static array bounds violation: `{arr_name}` has length {len}, but index interval [{}, {}] is out of bounds",
+                    iv.lo, iv.hi
+                ),
+                span,
+            ));
+        }
+        return;
+    }
+    if let Some(len_iv) = env
+        .get(&format!("__bvec_len__{arr_name}"))
+        .or_else(|| env.get(&format!("__arr_len__{arr_name}")))
+        .copied()
+    {
+        if len_iv.hi.is_finite() && (iv.hi < 0.0 || iv.lo >= len_iv.hi) {
+            diagnostics.push(Diagnostic::error(
+                "E0508",
+                format!(
+                    "static bounds violation: `{arr_name}` has length interval [{}, {}], but index interval [{}, {}] is out of bounds",
+                    len_iv.lo, len_iv.hi, iv.lo, iv.hi
+                ),
+                span,
+            ));
+        }
+    }
+}
+
+fn check_grid_bounds(
+    grid_name: &str,
+    indices: &[Expr],
+    span: Span,
+    env: &BTreeMap<String, Interval>,
+    ctx: &RefinementCtx,
+    diagnostics: &mut Vec<Diagnostic>,
+) {
+    if indices.len() != 2 {
+        return;
+    }
+    let (Some(r_lim), Some(c_lim)) = (
+        env.get(&format!("__grid_r__{grid_name}")).copied(),
+        env.get(&format!("__grid_c__{grid_name}")).copied(),
+    ) else {
+        return;
+    };
+    if let Some(r_iv) = eval_expr_interval_ctx(&indices[0], env, ctx) {
+        if r_lim.hi.is_finite() && (r_iv.hi < 0.0 || r_iv.lo >= r_lim.hi) {
+            diagnostics.push(Diagnostic::error(
+                "E0508",
+                format!(
+                    "static 2D grid row bounds violation: `{grid_name}` has {} rows, but row index interval [{}, {}] is out of bounds",
+                    r_lim.hi as usize, r_iv.lo, r_iv.hi
+                ),
+                span,
+            ));
+            return;
+        }
+    }
+    if let Some(c_iv) = eval_expr_interval_ctx(&indices[1], env, ctx) {
+        if c_lim.hi.is_finite() && (c_iv.hi < 0.0 || c_iv.lo >= c_lim.hi) {
+            diagnostics.push(Diagnostic::error(
+                "E0508",
+                format!(
+                    "static 2D grid column bounds violation: `{grid_name}` has {} cols, but column index interval [{}, {}] is out of bounds",
+                    c_lim.hi as usize, c_iv.lo, c_iv.hi
+                ),
+                span,
+            ));
+        }
     }
 }
 
@@ -4517,6 +5167,29 @@ fn check_expr_precond_bounds(
                     ctx,
                     diagnostics,
                 );
+            }
+            if method == "pop" && args.is_empty() {
+                if let Expr::Path { segments, .. } = receiver.as_ref() {
+                    if segments.len() == 1 {
+                        let bname = &segments[0];
+                        if env.contains_key(&format!("__bvec_cap__{bname}")) {
+                            let cur = env
+                                .get(&format!("__bvec_len__{bname}"))
+                                .copied()
+                                .unwrap_or(Interval::point(0.0));
+                            if cur.lo < 1.0 {
+                                diagnostics.push(Diagnostic::error(
+                                    "E0522",
+                                    format!(
+                                        "static `BoundedVec` underflow: `{bname}.pop()` is not statically proven non-empty (length interval [{}, {}])",
+                                        cur.lo, cur.hi
+                                    ),
+                                    *span,
+                                ));
+                            }
+                        }
+                    }
+                }
             }
             if let Some((pnames, reqs)) = ctx.fn_requires.get(method) {
                 let mut cenv: BTreeMap<String, Interval> = BTreeMap::new();
@@ -4649,7 +5322,7 @@ fn check_expr_precond_bounds(
                                                 "E0511",
                                                 format!(
                                                     "SPARK AoRTE integer overflow: signed `{}` division `MIN / -1` overflows",
-                                                    info.name
+                                                    info.display_name()
                                                 ),
                                                 *span,
                                             ));
@@ -4717,7 +5390,8 @@ fn check_expr_precond_bounds(
                                 "E0511",
                                 format!(
                                     "SPARK AoRTE integer overflow: negation of `{}` minimum value `{}` overflows",
-                                    info.name, info.min
+                                    info.display_name(),
+                                    info.min
                                 ),
                                 *span,
                             ));
@@ -4728,7 +5402,9 @@ fn check_expr_precond_bounds(
                                 "E0511",
                                 format!(
                                     "SPARK AoRTE integer underflow: negation of positive unsigned `{}` value (interval [{}, {}])",
-                                    info.name, iv.lo, iv.hi
+                                    info.display_name(),
+                                    iv.lo,
+                                    iv.hi
                                 ),
                                 *span,
                             ));
@@ -4790,6 +5466,145 @@ fn check_expr_precond_bounds(
                     diagnostics,
                 );
             }
+        }
+        Expr::Slice {
+            receiver,
+            start,
+            end,
+            inclusive,
+            span,
+        } => {
+            check_expr_precond_bounds(
+                receiver,
+                env,
+                array_lens,
+                float_vars,
+                int_types,
+                ctx,
+                diagnostics,
+            );
+            check_expr_precond_bounds(
+                start,
+                env,
+                array_lens,
+                float_vars,
+                int_types,
+                ctx,
+                diagnostics,
+            );
+            check_expr_precond_bounds(
+                end,
+                env,
+                array_lens,
+                float_vars,
+                int_types,
+                ctx,
+                diagnostics,
+            );
+            let recv_len_hi = match receiver.as_ref() {
+                Expr::ArrayLit { elements, .. } => Some(elements.len() as f64),
+                Expr::EnumArrayLit { entries, .. } => Some(entries.len() as f64),
+                Expr::Path { segments, .. } if segments.len() == 1 => array_lens
+                    .get(&segments[0])
+                    .map(|&n| n as f64)
+                    .or_else(|| {
+                        env.get(&format!("__bvec_len__{}", segments[0]))
+                            .map(|iv| iv.hi)
+                    })
+                    .or_else(|| {
+                        env.get(&format!("__arr_len__{}", segments[0]))
+                            .map(|iv| iv.hi)
+                    }),
+                _ => None,
+            };
+            let s_iv = eval_expr_interval_ctx(start, env, ctx);
+            let e_iv = eval_expr_interval_ctx(end, env, ctx).map(|iv| {
+                if *inclusive {
+                    iv.add(Interval::point(1.0))
+                } else {
+                    iv
+                }
+            });
+            if let Some(s) = s_iv {
+                if s.hi < 0.0 {
+                    diagnostics.push(Diagnostic::error(
+                        "E0508",
+                        format!(
+                            "static slice bounds violation: start index interval [{}, {}] is negative",
+                            s.lo, s.hi
+                        ),
+                        *span,
+                    ));
+                    return;
+                }
+            }
+            if let (Some(s), Some(e)) = (s_iv, e_iv) {
+                if s.lo > e.hi {
+                    diagnostics.push(Diagnostic::error(
+                        "E0508",
+                        format!(
+                            "static slice bounds violation: inverted slice range start [{}, {}] > end [{}, {}]",
+                            s.lo, s.hi, e.lo, e.hi
+                        ),
+                        *span,
+                    ));
+                    return;
+                }
+            }
+            if let (Some(e), Some(rlen)) = (e_iv, recv_len_hi) {
+                if rlen.is_finite() && e.lo > rlen {
+                    diagnostics.push(Diagnostic::error(
+                        "E0508",
+                        format!(
+                            "static slice bounds violation: slice end interval [{}, {}] exceeds receiver length `{}`",
+                            e.lo, e.hi, rlen as usize
+                        ),
+                        *span,
+                    ));
+                }
+            }
+        }
+        Expr::MultiIndex {
+            receiver,
+            indices,
+            span,
+        } => {
+            check_expr_precond_bounds(
+                receiver,
+                env,
+                array_lens,
+                float_vars,
+                int_types,
+                ctx,
+                diagnostics,
+            );
+            for idx in indices {
+                check_expr_precond_bounds(
+                    idx,
+                    env,
+                    array_lens,
+                    float_vars,
+                    int_types,
+                    ctx,
+                    diagnostics,
+                );
+            }
+            if let Expr::Path { segments, .. } = receiver.as_ref() {
+                if segments.len() == 1 {
+                    check_grid_bounds(&segments[0], indices, *span, env, ctx, diagnostics);
+                }
+            }
+        }
+        Expr::DynamicField { receiver, .. } => {
+            check_expr_precond_bounds(
+                receiver,
+                env,
+                array_lens,
+                float_vars,
+                int_types,
+                ctx,
+                diagnostics,
+            );
         }
         _ => {}
     }
@@ -4928,6 +5743,27 @@ fn collect_expr_flow(
                 collect_expr_flow(e, var_deps, out);
             }
         }
+        Expr::Slice {
+            receiver,
+            start,
+            end,
+            ..
+        } => {
+            collect_expr_flow(receiver, var_deps, out);
+            collect_expr_flow(start, var_deps, out);
+            collect_expr_flow(end, var_deps, out);
+        }
+        Expr::MultiIndex {
+            receiver, indices, ..
+        } => {
+            collect_expr_flow(receiver, var_deps, out);
+            for idx in indices {
+                collect_expr_flow(idx, var_deps, out);
+            }
+        }
+        Expr::DynamicField { receiver, .. } => {
+            collect_expr_flow(receiver, var_deps, out);
+        }
         _ => {}
     }
 }
@@ -4973,6 +5809,24 @@ fn collect_stmt_flow(
             } => {
                 let mut d = pc_deps.clone();
                 collect_expr_flow(index, var_deps, &mut d);
+                collect_expr_flow(value, var_deps, &mut d);
+                var_deps.entry(target.clone()).or_default().extend(d);
+            }
+            Stmt::MultiIndexAssign {
+                target,
+                indices,
+                value,
+                ..
+            } => {
+                let mut d = pc_deps.clone();
+                for idx in indices {
+                    collect_expr_flow(idx, var_deps, &mut d);
+                }
+                collect_expr_flow(value, var_deps, &mut d);
+                var_deps.entry(target.clone()).or_default().extend(d);
+            }
+            Stmt::DynamicFieldAssign { target, value, .. } => {
+                let mut d = pc_deps.clone();
                 collect_expr_flow(value, var_deps, &mut d);
                 var_deps.entry(target.clone()).or_default().extend(d);
             }
@@ -5102,6 +5956,7 @@ pub fn export_fn_contract_smtlib2(f: &FnDecl) -> String {
 fn expr_to_smtlib2(e: &Expr) -> Option<String> {
     match e {
         Expr::IntLit { value, .. } => Some(format!("{value}.0")),
+        Expr::CharLit { value, .. } => Some(format!("{value}.0")),
         Expr::FloatLit { value, .. } => Some(format!("{value}")),
         Expr::BoolLit { value, .. } => Some(if *value { "true" } else { "false" }.to_string()),
         Expr::Path { segments, .. } if segments.len() == 1 => Some(segments[0].clone()),
@@ -5171,21 +6026,58 @@ fn infer_expr_unit_enum_max(
             .get(&segments[0])
             .filter(|vs| !vs.is_empty())
             .map(|vs| (vs.len() - 1) as f64),
-        Expr::Call { callee, args, .. } if args.len() == 1 => {
+        Expr::Call {
+            callee,
+            type_args,
+            args,
+            ..
+        } if args.len() == 1 => {
             let Expr::Path { segments, .. } = callee.as_ref() else {
                 return None;
             };
+            if segments.len() == 2 && segments[0] == "Fin" && segments[1] == "of_mod" {
+                if let Some(ta) = type_args.first() {
+                    if let Some(n) = ctx.eval_type_arg_const(ta) {
+                        if n >= 1 {
+                            return Some((n - 1) as f64);
+                        }
+                    }
+                }
+            }
             if segments.len() != 1 {
                 return None;
             }
             match segments[0].as_str() {
+                "Fin" => type_args
+                    .first()
+                    .and_then(|ta| ctx.eval_type_arg_const(ta))
+                    .filter(|&n| n >= 1)
+                    .map(|n| (n - 1) as f64),
                 "succ" | "pred" => infer_expr_unit_enum_max(&args[0].expr, env, ctx),
                 "low" | "high" => match &args[0].expr {
-                    Expr::Path { segments: tseg, .. } if tseg.len() == 1 => ctx
-                        .unit_enums
-                        .get(&tseg[0])
-                        .filter(|vs| !vs.is_empty())
-                        .map(|vs| (vs.len() - 1) as f64),
+                    Expr::Index {
+                        receiver: irecv,
+                        index: iidx,
+                        ..
+                    } if matches!(
+                        irecv.as_ref(),
+                        Expr::Path { segments, .. } if segments.len() == 1 && segments[0] == "Fin"
+                    ) =>
+                    {
+                        eval_expr_interval_ctx(iidx, env, ctx)
+                            .filter(|iv| (iv.lo - iv.hi).abs() < 1e-9 && iv.lo >= 1.0)
+                            .map(|iv| iv.hi - 1.0)
+                    }
+                    Expr::Path { segments: tseg, .. } if tseg.len() == 1 => {
+                        if tseg[0] == "char" {
+                            Some(0x10FFFF as f64)
+                        } else {
+                            ctx.unit_enums
+                                .get(&tseg[0])
+                                .filter(|vs| !vs.is_empty())
+                                .map(|vs| (vs.len() - 1) as f64)
+                        }
+                    }
                     _ => None,
                 },
                 _ => None,
@@ -5364,7 +6256,7 @@ fn check_ordinal_succ_pred_bounds(
                     "E0521",
                     format!(
                         "ordinal AoRTE overflow: `succ(...)` on `{}` is not proven `< {}` (interval {:?})",
-                        info.name,
+                        info.display_name(),
                         info.max,
                         iv.map(|v| (v.lo, v.hi))
                     ),
@@ -5379,7 +6271,7 @@ fn check_ordinal_succ_pred_bounds(
                     "E0521",
                     format!(
                         "ordinal AoRTE underflow: `pred(...)` on `{}` is not proven `> {}` (interval {:?})",
-                        info.name,
+                        info.display_name(),
                         info.min,
                         iv.map(|v| (v.lo, v.hi))
                     ),

@@ -67,13 +67,27 @@ fn net_brace_delta(line: &str) -> i32 {
         if !in_str && i + 1 < bytes.len() && bytes[i] == b'/' && bytes[i + 1] == b'/' {
             break;
         }
-        // Skip character literals (`'{'`, `'\''`, `'\n'`) without confusing `'label:` loop labels
+        // Skip character literals (`'{'`, `'\''`, `'\n'`, `'\x7B'`, `'\u{03BB}'`, `'λ'`) without confusing `'label:` loop labels
         if !in_str && bytes[i] == b'\'' {
-            if i + 2 < bytes.len() && bytes[i + 1] != b'\\' && bytes[i + 2] == b'\'' {
-                i += 3;
-                continue;
-            } else if i + 3 < bytes.len() && bytes[i + 1] == b'\\' && bytes[i + 3] == b'\'' {
-                i += 4;
+            let mut end_q = None;
+            let limit = (i + 12).min(bytes.len());
+            let mut j = i + 1;
+            while j < limit {
+                if bytes[j] == b'\\' {
+                    j += 2;
+                    continue;
+                }
+                if bytes[j] == b'\'' {
+                    end_q = Some(j);
+                    break;
+                }
+                if bytes[j].is_ascii_whitespace() || bytes[j] == b':' {
+                    break;
+                }
+                j += 1;
+            }
+            if let Some(eq) = end_q {
+                i = eq + 1;
                 continue;
             }
         }

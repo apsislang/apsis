@@ -309,6 +309,15 @@ impl Monomorphizer {
                 self.rewrite_expr(index);
                 self.rewrite_expr(value);
             }
+            Stmt::MultiIndexAssign { indices, value, .. } => {
+                for idx in indices {
+                    self.rewrite_expr(idx);
+                }
+                self.rewrite_expr(value);
+            }
+            Stmt::DynamicFieldAssign { value, .. } => {
+                self.rewrite_expr(value);
+            }
             Stmt::If {
                 cond,
                 then_body,
@@ -479,12 +488,32 @@ impl Monomorphizer {
                     self.rewrite_expr(&mut a.expr);
                 }
             }
-            Expr::FieldAccess { receiver, .. } => self.rewrite_expr(receiver),
+            Expr::FieldAccess { receiver, .. } | Expr::DynamicField { receiver, .. } => {
+                self.rewrite_expr(receiver)
+            }
             Expr::Index {
                 receiver, index, ..
             } => {
                 self.rewrite_expr(receiver);
                 self.rewrite_expr(index);
+            }
+            Expr::MultiIndex {
+                receiver, indices, ..
+            } => {
+                self.rewrite_expr(receiver);
+                for idx in indices {
+                    self.rewrite_expr(idx);
+                }
+            }
+            Expr::Slice {
+                receiver,
+                start,
+                end,
+                ..
+            } => {
+                self.rewrite_expr(receiver);
+                self.rewrite_expr(start);
+                self.rewrite_expr(end);
             }
             Expr::Binary { lhs, rhs, .. } => {
                 self.rewrite_expr(lhs);
@@ -597,6 +626,15 @@ fn subst_stmt(stmt: &mut Stmt, subst: &BTreeMap<String, TypeExpr>) {
         Stmt::Assign { value, .. } => subst_expr(value, subst),
         Stmt::IndexAssign { index, value, .. } => {
             subst_expr(index, subst);
+            subst_expr(value, subst);
+        }
+        Stmt::MultiIndexAssign { indices, value, .. } => {
+            for idx in indices {
+                subst_expr(idx, subst);
+            }
+            subst_expr(value, subst);
+        }
+        Stmt::DynamicFieldAssign { value, .. } => {
             subst_expr(value, subst);
         }
         Stmt::If {
@@ -754,12 +792,32 @@ fn subst_expr(expr: &mut Expr, subst: &BTreeMap<String, TypeExpr>) {
                 subst_expr(&mut a.expr, subst);
             }
         }
-        Expr::FieldAccess { receiver, .. } => subst_expr(receiver, subst),
+        Expr::FieldAccess { receiver, .. } | Expr::DynamicField { receiver, .. } => {
+            subst_expr(receiver, subst)
+        }
         Expr::Index {
             receiver, index, ..
         } => {
             subst_expr(receiver, subst);
             subst_expr(index, subst);
+        }
+        Expr::MultiIndex {
+            receiver, indices, ..
+        } => {
+            subst_expr(receiver, subst);
+            for idx in indices {
+                subst_expr(idx, subst);
+            }
+        }
+        Expr::Slice {
+            receiver,
+            start,
+            end,
+            ..
+        } => {
+            subst_expr(receiver, subst);
+            subst_expr(start, subst);
+            subst_expr(end, subst);
         }
         Expr::Binary { lhs, rhs, .. } => {
             subst_expr(lhs, subst);

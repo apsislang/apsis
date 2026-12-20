@@ -1,0 +1,279 @@
+// 68_twelve_types_and_features.apsis — Twelve scalar, zero-heap compound, and verification features:
+// Category 1 (Primitive & Scalar Types):
+//   1. Arbitrary bit-width integers (`u1..=u64`, `i1..=i64`), `isize`, and `u128`/`i128` (`@layout`, sub-word `+%`)
+//   2. First-class `char` (Unicode scalar value) & `never` (`!`) uninhabited bottom type
+//   3. Deterministic fixed-point `Fixed[Bits, Frac]` (Q16.16 integer ALU arithmetic, zero runtime FPU ops)
+//   4. Native `Complex[T]` (with `4i` imaginary literal) & 4D `Quaternion[T]` (Hamilton product + `.rotate_vec3`)
+// Category 2 (Zero-Heap Compound & Structural Types):
+//   5. Zero-copy range slices (`Slice[T]` / `arr[lo..hi]`, `arr[lo..=hi]`, `$`) + fused Clojure transducers
+//   6. Stack-inline `BoundedVec[T, Cap]` with `apsis-smt` static capacity & underflow verification (`E0522`)
+//   7. Dependent finite index `Fin[N]` with subtyping (`Fin[M] -> Fin[N]`) and zero-check array indexing
+//   8. Explicit `Simd[T, Lanes]` vector register type + `.xyzw` / `.rgba` lane swizzles, `.dot`, `.reduce_*`
+// Category 3 (Ergonomic & Verification Features):
+//   9. Chained comparisons (`0 <= x < n`) & range / negated membership (`x in lo..=hi`, `x !in set`)
+//  10. Linear typestate machines (`~PropValve[Closed] -> ~PropValve[Armed] -> ~PropValve[Fired]`, `E0431`)
+//  11. Multi-dimensional indexing (`Grid[T, Rows, Cols]`, `grid[r, c] = val`, per-axis `$`, nested 2D arrays)
+//  12. Compile-time struct field introspection (`static for f in fields_of(T)`, `pkt.(f)`, `f.index`, `field_count(T)`)
+
+@layout(bits: 32)
+type CanHeader = {
+    prio:   u3  @ 0..3,
+    msg_id: u11 @ 3..14,
+    dlc:    u4  @ 14..18,
+}
+
+enum FaultBit {
+    OverTemp,
+    UnderVolt,
+    Watchdog,
+}
+
+type Closed = { tag: i64 }
+type Armed = { tag: i64 }
+type Fired = { tag: i64 }
+
+linear type PropValve[State] = {
+    pressure_bar: i64,
+    seq:          i64,
+}
+
+type TelemetryFrame = {
+    roll:  i64,
+    pitch: i64,
+    yaw:   i64,
+}
+
+fn diverge_forever() -> never {
+    while true {}
+}
+
+fn classify_glyph(c: char) -> i64 {
+    match c {
+        '0'..='9' => { return 1 }
+        'a'..='z' => { return 2 }
+        'A'..='Z' => { return 3 }
+        '\u{03BB}' => { return 4 }
+        _ => { return 0 }
+    }
+}
+
+fn eval_category_1_scalars() -> i64 {
+    // 1. Arbitrary bit-width integers (`u3`, `u4`, `u5`, `u11`, `i5`, `isize`)
+    hdr := CanHeader { prio: 5, msg_id: 512, dlc: 8 }
+    u5_max := high(u5)
+    i5_min := low(i5)
+    near_top: u5 = 30
+    wrapped := near_top +% 5
+    bias: isize = 2
+    s1 := if (u5_max + i5_min) == 15 && wrapped == 3 && (hdr.dlc + bias) == 10 && hdr.msg_id == 512 {
+        4
+    } else {
+        0
+    }
+
+    // 2. First-class `char` Unicode scalar & `never` bottom-type coercion
+    ch_lo: char = 'g'
+    ch_up := ch_lo.to_ascii_upper()
+    lam: char = 'λ'
+    never_ok: i64 = if ch_lo.is_ascii_alpha() && !ch_lo.is_ascii_digit() {
+        3
+    } else {
+        diverge_forever()
+    }
+    s2 := if ch_up == 'G' && classify_glyph(lam) == 4 && succ('A') == 'B' {
+        never_ok
+    } else {
+        0
+    }
+
+    // 3. Deterministic Q16.16 fixed-point (`Fixed[32, 16]`, zero runtime FPU instructions)
+    kp := Fixed[32, 16](1.5)
+    err := Fixed[32, 16](-4)
+    kd := Fixed[32, 16](0.5)
+    u_ctrl := (kp * err) / kd
+    s3 := if u_ctrl.to_i64() == -12 && u_ctrl.abs().to_i64() == 12 && u_ctrl.frac_bits() == 16 {
+        3
+    } else {
+        0
+    }
+
+    // 4. Native `Complex[i64]` (with `4i` imaginary literal) & 4D `Quaternion[i64]`
+    z1 := 3 + 4i
+    z2 := z1.conj()
+    z_prod := z1 * z2
+    qi := Quaternion[i64](0, 1, 0, 0)
+    qj := Quaternion[i64](0, 0, 1, 0)
+    qk := Quaternion[i64](0, 0, 0, 1)
+    (rx, ry, rz) := qk.rotate_vec3(3, 4, 5)
+    s4 := if z1.norm_sq() == 25 && z_prod.re == 25 && z_prod.im == 0 && (qi * qj) == qk && (qj * qi) == -qk && rx == -3 && ry == -4 && rz == 5 {
+        4
+    } else {
+        0
+    }
+
+    return s1 + s2 + s3 + s4
+}
+
+fn lookup_gain(gains: [5]i64, idx: Fin[5]) -> i64 {
+    return gains[idx]
+}
+
+fn eval_category_2_compounds() -> i64 {
+    // 5. Zero-copy range slices (`Slice[i64]`, `arr[lo..hi]`, `window[lo..=hi]`, `$`) + transducers
+    telemetry := [10, 20, 30, 40, 50, 60]
+    window: Slice[i64] = telemetry[1..5]
+    inner := window[1..=2]
+    piped := inner |> map(|x| x / 10) |> sum()
+    s5 := if len(window) == 4 && window[0] == 20 && window[$ - 1] == 50 && piped == 7 {
+        4
+    } else {
+        0
+    }
+
+    // 6. Stack-inline `BoundedVec[i64, 4]` with SMT-verified push/pop capacity bounds
+    mut q := BoundedVec[i64, 4]()
+    q.push(10)
+    q.push(20)
+    q.push(30)
+    popped := q.pop()
+    q.push(40)
+    q.push(50)
+    mut bsum := 0
+    for item in q {
+        bsum += item
+    }
+    s6 := if popped == 30 && q.is_full() && q.capacity() == 4 && q[$ - 1] == 50 && bsum == 120 {
+        3
+    } else {
+        0
+    }
+
+    // 7. Dependent finite index `Fin[N]` with subtyping `Fin[3] -> Fin[5]` & `of_mod`
+    gains := [11, 22, 33, 44, 55]
+    small: Fin[3] = Fin[3](2)
+    widened: Fin[5] = small
+    wrapped := Fin[5].of_mod(14)
+    s7 := if lookup_gain(gains, widened) == 33 && lookup_gain(gains, wrapped) == 55 && high(Fin[5]) == 4 {
+        3
+    } else {
+        0
+    }
+
+    // 8. Explicit `Simd[i64, 4]` vector register type + `.wzyx` / `.yx` swizzles + `.dot` + `simd_select`
+    v1 := Simd[i64, 4](1, 2, 3, 4)
+    v2 := Simd[i64, 4].splat(2)
+    rev := v1.wzyx
+    pair := v1.yx
+    comb := (v1 * v2) + rev
+    d := v1.dot(rev)
+    chosen := simd_select(true, pair, Simd[i64, 2](0, 0))
+    s8 := if comb.reduce_add() == 30 && comb.reduce_max() == 9 && d == 20 && chosen.x == 2 && chosen.y == 1 {
+        4
+    } else {
+        0
+    }
+
+    return s5 + s6 + s7 + s8
+}
+
+fn check_band(x: i64, http_code: i64) -> i64
+requires 0 <= x < 10 && http_code in 200..=299
+{
+    lut := [5, 6, 7, 8, 9, 10, 11, 12, 13, 14]
+    return lut[x]
+}
+
+fn open_closed_valve(p: i64) -> ~PropValve[Closed] {
+    return PropValve[Closed] { pressure_bar: p, seq: 1 }
+}
+
+fn arm_prop_valve(take v: ~PropValve[Closed]) -> ~PropValve[Armed] {
+    next := PropValve[Armed] { pressure_bar: v.pressure_bar, seq: v.seq + 1 }
+    consume_linear(take v)
+    return next
+}
+
+fn fire_prop_valve(take v: ~PropValve[Armed]) -> ~PropValve[Fired] {
+    next := PropValve[Fired] { pressure_bar: v.pressure_bar - 5, seq: v.seq + 1 }
+    consume_linear(take v)
+    return next
+}
+
+fn vent_and_retire(take v: ~PropValve[Fired]) -> i64 {
+    out := v.pressure_bar + v.seq
+    consume_linear(take v)
+    return out
+}
+
+fn eval_category_3_verification() -> i64 {
+    // 9. Chained comparisons (`0 <= x < n`) & range / negated membership (`in lo..=hi`, `!in`)
+    faults: BitSet[FaultBit] = [.Watchdog]
+    band_v := check_band(4, 204)
+    s9 := if (3 in 1..=5) && (9 !in 1..=5) && (.OverTemp !in faults) && (0 <= 4 < 10) && band_v == 9 {
+        4
+    } else {
+        0
+    }
+
+    // 10. Linear typestate machine (`~PropValve[Closed] -> ~PropValve[Armed] -> ~PropValve[Fired]`)
+    v0 := open_closed_valve(20)
+    v1 := arm_prop_valve(take v0)
+    v2 := fire_prop_valve(take v1)
+    retired := vent_and_retire(take v2)
+    s10 := if retired == 18 {
+        3
+    } else {
+        0
+    }
+
+    // 11. Multi-dimensional 2D indexing (`Grid[i64, 3, 4]`, `g[r, c] = val`, per-axis `$`, nested 2D array)
+    mut g := Grid[i64, 3, 4](0)
+    g[0, 0] = 5
+    g[1, 2] = 11
+    g[$ - 1, $ - 1] = 19
+    g[1, 2] += 4
+    kern := [[1, 2], [3, 4]]
+    g_sum := g[0, 0] + g[1, 2] + g[2, 3]
+    k_sum := kern[1, 0] + kern[$ - 1, $ - 1]
+    s11 := if g.rows() == 3 && g.cols() == 4 && g_sum == 39 && k_sum == 7 {
+        4
+    } else {
+        0
+    }
+
+    // 12. Compile-time struct field introspection (`static for f in fields_of(T)`, `pkt.(f)`, `field_count(T)`)
+    mut frame := TelemetryFrame { roll: 2, pitch: 4, yaw: 6 }
+    static for f in fields_of(TelemetryFrame) {
+        frame.(f) += (f.index + 1) * 10
+    }
+    mut ftotal := 0
+    static for f in fields_of(TelemetryFrame) {
+        ftotal += frame.(f)
+    }
+    s12 := if field_count(TelemetryFrame) == 3 && ftotal == 72 {
+        3
+    } else {
+        0
+    }
+
+    return s9 + s10 + s11 + s12
+}
+
+@test
+fn test_category_1_scalars() -> bool {
+    return eval_category_1_scalars() == 14
+}
+
+@test
+fn test_category_2_compounds() -> bool {
+    return eval_category_2_compounds() == 14
+}
+
+@test
+fn test_category_3_verification() -> bool {
+    return eval_category_3_verification() == 14
+}
+
+fn main() -> i64 {
+    return eval_category_1_scalars() + eval_category_2_compounds() + eval_category_3_verification()
+}

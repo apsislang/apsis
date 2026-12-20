@@ -4120,4 +4120,62 @@ mod tests {
             assert_eq!(out.trim(), "42", "Wasm32 Example 67 mismatch");
         }
     }
+
+    #[test]
+    fn proves_example68_twelve_types_and_features_across_all_targets() {
+        let src = std::fs::read_to_string(
+            workspace_root().join("examples/68_twelve_types_and_features.apsis"),
+        )
+        .expect("read example 68");
+        let (ast, _) = apsis_core::check_source(&src).expect("check example 68");
+        let ir = lower_module(&ast);
+
+        // 1. ApsisVM (all @test functions + main)
+        for test_fn in [
+            "test_category_1_scalars",
+            "test_category_2_compounds",
+            "test_category_3_verification",
+        ] {
+            let mut vm = apsis_ir::vm::Vm::new(&ir, apsis_ir::vm::Timeline::new_live());
+            let (tret, _) = vm
+                .call_fn(test_fn, vec![])
+                .unwrap_or_else(|e| panic!("VM @test {test_fn} failed: {e}"));
+            assert_eq!(
+                tret,
+                apsis_ir::Val::Bool(true),
+                "@test {test_fn} returned false"
+            );
+        }
+        let mut vm = apsis_ir::vm::Vm::new(&ir, apsis_ir::vm::Timeline::new_live());
+        let (vm_ret, _) = vm.call_fn("main", vec![]).expect("vm run example 68");
+        assert_eq!(vm_ret.as_i64(), 42);
+
+        // 2. Linux x86_64 ELF64
+        let elf_x86 = emit_target_binary(&ir, Target::LinuxX86_64).expect("x86_64 emit");
+        let x86_res = x86_64_emu::run_linux_x86_64_elf(&elf_x86, 2_000_000).expect("x86_64 emu");
+        assert_eq!(x86_res.exit_code, 42, "x86_64 Example 68 mismatch");
+
+        // 3. Windows x86_64 PE32+
+        let pe_x86 = emit_target_binary(&ir, Target::WindowsX86_64).expect("pe32+ emit");
+        let pe_res = x86_64_emu::run_windows_x86_64_pe(&pe_x86, 2_000_000).expect("pe32+ emu");
+        assert_eq!(pe_res.exit_code, 42, "Windows PE32+ Example 68 mismatch");
+
+        // 4. Freestanding ARM64
+        let arm_bin = emit_target_binary(&ir, Target::FreestandingArm64).expect("arm64 emit");
+        let arm_ret =
+            arm64_emu::execute_freestanding_arm64(&arm_bin, 2_000_000).expect("arm64 emu");
+        assert_eq!(arm_ret, 42, "ARM64 Example 68 mismatch");
+
+        // 5. Freestanding RISC-V 64
+        let rv_bin = emit_target_binary(&ir, Target::FreestandingRiscv64).expect("rv64 emit");
+        let mut rv_cpu = rv64_emu::Rv64Emu::new(&rv_bin, 256 * 1024);
+        let rv_ret = rv_cpu.run(2_000_000).expect("rv64 emu");
+        assert_eq!(rv_ret, 42, "RISC-V Example 68 mismatch");
+
+        // 6. WebAssembly (Wasm32 in V8 / Node)
+        let wasm_bin = emit_target_binary(&ir, Target::Wasm32).expect("wasm32 emit");
+        if let Some(out) = run_wasm_in_node(&wasm_bin, "console.log(e.main().toString());") {
+            assert_eq!(out.trim(), "42", "Wasm32 Example 68 mismatch");
+        }
+    }
 }

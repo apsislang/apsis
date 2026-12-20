@@ -57,6 +57,37 @@ pub enum Ty {
     BitSet {
         enum_name: String,
     },
+    Fixed {
+        bits: u32,
+        frac: u32,
+        unit: UnitMap,
+    },
+    Complex {
+        elem: String,
+    },
+    Quaternion {
+        elem: String,
+    },
+    Slice {
+        elem: Box<Ty>,
+    },
+    BoundedVec {
+        elem: Box<Ty>,
+        cap: usize,
+    },
+    Fin {
+        bound: usize,
+    },
+    Simd {
+        elem: String,
+        lanes: usize,
+    },
+    Grid {
+        elem: Box<Ty>,
+        rows: usize,
+        cols: usize,
+    },
+    Never,
     Tuple(Vec<Ty>),
     UnitVoid,
     Unknown,
@@ -107,6 +138,8 @@ pub struct Checker {
     pub types: BTreeSet<String>,
     enums: BTreeMap<String, Vec<String>>,
     payload_enums: BTreeSet<String>,
+    linear_structs: BTreeSet<String>,
+    const_ints: BTreeMap<String, i64>,
     refinement_aliases: BTreeSet<String>,
     prop_getters: BTreeSet<(String, String)>,
     prop_setters: BTreeSet<(String, String)>,
@@ -137,6 +170,8 @@ impl Checker {
             types: BTreeSet::new(),
             enums: BTreeMap::new(),
             payload_enums: BTreeSet::new(),
+            linear_structs: BTreeSet::new(),
+            const_ints: BTreeMap::new(),
             refinement_aliases: BTreeSet::new(),
             prop_getters: BTreeSet::new(),
             prop_setters: BTreeSet::new(),
@@ -205,11 +240,15 @@ impl Checker {
         for item in &module.items {
             if let Item::TypeDecl {
                 is_distinct,
+                is_linear,
                 name,
                 body,
                 ..
             } = item
             {
+                if *is_linear {
+                    self.linear_structs.insert(name.clone());
+                }
                 match body {
                     TypeDefBody::Alias(inner) => {
                         if inner.refinement.is_some() {
@@ -265,6 +304,7 @@ impl Checker {
                 }
             }
         }
+        self.const_ints = const_vals.clone();
 
         // Module-level compile-time `@static_assert(cond)` verification (E0516)
         for attr in &module.attrs {
@@ -827,28 +867,19 @@ impl Checker {
                 }
                 for field in fields {
                     let is_scalar_lane = !field.ty.is_linear
-                        && matches!(
-                            field.ty.name.as_str(),
-                            "i8" | "i16"
-                                | "i32"
-                                | "i64"
-                                | "u1"
-                                | "u2"
-                                | "u4"
-                                | "u8"
-                                | "u16"
-                                | "u32"
-                                | "u64"
-                                | "usize"
-                                | "isize"
-                                | "f16"
-                                | "bf16"
-                                | "f32"
-                                | "f64"
-                                | "fp8_e4m3"
-                                | "fp8_e5m2"
-                                | "bool"
-                        );
+                        && (parse_arb_int_type(&field.ty.name).is_some()
+                            || matches!(
+                                field.ty.name.as_str(),
+                                "f16"
+                                    | "bf16"
+                                    | "f32"
+                                    | "f64"
+                                    | "fp8_e4m3"
+                                    | "fp8_e5m2"
+                                    | "bool"
+                                    | "char"
+                                    | "Fixed"
+                            ));
                     if !is_scalar_lane {
                         self.diagnostics.push(Diagnostic::error(
                             "E0423",
@@ -905,6 +936,21 @@ impl Checker {
                         ),
                         field.span,
                     ));
+                } else if let Some((_, declared_bits)) = parse_arb_int_type(&field.ty.name) {
+                    if !matches!(field.ty.name.as_str(), "usize" | "isize")
+                        && i64::from(declared_bits) > (hi - lo)
+                    {
+                        self.diagnostics.push(Diagnostic::error(
+                            "E0325",
+                            format!(
+                                "`@layout` field `{}` has `{}` ({declared_bits} bits), which exceeds bit slice `{lo}..{hi}` ({} bits)",
+                                field.name,
+                                field.ty.name,
+                                hi - lo
+                            ),
+                            field.span,
+                        ));
+                    }
                 }
                 for (prev_lo, prev_hi, prev_name) in &occupied {
                     if lo < *prev_hi && hi > *prev_lo {
@@ -934,6 +980,34 @@ impl Checker {
 
     pub fn lower_type(&mut self, te: &TypeExpr) -> Ty {
         if te.is_linear {
+            let is_builtin_linear = matches!(
+                te.name.as_str(),
+                "Budget"
+                    | "PrivacyBudget"
+                    | "Arena"
+                    | "Place"
+                    | "Grant"
+                    | "Task"
+                    | "Chan"
+                    | "Qubit"
+                    | "Tx"
+                    | "SecretBuf"
+                    | "Cap"
+            );
+            if !is_builtin_linear && !te.args.is_empty() {
+                let states: Vec<String> = te
+                    .args
+                    .iter()
+                    .map(|a| match a {
+                        TypeArg::Type(inner) => inner.name.clone(),
+                        TypeArg::ConstInt(n) => format!("c{n}"),
+                        _ => "S".to_string(),
+                    })
+                    .collect();
+                return Ty::Linear {
+                    name: format!("{}__{}", te.name, states.join("_")),
+                };
+            }
             return Ty::Linear {
                 name: te.name.clone(),
             };
@@ -944,7 +1018,42 @@ impl Checker {
             };
         }
 
+        if looks_like_invalid_arb_int(&te.name)
+            && !self.types.contains(&te.name)
+            && !self.type_aliases.contains_key(&te.name)
+        {
+            self.diagnostics.push(Diagnostic::error(
+                "E0325",
+                format!(
+                    "invalid integer bit-width `{}`: supported bit-exact integer primitives are `u1..=u64`, `i1..=i64`, `usize`, `isize`, `u128`, and `i128`",
+                    te.name
+                ),
+                te.span,
+            ));
+            return Ty::Scalar {
+                base: "i64".to_string(),
+                unit: UnitMap::new(),
+            };
+        }
+
+        if parse_arb_int_type(&te.name).is_some() {
+            let unit = if let Some(first) = te.args.first() {
+                self.extract_unit_arg(first, te.span)
+            } else {
+                UnitMap::new()
+            };
+            return Ty::Scalar {
+                base: te.name.clone(),
+                unit,
+            };
+        }
+
         match te.name.as_str() {
+            "never" => Ty::Never,
+            "char" => Ty::Scalar {
+                base: "char".to_string(),
+                unit: UnitMap::new(),
+            },
             "__tuple" => {
                 let elems = te
                     .args
@@ -956,9 +1065,7 @@ impl Checker {
                     .collect();
                 Ty::Tuple(elems)
             }
-            "f32" | "f64" | "bf16" | "f16" | "fp8_e4m3" | "fp8_e5m2" | "mxfp4" | "i2" | "i4"
-            | "i8" | "i16" | "i32" | "i64" | "u1" | "u2" | "u8" | "u13" | "u16" | "u32" | "u64"
-            | "usize" => {
+            "f32" | "f64" | "bf16" | "f16" | "fp8_e4m3" | "fp8_e5m2" | "mxfp4" => {
                 let unit = if let Some(first) = te.args.first() {
                     self.extract_unit_arg(first, te.span)
                 } else {
@@ -967,6 +1074,213 @@ impl Checker {
                 Ty::Scalar {
                     base: te.name.clone(),
                     unit,
+                }
+            }
+            "Fixed" => {
+                let bits = te.args.first().and_then(|a| self.eval_type_arg_i64(a));
+                let frac = te.args.get(1).and_then(|a| self.eval_type_arg_i64(a));
+                let (Some(b), Some(f)) = (bits, frac) else {
+                    self.diagnostics.push(Diagnostic::error(
+                        "E0327",
+                        "`Fixed[Bits, Frac]` requires two constant integer parameters (e.g. `Fixed[32, 16]`)",
+                        te.span,
+                    ));
+                    return Ty::Unknown;
+                };
+                if !matches!(b, 16 | 32 | 64) || f <= 0 || f >= b {
+                    self.diagnostics.push(Diagnostic::error(
+                        "E0327",
+                        format!(
+                            "invalid `Fixed[{b}, {f}]`: `Bits` must be 16, 32, or 64 and `1 <= Frac < Bits`"
+                        ),
+                        te.span,
+                    ));
+                    return Ty::Unknown;
+                }
+                let unit = te
+                    .args
+                    .get(2)
+                    .map(|a| self.extract_unit_arg(a, te.span))
+                    .unwrap_or_default();
+                Ty::Fixed {
+                    bits: b as u32,
+                    frac: f as u32,
+                    unit,
+                }
+            }
+            "Complex" => {
+                let elem = match te.args.first() {
+                    Some(TypeArg::Type(t)) => t.name.clone(),
+                    _ => String::new(),
+                };
+                if !matches!(elem.as_str(), "f64" | "f32" | "i64" | "i32") {
+                    self.diagnostics.push(Diagnostic::error(
+                        "E0328",
+                        format!(
+                            "`Complex[T]` requires numeric scalar `f64`, `f32`, `i64`, or `i32`, found `{elem}`"
+                        ),
+                        te.span,
+                    ));
+                    return Ty::Unknown;
+                }
+                Ty::Complex { elem }
+            }
+            "Quaternion" => {
+                let elem = match te.args.first() {
+                    Some(TypeArg::Type(t)) => t.name.clone(),
+                    _ => String::new(),
+                };
+                if !matches!(elem.as_str(), "f64" | "f32" | "i64" | "i32") {
+                    self.diagnostics.push(Diagnostic::error(
+                        "E0328",
+                        format!(
+                            "`Quaternion[T]` requires numeric scalar `f64`, `f32`, `i64`, or `i32`, found `{elem}`"
+                        ),
+                        te.span,
+                    ));
+                    return Ty::Unknown;
+                }
+                Ty::Quaternion { elem }
+            }
+            "Slice" => {
+                let Some(TypeArg::Type(inner)) = te.args.first() else {
+                    self.diagnostics.push(Diagnostic::error(
+                        "E0329",
+                        "`Slice[T]` requires an element type parameter (e.g. `Slice[i64]`)",
+                        te.span,
+                    ));
+                    return Ty::Unknown;
+                };
+                Ty::Slice {
+                    elem: Box::new(self.lower_type(inner)),
+                }
+            }
+            "BoundedVec" => {
+                let elem = match te.args.first() {
+                    Some(TypeArg::Type(inner)) => self.lower_type(inner),
+                    _ => {
+                        self.diagnostics.push(Diagnostic::error(
+                            "E0330",
+                            "`BoundedVec[T, Cap]` requires element type `T` and constant capacity `Cap`",
+                            te.span,
+                        ));
+                        return Ty::Unknown;
+                    }
+                };
+                let Some(cap) = te.args.get(1).and_then(|a| self.eval_type_arg_i64(a)) else {
+                    self.diagnostics.push(Diagnostic::error(
+                        "E0330",
+                        "`BoundedVec[T, Cap]` requires a compile-time constant integer capacity `Cap`",
+                        te.span,
+                    ));
+                    return Ty::Unknown;
+                };
+                if !(1..=64).contains(&cap) {
+                    self.diagnostics.push(Diagnostic::error(
+                        "E0330",
+                        format!("`BoundedVec[T, {cap}]` stack-inline capacity must be in `1..=64`"),
+                        te.span,
+                    ));
+                    return Ty::Unknown;
+                }
+                if elem.is_linear() {
+                    self.diagnostics.push(Diagnostic::error(
+                        "E0330",
+                        "`BoundedVec[T, Cap]` element type cannot be linear (`~T`)",
+                        te.span,
+                    ));
+                }
+                Ty::BoundedVec {
+                    elem: Box::new(elem),
+                    cap: cap as usize,
+                }
+            }
+            "Fin" => {
+                let Some(n) = te.args.first().and_then(|a| self.eval_type_arg_i64(a)) else {
+                    self.diagnostics.push(Diagnostic::error(
+                        "E0331",
+                        "`Fin[N]` requires a positive compile-time constant integer bound `N`",
+                        te.span,
+                    ));
+                    return Ty::Unknown;
+                };
+                if n < 1 {
+                    self.diagnostics.push(Diagnostic::error(
+                        "E0331",
+                        format!("`Fin[{n}]` upper bound must be `>= 1` (`Fin[0]` is uninhabited)"),
+                        te.span,
+                    ));
+                    return Ty::Unknown;
+                }
+                Ty::Fin { bound: n as usize }
+            }
+            "Simd" => {
+                let elem = match te.args.first() {
+                    Some(TypeArg::Type(t)) => t.name.clone(),
+                    _ => String::new(),
+                };
+                let lanes = te
+                    .args
+                    .get(1)
+                    .and_then(|a| self.eval_type_arg_i64(a))
+                    .unwrap_or(-1);
+                if !matches!(elem.as_str(), "i64" | "i32" | "f64" | "f32")
+                    || !matches!(lanes, 2 | 4 | 8)
+                {
+                    self.diagnostics.push(Diagnostic::error(
+                        "E0332",
+                        format!(
+                            "invalid `Simd[{elem}, {lanes}]`: element type must be `i64`/`i32`/`f64`/`f32` and lanes must be `2`, `4`, or `8`"
+                        ),
+                        te.span,
+                    ));
+                    return Ty::Unknown;
+                }
+                Ty::Simd {
+                    elem,
+                    lanes: lanes as usize,
+                }
+            }
+            "Grid" | "Matrix" => {
+                let elem = match te.args.first() {
+                    Some(TypeArg::Type(inner)) => self.lower_type(inner),
+                    _ => {
+                        self.diagnostics.push(Diagnostic::error(
+                            "E0333",
+                            format!("`{}[T, Rows, Cols]` requires element type and 2 positive constant dimensions", te.name),
+                            te.span,
+                        ));
+                        return Ty::Unknown;
+                    }
+                };
+                let rows = te.args.get(1).and_then(|a| self.eval_type_arg_i64(a));
+                let cols = te.args.get(2).and_then(|a| self.eval_type_arg_i64(a));
+                let (Some(r), Some(c)) = (rows, cols) else {
+                    self.diagnostics.push(Diagnostic::error(
+                        "E0333",
+                        format!(
+                            "`{}[T, Rows, Cols]` requires compile-time constant integer `Rows` and `Cols`",
+                            te.name
+                        ),
+                        te.span,
+                    ));
+                    return Ty::Unknown;
+                };
+                if r < 1 || c < 1 || r.saturating_mul(c) > 256 {
+                    self.diagnostics.push(Diagnostic::error(
+                        "E0333",
+                        format!(
+                            "`{}[T, {r}, {c}]` dimensions must satisfy `Rows >= 1`, `Cols >= 1`, and `Rows * Cols <= 256`",
+                            te.name
+                        ),
+                        te.span,
+                    ));
+                    return Ty::Unknown;
+                }
+                Ty::Grid {
+                    elem: Box::new(elem),
+                    rows: r as usize,
+                    cols: c as usize,
                 }
             }
             "Pose" => {
@@ -1047,6 +1361,22 @@ impl Checker {
                     _ => Ty::Unknown,
                 };
                 Ty::Option(Box::new(inner))
+            }
+            "Array" => {
+                let elem = match te.args.first() {
+                    Some(TypeArg::Type(t)) => self.lower_type(t),
+                    _ => Ty::Unknown,
+                };
+                let len = te
+                    .args
+                    .get(1)
+                    .and_then(|a| self.eval_type_arg_i64(a))
+                    .filter(|&n| n >= 0)
+                    .map(|n| n as usize);
+                Ty::Array {
+                    elem: Box::new(elem),
+                    len,
+                }
             }
             "EnumArray" => {
                 let enum_name = match te.args.first() {
@@ -1192,6 +1522,113 @@ impl Checker {
         self.lower_type(te)
     }
 
+    fn eval_type_arg_i64(&self, arg: &TypeArg) -> Option<i64> {
+        match arg {
+            TypeArg::ConstInt(n) => Some(*n),
+            TypeArg::Type(t) if t.args.is_empty() => self.const_ints.get(&t.name).copied(),
+            TypeArg::Expr(e) => eval_static_const_i64(e, &self.const_ints),
+            _ => None,
+        }
+    }
+
+    fn check_simd_swizzle(&mut self, elem: &str, lanes: usize, swiz: &str, span: Span) -> Ty {
+        let indices: Option<Vec<usize>> = swiz
+            .chars()
+            .map(|c| match c {
+                'x' | 'r' => Some(0),
+                'y' | 'g' => Some(1),
+                'z' | 'b' => Some(2),
+                'w' | 'a' => Some(3),
+                _ => None,
+            })
+            .collect();
+        let Some(idxs) = indices else {
+            self.diagnostics.push(Diagnostic::error(
+                "E0332",
+                format!(
+                    "`Simd[{elem}, {lanes}]` has no field or swizzle `.{swiz}` (valid swizzle characters are `x, y, z, w` or `r, g, b, a`)"
+                ),
+                span,
+            ));
+            return Ty::Unknown;
+        };
+        if idxs.is_empty() || !matches!(idxs.len(), 1 | 2 | 4 | 8) {
+            self.diagnostics.push(Diagnostic::error(
+                "E0332",
+                format!(
+                    "invalid SIMD swizzle `.{swiz}` length {}: swizzles must produce 1 scalar or 2, 4, or 8 SIMD lanes",
+                    idxs.len()
+                ),
+                span,
+            ));
+            return Ty::Unknown;
+        }
+        if let Some(&bad) = idxs.iter().find(|&&i| i >= lanes) {
+            self.diagnostics.push(Diagnostic::error(
+                "E0332",
+                format!(
+                    "SIMD swizzle `.{swiz}` accesses lane {bad}, which is out of bounds for `Simd[{elem}, {lanes}]`"
+                ),
+                span,
+            ));
+            return Ty::Unknown;
+        }
+        if idxs.len() == 1 {
+            Ty::Scalar {
+                base: elem.to_string(),
+                unit: UnitMap::new(),
+            }
+        } else {
+            Ty::Simd {
+                elem: elem.to_string(),
+                lanes: idxs.len(),
+            }
+        }
+    }
+
+    fn check_simd_binary(&mut self, lt: &Ty, rt: &Ty, span: Span) -> Ty {
+        match (lt, rt) {
+            (
+                Ty::Simd {
+                    elem: e1,
+                    lanes: l1,
+                },
+                Ty::Simd {
+                    elem: e2,
+                    lanes: l2,
+                },
+            ) => {
+                if e1 != e2 || l1 != l2 {
+                    self.diagnostics.push(Diagnostic::error(
+                        "E0332",
+                        format!(
+                            "cannot combine mismatched SIMD vectors `Simd[{e1}, {l1}]` and `Simd[{e2}, {l2}]`"
+                        ),
+                        span,
+                    ));
+                }
+                Ty::Simd {
+                    elem: e1.clone(),
+                    lanes: *l1,
+                }
+            }
+            (Ty::Simd { elem, lanes }, Ty::Unknown) | (Ty::Unknown, Ty::Simd { elem, lanes }) => {
+                Ty::Simd {
+                    elem: elem.clone(),
+                    lanes: *lanes,
+                }
+            }
+            _ => {
+                self.diagnostics.push(Diagnostic::error(
+                    "E0332",
+                    format!("cannot combine SIMD vector `{lt:?}` with `{rt:?}`"),
+                    span,
+                ));
+                Ty::Unknown
+            }
+        }
+    }
+
     fn extract_unit_arg(&mut self, arg: &TypeArg, span: Span) -> UnitMap {
         match arg {
             TypeArg::Unit(m) => m.clone(),
@@ -1280,6 +1717,17 @@ impl Checker {
             envelope,
         };
         self.check_stmts(&f.body, &mut scope, &ctx);
+
+        if matches!(ctx.expected_ret, Ty::Never) && !stmts_always_diverge(&f.body, &self.fns) {
+            self.diagnostics.push(Diagnostic::error(
+                "E0326",
+                format!(
+                    "function `{}` returning `never` (`!`) may fall through without diverging",
+                    f.name
+                ),
+                f.span,
+            ));
+        }
 
         for (name, binding) in &scope {
             if binding.owned_linear && binding.consumed_at.is_none() {
@@ -1393,6 +1841,31 @@ impl Checker {
                                 ));
                             }
                             self.verify_assignable(exp_elem, act_elem, *span);
+                        } else if let (
+                            Ty::Simd { elem, lanes },
+                            Ty::Array {
+                                elem: act_elem,
+                                len: Some(alen),
+                            },
+                        ) = (&declared, &inferred)
+                        {
+                            if *alen != *lanes {
+                                self.diagnostics.push(Diagnostic::error(
+                                    "E0332",
+                                    format!(
+                                        "`Simd[{elem}, {lanes}]` initializer requires {lanes} lane(s), found {alen}"
+                                    ),
+                                    *span,
+                                ));
+                            }
+                            self.verify_assignable(
+                                &Ty::Scalar {
+                                    base: elem.clone(),
+                                    unit: UnitMap::new(),
+                                },
+                                act_elem,
+                                *span,
+                            );
                         } else {
                             self.verify_assignable(&declared, &inferred, *span);
                         }
@@ -1587,7 +2060,11 @@ impl Checker {
                                     *span,
                                 ));
                             }
-                            if let Ty::Named { name: sname } = &b.ty {
+                            let sname_opt = match &b.ty {
+                                Ty::Named { name } | Ty::Linear { name } => Some(name),
+                                _ => None,
+                            };
+                            if let Some(sname) = sname_opt {
                                 if let Some(fty) = self
                                     .struct_fields
                                     .get(sname)
@@ -1705,8 +2182,22 @@ impl Checker {
                                 }
                                 self.verify_assignable(elem, &val_ty, *span);
                             }
-                            Ty::Array { elem, .. } => {
+                            Ty::Array { elem, .. } | Ty::BoundedVec { elem, .. } => {
                                 self.verify_assignable(elem, &val_ty, *span);
+                            }
+                            Ty::Slice { .. } => {
+                                self.diagnostics.push(Diagnostic::error(
+                                    "E0329",
+                                    "cannot mutate elements through a read-only `Slice[T]` view",
+                                    *span,
+                                ));
+                            }
+                            Ty::Grid { .. } => {
+                                self.diagnostics.push(Diagnostic::error(
+                                    "E0333",
+                                    "2D `Grid` indexed assignment requires 2 indices `grid[r, c] = val`",
+                                    *span,
+                                ));
                             }
                             _ => {}
                         }
@@ -1717,6 +2208,82 @@ impl Checker {
                             *span,
                         ));
                     }
+                }
+                Stmt::MultiIndexAssign {
+                    target,
+                    indices,
+                    value,
+                    span,
+                    ..
+                } => {
+                    for idx in indices.iter() {
+                        let it = self.check_expr(idx, scope, ctx);
+                        if it.is_secret() {
+                            self.diagnostics.push(Diagnostic::error(
+                                "E0406",
+                                "Constant-Time violation: cannot index memory with `Secret` offset (cache-timing leak)",
+                                *span,
+                            ));
+                        }
+                    }
+                    let val_ty = self.check_expr(value, scope, ctx);
+                    if let Some(b) = scope.get(target).cloned() {
+                        if !b.is_mutable {
+                            self.diagnostics.push(Diagnostic::error(
+                                "E0305",
+                                format!(
+                                    "cannot mutate element of immutable grid `{target}`; declare with `mut {target}` or `inout {target}`"
+                                ),
+                                *span,
+                            ));
+                        }
+                        match &b.ty {
+                            Ty::Grid { elem, .. } => {
+                                if indices.len() != 2 {
+                                    self.diagnostics.push(Diagnostic::error(
+                                        "E0333",
+                                        format!(
+                                            "2D `Grid` requires 2 indices `grid[r, c]`, found {}",
+                                            indices.len()
+                                        ),
+                                        *span,
+                                    ));
+                                }
+                                self.verify_assignable(elem, &val_ty, *span);
+                            }
+                            Ty::Unknown => {}
+                            other => {
+                                self.diagnostics.push(Diagnostic::error(
+                                    "E0333",
+                                    format!(
+                                        "multi-dimensional indexed assignment `{target}[...]` requires a `Grid[T, R, C]`, found `{other:?}`"
+                                    ),
+                                    *span,
+                                ));
+                            }
+                        }
+                    } else {
+                        self.diagnostics.push(Diagnostic::error(
+                            "E0306",
+                            format!("indexed assignment to undeclared variable `{target}`"),
+                            *span,
+                        ));
+                    }
+                }
+                Stmt::DynamicFieldAssign {
+                    field_var,
+                    value,
+                    span,
+                    ..
+                } => {
+                    let _ = self.check_expr(value, scope, ctx);
+                    self.diagnostics.push(Diagnostic::error(
+                        "E0322",
+                        format!(
+                            "dynamic field projection `.({field_var})` is only valid inside `static for {field_var} in fields_of(StructType)`"
+                        ),
+                        *span,
+                    ));
                 }
                 Stmt::ForRange {
                     attrs,
@@ -1797,7 +2364,10 @@ impl Checker {
                             base: dtype.clone(),
                             unit: UnitMap::new(),
                         },
-                        Ty::Array { elem, .. } | Ty::EnumArray { elem, .. } => (**elem).clone(),
+                        Ty::Array { elem, .. }
+                        | Ty::EnumArray { elem, .. }
+                        | Ty::Slice { elem }
+                        | Ty::BoundedVec { elem, .. } => (**elem).clone(),
                         _ => Ty::Unknown,
                     };
                     let mut loop_scope = scope.clone();
@@ -1904,11 +2474,7 @@ impl Checker {
                     }
                     let diverges = else_body.last().is_some_and(|last| match last {
                         Stmt::Return { .. } | Stmt::Break { .. } | Stmt::Continue { .. } => true,
-                        Stmt::Expr { expr, .. } => matches!(
-                            expr.as_ref(),
-                            Expr::Call { callee, .. }
-                                if matches!(callee.as_ref(), Expr::Path { segments, .. } if segments.len() == 1 && segments[0] == "unreachable")
-                        ),
+                        Stmt::Expr { expr, .. } => expr_diverges(expr, &self.fns),
                         _ => false,
                     });
                     if !diverges {
@@ -2162,6 +2728,15 @@ impl Checker {
                         .as_ref()
                         .map(|e| self.check_expr(e, scope, ctx))
                         .unwrap_or(Ty::UnitVoid);
+                    if ctx.expected_ret.is_linear() {
+                        if let Some(Expr::Path { segments, .. }) = expr.as_deref() {
+                            if segments.len() == 1 {
+                                if let Some(b) = scope.get_mut(&segments[0]) {
+                                    b.consumed_at = Some(*span);
+                                }
+                            }
+                        }
+                    }
                     self.verify_assignable(&ctx.expected_ret, &actual, *span);
                 }
                 Stmt::Defer { expr, .. } => {
@@ -2251,10 +2826,203 @@ impl Checker {
     }
 
     fn verify_assignable(&mut self, expected: &Ty, actual: &Ty, span: Span) {
-        if matches!(expected, Ty::Unknown) || matches!(actual, Ty::Unknown) {
+        if matches!(expected, Ty::Unknown)
+            || matches!(actual, Ty::Unknown)
+            || matches!(actual, Ty::Never)
+        {
+            return;
+        }
+        if matches!(expected, Ty::Never) {
+            self.diagnostics.push(Diagnostic::error(
+                "E0326",
+                format!("type mismatch: expected uninhabited `never` (`!`), found `{actual:?}`"),
+                span,
+            ));
             return;
         }
         match (expected, actual) {
+            (Ty::Scalar { base: b_exp, .. }, Ty::Scalar { base: b_act, .. })
+                if (b_exp == "char" && b_act != "char" && b_act != "char_lit")
+                    || (b_act == "char" && b_exp != "char") =>
+            {
+                self.diagnostics.push(Diagnostic::error(
+                    "E0326",
+                    format!(
+                        "`char` type mismatch: expected `{b_exp}`, found `{b_act}` (`char` is a distinct Unicode scalar; use `ord(c)` / `char_from_u32(x)`)"
+                    ),
+                    span,
+                ));
+            }
+            (Ty::Scalar { .. }, Ty::Fin { .. }) | (Ty::Fin { .. }, Ty::Scalar { .. }) => {}
+            (Ty::Fin { bound: n_exp }, Ty::Fin { bound: n_act }) => {
+                if n_act > n_exp {
+                    self.diagnostics.push(Diagnostic::error(
+                        "E0331",
+                        format!(
+                            "dependent finite index `Fin[{n_act}]` may exceed `Fin[{n_exp}]` (`{n_act} > {n_exp}`)"
+                        ),
+                        span,
+                    ));
+                }
+            }
+            (Ty::Linear { name: exp_l }, Ty::Linear { name: act_l }) => {
+                if exp_l != act_l {
+                    self.diagnostics.push(Diagnostic::error(
+                        "E0431",
+                        format!(
+                            "linear typestate mismatch: expected `~{}`, found `~{}`",
+                            format_typestate_name(exp_l),
+                            format_typestate_name(act_l)
+                        ),
+                        span,
+                    ));
+                }
+            }
+            (
+                Ty::Fixed {
+                    bits: b1,
+                    frac: f1,
+                    unit: u1,
+                },
+                Ty::Fixed {
+                    bits: b2,
+                    frac: f2,
+                    unit: u2,
+                },
+            ) => {
+                if b1 != b2 || f1 != f2 {
+                    self.diagnostics.push(Diagnostic::error(
+                        "E0327",
+                        format!(
+                            "fixed-point representation mismatch: expected `Fixed[{b1}, {f1}]`, found `Fixed[{b2}, {f2}]`"
+                        ),
+                        span,
+                    ));
+                } else if u1 != u2 {
+                    self.diagnostics.push(Diagnostic::error(
+                        "E0204",
+                        format!(
+                            "SI unit mismatch on `Fixed[{b1}, {f1}]`: expected `{u1:?}`, found `{u2:?}`"
+                        ),
+                        span,
+                    ));
+                }
+            }
+            (Ty::Fixed { bits, frac, .. }, other) | (other, Ty::Fixed { bits, frac, .. }) => {
+                self.diagnostics.push(Diagnostic::error(
+                    "E0327",
+                    format!(
+                        "type mismatch: cannot implicitly mix `Fixed[{bits}, {frac}]` with `{other:?}`"
+                    ),
+                    span,
+                ));
+            }
+            (Ty::Complex { elem: e1 }, Ty::Complex { elem: e2 }) => {
+                if e1 != e2 {
+                    self.diagnostics.push(Diagnostic::error(
+                        "E0328",
+                        format!("complex type mismatch: expected `Complex[{e1}]`, found `Complex[{e2}]`"),
+                        span,
+                    ));
+                }
+            }
+            (Ty::Complex { elem }, other) | (other, Ty::Complex { elem }) => {
+                self.diagnostics.push(Diagnostic::error(
+                    "E0328",
+                    format!("type mismatch: expected `Complex[{elem}]`, found `{other:?}`"),
+                    span,
+                ));
+            }
+            (Ty::Quaternion { elem: e1 }, Ty::Quaternion { elem: e2 }) => {
+                if e1 != e2 {
+                    self.diagnostics.push(Diagnostic::error(
+                        "E0328",
+                        format!(
+                            "quaternion type mismatch: expected `Quaternion[{e1}]`, found `Quaternion[{e2}]`"
+                        ),
+                        span,
+                    ));
+                }
+            }
+            (Ty::Quaternion { elem }, other) | (other, Ty::Quaternion { elem }) => {
+                self.diagnostics.push(Diagnostic::error(
+                    "E0328",
+                    format!("type mismatch: expected `Quaternion[{elem}]`, found `{other:?}`"),
+                    span,
+                ));
+            }
+            (Ty::Slice { elem: e1 }, Ty::Slice { elem: e2 }) => {
+                self.verify_assignable(e1, e2, span);
+            }
+            (Ty::Slice { elem }, other) => {
+                self.diagnostics.push(Diagnostic::error(
+                    "E0329",
+                    format!("type mismatch: expected `Slice[{elem:?}]`, found `{other:?}`"),
+                    span,
+                ));
+            }
+            (Ty::BoundedVec { elem: e1, cap: c1 }, Ty::BoundedVec { elem: e2, cap: c2 }) => {
+                if c1 != c2 {
+                    self.diagnostics.push(Diagnostic::error(
+                        "E0330",
+                        format!(
+                            "`BoundedVec` capacity mismatch: expected `BoundedVec[_, {c1}]`, found `BoundedVec[_, {c2}]`"
+                        ),
+                        span,
+                    ));
+                }
+                self.verify_assignable(e1, e2, span);
+            }
+            (
+                Ty::Simd {
+                    elem: e1,
+                    lanes: l1,
+                },
+                Ty::Simd {
+                    elem: e2,
+                    lanes: l2,
+                },
+            ) => {
+                if e1 != e2 || l1 != l2 {
+                    self.diagnostics.push(Diagnostic::error(
+                        "E0332",
+                        format!(
+                            "SIMD vector mismatch: expected `Simd[{e1}, {l1}]`, found `Simd[{e2}, {l2}]`"
+                        ),
+                        span,
+                    ));
+                }
+            }
+            (Ty::Simd { elem, lanes }, other) | (other, Ty::Simd { elem, lanes }) => {
+                self.diagnostics.push(Diagnostic::error(
+                    "E0332",
+                    format!("type mismatch: cannot mix `Simd[{elem}, {lanes}]` with `{other:?}`"),
+                    span,
+                ));
+            }
+            (
+                Ty::Grid {
+                    elem: e1,
+                    rows: r1,
+                    cols: c1,
+                },
+                Ty::Grid {
+                    elem: e2,
+                    rows: r2,
+                    cols: c2,
+                },
+            ) => {
+                if r1 != r2 || c1 != c2 {
+                    self.diagnostics.push(Diagnostic::error(
+                        "E0333",
+                        format!(
+                            "`Grid` dimension mismatch: expected `Grid[_, {r1}, {c1}]`, found `Grid[_, {r2}, {c2}]`"
+                        ),
+                        span,
+                    ));
+                }
+                self.verify_assignable(e1, e2, span);
+            }
             (Ty::Scalar { unit: u_exp, .. }, Ty::Scalar { unit: u_act, .. }) if u_exp != u_act => {
                 self.diagnostics.push(Diagnostic::error(
                     "E0204",
@@ -2458,6 +3226,25 @@ impl Checker {
                     base: "f64".to_string(),
                     unit: u,
                 }
+            }
+            Expr::CharLit { .. } => Ty::Scalar {
+                base: "char_lit".to_string(),
+                unit: UnitMap::new(),
+            },
+            Expr::DynamicField {
+                receiver,
+                field_var,
+                span,
+            } => {
+                let _ = self.check_expr(receiver, scope, ctx);
+                self.diagnostics.push(Diagnostic::error(
+                    "E0322",
+                    format!(
+                        "dynamic field projection `.({field_var})` is only valid inside `static for {field_var} in fields_of(StructType)`"
+                    ),
+                    *span,
+                ));
+                Ty::Unknown
             }
             Expr::StringLit {
                 prefix,
@@ -2669,10 +3456,35 @@ impl Checker {
                         };
                     }
                     if let Some(b) = scope.get(&segments[0]) {
-                        if let Ty::Named { name: sname } = &b.ty {
+                        let sname_opt = match &b.ty {
+                            Ty::Named { name } | Ty::Linear { name } => Some(name.clone()),
+                            Ty::Complex { elem } => {
+                                if matches!(segments[1].as_str(), "re" | "im") {
+                                    return Ty::Scalar {
+                                        base: elem.clone(),
+                                        unit: UnitMap::new(),
+                                    };
+                                }
+                                None
+                            }
+                            Ty::Quaternion { elem } => {
+                                if matches!(segments[1].as_str(), "w" | "x" | "y" | "z") {
+                                    return Ty::Scalar {
+                                        base: elem.clone(),
+                                        unit: UnitMap::new(),
+                                    };
+                                }
+                                None
+                            }
+                            Ty::Simd { elem, lanes } => {
+                                return self.check_simd_swizzle(elem, *lanes, &segments[1], *span);
+                            }
+                            _ => None,
+                        };
+                        if let Some(sname) = sname_opt {
                             if let Some(fty) = self
                                 .struct_fields
-                                .get(sname)
+                                .get(&sname)
                                 .and_then(|m| m.get(&segments[1]))
                             {
                                 return fty.clone();
@@ -2684,11 +3496,43 @@ impl Checker {
             }
             Expr::StructInit {
                 path,
+                type_args,
                 fields,
                 base,
                 span,
-                ..
             } => {
+                if path.len() == 1 && (path[0] == "Complex" || path[0] == "Quaternion") {
+                    let elem = type_args
+                        .first()
+                        .and_then(|a| match a {
+                            TypeArg::Type(t) => Some(t.name.clone()),
+                            _ => None,
+                        })
+                        .unwrap_or_else(|| "f64".to_string());
+                    if !matches!(elem.as_str(), "f64" | "f32" | "i64" | "i32") {
+                        self.diagnostics.push(Diagnostic::error(
+                            "E0328",
+                            format!(
+                                "`{}[{elem}]` requires `f64`, `f32`, `i64`, or `i32`",
+                                path[0]
+                            ),
+                            *span,
+                        ));
+                    }
+                    let elem_ty = Ty::Scalar {
+                        base: elem.clone(),
+                        unit: UnitMap::new(),
+                    };
+                    for (_, fe) in fields {
+                        let ft = self.check_expr(fe, scope, ctx);
+                        self.verify_assignable(&elem_ty, &ft, fe.span());
+                    }
+                    return if path[0] == "Complex" {
+                        Ty::Complex { elem }
+                    } else {
+                        Ty::Quaternion { elem }
+                    };
+                }
                 let base_ty = base.as_deref().map(|b| self.check_expr(b, scope, ctx));
                 let mut resolved_sname = path.first().cloned().unwrap_or_default();
                 if resolved_sname.is_empty() {
@@ -2741,8 +3585,14 @@ impl Checker {
                         }
                     }
                 }
-                Ty::Named {
-                    name: resolved_sname,
+                if self.linear_structs.contains(&resolved_sname) {
+                    Ty::Linear {
+                        name: resolved_sname,
+                    }
+                } else {
+                    Ty::Named {
+                        name: resolved_sname,
+                    }
                 }
             }
             Expr::FieldAccess {
@@ -2767,7 +3617,42 @@ impl Checker {
                     }
                     return Ty::Unknown;
                 }
-                if let Ty::Named { name: sname } = rty {
+                if let Ty::Complex { elem } = &rty {
+                    if matches!(field.as_str(), "re" | "im") {
+                        return Ty::Scalar {
+                            base: elem.clone(),
+                            unit: UnitMap::new(),
+                        };
+                    }
+                    self.diagnostics.push(Diagnostic::error(
+                        "E0328",
+                        format!(
+                            "`Complex[{elem}]` has no field `.{field}` (expected `.re` or `.im`)"
+                        ),
+                        *span,
+                    ));
+                    return Ty::Unknown;
+                }
+                if let Ty::Quaternion { elem } = &rty {
+                    if matches!(field.as_str(), "w" | "x" | "y" | "z") {
+                        return Ty::Scalar {
+                            base: elem.clone(),
+                            unit: UnitMap::new(),
+                        };
+                    }
+                    self.diagnostics.push(Diagnostic::error(
+                        "E0328",
+                        format!(
+                            "`Quaternion[{elem}]` has no field `.{field}` (expected `.w`, `.x`, `.y`, or `.z`)"
+                        ),
+                        *span,
+                    ));
+                    return Ty::Unknown;
+                }
+                if let Ty::Simd { elem, lanes } = &rty {
+                    return self.check_simd_swizzle(elem, *lanes, field, *span);
+                }
+                if let Ty::Named { name: sname } | Ty::Linear { name: sname } = rty {
                     if let Some(fty) = self.struct_fields.get(&sname).and_then(|m| m.get(field)) {
                         return fty.clone();
                     }
@@ -2803,8 +3688,140 @@ impl Checker {
                         }
                         *elem
                     }
-                    Ty::Array { elem, .. } => *elem,
+                    Ty::Array { elem, .. } | Ty::Slice { elem } | Ty::BoundedVec { elem, .. } => {
+                        *elem
+                    }
+                    Ty::Simd { elem, .. } => Ty::Scalar {
+                        base: elem,
+                        unit: UnitMap::new(),
+                    },
+                    Ty::Grid { .. } => {
+                        self.diagnostics.push(Diagnostic::error(
+                            "E0333",
+                            "2D `Grid` indexing requires 2 indices `grid[r, c]`, found 1",
+                            *span,
+                        ));
+                        Ty::Unknown
+                    }
                     _ => Ty::Unknown,
+                }
+            }
+            Expr::MultiIndex {
+                receiver,
+                indices,
+                span,
+            } => {
+                let recv_ty = self.check_expr(receiver, scope, ctx);
+                for idx in indices {
+                    let it = self.check_expr(idx, scope, ctx);
+                    if it.is_secret() {
+                        self.diagnostics.push(Diagnostic::error(
+                            "E0406",
+                            "Constant-Time violation: cannot index memory with `Secret` offset (cache-timing leak)",
+                            *span,
+                        ));
+                    }
+                }
+                match recv_ty {
+                    Ty::Grid { elem, .. } => {
+                        if indices.len() != 2 {
+                            self.diagnostics.push(Diagnostic::error(
+                                "E0333",
+                                format!(
+                                    "2D `Grid` requires 2 indices `grid[r, c]`, found {}",
+                                    indices.len()
+                                ),
+                                *span,
+                            ));
+                        }
+                        *elem
+                    }
+                    Ty::Array { elem, .. } => {
+                        let mut cur = *elem;
+                        for (axis, _) in indices.iter().enumerate().skip(1) {
+                            match cur {
+                                Ty::Array { elem: next, .. } => cur = *next,
+                                other => {
+                                    self.diagnostics.push(Diagnostic::error(
+                                        "E0333",
+                                        format!(
+                                            "too many indices ({}) for array: axis {axis} has non-array type `{other:?}`",
+                                            indices.len()
+                                        ),
+                                        *span,
+                                    ));
+                                    return Ty::Unknown;
+                                }
+                            }
+                        }
+                        cur
+                    }
+                    Ty::Tensor { dtype, shape } => {
+                        if !shape.is_empty() && indices.len() != shape.len() {
+                            self.diagnostics.push(Diagnostic::error(
+                                "E0333",
+                                format!(
+                                    "`Tensor[{dtype}, {:?}]` rank mismatch: expected {} indices, found {}",
+                                    shape,
+                                    shape.len(),
+                                    indices.len()
+                                ),
+                                *span,
+                            ));
+                        }
+                        Ty::Scalar {
+                            base: dtype,
+                            unit: UnitMap::new(),
+                        }
+                    }
+                    Ty::Unknown => Ty::Unknown,
+                    other => {
+                        self.diagnostics.push(Diagnostic::error(
+                            "E0333",
+                            format!(
+                                "multi-dimensional indexing `[i, j]` requires `Grid[T, R, C]`, multi-dimensional array, or `Tensor`, found `{other:?}`"
+                            ),
+                            *span,
+                        ));
+                        Ty::Unknown
+                    }
+                }
+            }
+            Expr::Slice {
+                receiver,
+                start,
+                end,
+                span,
+                ..
+            } => {
+                let recv_ty = self.check_expr(receiver, scope, ctx);
+                let st = self.check_expr(start, scope, ctx);
+                let et = self.check_expr(end, scope, ctx);
+                if st.is_secret() || et.is_secret() {
+                    self.diagnostics.push(Diagnostic::error(
+                        "E0406",
+                        "Constant-Time violation: cannot slice memory with `Secret` bounds",
+                        *span,
+                    ));
+                }
+                match recv_ty {
+                    Ty::Array { elem, .. }
+                    | Ty::EnumArray { elem, .. }
+                    | Ty::Slice { elem }
+                    | Ty::BoundedVec { elem, .. } => Ty::Slice { elem },
+                    Ty::Unknown => Ty::Slice {
+                        elem: Box::new(Ty::Unknown),
+                    },
+                    other => {
+                        self.diagnostics.push(Diagnostic::error(
+                            "E0329",
+                            format!(
+                                "range slicing `[lo..hi]` requires an array, enum-array, `Slice[T]`, or `BoundedVec[T, Cap]`, found `{other:?}`"
+                            ),
+                            *span,
+                        ));
+                        Ty::Unknown
+                    }
                 }
             }
             Expr::EmbedFile { .. } => Ty::Named {
@@ -2897,7 +3914,17 @@ impl Checker {
                     }
                 }
             }
-            Expr::UnaryNeg { inner, .. } => self.check_expr(inner, scope, ctx),
+            Expr::UnaryNeg { inner, span } => {
+                let it = self.check_expr(inner, scope, ctx);
+                if matches!(&it, Ty::Scalar { base, .. } if base == "char") {
+                    self.diagnostics.push(Diagnostic::error(
+                        "E0326",
+                        "cannot negate Unicode `char` value",
+                        *span,
+                    ));
+                }
+                it
+            }
             Expr::UnaryNot { inner, .. } => {
                 let it = self.check_expr(inner, scope, ctx);
                 let b = Ty::Named {
@@ -2925,6 +3952,12 @@ impl Checker {
                 }
                 let lt = self.check_expr(then_expr, scope, ctx);
                 let rt = self.check_expr(else_expr, scope, ctx);
+                if matches!(lt, Ty::Never) {
+                    return rt;
+                }
+                if matches!(rt, Ty::Never) {
+                    return lt;
+                }
                 self.verify_assignable(&lt, &rt, *span);
                 lt
             }
@@ -3096,9 +4129,9 @@ impl Checker {
                                 Ty::Unknown
                             }
                         };
-                        if matches!(result_ty, Ty::Unknown) {
+                        if matches!(result_ty, Ty::Unknown | Ty::Never) {
                             result_ty = arm_ty;
-                        } else if !matches!(arm_ty, Ty::Unknown) {
+                        } else if !matches!(arm_ty, Ty::Unknown | Ty::Never) {
                             self.verify_assignable(&result_ty, &arm_ty, arm.span);
                         }
                     }
@@ -3174,6 +4207,10 @@ impl Checker {
             }
             Expr::Block { stmts, .. } => {
                 let mut inner = scope.clone();
+                if let Some((Stmt::Expr { expr: tail, .. }, prefix)) = stmts.split_last() {
+                    self.check_stmts(prefix, &mut inner, ctx);
+                    return self.check_expr(tail, &mut inner, ctx);
+                }
                 self.check_stmts(stmts, &mut inner, ctx);
                 Ty::UnitVoid
             }
@@ -3266,7 +4303,184 @@ impl Checker {
                         }
                         _ => {}
                     }
-                } else if let Ty::Named { name } = &recv_ty {
+                } else if let Ty::Scalar { base, .. } = &recv_ty {
+                    if matches!(base.as_str(), "char" | "char_lit") && args.is_empty() {
+                        match method.as_str() {
+                            "is_ascii_digit"
+                            | "is_ascii_alpha"
+                            | "is_whitespace"
+                            | "is_ascii_alphanumeric" => {
+                                return Ty::Named {
+                                    name: "bool".to_string(),
+                                };
+                            }
+                            "to_ascii_upper" | "to_ascii_lower" => {
+                                return Ty::Scalar {
+                                    base: "char".to_string(),
+                                    unit: UnitMap::new(),
+                                };
+                            }
+                            "to_u32" => {
+                                return Ty::Scalar {
+                                    base: "u32".to_string(),
+                                    unit: UnitMap::new(),
+                                };
+                            }
+                            _ => {}
+                        }
+                    }
+                } else if let Ty::Fixed { bits, frac, unit } = &recv_ty {
+                    if args.is_empty() {
+                        match method.as_str() {
+                            "raw" | "to_i64" | "frac_bits" => {
+                                return Ty::Scalar {
+                                    base: "i64".to_string(),
+                                    unit: UnitMap::new(),
+                                };
+                            }
+                            "abs" => {
+                                return Ty::Fixed {
+                                    bits: *bits,
+                                    frac: *frac,
+                                    unit: unit.clone(),
+                                };
+                            }
+                            _ => {}
+                        }
+                    }
+                } else if let Ty::Complex { elem } = &recv_ty {
+                    match method.as_str() {
+                        "conj" if args.is_empty() => {
+                            return Ty::Complex { elem: elem.clone() };
+                        }
+                        "norm_sq" if args.is_empty() => {
+                            return Ty::Scalar {
+                                base: elem.clone(),
+                                unit: UnitMap::new(),
+                            };
+                        }
+                        _ => {}
+                    }
+                } else if let Ty::Quaternion { elem } = &recv_ty {
+                    match method.as_str() {
+                        "conj" if args.is_empty() => {
+                            return Ty::Quaternion { elem: elem.clone() };
+                        }
+                        "norm_sq" if args.is_empty() => {
+                            return Ty::Scalar {
+                                base: elem.clone(),
+                                unit: UnitMap::new(),
+                            };
+                        }
+                        "rotate_vec3" if arg_tys.len() == 3 => {
+                            let st = Ty::Scalar {
+                                base: elem.clone(),
+                                unit: UnitMap::new(),
+                            };
+                            for (asp, aty) in &arg_tys {
+                                self.verify_assignable(&st, aty, *asp);
+                            }
+                            return Ty::Tuple(vec![st.clone(), st.clone(), st]);
+                        }
+                        _ => {}
+                    }
+                } else if let Ty::Slice { .. } = &recv_ty {
+                    if args.is_empty() {
+                        match method.as_str() {
+                            "len" => {
+                                return Ty::Scalar {
+                                    base: "i64".to_string(),
+                                    unit: UnitMap::new(),
+                                };
+                            }
+                            "is_empty" => {
+                                return Ty::Named {
+                                    name: "bool".to_string(),
+                                };
+                            }
+                            _ => {}
+                        }
+                    }
+                } else if let Ty::BoundedVec { elem, .. } = &recv_ty {
+                    let check_mut = |this: &mut Self| {
+                        if let Expr::Path { segments, .. } = receiver.as_ref() {
+                            if segments.len() == 1 {
+                                if let Some(b) = scope.get(&segments[0]) {
+                                    if !b.is_mutable {
+                                        this.diagnostics.push(Diagnostic::error(
+                                            "E0305",
+                                            format!(
+                                                "cannot mutate immutable `BoundedVec` `{}` via `.{method}(...)`; declare with `mut {}`",
+                                                segments[0], segments[0]
+                                            ),
+                                            *span,
+                                        ));
+                                    }
+                                }
+                            }
+                        }
+                    };
+                    match method.as_str() {
+                        "push" if arg_tys.len() == 1 => {
+                            check_mut(self);
+                            self.verify_assignable(elem, &arg_tys[0].1, arg_tys[0].0);
+                            return Ty::UnitVoid;
+                        }
+                        "pop" if args.is_empty() => {
+                            check_mut(self);
+                            return (**elem).clone();
+                        }
+                        "clear" if args.is_empty() => {
+                            check_mut(self);
+                            return Ty::UnitVoid;
+                        }
+                        "len" | "capacity" if args.is_empty() => {
+                            return Ty::Scalar {
+                                base: "i64".to_string(),
+                                unit: UnitMap::new(),
+                            };
+                        }
+                        "is_empty" | "is_full" if args.is_empty() => {
+                            return Ty::Named {
+                                name: "bool".to_string(),
+                            };
+                        }
+                        _ => {}
+                    }
+                } else if let Ty::Simd { elem, lanes } = &recv_ty {
+                    match method.as_str() {
+                        "reduce_add" | "reduce_mul" | "reduce_min" | "reduce_max"
+                            if args.is_empty() =>
+                        {
+                            return Ty::Scalar {
+                                base: elem.clone(),
+                                unit: UnitMap::new(),
+                            };
+                        }
+                        "dot" if arg_tys.len() == 1 => {
+                            self.verify_assignable(&recv_ty, &arg_tys[0].1, arg_tys[0].0);
+                            return Ty::Scalar {
+                                base: elem.clone(),
+                                unit: UnitMap::new(),
+                            };
+                        }
+                        "min" | "max" if arg_tys.len() == 1 => {
+                            self.verify_assignable(&recv_ty, &arg_tys[0].1, arg_tys[0].0);
+                            return Ty::Simd {
+                                elem: elem.clone(),
+                                lanes: *lanes,
+                            };
+                        }
+                        _ => {}
+                    }
+                } else if let Ty::Grid { .. } = &recv_ty {
+                    if args.is_empty() && matches!(method.as_str(), "rows" | "cols" | "len") {
+                        return Ty::Scalar {
+                            base: "i64".to_string(),
+                            unit: UnitMap::new(),
+                        };
+                    }
+                } else if let Ty::Named { name } | Ty::Linear { name } = &recv_ty {
                     if method == "raw" && args.is_empty() {
                         if let Some(underlying) = self.distinct_types.get(name) {
                             return underlying.clone();
@@ -3436,7 +4650,284 @@ impl Checker {
                 }
 
                 if callee_name == "unreachable" && args.is_empty() {
-                    return Ty::UnitVoid;
+                    return Ty::Never;
+                }
+
+                if callee_name == "char_from_u32" && args.len() == 1 {
+                    let _ = self.check_call_arg(&args[0], scope, ctx);
+                    return Ty::Scalar {
+                        base: "char".to_string(),
+                        unit: UnitMap::new(),
+                    };
+                }
+
+                if callee_name == "field_count" {
+                    if args.len() == 1 {
+                        if let Expr::Path { segments, .. } = &args[0].expr {
+                            if segments.len() == 1 && self.struct_fields.contains_key(&segments[0])
+                            {
+                                return Ty::Scalar {
+                                    base: "i64".to_string(),
+                                    unit: UnitMap::new(),
+                                };
+                            }
+                        }
+                    }
+                    self.diagnostics.push(Diagnostic::error(
+                        "E0322",
+                        "`field_count(T)` requires a declared struct type `T`",
+                        *span,
+                    ));
+                    return Ty::Unknown;
+                }
+
+                if matches!(callee_name.as_str(), "Fixed" | "fixed_from_raw") && args.len() == 1 {
+                    let _ = self.check_call_arg(&args[0], scope, ctx);
+                    let te = TypeExpr {
+                        is_linear: false,
+                        is_dyn: false,
+                        name: "Fixed".to_string(),
+                        args: type_args.clone(),
+                        refinement: None,
+                        span: *span,
+                    };
+                    return self.lower_type(&te);
+                }
+
+                if callee_name == "Complex" && args.len() == 2 {
+                    let a0 = self.check_call_arg(&args[0], scope, ctx);
+                    let a1 = self.check_call_arg(&args[1], scope, ctx);
+                    let elem = type_args
+                        .first()
+                        .and_then(|a| match a {
+                            TypeArg::Type(t) => Some(t.name.clone()),
+                            _ => None,
+                        })
+                        .unwrap_or_else(|| match &a0 {
+                            Ty::Scalar { base, .. } if matches!(base.as_str(), "f64" | "f32") => {
+                                base.clone()
+                            }
+                            _ => "i64".to_string(),
+                        });
+                    if !matches!(elem.as_str(), "f64" | "f32" | "i64" | "i32") {
+                        self.diagnostics.push(Diagnostic::error(
+                            "E0328",
+                            format!("`Complex[{elem}]` requires `f64`, `f32`, `i64`, or `i32`"),
+                            *span,
+                        ));
+                        return Ty::Unknown;
+                    }
+                    let ety = Ty::Scalar {
+                        base: elem.clone(),
+                        unit: UnitMap::new(),
+                    };
+                    self.verify_assignable(&ety, &a0, args[0].span);
+                    self.verify_assignable(&ety, &a1, args[1].span);
+                    return Ty::Complex { elem };
+                }
+
+                if callee_name == "Quaternion.identity" && args.is_empty() {
+                    let elem = type_args
+                        .first()
+                        .and_then(|a| match a {
+                            TypeArg::Type(t) => Some(t.name.clone()),
+                            _ => None,
+                        })
+                        .unwrap_or_else(|| "f64".to_string());
+                    return Ty::Quaternion { elem };
+                }
+
+                if callee_name == "Quaternion" && args.len() == 4 {
+                    let mut atys = Vec::with_capacity(4);
+                    for a in args {
+                        atys.push((a.span, self.check_call_arg(a, scope, ctx)));
+                    }
+                    let elem = type_args
+                        .first()
+                        .and_then(|a| match a {
+                            TypeArg::Type(t) => Some(t.name.clone()),
+                            _ => None,
+                        })
+                        .unwrap_or_else(|| match &atys[0].1 {
+                            Ty::Scalar { base, .. } if matches!(base.as_str(), "f64" | "f32") => {
+                                base.clone()
+                            }
+                            _ => "i64".to_string(),
+                        });
+                    if !matches!(elem.as_str(), "f64" | "f32" | "i64" | "i32") {
+                        self.diagnostics.push(Diagnostic::error(
+                            "E0328",
+                            format!("`Quaternion[{elem}]` requires `f64`, `f32`, `i64`, or `i32`"),
+                            *span,
+                        ));
+                        return Ty::Unknown;
+                    }
+                    let ety = Ty::Scalar {
+                        base: elem.clone(),
+                        unit: UnitMap::new(),
+                    };
+                    for (asp, aty) in &atys {
+                        self.verify_assignable(&ety, aty, *asp);
+                    }
+                    return Ty::Quaternion { elem };
+                }
+
+                if callee_name == "BoundedVec" && args.len() <= 1 {
+                    let te = TypeExpr {
+                        is_linear: false,
+                        is_dyn: false,
+                        name: "BoundedVec".to_string(),
+                        args: type_args.clone(),
+                        refinement: None,
+                        span: *span,
+                    };
+                    let bty = self.lower_type(&te);
+                    if let (Some(init_arg), Ty::BoundedVec { elem, cap }) = (args.first(), &bty) {
+                        let ity = self.check_call_arg(init_arg, scope, ctx);
+                        if let Ty::Array {
+                            elem: act_el,
+                            len: Some(alen),
+                        } = &ity
+                        {
+                            self.verify_assignable(elem, act_el, init_arg.span);
+                            if alen > cap {
+                                self.diagnostics.push(Diagnostic::error(
+                                    "E0522",
+                                    format!(
+                                        "`BoundedVec[_, {cap}]` initializer has {alen} elements, exceeding static capacity {cap}"
+                                    ),
+                                    init_arg.span,
+                                ));
+                            }
+                        } else {
+                            self.diagnostics.push(Diagnostic::error(
+                                "E0330",
+                                "`BoundedVec[T, Cap](...)` initializer must be empty or an array literal `[...]`",
+                                init_arg.span,
+                            ));
+                        }
+                    }
+                    return bty;
+                }
+
+                if matches!(callee_name.as_str(), "Fin" | "Fin.of_mod") && args.len() == 1 {
+                    let _ = self.check_call_arg(&args[0], scope, ctx);
+                    let te = TypeExpr {
+                        is_linear: false,
+                        is_dyn: false,
+                        name: "Fin".to_string(),
+                        args: type_args.clone(),
+                        refinement: None,
+                        span: *span,
+                    };
+                    return self.lower_type(&te);
+                }
+
+                if callee_name == "Simd.splat" && args.len() == 1 {
+                    let aty = self.check_call_arg(&args[0], scope, ctx);
+                    let te = TypeExpr {
+                        is_linear: false,
+                        is_dyn: false,
+                        name: "Simd".to_string(),
+                        args: type_args.clone(),
+                        refinement: None,
+                        span: *span,
+                    };
+                    let sty = self.lower_type(&te);
+                    if let Ty::Simd { elem, .. } = &sty {
+                        self.verify_assignable(
+                            &Ty::Scalar {
+                                base: elem.clone(),
+                                unit: UnitMap::new(),
+                            },
+                            &aty,
+                            args[0].span,
+                        );
+                    }
+                    return sty;
+                }
+
+                if callee_name == "Simd" {
+                    let te = TypeExpr {
+                        is_linear: false,
+                        is_dyn: false,
+                        name: "Simd".to_string(),
+                        args: type_args.clone(),
+                        refinement: None,
+                        span: *span,
+                    };
+                    let sty = self.lower_type(&te);
+                    if let Ty::Simd { elem, lanes } = &sty {
+                        if args.len() != *lanes {
+                            self.diagnostics.push(Diagnostic::error(
+                                "E0332",
+                                format!(
+                                    "`Simd[{elem}, {lanes}](...)` constructor requires {lanes} arguments, found {}",
+                                    args.len()
+                                ),
+                                *span,
+                            ));
+                        }
+                        let ety = Ty::Scalar {
+                            base: elem.clone(),
+                            unit: UnitMap::new(),
+                        };
+                        for a in args {
+                            let at = self.check_call_arg(a, scope, ctx);
+                            self.verify_assignable(&ety, &at, a.span);
+                        }
+                    }
+                    return sty;
+                }
+
+                if callee_name == "simd_select" && args.len() == 3 {
+                    let cty = self.check_call_arg(&args[0], scope, ctx);
+                    let aty = self.check_call_arg(&args[1], scope, ctx);
+                    let bty = self.check_call_arg(&args[2], scope, ctx);
+                    self.verify_assignable(
+                        &Ty::Named {
+                            name: "bool".to_string(),
+                        },
+                        &cty,
+                        args[0].span,
+                    );
+                    self.verify_assignable(&aty, &bty, args[2].span);
+                    return aty;
+                }
+
+                if matches!(callee_name.as_str(), "Grid" | "Matrix") && args.len() == 1 {
+                    let te = TypeExpr {
+                        is_linear: false,
+                        is_dyn: false,
+                        name: callee_name.clone(),
+                        args: type_args.clone(),
+                        refinement: None,
+                        span: *span,
+                    };
+                    let gty = self.lower_type(&te);
+                    let aty = self.check_call_arg(&args[0], scope, ctx);
+                    if let Ty::Grid { elem, rows, cols } = &gty {
+                        if let Ty::Array {
+                            elem: act_el,
+                            len: Some(alen),
+                        } = &aty
+                        {
+                            self.verify_assignable(elem, act_el, args[0].span);
+                            let expected = rows * cols;
+                            if *alen != expected {
+                                self.diagnostics.push(Diagnostic::error(
+                                    "E0333",
+                                    format!(
+                                        "`{callee_name}[_, {rows}, {cols}]` array initializer requires {expected} element(s), found {alen}"
+                                    ),
+                                    args[0].span,
+                                ));
+                            }
+                        } else {
+                            self.verify_assignable(elem, &aty, args[0].span);
+                        }
+                    }
+                    return gty;
                 }
 
                 if callee_name == "proof_hole" && args.is_empty() {
@@ -3467,11 +4958,27 @@ impl Checker {
                     };
                 }
 
+                if callee_name == "__dim_len" && args.len() == 2 {
+                    let _ = self.check_call_arg(&args[0], scope, ctx);
+                    let _ = self.check_call_arg(&args[1], scope, ctx);
+                    return Ty::Scalar {
+                        base: "i64".to_string(),
+                        unit: UnitMap::new(),
+                    };
+                }
+
                 if callee_name == "__index_len" && args.len() == 1 {
                     let aty = self.check_call_arg(&args[0], scope, ctx);
                     let ok = matches!(
                         &aty,
-                        Ty::Array { .. } | Ty::EnumArray { .. } | Ty::Tensor { .. } | Ty::Unknown
+                        Ty::Array { .. }
+                            | Ty::EnumArray { .. }
+                            | Ty::Slice { .. }
+                            | Ty::BoundedVec { .. }
+                            | Ty::Simd { .. }
+                            | Ty::Grid { .. }
+                            | Ty::Tensor { .. }
+                            | Ty::Unknown
                     ) || matches!(&aty, Ty::Named { name } if name == "Str")
                         || matches!(
                             &aty,
@@ -3494,15 +5001,49 @@ impl Checker {
                 }
 
                 if matches!(callee_name.as_str(), "low" | "high") {
+                    if type_args.len() == 1 && args.is_empty() {
+                        if let TypeArg::Type(te) = &type_args[0] {
+                            let lty = self.lower_type(te);
+                            if matches!(lty, Ty::Fin { .. } | Ty::Scalar { .. } | Ty::Named { .. })
+                            {
+                                return lty;
+                            }
+                        }
+                    }
                     if args.len() != 1 {
                         self.diagnostics.push(Diagnostic::error(
                             "E0321",
                             format!(
-                                "`{callee_name}(...)` requires 1 argument (a unit `enum`, refinement alias, bounded integer type, or fixed/enum array)"
+                                "`{callee_name}(...)` requires 1 argument (a unit `enum`, `Fin[N]`, refinement alias, bounded integer type, or fixed/enum array)"
                             ),
                             *span,
                         ));
                         return Ty::Unknown;
+                    }
+                    if let Expr::Index {
+                        receiver: irecv,
+                        index: iidx,
+                        ..
+                    } = &args[0].expr
+                    {
+                        if matches!(
+                            irecv.as_ref(),
+                            Expr::Path { segments, .. } if segments.len() == 1 && segments[0] == "Fin" && !scope.contains_key("Fin")
+                        ) {
+                            if let Some(n) = eval_static_const_i64(iidx, &self.const_ints) {
+                                if n >= 1 {
+                                    return Ty::Fin { bound: n as usize };
+                                }
+                            }
+                            self.diagnostics.push(Diagnostic::error(
+                                "E0331",
+                                format!(
+                                    "`{callee_name}(Fin[N])` requires a positive compile-time integer bound `N >= 1`"
+                                ),
+                                *span,
+                            ));
+                            return Ty::Unknown;
+                        }
                     }
                     if let Expr::Path { segments, .. } = &args[0].expr {
                         if segments.len() == 1
@@ -3544,6 +5085,12 @@ impl Checker {
                                     *span,
                                 ));
                                 return Ty::Unknown;
+                            }
+                            if tname == "char" {
+                                return Ty::Scalar {
+                                    base: "char".to_string(),
+                                    unit: UnitMap::new(),
+                                };
                             }
                             if is_bounded_int_type_name(tname) {
                                 return Ty::Scalar {
@@ -3596,6 +5143,20 @@ impl Checker {
                 }
 
                 if callee_name == "ord" {
+                    if !type_args.is_empty()
+                        && args.is_empty()
+                        && matches!(&callee.as_ref(), Expr::Path { segments, .. } if segments.len() == 1 && segments[0] == "Fin")
+                    {
+                        let te = TypeExpr {
+                            is_linear: false,
+                            is_dyn: false,
+                            name: "Fin".to_string(),
+                            args: type_args.clone(),
+                            refinement: None,
+                            span: *span,
+                        };
+                        return self.lower_type(&te);
+                    }
                     if args.len() != 1 {
                         self.diagnostics.push(Diagnostic::error(
                             "E0321",
@@ -3611,7 +5172,12 @@ impl Checker {
                                 || (self.enums.contains_key(name)
                                     && !self.payload_enums.contains(name))
                         }
-                        Ty::Scalar { base, unit } => unit.is_empty() && is_int_scalar_base(base),
+                        Ty::Scalar { base, unit } => {
+                            unit.is_empty()
+                                && (is_int_scalar_base(base)
+                                    || matches!(base.as_str(), "char" | "char_lit"))
+                        }
+                        Ty::Fin { .. } => true,
                         Ty::Unknown => true,
                         _ => false,
                     };
@@ -3631,6 +5197,20 @@ impl Checker {
                 }
 
                 if matches!(callee_name.as_str(), "succ" | "pred") {
+                    if !type_args.is_empty()
+                        && args.is_empty()
+                        && matches!(&callee.as_ref(), Expr::Path { segments, .. } if segments.len() == 1 && segments[0] == "Fin")
+                    {
+                        let te = TypeExpr {
+                            is_linear: false,
+                            is_dyn: false,
+                            name: "Fin".to_string(),
+                            args: type_args.clone(),
+                            refinement: None,
+                            span: *span,
+                        };
+                        return self.lower_type(&te);
+                    }
                     if args.len() != 1 {
                         self.diagnostics.push(Diagnostic::error(
                             "E0321",
@@ -3648,10 +5228,20 @@ impl Checker {
                             Ty::Named { name }
                         }
                         Ty::Scalar { base, unit }
-                            if unit.is_empty() && is_int_scalar_base(&base) =>
+                            if unit.is_empty()
+                                && (is_int_scalar_base(&base)
+                                    || matches!(base.as_str(), "char" | "char_lit")) =>
                         {
-                            Ty::Scalar { base, unit }
+                            Ty::Scalar {
+                                base: if base == "char_lit" {
+                                    "char".to_string()
+                                } else {
+                                    base
+                                },
+                                unit,
+                            }
                         }
+                        Ty::Fin { bound } => Ty::Fin { bound },
                         Ty::Unknown => Ty::Unknown,
                         other => {
                             self.diagnostics.push(Diagnostic::error(
@@ -4124,6 +5714,34 @@ impl Checker {
                             base: "i64".to_string(),
                             unit: BTreeMap::new(),
                         };
+                    }
+                    "consume_linear" if arg_tys.len() == 1 => {
+                        if args[0].mode != ArgMode::Take {
+                            self.diagnostics.push(Diagnostic::error(
+                                "E0303",
+                                "`consume_linear(...)` requires ownership transfer via `take` (`consume_linear(take x)`)",
+                                args[0].span,
+                            ));
+                        }
+                        let ok_linear_struct = match &arg_tys[0].1 {
+                            Ty::Linear { name } if self.linear_structs.contains(name) => self
+                                .struct_fields
+                                .get(name)
+                                .is_none_or(|fields| fields.values().all(|ft| !ft.is_linear())),
+                            Ty::Unknown => true,
+                            _ => false,
+                        };
+                        if !ok_linear_struct {
+                            self.diagnostics.push(Diagnostic::error(
+                                "E0302",
+                                format!(
+                                    "`consume_linear` can only retire a user-defined `linear type` struct with non-linear fields (found `{:?}`)",
+                                    arg_tys[0].1
+                                ),
+                                *span,
+                            ));
+                        }
+                        return Ty::UnitVoid;
                     }
                     // Linear token/latency conservation (`~Budget`)
                     "budget_new" if arg_tys.len() == 1 => {
@@ -4638,7 +6256,16 @@ impl Checker {
                         _ => unreachable!(),
                     };
                 }
-                if let (Ty::Scalar { base, unit: u1 }, Ty::Scalar { unit: u2, .. }) = (&lt, &rt) {
+                if let (Ty::Scalar { base: b1, unit: u1 }, Ty::Scalar { base: b2, unit: u2 }) =
+                    (&lt, &rt)
+                {
+                    if b1 == "char" || b2 == "char" {
+                        self.diagnostics.push(Diagnostic::error(
+                            "E0326",
+                            "cannot apply arithmetic `+`/`-` directly to Unicode `char` (use `succ`/`pred` or `ord(c)`)",
+                            span,
+                        ));
+                    }
                     if u1 != u2 {
                         self.diagnostics.push(Diagnostic::error(
                             "E0204",
@@ -4650,9 +6277,109 @@ impl Checker {
                         ));
                     }
                     return Ty::Scalar {
-                        base: base.clone(),
+                        base: if b1 == "char_lit" {
+                            b2.clone()
+                        } else {
+                            b1.clone()
+                        },
                         unit: u1.clone(),
                     };
+                }
+                if let (
+                    Ty::Fixed {
+                        bits: b1,
+                        frac: f1,
+                        unit: u1,
+                    },
+                    Ty::Fixed {
+                        bits: b2,
+                        frac: f2,
+                        unit: u2,
+                    },
+                ) = (&lt, &rt)
+                {
+                    if b1 != b2 || f1 != f2 {
+                        self.diagnostics.push(Diagnostic::error(
+                            "E0327",
+                            format!(
+                                "cannot add/subtract mismatched fixed-point types `Fixed[{b1}, {f1}]` and `Fixed[{b2}, {f2}]`"
+                            ),
+                            span,
+                        ));
+                    }
+                    if u1 != u2 {
+                        self.diagnostics.push(Diagnostic::error(
+                            "E0204",
+                            format!(
+                                "cannot add/subtract `Fixed` values with incompatible units `{u1:?}` and `{u2:?}`"
+                            ),
+                            span,
+                        ));
+                    }
+                    return Ty::Fixed {
+                        bits: *b1,
+                        frac: *f1,
+                        unit: u1.clone(),
+                    };
+                }
+                if matches!(lt, Ty::Complex { .. }) || matches!(rt, Ty::Complex { .. }) {
+                    return match (&lt, &rt) {
+                        (Ty::Complex { elem: e1 }, Ty::Complex { elem: e2 }) => {
+                            if e1 != e2 {
+                                self.diagnostics.push(Diagnostic::error(
+                                    "E0328",
+                                    format!(
+                                        "cannot add/subtract `Complex[{e1}]` and `Complex[{e2}]`"
+                                    ),
+                                    span,
+                                ));
+                            }
+                            Ty::Complex { elem: e1.clone() }
+                        }
+                        (Ty::Complex { elem }, Ty::Scalar { base, unit })
+                        | (Ty::Scalar { base, unit }, Ty::Complex { elem })
+                            if unit.is_empty() && scalar_compatible_with_complex(elem, base) =>
+                        {
+                            Ty::Complex { elem: elem.clone() }
+                        }
+                        _ => {
+                            self.diagnostics.push(Diagnostic::error(
+                                "E0328",
+                                format!("invalid `Complex` addition/subtraction between `{lt:?}` and `{rt:?}`"),
+                                span,
+                            ));
+                            Ty::Unknown
+                        }
+                    };
+                }
+                if matches!(lt, Ty::Quaternion { .. }) || matches!(rt, Ty::Quaternion { .. }) {
+                    return match (&lt, &rt) {
+                        (Ty::Quaternion { elem: e1 }, Ty::Quaternion { elem: e2 }) => {
+                            if e1 != e2 {
+                                self.diagnostics.push(Diagnostic::error(
+                                    "E0328",
+                                    format!(
+                                        "cannot add/subtract `Quaternion[{e1}]` and `Quaternion[{e2}]`"
+                                    ),
+                                    span,
+                                ));
+                            }
+                            Ty::Quaternion { elem: e1.clone() }
+                        }
+                        _ => {
+                            self.diagnostics.push(Diagnostic::error(
+                                "E0328",
+                                format!(
+                                    "invalid `Quaternion` addition/subtraction between `{lt:?}` and `{rt:?}`"
+                                ),
+                                span,
+                            ));
+                            Ty::Unknown
+                        }
+                    };
+                }
+                if matches!(lt, Ty::Simd { .. }) || matches!(rt, Ty::Simd { .. }) {
+                    return self.check_simd_binary(&lt, &rt, span);
                 }
                 if let (
                     Ty::Tensor {
@@ -4683,10 +6410,75 @@ impl Checker {
                 lt
             }
             BinOp::Mul | BinOp::WrapMul | BinOp::SatMul => match (&lt, &rt) {
-                (Ty::Scalar { base, unit: u1 }, Ty::Scalar { unit: u2, .. }) => Ty::Scalar {
-                    base: base.clone(),
-                    unit: combine_units(u1, u2, 1),
-                },
+                (Ty::Scalar { base: b1, unit: u1 }, Ty::Scalar { base: b2, unit: u2 }) => {
+                    if b1 == "char" || b2 == "char" {
+                        self.diagnostics.push(Diagnostic::error(
+                            "E0326",
+                            "cannot multiply Unicode `char` directly",
+                            span,
+                        ));
+                    }
+                    Ty::Scalar {
+                        base: b1.clone(),
+                        unit: combine_units(u1, u2, 1),
+                    }
+                }
+                (
+                    Ty::Fixed {
+                        bits: b1,
+                        frac: f1,
+                        unit: u1,
+                    },
+                    Ty::Fixed {
+                        bits: b2,
+                        frac: f2,
+                        unit: u2,
+                    },
+                ) => {
+                    if b1 != b2 || f1 != f2 {
+                        self.diagnostics.push(Diagnostic::error(
+                            "E0327",
+                            format!(
+                                "cannot multiply mismatched fixed-point types `Fixed[{b1}, {f1}]` and `Fixed[{b2}, {f2}]`"
+                            ),
+                            span,
+                        ));
+                    }
+                    Ty::Fixed {
+                        bits: *b1,
+                        frac: *f1,
+                        unit: combine_units(u1, u2, 1),
+                    }
+                }
+                (Ty::Complex { elem: e1 }, Ty::Complex { elem: e2 }) => {
+                    if e1 != e2 {
+                        self.diagnostics.push(Diagnostic::error(
+                            "E0328",
+                            format!("cannot multiply `Complex[{e1}]` and `Complex[{e2}]`"),
+                            span,
+                        ));
+                    }
+                    Ty::Complex { elem: e1.clone() }
+                }
+                (Ty::Complex { elem }, Ty::Scalar { base, unit })
+                | (Ty::Scalar { base, unit }, Ty::Complex { elem })
+                    if unit.is_empty() && scalar_compatible_with_complex(elem, base) =>
+                {
+                    Ty::Complex { elem: elem.clone() }
+                }
+                (Ty::Quaternion { elem: e1 }, Ty::Quaternion { elem: e2 }) => {
+                    if e1 != e2 {
+                        self.diagnostics.push(Diagnostic::error(
+                            "E0328",
+                            format!("cannot multiply `Quaternion[{e1}]` and `Quaternion[{e2}]`"),
+                            span,
+                        ));
+                    }
+                    Ty::Quaternion { elem: e1.clone() }
+                }
+                (Ty::Simd { .. }, _) | (_, Ty::Simd { .. }) => {
+                    self.check_simd_binary(&lt, &rt, span)
+                }
                 (
                     Ty::Pose {
                         from: lhs_from,
@@ -4770,11 +6562,61 @@ impl Checker {
                 _ => Ty::Unknown,
             },
             BinOp::Div => {
-                if let (Ty::Scalar { base, unit: u1 }, Ty::Scalar { unit: u2, .. }) = (&lt, &rt) {
+                if let (Ty::Scalar { base: b1, unit: u1 }, Ty::Scalar { base: b2, unit: u2 }) =
+                    (&lt, &rt)
+                {
+                    if b1 == "char" || b2 == "char" {
+                        self.diagnostics.push(Diagnostic::error(
+                            "E0326",
+                            "cannot divide Unicode `char` directly",
+                            span,
+                        ));
+                    }
                     return Ty::Scalar {
-                        base: base.clone(),
+                        base: b1.clone(),
                         unit: combine_units(u1, u2, -1),
                     };
+                }
+                if let (
+                    Ty::Fixed {
+                        bits: b1,
+                        frac: f1,
+                        unit: u1,
+                    },
+                    Ty::Fixed {
+                        bits: b2,
+                        frac: f2,
+                        unit: u2,
+                    },
+                ) = (&lt, &rt)
+                {
+                    if b1 != b2 || f1 != f2 {
+                        self.diagnostics.push(Diagnostic::error(
+                            "E0327",
+                            format!(
+                                "cannot divide mismatched fixed-point types `Fixed[{b1}, {f1}]` and `Fixed[{b2}, {f2}]`"
+                            ),
+                            span,
+                        ));
+                    }
+                    return Ty::Fixed {
+                        bits: *b1,
+                        frac: *f1,
+                        unit: combine_units(u1, u2, -1),
+                    };
+                }
+                if let (Ty::Complex { elem: e1 }, Ty::Complex { elem: e2 }) = (&lt, &rt) {
+                    if e1 != e2 {
+                        self.diagnostics.push(Diagnostic::error(
+                            "E0328",
+                            format!("cannot divide `Complex[{e1}]` by `Complex[{e2}]`"),
+                            span,
+                        ));
+                    }
+                    return Ty::Complex { elem: e1.clone() };
+                }
+                if matches!(lt, Ty::Simd { .. }) || matches!(rt, Ty::Simd { .. }) {
+                    return self.check_simd_binary(&lt, &rt, span);
                 }
                 Ty::Unknown
             }
@@ -4895,6 +6737,16 @@ impl Checker {
                         _ => unreachable!(),
                     };
                 }
+                if matches!(lt, Ty::Simd { .. }) || matches!(rt, Ty::Simd { .. }) {
+                    if !matches!(op, BinOp::BitAnd | BinOp::BitOr | BinOp::BitXor) {
+                        self.diagnostics.push(Diagnostic::error(
+                            "E0332",
+                            format!("operator `{op:?}` is not supported on `Simd`"),
+                            span,
+                        ));
+                    }
+                    return self.check_simd_binary(&lt, &rt, span);
+                }
                 lt
             }
             BinOp::In => {
@@ -4958,6 +6810,69 @@ impl Checker {
                             ));
                         }
                     }
+                }
+                if matches!(
+                    (&lt, &rt),
+                    (Ty::Complex { .. }, _)
+                        | (_, Ty::Complex { .. })
+                        | (Ty::Quaternion { .. }, _)
+                        | (_, Ty::Quaternion { .. })
+                ) && (!matches!(op, BinOp::Eq | BinOp::NotEq) || lt != rt)
+                {
+                    self.diagnostics.push(Diagnostic::error(
+                        "E0328",
+                        format!(
+                            "`Complex` and `Quaternion` only support equality (`==`, `!=`) between identical types, not `{op:?}` on `{lt:?}` vs `{rt:?}`"
+                        ),
+                        span,
+                    ));
+                }
+                if matches!((&lt, &rt), (Ty::Fixed { .. }, _) | (_, Ty::Fixed { .. })) {
+                    match (&lt, &rt) {
+                        (
+                            Ty::Fixed {
+                                bits: b1,
+                                frac: f1,
+                                unit: u1,
+                            },
+                            Ty::Fixed {
+                                bits: b2,
+                                frac: f2,
+                                unit: u2,
+                            },
+                        ) => {
+                            if b1 != b2 || f1 != f2 || u1 != u2 {
+                                self.diagnostics.push(Diagnostic::error(
+                                    "E0327",
+                                    format!(
+                                        "cannot compare mismatched fixed-point types `Fixed[{b1}, {f1}]` and `Fixed[{b2}, {f2}]`"
+                                    ),
+                                    span,
+                                ));
+                            }
+                        }
+                        (Ty::Fixed { .. }, Ty::Unknown) | (Ty::Unknown, Ty::Fixed { .. }) => {}
+                        _ => {
+                            self.diagnostics.push(Diagnostic::error(
+                                "E0327",
+                                format!(
+                                    "cannot compare fixed-point `{lt:?}` directly with `{rt:?}`"
+                                ),
+                                span,
+                            ));
+                        }
+                    }
+                }
+                if matches!((&lt, &rt), (Ty::Simd { .. }, _) | (_, Ty::Simd { .. }))
+                    && (!matches!(op, BinOp::Eq | BinOp::NotEq) || lt != rt)
+                {
+                    self.diagnostics.push(Diagnostic::error(
+                        "E0332",
+                        format!(
+                            "`Simd` comparison requires `==` or `!=` on matching `Simd[T, Lanes]`, found `{op:?}` on `{lt:?}` vs `{rt:?}`"
+                        ),
+                        span,
+                    ));
                 }
                 Ty::Named {
                     name: "bool".to_string(),
@@ -5172,7 +7087,10 @@ impl Checker {
                 }
             }
             TransducerSource::Array(arr) => match self.check_expr(arr, scope, ctx) {
-                Ty::Array { elem, .. } | Ty::EnumArray { elem, .. } => *elem,
+                Ty::Array { elem, .. }
+                | Ty::EnumArray { elem, .. }
+                | Ty::Slice { elem }
+                | Ty::BoundedVec { elem, .. } => *elem,
                 Ty::Tensor { dtype, .. } => Ty::Scalar {
                     base: dtype,
                     unit: UnitMap::new(),
@@ -5847,6 +7765,22 @@ fn collect_declared_and_used_locals(
                 visit_expr(index, declared, used);
                 visit_expr(value, declared, used);
             }
+            Stmt::MultiIndexAssign {
+                target,
+                indices,
+                value,
+                ..
+            } => {
+                used.insert(target.clone());
+                for idx in indices {
+                    visit_expr(idx, declared, used);
+                }
+                visit_expr(value, declared, used);
+            }
+            Stmt::DynamicFieldAssign { target, value, .. } => {
+                used.insert(target.clone());
+                visit_expr(value, declared, used);
+            }
             Stmt::Expr { expr, .. }
             | Stmt::Defer { expr, .. }
             | Stmt::ErrDefer { expr, .. }
@@ -5932,6 +7866,10 @@ fn estimate_stmt_cycles(st: &Stmt) -> u64 {
         Stmt::IndexAssign { index, value, .. } => {
             2 + estimate_expr_cycles(index) + estimate_expr_cycles(value)
         }
+        Stmt::MultiIndexAssign { indices, value, .. } => {
+            3 + indices.iter().map(estimate_expr_cycles).sum::<u64>() + estimate_expr_cycles(value)
+        }
+        Stmt::DynamicFieldAssign { value, .. } => 1 + estimate_expr_cycles(value),
         Stmt::Return { expr, .. } => 2 + expr.as_ref().map_or(0, |e| estimate_expr_cycles(e)),
         Stmt::Defer { expr, .. }
         | Stmt::ErrDefer { expr, .. }
@@ -6004,11 +7942,29 @@ fn estimate_expr_cycles(expr: &Expr) -> u64 {
     match expr {
         Expr::IntLit { .. }
         | Expr::FloatLit { .. }
+        | Expr::CharLit { .. }
         | Expr::StringLit { .. }
         | Expr::BoolLit { .. }
         | Expr::Path { .. }
         | Expr::EmbedFile { .. }
         | Expr::IndexDollar { .. } => 1,
+        Expr::DynamicField { receiver, .. } => 1 + estimate_expr_cycles(receiver),
+        Expr::MultiIndex {
+            receiver, indices, ..
+        } => {
+            3 + estimate_expr_cycles(receiver)
+                + indices.iter().map(estimate_expr_cycles).sum::<u64>()
+        }
+        Expr::Slice {
+            receiver,
+            start,
+            end,
+            ..
+        } => {
+            2 + estimate_expr_cycles(receiver)
+                + estimate_expr_cycles(start)
+                + estimate_expr_cycles(end)
+        }
         Expr::UnaryNeg { inner, .. } | Expr::UnaryNot { inner, .. } | Expr::Try { inner, .. } => {
             1 + estimate_expr_cycles(inner)
         }
@@ -6088,43 +8044,145 @@ fn estimate_expr_cycles(expr: &Expr) -> u64 {
     }
 }
 
+pub fn parse_arb_int_type(base: &str) -> Option<(bool, u32)> {
+    match base {
+        "usize" => return Some((false, 64)),
+        "isize" => return Some((true, 64)),
+        "u128" => return Some((false, 128)),
+        "i128" => return Some((true, 128)),
+        _ => {}
+    }
+    let (signed, digits) = if let Some(d) = base.strip_prefix('u') {
+        (false, d)
+    } else {
+        (true, base.strip_prefix('i')?)
+    };
+    if digits.is_empty()
+        || (digits.len() > 1 && digits.starts_with('0'))
+        || !digits.chars().all(|c| c.is_ascii_digit())
+    {
+        return None;
+    }
+    let bits = digits.parse::<u32>().ok()?;
+    if (1..=64).contains(&bits) {
+        Some((signed, bits))
+    } else {
+        None
+    }
+}
+
+fn looks_like_invalid_arb_int(name: &str) -> bool {
+    let digits = if let Some(d) = name.strip_prefix('u') {
+        d
+    } else if let Some(d) = name.strip_prefix('i') {
+        d
+    } else {
+        return false;
+    };
+    !digits.is_empty()
+        && digits.chars().all(|c| c.is_ascii_digit())
+        && parse_arb_int_type(name).is_none()
+}
+
+fn format_typestate_name(name: &str) -> String {
+    if let Some((base, state)) = name.split_once("__") {
+        format!("{base}[{state}]")
+    } else {
+        name.to_string()
+    }
+}
+
+fn scalar_compatible_with_complex(complex_elem: &str, scalar_base: &str) -> bool {
+    match complex_elem {
+        "f64" | "f32" => matches!(scalar_base, "f64" | "f32"),
+        "i64" | "i32" => parse_arb_int_type(scalar_base).is_some(),
+        _ => false,
+    }
+}
+
+fn expr_diverges(expr: &Expr, fns: &BTreeMap<String, FnSigInfo>) -> bool {
+    match expr {
+        Expr::Call { callee, .. } => {
+            if let Expr::Path { segments, .. } = callee.as_ref() {
+                if segments.len() == 1 {
+                    if segments[0] == "unreachable" {
+                        return true;
+                    }
+                    if let Some(sig) = fns.get(&segments[0]) {
+                        return matches!(sig.ret, Ty::Never);
+                    }
+                }
+            }
+            false
+        }
+        Expr::IfExpr {
+            then_expr,
+            else_expr,
+            ..
+        } => expr_diverges(then_expr, fns) && expr_diverges(else_expr, fns),
+        Expr::Block { stmts, .. } => stmts_always_diverge(stmts, fns),
+        _ => false,
+    }
+}
+
+fn stmts_always_diverge(stmts: &[Stmt], fns: &BTreeMap<String, FnSigInfo>) -> bool {
+    for st in stmts {
+        match st {
+            Stmt::Return { expr: Some(e), .. } => {
+                if expr_diverges(e, fns) {
+                    return true;
+                }
+            }
+            Stmt::Expr { expr, .. } => {
+                if expr_diverges(expr, fns) {
+                    return true;
+                }
+            }
+            Stmt::If {
+                then_body,
+                else_body,
+                ..
+            } if !else_body.is_empty()
+                && stmts_always_diverge(then_body, fns)
+                && stmts_always_diverge(else_body, fns) =>
+            {
+                return true;
+            }
+            Stmt::While { cond, .. }
+                if matches!(cond.as_ref(), Expr::BoolLit { value: true, .. }) =>
+            {
+                return true;
+            }
+            Stmt::Match { arms, .. }
+                if !arms.is_empty() && arms.iter().all(|a| stmts_always_diverge(&a.body, fns)) =>
+            {
+                return true;
+            }
+            _ => {}
+        }
+    }
+    false
+}
+
 fn is_int_scalar_base(base: &str) -> bool {
-    matches!(
-        base,
-        "i2" | "i4"
-            | "i8"
-            | "i16"
-            | "i32"
-            | "i64"
-            | "isize"
-            | "u1"
-            | "u2"
-            | "u4"
-            | "u8"
-            | "u13"
-            | "u16"
-            | "u32"
-            | "u64"
-            | "usize"
-    )
+    parse_arb_int_type(base).is_some()
 }
 
 pub fn bounded_int_min_max_i64(base: &str) -> Option<(i64, i64)> {
-    match base {
-        "i2" => Some((-2, 1)),
-        "i4" => Some((-8, 7)),
-        "i8" => Some((i8::MIN as i64, i8::MAX as i64)),
-        "i16" => Some((i16::MIN as i64, i16::MAX as i64)),
-        "i32" => Some((i32::MIN as i64, i32::MAX as i64)),
-        "i64" | "isize" => Some((i64::MIN, i64::MAX)),
-        "u1" => Some((0, 1)),
-        "u2" => Some((0, 3)),
-        "u4" => Some((0, 15)),
-        "u8" => Some((0, u8::MAX as i64)),
-        "u13" => Some((0, (1 << 13) - 1)),
-        "u16" => Some((0, u16::MAX as i64)),
-        "u32" => Some((0, u32::MAX as i64)),
-        _ => None,
+    let (signed, bits) = parse_arb_int_type(base)?;
+    if signed {
+        if bits == 64 {
+            Some((i64::MIN, i64::MAX))
+        } else if bits < 64 {
+            let half = 1i64 << (bits - 1);
+            Some((-half, half - 1))
+        } else {
+            None
+        }
+    } else if bits <= 62 {
+        Some((0, (1i64 << bits) - 1))
+    } else {
+        None
     }
 }
 
@@ -6139,11 +8197,13 @@ struct StaticEvalEnv {
     unit_enums: BTreeMap<String, Vec<String>>,
     payload_enums: BTreeSet<String>,
     alias_bounds: BTreeMap<String, (i64, i64)>,
+    struct_fields_ordered: BTreeMap<String, Vec<String>>,
 }
 
 fn eval_static_i64_ext(expr: &Expr, env: &StaticEvalEnv) -> Option<i64> {
     match expr {
         Expr::IntLit { value, .. } => Some(*value),
+        Expr::CharLit { value, .. } => Some(i64::from(*value)),
         Expr::BoolLit { value, .. } => Some(i64::from(*value)),
         Expr::Path { segments, .. } if segments.len() == 1 => env
             .consts
@@ -6212,6 +8272,13 @@ fn eval_static_i64_ext(expr: &Expr, env: &StaticEvalEnv) -> Option<i64> {
                     Expr::Path { segments: tseg, .. } if tseg.len() == 1 => {
                         env.unit_enums.get(&tseg[0]).map(|vs| vs.len() as i64)
                     }
+                    _ => None,
+                },
+                "field_count" => match &args[0].expr {
+                    Expr::Path { segments: tseg, .. } if tseg.len() == 1 => env
+                        .struct_fields_ordered
+                        .get(&tseg[0])
+                        .map(|fs| fs.len() as i64),
                     _ => None,
                 },
                 _ => None,
@@ -6550,6 +8617,15 @@ fn subst_static_var_in_stmts(stmts: &mut [Stmt], var: &str, replacement: &Expr) 
             | Stmt::OkDefer { expr, .. }
             | Stmt::Expr { expr, .. } => subst_static_var_in_expr(expr, var, replacement),
             Stmt::GhostBlock { body, .. } => subst_static_var_in_stmts(body, var, replacement),
+            Stmt::MultiIndexAssign { indices, value, .. } => {
+                for idx in indices {
+                    subst_static_var_in_expr(idx, var, replacement);
+                }
+                subst_static_var_in_expr(value, var, replacement);
+            }
+            Stmt::DynamicFieldAssign { value, .. } => {
+                subst_static_var_in_expr(value, var, replacement);
+            }
             Stmt::Return { expr: None, .. } | Stmt::Break { .. } | Stmt::Continue { .. } => {}
         }
     }
@@ -6643,69 +8719,102 @@ fn expand_static_in_stmts(
                 end,
                 inclusive,
                 enum_iter,
+                fields_iter,
                 body,
                 span,
-            } => match enum_iter {
-                None => {
-                    let (Some(lo), Some(hi)) = (
-                        eval_static_i64_ext(&start, env),
-                        eval_static_i64_ext(&end, env),
-                    ) else {
+            } => {
+                if let Some(struct_name) = fields_iter {
+                    let Some(fnames) = env.struct_fields_ordered.get(&struct_name).cloned() else {
                         diags.push(Diagnostic::error(
                             "E0322",
-                            "`static for` range bounds must be compile-time constant integer expressions",
+                            format!(
+                                "`static for {var} in fields_of({struct_name})` requires a declared struct type"
+                            ),
                             span,
                         ));
                         continue;
                     };
-                    let trips = (if inclusive { hi - lo + 1 } else { hi - lo }).max(0);
-                    if trips > 256 {
+                    if fnames.len() > 256 {
                         diags.push(Diagnostic::error(
+                            "E0322",
+                            format!(
+                                "`static for` over `fields_of({struct_name})` ({} fields) exceeds unroll limit of `256`",
+                                fnames.len()
+                            ),
+                            span,
+                        ));
+                        continue;
+                    }
+                    for (f_idx, fname) in fnames.iter().enumerate() {
+                        let mut iter_body = body.clone();
+                        subst_reflection_field_in_stmts(&mut iter_body, &var, fname, f_idx as i64);
+                        let mut sub_env = env.clone();
+                        sub_env.consts.insert(format!("{var}.index"), f_idx as i64);
+                        out.extend(expand_static_in_stmts(iter_body, &sub_env, diags));
+                    }
+                    continue;
+                }
+                match enum_iter {
+                    None => {
+                        let (Some(lo), Some(hi)) = (
+                            eval_static_i64_ext(&start, env),
+                            eval_static_i64_ext(&end, env),
+                        ) else {
+                            diags.push(Diagnostic::error(
+                            "E0322",
+                            "`static for` range bounds must be compile-time constant integer expressions",
+                            span,
+                        ));
+                            continue;
+                        };
+                        let trips = (if inclusive { hi - lo + 1 } else { hi - lo }).max(0);
+                        if trips > 256 {
+                            diags.push(Diagnostic::error(
                             "E0322",
                             format!(
                                 "`static for` trip count `{trips}` exceeds compile-time unroll limit of `256`"
                             ),
                             span,
                         ));
-                        continue;
+                            continue;
+                        }
+                        for k in 0..trips {
+                            let val = lo + k;
+                            let rep = Expr::IntLit {
+                                value: val,
+                                unit: None,
+                                span,
+                            };
+                            let mut iter_body = body.clone();
+                            subst_static_var_in_stmts(&mut iter_body, &var, &rep);
+                            let mut sub_env = env.clone();
+                            sub_env.consts.insert(var.clone(), val);
+                            out.extend(expand_static_in_stmts(iter_body, &sub_env, diags));
+                        }
                     }
-                    for k in 0..trips {
-                        let val = lo + k;
-                        let rep = Expr::IntLit {
-                            value: val,
-                            unit: None,
-                            span,
-                        };
-                        let mut iter_body = body.clone();
-                        subst_static_var_in_stmts(&mut iter_body, &var, &rep);
-                        let mut sub_env = env.clone();
-                        sub_env.consts.insert(var.clone(), val);
-                        out.extend(expand_static_in_stmts(iter_body, &sub_env, diags));
-                    }
-                }
-                Some(enum_name) => {
-                    if env.payload_enums.contains(&enum_name) {
-                        diags.push(Diagnostic::error(
+                    Some(enum_name) => {
+                        if env.payload_enums.contains(&enum_name) {
+                            diags.push(Diagnostic::error(
                             "E0322",
                             format!(
                                 "`static for` over enum `{enum_name}` requires a unit `enum` without payload variants"
                             ),
                             span,
                         ));
-                        continue;
-                    }
-                    let Some(variants) = env.unit_enums.get(&enum_name).cloned() else {
-                        diags.push(Diagnostic::error(
-                            "E0322",
-                            format!(
+                            continue;
+                        }
+                        let Some(variants) = env.unit_enums.get(&enum_name).cloned() else {
+                            diags.push(Diagnostic::error(
+                                "E0322",
+                                format!(
                                 "`static for` target `{enum_name}` is not a declared unit `enum`"
                             ),
-                            span,
-                        ));
-                        continue;
-                    };
-                    if variants.len() > 256 {
-                        diags.push(Diagnostic::error(
+                                span,
+                            ));
+                            continue;
+                        };
+                        if variants.len() > 256 {
+                            diags.push(Diagnostic::error(
                             "E0322",
                             format!(
                                 "`static for` over `{enum_name}` ({} variants) exceeds compile-time unroll limit of `256`",
@@ -6713,21 +8822,22 @@ fn expand_static_in_stmts(
                             ),
                             span,
                         ));
-                        continue;
-                    }
-                    for (ord_idx, vname) in variants.iter().enumerate() {
-                        let rep = Expr::Path {
-                            segments: vec![enum_name.clone(), vname.clone()],
-                            span,
-                        };
-                        let mut iter_body = body.clone();
-                        subst_static_var_in_stmts(&mut iter_body, &var, &rep);
-                        let mut sub_env = env.clone();
-                        sub_env.consts.insert(var.clone(), ord_idx as i64);
-                        out.extend(expand_static_in_stmts(iter_body, &sub_env, diags));
+                            continue;
+                        }
+                        for (ord_idx, vname) in variants.iter().enumerate() {
+                            let rep = Expr::Path {
+                                segments: vec![enum_name.clone(), vname.clone()],
+                                span,
+                            };
+                            let mut iter_body = body.clone();
+                            subst_static_var_in_stmts(&mut iter_body, &var, &rep);
+                            let mut sub_env = env.clone();
+                            sub_env.consts.insert(var.clone(), ord_idx as i64);
+                            out.extend(expand_static_in_stmts(iter_body, &sub_env, diags));
+                        }
                     }
                 }
-            },
+            }
             Stmt::If {
                 ref mut cond,
                 ref mut then_body,
@@ -6840,15 +8950,28 @@ fn expand_static_in_stmts(
 pub fn expand_static_constructs(module: &mut Module) -> Result<(), Vec<Diagnostic>> {
     let mut env = StaticEvalEnv::default();
     for item in &module.items {
-        if let Item::EnumDecl { name, variants, .. } = item {
-            if variants.iter().any(|v| !v.fields.is_empty()) {
-                env.payload_enums.insert(name.clone());
-            } else {
-                env.unit_enums.insert(
+        match item {
+            Item::EnumDecl { name, variants, .. } => {
+                if variants.iter().any(|v| !v.fields.is_empty()) {
+                    env.payload_enums.insert(name.clone());
+                } else {
+                    env.unit_enums.insert(
+                        name.clone(),
+                        variants.iter().map(|v| v.name.clone()).collect(),
+                    );
+                }
+            }
+            Item::TypeDecl {
+                name,
+                body: TypeDefBody::Struct(fields),
+                ..
+            } => {
+                env.struct_fields_ordered.insert(
                     name.clone(),
-                    variants.iter().map(|v| v.name.clone()).collect(),
+                    fields.iter().map(|f| f.name.clone()).collect(),
                 );
             }
+            _ => {}
         }
     }
     for item in &module.items {
@@ -6950,6 +9073,67 @@ fn rewrite_index_dollar_in_expr(expr: &mut Expr, dollar_rep: Option<&Expr>) {
                 span: *span,
             };
             rewrite_index_dollar_in_expr(index, Some(&inner_rep));
+        }
+        Expr::Slice {
+            receiver,
+            start,
+            end,
+            span,
+            ..
+        } => {
+            rewrite_index_dollar_in_expr(receiver, dollar_rep);
+            let inner_rep = Expr::Call {
+                callee: Box::new(Expr::Path {
+                    segments: vec!["__index_len".to_string()],
+                    span: *span,
+                }),
+                type_args: Vec::new(),
+                args: vec![CallArg {
+                    label: None,
+                    mode: ArgMode::Let,
+                    expr: (**receiver).clone(),
+                    span: *span,
+                }],
+                span: *span,
+            };
+            rewrite_index_dollar_in_expr(start, Some(&inner_rep));
+            rewrite_index_dollar_in_expr(end, Some(&inner_rep));
+        }
+        Expr::MultiIndex {
+            receiver,
+            indices,
+            span,
+        } => {
+            rewrite_index_dollar_in_expr(receiver, dollar_rep);
+            for (axis, idx) in indices.iter_mut().enumerate() {
+                let axis_rep = Expr::Call {
+                    callee: Box::new(Expr::Path {
+                        segments: vec!["__dim_len".to_string()],
+                        span: *span,
+                    }),
+                    type_args: Vec::new(),
+                    args: vec![
+                        CallArg {
+                            label: None,
+                            mode: ArgMode::Let,
+                            expr: (**receiver).clone(),
+                            span: *span,
+                        },
+                        CallArg {
+                            label: None,
+                            mode: ArgMode::Let,
+                            expr: Expr::IntLit {
+                                value: axis as i64,
+                                unit: None,
+                                span: *span,
+                            },
+                            span: *span,
+                        },
+                    ],
+                    span: *span,
+                };
+                rewrite_index_dollar_in_expr(idx, Some(&axis_rep));
+            }
         }
         Expr::ArrayLit { elements, .. } | Expr::Tuple { elements, .. } => {
             for e in elements {
@@ -7102,6 +9286,47 @@ fn rewrite_index_dollar_in_stmts(stmts: &mut [Stmt]) {
                     span: *span,
                 };
                 rewrite_index_dollar_in_expr(index, Some(&target_rep));
+                rewrite_index_dollar_in_expr(value, None);
+            }
+            Stmt::MultiIndexAssign {
+                target,
+                indices,
+                value,
+                span,
+                ..
+            } => {
+                for (axis, idx) in indices.iter_mut().enumerate() {
+                    let axis_rep = Expr::Call {
+                        callee: Box::new(Expr::Path {
+                            segments: vec!["__dim_len".to_string()],
+                            span: *span,
+                        }),
+                        type_args: Vec::new(),
+                        args: vec![
+                            CallArg {
+                                label: None,
+                                mode: ArgMode::Let,
+                                expr: Expr::Path {
+                                    segments: vec![target.clone()],
+                                    span: *span,
+                                },
+                                span: *span,
+                            },
+                            CallArg {
+                                label: None,
+                                mode: ArgMode::Let,
+                                expr: Expr::IntLit {
+                                    value: axis as i64,
+                                    unit: None,
+                                    span: *span,
+                                },
+                                span: *span,
+                            },
+                        ],
+                        span: *span,
+                    };
+                    rewrite_index_dollar_in_expr(idx, Some(&axis_rep));
+                }
                 rewrite_index_dollar_in_expr(value, None);
             }
             Stmt::Return { expr: Some(e), .. } => rewrite_index_dollar_in_expr(e, None),
@@ -7963,6 +10188,24 @@ fn resolve_expr_inferred(
             };
             resolve_expr_inferred(index, idx_enum.as_deref(), locals, ctx);
         }
+        Expr::Slice {
+            receiver,
+            start,
+            end,
+            ..
+        } => {
+            resolve_expr_inferred(receiver, None, locals, ctx);
+            resolve_expr_inferred(start, None, locals, ctx);
+            resolve_expr_inferred(end, None, locals, ctx);
+        }
+        Expr::MultiIndex {
+            receiver, indices, ..
+        } => {
+            resolve_expr_inferred(receiver, None, locals, ctx);
+            for idx in indices {
+                resolve_expr_inferred(idx, None, locals, ctx);
+            }
+        }
         Expr::ArrayLit { elements, .. } | Expr::Tuple { elements, .. } => {
             for e in elements {
                 resolve_expr_inferred(e, None, locals, ctx);
@@ -7976,5 +10219,327 @@ fn resolve_expr_inferred(
             resolve_stmts_inferred(stmts, expected, &mut sub_locals, ctx);
         }
         _ => {}
+    }
+}
+
+fn subst_reflection_field_in_expr(expr: &mut Expr, var: &str, fname: &str, fidx: i64) {
+    match expr {
+        Expr::DynamicField {
+            receiver,
+            field_var,
+            span,
+        } => {
+            subst_reflection_field_in_expr(receiver, var, fname, fidx);
+            if field_var == var {
+                let sp = *span;
+                let recv = receiver.clone();
+                *expr = Expr::FieldAccess {
+                    receiver: recv,
+                    field: fname.to_string(),
+                    span: sp,
+                };
+            }
+        }
+        Expr::Path { segments, span } => {
+            if segments.len() == 1 && segments[0] == var {
+                let sp = *span;
+                *expr = Expr::StringLit {
+                    prefix: None,
+                    value: fname.to_string(),
+                    span: sp,
+                };
+            } else if segments.len() == 2 && segments[0] == var {
+                let sp = *span;
+                match segments[1].as_str() {
+                    "name" => {
+                        *expr = Expr::StringLit {
+                            prefix: None,
+                            value: fname.to_string(),
+                            span: sp,
+                        };
+                    }
+                    "index" => {
+                        *expr = Expr::IntLit {
+                            value: fidx,
+                            unit: None,
+                            span: sp,
+                        };
+                    }
+                    _ => {}
+                }
+            }
+        }
+        Expr::FieldAccess {
+            receiver,
+            field,
+            span,
+        } => {
+            if let Expr::Path { segments, .. } = receiver.as_ref() {
+                if segments.len() == 1 && segments[0] == var {
+                    let sp = *span;
+                    if field == "name" {
+                        *expr = Expr::StringLit {
+                            prefix: None,
+                            value: fname.to_string(),
+                            span: sp,
+                        };
+                        return;
+                    } else if field == "index" {
+                        *expr = Expr::IntLit {
+                            value: fidx,
+                            unit: None,
+                            span: sp,
+                        };
+                        return;
+                    }
+                }
+            }
+            subst_reflection_field_in_expr(receiver, var, fname, fidx);
+        }
+        Expr::ArrayLit { elements, .. } | Expr::Tuple { elements, .. } => {
+            for e in elements {
+                subst_reflection_field_in_expr(e, var, fname, fidx);
+            }
+        }
+        Expr::StructInit { fields, base, .. } => {
+            if let Some(b) = base {
+                subst_reflection_field_in_expr(b, var, fname, fidx);
+            }
+            for (_, fe) in fields {
+                subst_reflection_field_in_expr(fe, var, fname, fidx);
+            }
+        }
+        Expr::Call { callee, args, .. } => {
+            subst_reflection_field_in_expr(callee, var, fname, fidx);
+            for a in args {
+                subst_reflection_field_in_expr(&mut a.expr, var, fname, fidx);
+            }
+        }
+        Expr::MethodCall { receiver, args, .. } => {
+            subst_reflection_field_in_expr(receiver, var, fname, fidx);
+            for a in args {
+                subst_reflection_field_in_expr(&mut a.expr, var, fname, fidx);
+            }
+        }
+        Expr::Index {
+            receiver, index, ..
+        } => {
+            subst_reflection_field_in_expr(receiver, var, fname, fidx);
+            subst_reflection_field_in_expr(index, var, fname, fidx);
+        }
+        Expr::MultiIndex {
+            receiver, indices, ..
+        } => {
+            subst_reflection_field_in_expr(receiver, var, fname, fidx);
+            for idx in indices {
+                subst_reflection_field_in_expr(idx, var, fname, fidx);
+            }
+        }
+        Expr::Slice {
+            receiver,
+            start,
+            end,
+            ..
+        } => {
+            subst_reflection_field_in_expr(receiver, var, fname, fidx);
+            subst_reflection_field_in_expr(start, var, fname, fidx);
+            subst_reflection_field_in_expr(end, var, fname, fidx);
+        }
+        Expr::Binary { lhs, rhs, .. } => {
+            subst_reflection_field_in_expr(lhs, var, fname, fidx);
+            subst_reflection_field_in_expr(rhs, var, fname, fidx);
+        }
+        Expr::UnaryNeg { inner, .. } | Expr::UnaryNot { inner, .. } | Expr::Try { inner, .. } => {
+            subst_reflection_field_in_expr(inner, var, fname, fidx)
+        }
+        Expr::IfExpr {
+            cond,
+            then_expr,
+            else_expr,
+            ..
+        } => {
+            subst_reflection_field_in_expr(cond, var, fname, fidx);
+            subst_reflection_field_in_expr(then_expr, var, fname, fidx);
+            subst_reflection_field_in_expr(else_expr, var, fname, fidx);
+        }
+        Expr::MatchExpr {
+            scrutinee, arms, ..
+        } => {
+            subst_reflection_field_in_expr(scrutinee, var, fname, fidx);
+            for arm in arms {
+                if let Some(g) = &mut arm.guard {
+                    subst_reflection_field_in_expr(g, var, fname, fidx);
+                }
+                subst_reflection_field_in_stmts(&mut arm.body, var, fname, fidx);
+            }
+        }
+        Expr::OrElse { expr, fallback, .. } => {
+            subst_reflection_field_in_expr(expr, var, fname, fidx);
+            subst_reflection_field_in_stmts(fallback, var, fname, fidx);
+        }
+        Expr::Closure { params, body, .. } => {
+            if !params.iter().any(|p| p == var) {
+                subst_reflection_field_in_expr(body, var, fname, fidx);
+            }
+        }
+        Expr::Block { stmts, .. } => subst_reflection_field_in_stmts(stmts, var, fname, fidx),
+        _ => {}
+    }
+}
+
+fn subst_reflection_field_in_stmts(stmts: &mut [Stmt], var: &str, fname: &str, fidx: i64) {
+    for st in stmts {
+        match st {
+            Stmt::DynamicFieldAssign {
+                target,
+                field_var,
+                op,
+                value,
+                span,
+            } => {
+                let mut rhs = value.clone();
+                subst_reflection_field_in_expr(&mut rhs, var, fname, fidx);
+                if field_var == var {
+                    let tgt = format!("{target}.{fname}");
+                    let sp = *span;
+                    let aop = *op;
+                    *st = Stmt::Assign {
+                        target: tgt,
+                        op: aop,
+                        value: rhs,
+                        span: sp,
+                    };
+                } else {
+                    *value = rhs;
+                }
+            }
+            Stmt::Let { name, init, .. } => {
+                subst_reflection_field_in_expr(init, var, fname, fidx);
+                if name == var {
+                    return;
+                }
+            }
+            Stmt::TupleLet { init, .. }
+            | Stmt::ArrayLet { init, .. }
+            | Stmt::BitLet { init, .. } => {
+                subst_reflection_field_in_expr(init, var, fname, fidx);
+            }
+            Stmt::Assign { value, .. } => {
+                subst_reflection_field_in_expr(value, var, fname, fidx);
+            }
+            Stmt::IndexAssign { index, value, .. } => {
+                subst_reflection_field_in_expr(index, var, fname, fidx);
+                subst_reflection_field_in_expr(value, var, fname, fidx);
+            }
+            Stmt::MultiIndexAssign { indices, value, .. } => {
+                for idx in indices {
+                    subst_reflection_field_in_expr(idx, var, fname, fidx);
+                }
+                subst_reflection_field_in_expr(value, var, fname, fidx);
+            }
+            Stmt::If {
+                cond,
+                then_body,
+                else_body,
+                ..
+            } => {
+                subst_reflection_field_in_expr(cond, var, fname, fidx);
+                subst_reflection_field_in_stmts(then_body, var, fname, fidx);
+                subst_reflection_field_in_stmts(else_body, var, fname, fidx);
+            }
+            Stmt::Guard {
+                cond, else_body, ..
+            } => {
+                subst_reflection_field_in_expr(cond, var, fname, fidx);
+                subst_reflection_field_in_stmts(else_body, var, fname, fidx);
+            }
+            Stmt::While {
+                cond,
+                invariant,
+                decreases,
+                body,
+                ..
+            } => {
+                subst_reflection_field_in_expr(cond, var, fname, fidx);
+                if let Some(inv) = invariant {
+                    subst_reflection_field_in_expr(inv, var, fname, fidx);
+                }
+                if let Some(dec) = decreases {
+                    subst_reflection_field_in_expr(dec, var, fname, fidx);
+                }
+                subst_reflection_field_in_stmts(body, var, fname, fidx);
+            }
+            Stmt::ForRange {
+                var: iv,
+                start,
+                end,
+                body,
+                ..
+            } => {
+                subst_reflection_field_in_expr(start, var, fname, fidx);
+                subst_reflection_field_in_expr(end, var, fname, fidx);
+                if iv != var {
+                    subst_reflection_field_in_stmts(body, var, fname, fidx);
+                }
+            }
+            Stmt::ForIn {
+                var: iv,
+                iter,
+                body,
+                ..
+            } => {
+                subst_reflection_field_in_expr(iter, var, fname, fidx);
+                if iv != var {
+                    subst_reflection_field_in_stmts(body, var, fname, fidx);
+                }
+            }
+            Stmt::StaticIf {
+                cond,
+                then_body,
+                else_body,
+                ..
+            } => {
+                subst_reflection_field_in_expr(cond, var, fname, fidx);
+                subst_reflection_field_in_stmts(then_body, var, fname, fidx);
+                subst_reflection_field_in_stmts(else_body, var, fname, fidx);
+            }
+            Stmt::StaticFor {
+                var: iv,
+                start,
+                end,
+                body,
+                ..
+            } => {
+                subst_reflection_field_in_expr(start, var, fname, fidx);
+                subst_reflection_field_in_expr(end, var, fname, fidx);
+                if iv != var {
+                    subst_reflection_field_in_stmts(body, var, fname, fidx);
+                }
+            }
+            Stmt::Match {
+                scrutinee, arms, ..
+            } => {
+                subst_reflection_field_in_expr(scrutinee, var, fname, fidx);
+                for arm in arms {
+                    if let Some(g) = &mut arm.guard {
+                        subst_reflection_field_in_expr(g, var, fname, fidx);
+                    }
+                    subst_reflection_field_in_stmts(&mut arm.body, var, fname, fidx);
+                }
+            }
+            Stmt::Return { expr: Some(e), .. } => {
+                subst_reflection_field_in_expr(e, var, fname, fidx);
+            }
+            Stmt::Defer { expr, .. }
+            | Stmt::ErrDefer { expr, .. }
+            | Stmt::OkDefer { expr, .. }
+            | Stmt::Expr { expr, .. } => {
+                subst_reflection_field_in_expr(expr, var, fname, fidx);
+            }
+            Stmt::GhostBlock { body, .. } => {
+                subst_reflection_field_in_stmts(body, var, fname, fidx);
+            }
+            _ => {}
+        }
     }
 }

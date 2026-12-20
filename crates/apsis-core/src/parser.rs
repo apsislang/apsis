@@ -796,9 +796,48 @@ impl Parser {
             false
         };
 
-        // Enum-indexed array type: `[FlightPhase]i64`
+        // Uninhabited bottom type `!` (`never`)
+        if !is_linear && !is_dyn && self.eat(&TokenKind::Bang) {
+            return Ok(TypeExpr {
+                is_linear: false,
+                is_dyn: false,
+                name: "never".to_string(),
+                args: Vec::new(),
+                refinement: None,
+                span: start,
+            });
+        }
+
+        // Fixed-size array `[5]i64` / `[i64; 5]` or enum-indexed array `[FlightPhase]i64`
         if !is_linear && !is_dyn && self.eat(&TokenKind::LBracket) {
-            let key_ty = self.parse_type_expr()?;
+            if let TokenKind::IntLit { value, .. } = self.peek().kind {
+                let n = value;
+                self.bump();
+                self.expect(&TokenKind::RBracket, "`]` closing fixed-size array length")?;
+                let elem_ty = self.parse_type_expr()?;
+                let end = elem_ty.span;
+                return Ok(TypeExpr {
+                    is_linear: false,
+                    is_dyn: false,
+                    name: "Array".to_string(),
+                    args: vec![TypeArg::Type(Box::new(elem_ty)), TypeArg::ConstInt(n)],
+                    refinement: None,
+                    span: Span::new(start.start, end.end, start.line, start.col),
+                });
+            }
+            let first_ty = self.parse_type_expr()?;
+            if self.eat(&TokenKind::Semi) {
+                let n_arg = self.parse_type_arg()?;
+                let end = self.expect(&TokenKind::RBracket, "`]` closing `[T; N]` array type")?;
+                return Ok(TypeExpr {
+                    is_linear: false,
+                    is_dyn: false,
+                    name: "Array".to_string(),
+                    args: vec![TypeArg::Type(Box::new(first_ty)), n_arg],
+                    refinement: None,
+                    span: Span::new(start.start, end.end, start.line, start.col),
+                });
+            }
             self.expect(&TokenKind::RBracket, "`]` closing enum-indexed array type")?;
             let elem_ty = self.parse_type_expr()?;
             let end = elem_ty.span;
@@ -807,7 +846,7 @@ impl Parser {
                 is_dyn: false,
                 name: "EnumArray".to_string(),
                 args: vec![
-                    TypeArg::Type(Box::new(key_ty)),
+                    TypeArg::Type(Box::new(first_ty)),
                     TypeArg::Type(Box::new(elem_ty)),
                 ],
                 refinement: None,
@@ -1067,6 +1106,7 @@ impl Parser {
                     end: range_end,
                     inclusive: true,
                     enum_iter: None,
+                    fields_iter: None,
                     body,
                     span: start,
                 });
@@ -1079,14 +1119,35 @@ impl Parser {
                     end: range_end,
                     inclusive: false,
                     enum_iter: None,
+                    fields_iter: None,
                     body,
                     span: start,
                 });
             } else {
-                let enum_name = match first.as_ref() {
-                    Expr::Path { segments, .. } if segments.len() == 1 => Some(segments[0].clone()),
-                    _ => None,
-                };
+                let mut fields_iter = None;
+                let mut enum_name = None;
+                match first.as_ref() {
+                    Expr::Call { callee, args, .. }
+                        if args.len() == 1
+                            && matches!(
+                                callee.as_ref(),
+                                Expr::Path { segments, .. } if segments.len() == 1 && segments[0] == "fields_of"
+                            ) =>
+                    {
+                        if let Expr::Path { segments, .. } = &args[0].expr {
+                            if segments.len() == 1 {
+                                fields_iter = Some(segments[0].clone());
+                            }
+                        }
+                        if fields_iter.is_none() {
+                            fields_iter = Some(String::new());
+                        }
+                    }
+                    Expr::Path { segments, .. } if segments.len() == 1 => {
+                        enum_name = Some(segments[0].clone());
+                    }
+                    _ => {}
+                }
                 let body = self.parse_block_stmts()?;
                 return Ok(Stmt::StaticFor {
                     var,
@@ -1094,6 +1155,7 @@ impl Parser {
                     end: first,
                     inclusive: false,
                     enum_iter: enum_name,
+                    fields_iter,
                     body,
                     span: start,
                 });
@@ -1558,28 +1620,81 @@ impl Parser {
 
         let expr = Box::new(self.parse_expr()?);
         if is_assign_tok(&self.peek().kind) {
-            if let Expr::Index {
-                receiver, index, ..
-            } = *expr
-            {
-                if let Expr::Path { segments, .. } = *receiver {
-                    if segments.len() == 1 {
-                        let op = to_assign_op(self.bump().kind);
-                        let value = Box::new(self.parse_expr()?);
-                        return Ok(Stmt::IndexAssign {
-                            target: segments[0].clone(),
-                            index,
-                            op,
-                            value,
-                            span: start,
-                        });
+            match *expr {
+                Expr::Index {
+                    receiver, index, ..
+                } => {
+                    if let Expr::Path { segments, .. } = *receiver {
+                        if segments.len() == 1 {
+                            let op = to_assign_op(self.bump().kind);
+                            let value = Box::new(self.parse_expr()?);
+                            return Ok(Stmt::IndexAssign {
+                                target: segments[0].clone(),
+                                index,
+                                op,
+                                value,
+                                span: start,
+                            });
+                        }
                     }
+                    return Err(Diagnostic::error(
+                        "E0019",
+                        "indexed assignment requires a simple array variable target",
+                        start,
+                    ));
                 }
-                return Err(Diagnostic::error(
-                    "E0019",
-                    "indexed assignment requires a simple array variable target",
-                    start,
-                ));
+                Expr::MultiIndex {
+                    receiver, indices, ..
+                } => {
+                    if let Expr::Path { segments, .. } = *receiver {
+                        if segments.len() == 1 {
+                            let op = to_assign_op(self.bump().kind);
+                            let value = Box::new(self.parse_expr()?);
+                            return Ok(Stmt::MultiIndexAssign {
+                                target: segments[0].clone(),
+                                indices,
+                                op,
+                                value,
+                                span: start,
+                            });
+                        }
+                    }
+                    return Err(Diagnostic::error(
+                        "E0019",
+                        "multi-dimensional indexed assignment requires a simple variable target",
+                        start,
+                    ));
+                }
+                Expr::DynamicField {
+                    receiver,
+                    field_var,
+                    ..
+                } => {
+                    if let Expr::Path { segments, .. } = *receiver {
+                        if segments.len() == 1 {
+                            let op = to_assign_op(self.bump().kind);
+                            let value = Box::new(self.parse_expr()?);
+                            return Ok(Stmt::DynamicFieldAssign {
+                                target: segments[0].clone(),
+                                field_var,
+                                op,
+                                value,
+                                span: start,
+                            });
+                        }
+                    }
+                    return Err(Diagnostic::error(
+                        "E0019",
+                        "dynamic field assignment requires a simple struct variable target",
+                        start,
+                    ));
+                }
+                other => {
+                    return Ok(Stmt::Expr {
+                        span: other.span(),
+                        expr: Box::new(other),
+                    });
+                }
             }
         }
         let span = expr.span();
@@ -1675,16 +1790,23 @@ impl Parser {
             self.bump();
             return Ok((value, tok.span));
         }
+        if let TokenKind::CharLit(c) = tok.kind {
+            self.bump();
+            return Ok((i64::from(c), tok.span));
+        }
         Err(Diagnostic::error(
             "E0002",
-            "expected integer literal in range pattern",
+            "expected integer or character literal in range pattern",
             tok.span,
         ))
     }
 
     fn parse_single_pattern(&mut self) -> Result<Pattern, Diagnostic> {
         let tok = self.peek().clone();
-        if matches!(tok.kind, TokenKind::IntLit { .. } | TokenKind::Minus) {
+        if matches!(
+            tok.kind,
+            TokenKind::IntLit { .. } | TokenKind::CharLit(_) | TokenKind::Minus
+        ) {
             let (start_val, span) = self.parse_signed_pattern_int()?;
             if self.eat(&TokenKind::DotDotEq) {
                 let (end_val, _) = self.parse_signed_pattern_int()?;
@@ -1933,33 +2055,224 @@ impl Parser {
 
     fn parse_cmp_expr(&mut self) -> Result<Expr, Diagnostic> {
         let lhs = self.parse_bitor_expr()?;
-        let op = match self.peek().kind {
+
+        // Membership & range membership: `x in set`, `x !in set`, `x in lo..hi`, `x in lo..=hi`, `x !in lo..=hi`
+        let in_mode = if matches!(self.peek().kind, TokenKind::In) {
+            self.bump();
+            Some(false)
+        } else if matches!(self.peek().kind, TokenKind::Bang)
+            && matches!(self.peek_n(1).kind, TokenKind::In)
+        {
+            self.bump();
+            self.bump();
+            Some(true)
+        } else {
+            None
+        };
+        if let Some(is_neg) = in_mode {
+            let rhs_first = self.parse_bitor_expr()?;
+            let range_tail = if self.eat(&TokenKind::DotDotEq) {
+                Some((true, self.parse_bitor_expr()?))
+            } else if self.eat(&TokenKind::DotDot) {
+                Some((false, self.parse_bitor_expr()?))
+            } else {
+                None
+            };
+            let base_expr = if let Some((inclusive, rhs_hi)) = range_tail {
+                let span = Span::new(
+                    lhs.span().start,
+                    rhs_hi.span().end,
+                    lhs.span().line,
+                    lhs.span().col,
+                );
+                let hi_op = if inclusive { BinOp::LtEq } else { BinOp::Lt };
+                if is_pure_duplicable_expr(&lhs) {
+                    let ge = Expr::Binary {
+                        op: BinOp::GtEq,
+                        lhs: Box::new(lhs.clone()),
+                        rhs: Box::new(rhs_first),
+                        span,
+                    };
+                    let upper = Expr::Binary {
+                        op: hi_op,
+                        lhs: Box::new(lhs),
+                        rhs: Box::new(rhs_hi),
+                        span,
+                    };
+                    Expr::Binary {
+                        op: BinOp::And,
+                        lhs: Box::new(ge),
+                        rhs: Box::new(upper),
+                        span,
+                    }
+                } else {
+                    let tmp = format!("__in_tmp_{}", span.start);
+                    let tmp_path = Expr::Path {
+                        segments: vec![tmp.clone()],
+                        span,
+                    };
+                    let ge = Expr::Binary {
+                        op: BinOp::GtEq,
+                        lhs: Box::new(tmp_path.clone()),
+                        rhs: Box::new(rhs_first),
+                        span,
+                    };
+                    let upper = Expr::Binary {
+                        op: hi_op,
+                        lhs: Box::new(tmp_path),
+                        rhs: Box::new(rhs_hi),
+                        span,
+                    };
+                    let conj = Expr::Binary {
+                        op: BinOp::And,
+                        lhs: Box::new(ge),
+                        rhs: Box::new(upper),
+                        span,
+                    };
+                    Expr::Block {
+                        stmts: vec![
+                            Stmt::Let {
+                                is_mut: false,
+                                is_ghost: false,
+                                name: tmp,
+                                ty: None,
+                                init: Box::new(lhs),
+                                span,
+                            },
+                            Stmt::Expr {
+                                expr: Box::new(conj),
+                                span,
+                            },
+                        ],
+                        span,
+                    }
+                }
+            } else {
+                let span = Span::new(
+                    lhs.span().start,
+                    rhs_first.span().end,
+                    lhs.span().line,
+                    lhs.span().col,
+                );
+                Expr::Binary {
+                    op: BinOp::In,
+                    lhs: Box::new(lhs),
+                    rhs: Box::new(rhs_first),
+                    span,
+                }
+            };
+            return Ok(if is_neg {
+                let span = base_expr.span();
+                Expr::UnaryNot {
+                    inner: Box::new(base_expr),
+                    span,
+                }
+            } else {
+                base_expr
+            });
+        }
+
+        // Relational & chained comparisons: `a < b`, `0 <= idx < n`, `lo <= x == y <= hi`
+        let next_rel_op = |k: &TokenKind| match k {
             TokenKind::EqEq => Some(BinOp::Eq),
             TokenKind::NotEq => Some(BinOp::NotEq),
             TokenKind::Lt => Some(BinOp::Lt),
             TokenKind::LtEq => Some(BinOp::LtEq),
             TokenKind::Gt => Some(BinOp::Gt),
             TokenKind::GtEq => Some(BinOp::GtEq),
-            TokenKind::In => Some(BinOp::In),
             _ => None,
         };
-        if let Some(op) = op {
-            self.bump();
-            let rhs = self.parse_bitor_expr()?;
+        let Some(first_op) = next_rel_op(&self.peek().kind) else {
+            return Ok(lhs);
+        };
+        self.bump();
+        let first_rhs = self.parse_bitor_expr()?;
+        if next_rel_op(&self.peek().kind).is_none() {
             let span = Span::new(
                 lhs.span().start,
-                rhs.span().end,
+                first_rhs.span().end,
                 lhs.span().line,
                 lhs.span().col,
             );
-            Ok(Expr::Binary {
-                op,
+            return Ok(Expr::Binary {
+                op: first_op,
                 lhs: Box::new(lhs),
-                rhs: Box::new(rhs),
+                rhs: Box::new(first_rhs),
                 span,
-            })
+            });
+        }
+
+        let mut operands = vec![lhs, first_rhs];
+        let mut ops = vec![first_op];
+        while let Some(op) = next_rel_op(&self.peek().kind) {
+            self.bump();
+            operands.push(self.parse_bitor_expr()?);
+            ops.push(op);
+        }
+        let full_span = Span::new(
+            operands[0].span().start,
+            operands.last().unwrap().span().end,
+            operands[0].span().line,
+            operands[0].span().col,
+        );
+        let mut temp_lets = Vec::new();
+        for idx in 1..(operands.len() - 1) {
+            if !is_pure_duplicable_expr(&operands[idx]) {
+                let esp = operands[idx].span();
+                let tname = format!("__cmp_tmp_{}_{idx}", esp.start);
+                let orig = std::mem::replace(
+                    &mut operands[idx],
+                    Expr::Path {
+                        segments: vec![tname.clone()],
+                        span: esp,
+                    },
+                );
+                temp_lets.push(Stmt::Let {
+                    is_mut: false,
+                    is_ghost: false,
+                    name: tname,
+                    ty: None,
+                    init: Box::new(orig),
+                    span: esp,
+                });
+            }
+        }
+        let mut acc: Option<Expr> = None;
+        for (i, &op) in ops.iter().enumerate() {
+            let pair_span = Span::new(
+                operands[i].span().start,
+                operands[i + 1].span().end,
+                operands[i].span().line,
+                operands[i].span().col,
+            );
+            let cmp = Expr::Binary {
+                op,
+                lhs: Box::new(operands[i].clone()),
+                rhs: Box::new(operands[i + 1].clone()),
+                span: pair_span,
+            };
+            acc = Some(match acc {
+                None => cmp,
+                Some(prev) => Expr::Binary {
+                    op: BinOp::And,
+                    lhs: Box::new(prev),
+                    rhs: Box::new(cmp),
+                    span: full_span,
+                },
+            });
+        }
+        let conj = acc.unwrap();
+        if temp_lets.is_empty() {
+            Ok(conj)
         } else {
-            Ok(lhs)
+            temp_lets.push(Stmt::Expr {
+                expr: Box::new(conj),
+                span: full_span,
+            });
+            Ok(Expr::Block {
+                stmts: temp_lets,
+                span: full_span,
+            })
         }
     }
 
@@ -2179,61 +2492,161 @@ impl Parser {
                         span: Span::new(start.start, end.end, start.line, start.col),
                     };
                 }
-                // Generic call `infer[TriageRoute](...)`, generic struct literal `Pair[i64] { ... }`, vs indexing `arr[i]`
+                // Generic call `Fixed[32, 16](...)`, `Simd[i64, 4].splat(7)`, generic struct literal `Valve[Closed] { ... }`,
+                // range slice `arr[lo..hi]` / `arr[lo..=hi]`, multi-index `grid[r, c]`, or 1D index `arr[i]`
                 TokenKind::LBracket
                     if self.pos > 0
                         && self.peek().span.line == self.tokens[self.pos - 1].span.line =>
                 {
-                    if matches!(self.peek_n(2).kind, TokenKind::RBracket)
-                        && matches!(self.peek_n(3).kind, TokenKind::LParen)
-                    {
-                        self.bump();
-                        let targ = self.parse_type_arg()?;
-                        self.expect(&TokenKind::RBracket, "`]`")?;
-                        self.expect(&TokenKind::LParen, "`(`")?;
-                        let args = self.parse_call_args()?;
-                        let rspan = self.expect(&TokenKind::RParen, "`)`")?;
-                        let s = expr.span();
-                        expr = Expr::Call {
-                            callee: Box::new(expr),
-                            type_args: vec![targ],
-                            args,
-                            span: Span::new(s.start, rspan.end, s.line, s.col),
-                        };
-                    } else if !self.no_struct_lit
-                        && matches!(self.peek_n(2).kind, TokenKind::RBracket)
-                        && matches!(self.peek_n(3).kind, TokenKind::LBrace)
-                    {
-                        if let Expr::Path { segments, span } = expr {
-                            self.bump();
-                            let targ = self.parse_type_arg()?;
-                            self.expect(&TokenKind::RBracket, "`]`")?;
-                            let mut init = self.parse_struct_init(segments, span)?;
-                            if let Expr::StructInit { type_args, .. } = &mut init {
-                                type_args.push(targ);
+                    let mut handled_generic = false;
+                    if let Expr::Path { segments, span } = &expr {
+                        let saved = self.pos;
+                        self.bump(); // `[`
+                        let mut targs = Vec::new();
+                        let mut ok_targs = true;
+                        while !matches!(self.peek().kind, TokenKind::RBracket | TokenKind::Eof) {
+                            match self.parse_type_arg() {
+                                Ok(ta) => targs.push(ta),
+                                Err(_) => {
+                                    ok_targs = false;
+                                    break;
+                                }
                             }
-                            expr = init;
-                        } else {
-                            self.bump();
-                            let index = self.parse_expr()?;
-                            let rspan = self.expect(&TokenKind::RBracket, "`]`")?;
-                            let s = expr.span();
-                            expr = Expr::Index {
+                            if !self.eat(&TokenKind::Comma) {
+                                break;
+                            }
+                        }
+                        if ok_targs && !targs.is_empty() && self.eat(&TokenKind::RBracket) {
+                            if self.eat(&TokenKind::LParen) {
+                                let args = self.parse_call_args()?;
+                                let rspan = self.expect(&TokenKind::RParen, "`)`")?;
+                                let s = *span;
+                                expr = Expr::Call {
+                                    callee: Box::new(expr),
+                                    type_args: targs,
+                                    args,
+                                    span: Span::new(s.start, rspan.end, s.line, s.col),
+                                };
+                                handled_generic = true;
+                            } else if !self.no_struct_lit
+                                && path_looks_like_type(segments)
+                                && matches!(self.peek().kind, TokenKind::LBrace)
+                            {
+                                let segs = segments.clone();
+                                let s = *span;
+                                let mut init = self.parse_struct_init(segs, s)?;
+                                if let Expr::StructInit { type_args, .. } = &mut init {
+                                    *type_args = targs;
+                                }
+                                expr = init;
+                                handled_generic = true;
+                            } else if path_looks_like_type(segments)
+                                && matches!(self.peek().kind, TokenKind::Dot)
+                                && matches!(self.peek_n(1).kind, TokenKind::Ident(_))
+                                && matches!(self.peek_n(2).kind, TokenKind::LParen)
+                            {
+                                self.bump(); // `.`
+                                let (mname, _) = self.expect_ident("static method name")?;
+                                self.bump(); // `(`
+                                let args = self.parse_call_args()?;
+                                let rspan = self.expect(&TokenKind::RParen, "`)`")?;
+                                let mut segs = segments.clone();
+                                segs.push(mname);
+                                let s = *span;
+                                expr = Expr::Call {
+                                    callee: Box::new(Expr::Path {
+                                        segments: segs,
+                                        span: s,
+                                    }),
+                                    type_args: targs,
+                                    args,
+                                    span: Span::new(s.start, rspan.end, s.line, s.col),
+                                };
+                                handled_generic = true;
+                            }
+                        }
+                        if !handled_generic {
+                            self.pos = saved;
+                        }
+                    }
+                    if !handled_generic {
+                        let lb_span = self.bump().span; // `[`
+                        let s = expr.span();
+                        // Support `arr[..hi]` and `arr[..=hi]` with omitted `0` start
+                        if matches!(self.peek().kind, TokenKind::DotDot | TokenKind::DotDotEq) {
+                            let inclusive = self.eat(&TokenKind::DotDotEq);
+                            if !inclusive {
+                                self.bump(); // `..`
+                            }
+                            let end_expr =
+                                if !inclusive && matches!(self.peek().kind, TokenKind::RBracket) {
+                                    Expr::IndexDollar { span: lb_span }
+                                } else {
+                                    self.parse_expr()?
+                                };
+                            let rspan = self.expect(&TokenKind::RBracket, "`]` closing slice")?;
+                            expr = Expr::Slice {
                                 receiver: Box::new(expr),
-                                index: Box::new(index),
+                                start: Box::new(Expr::IntLit {
+                                    value: 0,
+                                    unit: None,
+                                    span: lb_span,
+                                }),
+                                end: Box::new(end_expr),
+                                inclusive,
                                 span: Span::new(s.start, rspan.end, s.line, s.col),
                             };
+                        } else {
+                            let first_idx = self.parse_expr()?;
+                            if matches!(self.peek().kind, TokenKind::DotDot | TokenKind::DotDotEq) {
+                                let inclusive = self.eat(&TokenKind::DotDotEq);
+                                if !inclusive {
+                                    self.bump(); // `..`
+                                }
+                                let end_expr = if !inclusive
+                                    && matches!(self.peek().kind, TokenKind::RBracket)
+                                {
+                                    Expr::IndexDollar { span: lb_span }
+                                } else {
+                                    self.parse_expr()?
+                                };
+                                let rspan =
+                                    self.expect(&TokenKind::RBracket, "`]` closing slice")?;
+                                expr = Expr::Slice {
+                                    receiver: Box::new(expr),
+                                    start: Box::new(first_idx),
+                                    end: Box::new(end_expr),
+                                    inclusive,
+                                    span: Span::new(s.start, rspan.end, s.line, s.col),
+                                };
+                            } else if self.eat(&TokenKind::Comma) {
+                                let mut indices = vec![first_idx];
+                                while !matches!(
+                                    self.peek().kind,
+                                    TokenKind::RBracket | TokenKind::Eof
+                                ) {
+                                    indices.push(self.parse_expr()?);
+                                    if !self.eat(&TokenKind::Comma) {
+                                        break;
+                                    }
+                                }
+                                let rspan =
+                                    self.expect(&TokenKind::RBracket, "`]` closing multi-index")?;
+                                expr = Expr::MultiIndex {
+                                    receiver: Box::new(expr),
+                                    indices,
+                                    span: Span::new(s.start, rspan.end, s.line, s.col),
+                                };
+                            } else {
+                                let rspan =
+                                    self.expect(&TokenKind::RBracket, "`]` closing index")?;
+                                expr = Expr::Index {
+                                    receiver: Box::new(expr),
+                                    index: Box::new(first_idx),
+                                    span: Span::new(s.start, rspan.end, s.line, s.col),
+                                };
+                            }
                         }
-                    } else {
-                        self.bump();
-                        let idx = self.parse_expr()?;
-                        let rspan = self.expect(&TokenKind::RBracket, "`]` closing index")?;
-                        let s = expr.span();
-                        expr = Expr::Index {
-                            receiver: Box::new(expr),
-                            index: Box::new(idx),
-                            span: Span::new(s.start, rspan.end, s.line, s.col),
-                        };
                     }
                 }
                 TokenKind::LParen
@@ -2253,6 +2666,22 @@ impl Parser {
                 }
                 TokenKind::Dot => {
                     self.bump();
+                    // Struct reflection dynamic field projection: `pkt.(f)` inside `static for f in fields_of(T)`
+                    if matches!(self.peek().kind, TokenKind::LParen)
+                        && matches!(self.peek_n(1).kind, TokenKind::Ident(_))
+                        && matches!(self.peek_n(2).kind, TokenKind::RParen)
+                    {
+                        self.bump(); // `(`
+                        let (fvar, _) = self.expect_ident("reflection field variable")?;
+                        let rspan = self.expect(&TokenKind::RParen, "`)` closing `.(field)`")?;
+                        let s = expr.span();
+                        expr = Expr::DynamicField {
+                            receiver: Box::new(expr),
+                            field_var: fvar,
+                            span: Span::new(s.start, rspan.end, s.line, s.col),
+                        };
+                        continue;
+                    }
                     if let TokenKind::IntLit { value, unit: None } = self.peek().kind.clone() {
                         let mspan = self.bump().span;
                         let s = expr.span();
@@ -2355,6 +2784,95 @@ impl Parser {
                     value,
                     unit,
                     span: tok.span,
+                })
+            }
+            TokenKind::CharLit(value) => {
+                self.bump();
+                Ok(Expr::CharLit {
+                    value,
+                    span: tok.span,
+                })
+            }
+            TokenKind::ImagFloatLit(im) => {
+                self.bump();
+                let sp = tok.span;
+                Ok(Expr::Call {
+                    callee: Box::new(Expr::Path {
+                        segments: vec!["Complex".to_string()],
+                        span: sp,
+                    }),
+                    type_args: vec![TypeArg::Type(Box::new(TypeExpr {
+                        is_linear: false,
+                        is_dyn: false,
+                        name: "f64".to_string(),
+                        args: Vec::new(),
+                        refinement: None,
+                        span: sp,
+                    }))],
+                    args: vec![
+                        CallArg {
+                            label: None,
+                            mode: ArgMode::Let,
+                            expr: Expr::FloatLit {
+                                value: 0.0,
+                                unit: None,
+                                span: sp,
+                            },
+                            span: sp,
+                        },
+                        CallArg {
+                            label: None,
+                            mode: ArgMode::Let,
+                            expr: Expr::FloatLit {
+                                value: im,
+                                unit: None,
+                                span: sp,
+                            },
+                            span: sp,
+                        },
+                    ],
+                    span: sp,
+                })
+            }
+            TokenKind::ImagIntLit(im) => {
+                self.bump();
+                let sp = tok.span;
+                Ok(Expr::Call {
+                    callee: Box::new(Expr::Path {
+                        segments: vec!["Complex".to_string()],
+                        span: sp,
+                    }),
+                    type_args: vec![TypeArg::Type(Box::new(TypeExpr {
+                        is_linear: false,
+                        is_dyn: false,
+                        name: "i64".to_string(),
+                        args: Vec::new(),
+                        refinement: None,
+                        span: sp,
+                    }))],
+                    args: vec![
+                        CallArg {
+                            label: None,
+                            mode: ArgMode::Let,
+                            expr: Expr::IntLit {
+                                value: 0,
+                                unit: None,
+                                span: sp,
+                            },
+                            span: sp,
+                        },
+                        CallArg {
+                            label: None,
+                            mode: ArgMode::Let,
+                            expr: Expr::IntLit {
+                                value: im,
+                                unit: None,
+                                span: sp,
+                            },
+                            span: sp,
+                        },
+                    ],
+                    span: sp,
                 })
             }
             TokenKind::StringLit { prefix, value } => {
@@ -3013,4 +3531,20 @@ fn path_looks_like_type(segments: &[String]) -> bool {
         .and_then(|s| s.chars().next())
         .map(|c| c.is_ascii_uppercase())
         .unwrap_or(false)
+}
+
+fn is_pure_duplicable_expr(expr: &Expr) -> bool {
+    match expr {
+        Expr::IntLit { .. }
+        | Expr::FloatLit { .. }
+        | Expr::CharLit { .. }
+        | Expr::BoolLit { .. }
+        | Expr::StringLit { .. }
+        | Expr::Path { .. } => true,
+        Expr::FieldAccess { receiver, .. }
+        | Expr::UnaryNeg {
+            inner: receiver, ..
+        } => is_pure_duplicable_expr(receiver),
+        _ => false,
+    }
 }

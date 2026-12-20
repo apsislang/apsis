@@ -457,6 +457,36 @@ fn fmt_stmt(st: &Stmt, out: &mut String) {
             fmt_expr(value, out);
             out.push(';');
         }
+        Stmt::MultiIndexAssign {
+            target,
+            indices,
+            op,
+            value,
+            ..
+        } => {
+            out.push_str(target);
+            out.push('[');
+            for (i, idx) in indices.iter().enumerate() {
+                if i > 0 {
+                    out.push(',');
+                }
+                fmt_expr(idx, out);
+            }
+            out.push_str(&format!("]{op:?}"));
+            fmt_expr(value, out);
+            out.push(';');
+        }
+        Stmt::DynamicFieldAssign {
+            target,
+            field_var,
+            op,
+            value,
+            ..
+        } => {
+            out.push_str(&format!("{target}.({field_var}){op:?}"));
+            fmt_expr(value, out);
+            out.push(';');
+        }
         Stmt::Expr { expr, .. } => {
             fmt_expr(expr, out);
             out.push(';');
@@ -503,11 +533,14 @@ fn fmt_stmt(st: &Stmt, out: &mut String) {
             end,
             inclusive,
             enum_iter,
+            fields_iter,
             body,
             ..
         } => {
             out.push_str(&format!("static for {var} in "));
-            if let Some(en) = enum_iter {
+            if let Some(ft) = fields_iter {
+                out.push_str(&format!("fields_of({ft})"));
+            } else if let Some(en) = enum_iter {
                 out.push_str(en);
             } else {
                 fmt_expr(start, out);
@@ -863,6 +896,44 @@ fn fmt_expr(e: &Expr, out: &mut String) {
         }
         Expr::IndexDollar { .. } => {
             out.push('$');
+        }
+        Expr::CharLit { value, .. } => {
+            out.push_str(&format!("char({value})"));
+        }
+        Expr::DynamicField {
+            receiver,
+            field_var,
+            ..
+        } => {
+            fmt_expr(receiver, out);
+            out.push_str(&format!(".({field_var})"));
+        }
+        Expr::MultiIndex {
+            receiver, indices, ..
+        } => {
+            fmt_expr(receiver, out);
+            out.push('[');
+            for (i, idx) in indices.iter().enumerate() {
+                if i > 0 {
+                    out.push(',');
+                }
+                fmt_expr(idx, out);
+            }
+            out.push(']');
+        }
+        Expr::Slice {
+            receiver,
+            start,
+            end,
+            inclusive,
+            ..
+        } => {
+            fmt_expr(receiver, out);
+            out.push('[');
+            fmt_expr(start, out);
+            out.push_str(if *inclusive { "..=" } else { ".." });
+            fmt_expr(end, out);
+            out.push(']');
         }
         Expr::Binary { op, lhs, rhs, .. } => {
             out.push('(');

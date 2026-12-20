@@ -255,6 +255,20 @@ pub enum Stmt {
         value: Box<Expr>,
         span: Span,
     },
+    MultiIndexAssign {
+        target: String,
+        indices: Vec<Expr>,
+        op: AssignOp,
+        value: Box<Expr>,
+        span: Span,
+    },
+    DynamicFieldAssign {
+        target: String,
+        field_var: String,
+        op: AssignOp,
+        value: Box<Expr>,
+        span: Span,
+    },
     If {
         cond: Box<Expr>,
         then_body: Vec<Stmt>,
@@ -326,6 +340,7 @@ pub enum Stmt {
         end: Box<Expr>,
         inclusive: bool,
         enum_iter: Option<String>,
+        fields_iter: Option<String>,
         body: Vec<Stmt>,
         span: Span,
     },
@@ -417,6 +432,10 @@ pub enum Expr {
         unit: Option<String>,
         span: Span,
     },
+    CharLit {
+        value: u32,
+        span: Span,
+    },
     StringLit {
         prefix: Option<String>,
         value: String,
@@ -475,9 +494,26 @@ pub enum Expr {
         field: String,
         span: Span,
     },
+    DynamicField {
+        receiver: Box<Expr>,
+        field_var: String,
+        span: Span,
+    },
     Index {
         receiver: Box<Expr>,
         index: Box<Expr>,
+        span: Span,
+    },
+    MultiIndex {
+        receiver: Box<Expr>,
+        indices: Vec<Expr>,
+        span: Span,
+    },
+    Slice {
+        receiver: Box<Expr>,
+        start: Box<Expr>,
+        end: Box<Expr>,
+        inclusive: bool,
         span: Span,
     },
     Try {
@@ -543,6 +579,7 @@ impl Expr {
         match self {
             Expr::IntLit { span, .. }
             | Expr::FloatLit { span, .. }
+            | Expr::CharLit { span, .. }
             | Expr::StringLit { span, .. }
             | Expr::BoolLit { span, .. }
             | Expr::ArrayLit { span, .. }
@@ -555,7 +592,10 @@ impl Expr {
             | Expr::Call { span, .. }
             | Expr::MethodCall { span, .. }
             | Expr::FieldAccess { span, .. }
+            | Expr::DynamicField { span, .. }
             | Expr::Index { span, .. }
+            | Expr::MultiIndex { span, .. }
+            | Expr::Slice { span, .. }
             | Expr::Try { span, .. }
             | Expr::UnaryNeg { span, .. }
             | Expr::UnaryNot { span, .. }

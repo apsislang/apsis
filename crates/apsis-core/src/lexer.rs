@@ -52,6 +52,9 @@ pub enum TokenKind {
         value: f64,
         unit: Option<String>,
     },
+    CharLit(u32),
+    ImagIntLit(i64),
+    ImagFloatLit(f64),
     StringLit {
         prefix: Option<String>,
         value: String,
@@ -289,7 +292,7 @@ pub fn tokenize(src: &str) -> Result<Vec<Token>, Diagnostic> {
                 });
                 continue;
             }
-            // Character literal (`'A'`, `'\n'`, `'\0'`, etc.) -> ASCII/Unicode scalar `i64`
+            // Character literal (`'A'`, `'\n'`, `'\x41'`, `'\u{03BB}'`, `'λ'`) -> Unicode scalar `CharLit(u32)`
             i += 1;
             col += 1;
             if i >= bytes.len() {
@@ -299,19 +302,83 @@ pub fn tokenize(src: &str) -> Result<Vec<Token>, Diagnostic> {
                     Span::new(start, i, line, start_col),
                 ));
             }
-            let ch_val: i64 = if bytes[i] == b'\\' && i + 1 < bytes.len() {
+            let ch_val: u32 = if bytes[i] == b'\\' && i + 1 < bytes.len() {
                 i += 1;
                 col += 1;
                 let esc = bytes[i] as char;
                 i += 1;
                 col += 1;
                 match esc {
-                    'n' => b'\n' as i64,
-                    'r' => b'\r' as i64,
-                    't' => b'\t' as i64,
+                    'n' => u32::from(b'\n'),
+                    'r' => u32::from(b'\r'),
+                    't' => u32::from(b'\t'),
                     '0' => 0,
-                    '\\' => b'\\' as i64,
-                    '\'' => b'\'' as i64,
+                    '\\' => u32::from(b'\\'),
+                    '\'' => u32::from(b'\''),
+                    '"' => u32::from(b'"'),
+                    'x' => {
+                        if i + 2 > bytes.len() {
+                            return Err(Diagnostic::error(
+                                "E0001",
+                                "expected two hex digits after `\\x` in character literal",
+                                Span::new(start, i, line, start_col),
+                            ));
+                        }
+                        let hex = &src[i..i + 2];
+                        let byte = u32::from_str_radix(hex, 16).map_err(|_| {
+                            Diagnostic::error(
+                                "E0001",
+                                format!("invalid hex escape `\\x{hex}` in character literal"),
+                                Span::new(start, i + 2, line, start_col),
+                            )
+                        })?;
+                        i += 2;
+                        col += 2;
+                        byte
+                    }
+                    'u' => {
+                        if i >= bytes.len() || bytes[i] != b'{' {
+                            return Err(Diagnostic::error(
+                                "E0001",
+                                "expected `{...}` after `\\u` in Unicode character literal",
+                                Span::new(start, i, line, start_col),
+                            ));
+                        }
+                        i += 1;
+                        col += 1;
+                        let ustart = i;
+                        while i < bytes.len() && bytes[i] != b'}' && bytes[i] != b'\'' {
+                            i += 1;
+                            col += 1;
+                        }
+                        let hex = &src[ustart..i];
+                        if i >= bytes.len() || bytes[i] != b'}' || hex.is_empty() || hex.len() > 6 {
+                            return Err(Diagnostic::error(
+                                "E0326",
+                                "invalid Unicode escape `\\u{...}` (expected 1..=6 hex digits)",
+                                Span::new(start, i, line, start_col),
+                            ));
+                        }
+                        i += 1; // `}`
+                        col += 1;
+                        let code = u32::from_str_radix(hex, 16).map_err(|_| {
+                            Diagnostic::error(
+                                "E0326",
+                                format!("invalid hex digits in Unicode escape `\\u{{{hex}}}`"),
+                                Span::new(start, i, line, start_col),
+                            )
+                        })?;
+                        if char::from_u32(code).is_none() {
+                            return Err(Diagnostic::error(
+                                "E0326",
+                                format!(
+                                    "invalid Unicode scalar value `U+{code:04X}` (surrogates `D800..=DFFF` and values `> 10FFFF` are forbidden)"
+                                ),
+                                Span::new(start, i, line, start_col),
+                            ));
+                        }
+                        code
+                    }
                     other => {
                         return Err(Diagnostic::error(
                             "E0001",
@@ -321,10 +388,16 @@ pub fn tokenize(src: &str) -> Result<Vec<Token>, Diagnostic> {
                     }
                 }
             } else {
-                let c = bytes[i] as i64;
-                i += 1;
+                let Some(decoded) = src[i..].chars().next() else {
+                    return Err(Diagnostic::error(
+                        "E0001",
+                        "unterminated character literal",
+                        Span::new(start, i, line, start_col),
+                    ));
+                };
+                i += decoded.len_utf8();
                 col += 1;
-                c
+                decoded as u32
             };
             if i >= bytes.len() || bytes[i] != b'\'' {
                 return Err(Diagnostic::error(
@@ -336,10 +409,7 @@ pub fn tokenize(src: &str) -> Result<Vec<Token>, Diagnostic> {
             i += 1;
             col += 1;
             tokens.push(Token {
-                kind: TokenKind::IntLit {
-                    value: ch_val,
-                    unit: None,
-                },
+                kind: TokenKind::CharLit(ch_val),
                 span: Span::new(start, i, line, start_col),
             });
             continue;
@@ -429,8 +499,20 @@ pub fn tokenize(src: &str) -> Result<Vec<Token>, Diagnostic> {
 
             let num_str: String = src[start..i].chars().filter(|&c| c != '_').collect();
 
+            let mut is_imag = false;
+            if i < bytes.len()
+                && bytes[i] == b'i'
+                && (i + 1 >= bytes.len()
+                    || (!(bytes[i + 1] as char).is_ascii_alphanumeric() && bytes[i + 1] != b'_'))
+            {
+                is_imag = true;
+                i += 1;
+                col += 1;
+            }
+
             let mut unit_suffix = None;
-            if i + 1 < bytes.len()
+            if !is_imag
+                && i + 1 < bytes.len()
                 && bytes[i] == b'_'
                 && (bytes[i + 1] as char).is_ascii_alphabetic()
             {
@@ -447,7 +529,19 @@ pub fn tokenize(src: &str) -> Result<Vec<Token>, Diagnostic> {
             }
 
             let span = Span::new(start, i, line, start_col);
-            let kind = if is_float {
+            let kind = if is_imag {
+                if is_float {
+                    let value = num_str.parse::<f64>().map_err(|_| {
+                        Diagnostic::error("E0002", format!("invalid float `{num_str}`"), span)
+                    })?;
+                    TokenKind::ImagFloatLit(value)
+                } else {
+                    let value = num_str.parse::<i64>().map_err(|_| {
+                        Diagnostic::error("E0002", format!("invalid integer `{num_str}`"), span)
+                    })?;
+                    TokenKind::ImagIntLit(value)
+                }
+            } else if is_float {
                 let value = num_str.parse::<f64>().map_err(|_| {
                     Diagnostic::error("E0002", format!("invalid float `{num_str}`"), span)
                 })?;
