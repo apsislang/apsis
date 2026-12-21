@@ -166,7 +166,7 @@ pub fn unpack_raw10(src: &[u8], dst: &mut [u16]) -> usize {
 
 /// Packs 10-bit pixels into RAW10.
 pub fn pack_raw10(src: &[u16], dst: &mut Vec<u8>) {
-    for chunk in src.chunks_exact(4) {
+    for chunk in src.as_chunks::<4>().0 {
         let mut lsb = 0u8;
         for (p, &px) in chunk.iter().enumerate() {
             dst.push((px >> 2 & 0xFF) as u8);

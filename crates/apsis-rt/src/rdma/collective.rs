@@ -515,8 +515,10 @@ impl Cluster {
             wire_bytes += st.tx_bytes;
             let bytes = node.mr(data_keys[r].id);
             buffers[r] = bytes
-                .chunks_exact(4)
-                .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .map(|c| f32::from_le_bytes(*c))
                 .collect();
             self.nodes[r] = Some(node);
         }
@@ -603,8 +605,8 @@ fn run_rank(
             tmp.clear();
             tmp.extend_from_slice(&node.mr(my_stage.id)[base..base + t.len * 4]);
             let buf = node.mr_mut(data.id);
-            for (k, c) in tmp.chunks_exact(4).enumerate() {
-                let incoming = f32::from_le_bytes([c[0], c[1], c[2], c[3]]);
+            for (k, c) in tmp.as_chunks::<4>().0.iter().enumerate() {
+                let incoming = f32::from_le_bytes(*c);
                 let o = (t.offset + k) * 4;
                 let v = if t.reduce {
                     f32::from_le_bytes([buf[o], buf[o + 1], buf[o + 2], buf[o + 3]]) + incoming

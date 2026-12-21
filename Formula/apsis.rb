@@ -8,14 +8,17 @@ class Apsis < Formula
   on_macos do
     if Hardware::CPU.arm?
       url "https://github.com/apsislang/apsis/releases/download/v0.4.0/apsis-macos-arm64.tar.gz"
+      sha256 "4d43eadfd113f2cc1efaa72ff2e8ff2104c8bfbe27e8e1c56c8693531ed7d6ab"
     end
   end
 
   on_linux do
     if Hardware::CPU.arm?
       url "https://github.com/apsislang/apsis/releases/download/v0.4.0/apsis-linux-arm64.tar.gz"
+      sha256 "92f08dc46d7feb8fcb826bb8f05ac715c1aafb8ef70d45f5ae26e8498d4ea63a"
     else
       url "https://github.com/apsislang/apsis/releases/download/v0.4.0/apsis-linux-x86_64.tar.gz"
+      sha256 "b8d3a753cb5897c9b748110473fb4f6f73a4c83acabaacd2fe37891af7ff677c"
     end
   end
 

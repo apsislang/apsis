@@ -148,7 +148,9 @@ impl<'a> LidarScan<'a> {
 
     pub fn packets(&self) -> impl Iterator<Item = Vlp16Packet<'a>> + 'a {
         self.data
-            .chunks_exact(VLP16_PACKET_LEN)
+            .as_chunks::<VLP16_PACKET_LEN>()
+            .0
+            .iter()
             .filter_map(|c| Vlp16Packet::parse(c).ok())
     }
 

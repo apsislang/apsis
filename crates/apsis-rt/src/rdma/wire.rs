@@ -310,8 +310,8 @@ fn ipv4_udp_header(ctx: &IcrcCtx, transport_len: usize, tos: u8, ttl: u8) -> [u8
     h[12..16].copy_from_slice(&ctx.src_ip);
     h[16..20].copy_from_slice(&ctx.dst_ip);
     let mut sum = 0u32;
-    for w in h[..20].chunks_exact(2) {
-        sum += u16::from_be_bytes([w[0], w[1]]) as u32;
+    for w in h[..20].as_chunks::<2>().0 {
+        sum += u16::from_be_bytes(*w) as u32;
     }
     while sum >> 16 != 0 {
         sum = (sum & 0xFFFF) + (sum >> 16);
