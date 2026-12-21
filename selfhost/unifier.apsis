@@ -338,6 +338,12 @@ fn require_caller_eff(inout ctx: ~Arena, caller_eff: i64, caller_flags: i64, req
     if (caller_flags & ATTR_ENCLAVE) != 0 && (req_eff & (EFF_FS | EFF_NET)) != 0 {
         ctx_emit_diag(inout ctx, 422) // E0422 enclave isolation violation
     }
+    if (caller_flags & ATTR_PERCEIVE) != 0 && (req_eff & EFF_ALLOC) != 0 {
+        ctx_emit_diag(inout ctx, 413) // E0413 @perceive requires zero-heap envelope
+    }
+    if (caller_flags & ATTR_ISR) != 0 && (req_eff & (EFF_IO | EFF_FS | EFF_NET | EFF_DB | EFF_INFER | EFF_ALLOC | EFF_GPU | EFF_QPU)) != 0 {
+        ctx_emit_diag(inout ctx, 427) // E0427 @isr forbids blocking/host effects
+    }
     if (caller_flags & ATTR_NO_AMBIENT) != 0 {
         ctx_emit_diag(inout ctx, 426) // E0426
     }
@@ -1518,6 +1524,46 @@ fn check_module_unifier(inout ctx: ~Arena, inout src: ~Arena) -> i64 {
         }
         if (flags & ATTR_CONST) != 0 && eff_mask != 0 {
             ctx_emit_diag(inout ctx, 314) // E0314 const fn must be pure
+        }
+        if (flags & ATTR_ISR) != 0 && (eff_mask & (EFF_IO | EFF_FS | EFF_NET | EFF_DB | EFF_INFER | EFF_ALLOC | EFF_GPU | EFF_QPU)) != 0 {
+            ctx_emit_diag(inout ctx, 427) // E0427 @isr interrupt-safety violation
+        }
+        if (flags & ATTR_PERCEIVE) != 0 {
+            if (eff_mask & (EFF_SENSOR | EFF_MMIO | EFF_DMA)) == 0 {
+                ctx_emit_diag(inout ctx, 428) // E0428 @perceive must declare !Sensor, !MMIO, or !DMA
+            }
+            if (eff_mask & EFF_ALLOC) != 0 {
+                ctx_emit_diag(inout ctx, 413) // E0413 @perceive requires zero-heap envelope
+            }
+            urt := unwrap_refine_ty(inout ctx, ret_ty)
+            if ty_kind(inout ctx, urt) != TYK_CLAIM || ty_b(inout ctx, urt) != 1 {
+                ctx_emit_diag(inout ctx, 428) // E0428 @perceive must return Claim[...]
+            }
+        }
+        if (flags & ATTR_SHARD) != 0 {
+            s3b := BASE_FN_STAGE3 + fi * 4
+            stp := arena_get(ctx, s3b + 0)
+            sdp := arena_get(ctx, s3b + 1)
+            if stp <= 0 || (stp & (stp - 1)) != 0 || sdp <= 0 || (sdp & (sdp - 1)) != 0 {
+                ctx_emit_diag(inout ctx, 424) // E0424 @shard axis must be positive power of two
+            } else if stp > 1 {
+                mut spi: i64 = 0
+                while spi < pcnt {
+                    spty := unwrap_refine_ty(inout ctx, list_get(inout ctx, pls + spi * 3 + 1))
+                    if ty_kind(inout ctx, spty) == TYK_TENSOR {
+                        stb := ty_b(inout ctx, spty)
+                        srk := stb >> 32
+                        sls := stb & 0xFFFFFFFF
+                        if srk > 0 {
+                            raw_last := list_get(inout ctx, sls + srk - 1)
+                            if raw_last < 0 && ((-raw_last) % stp) != 0 {
+                                ctx_emit_diag(inout ctx, 424) // E0424 tensor last dim not divisible by tp
+                            }
+                        }
+                    }
+                    spi += 1
+                }
+            }
         }
 
         mut pi: i64 = 0

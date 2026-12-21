@@ -115,6 +115,23 @@ Apsis takes a **pragmatic-then-sovereign** approach (modeled on Go's self-hostin
 4. **`Timeline` Deterministic Flight Recorder:** Captures compact binary traces of `!Sensor`, `!Infer`, `!Clock`, and `!Net` effects so `apsis replay` reproduces field bugs bit-for-bit.
 5. **Conformal-Guarded `apsisd` Crystallization:** Distills verified `@crystallize` traces into native SIMD/MLP fast-paths swapped via lock-free RCU, guarded by `< 1 µs` conformal OOD detection and mandatory `.verify(...)` epistemic checks.
 
+**Stage-3 implementation (`crates/apsis-rt`, pure `std`):**
+
+| Module | Role |
+| :--- | :--- |
+| `dma` | Page-aligned DMA arenas and wait-free SPSC frame rings; consumers lease frames as borrowed slices (zero-copy) |
+| `csi2` | MIPI CSI-2 packet layer: SEC-DED header ECC, CRC-16 footers, RAW8/10/12/14 packing, streaming depacketizer into ring slots |
+| `lidar` | Velodyne VLP-16 datagram decoder with azimuth interpolation and per-rotation ring slots received in place |
+| `v4l2` | Linux V4L2 `MMAP` streaming capture over kernel DMA buffers (`std`-linked libc ioctls) |
+| `perceive` | `@perceive(source: ...)` binding, source specs (`sim:`, `csi2:`, `v4l2:`, `udp:`) and `Claim[Frame]` integrity confidence |
+| `rdma::wire` | RoCEv2 / InfiniBand BTH, RETH, AETH, ImmDt, ICRC, LRH and VCRC |
+| `rdma::qp` | Software RC HCA: queue-pair state machine, PSNs, segmentation, rkey checks, ACK/NAK/RNR and go-back-N |
+| `rdma::fabric` | In-process loopback fabric with loss injection; RoCEv2 over UDP sockets |
+| `rdma::collective` / `rdma::shard` | `tp × dp` meshes, ring and halving-doubling schedules, α-β costing, bucket overlap, RDMA executor, `@shard` planning |
+| `rcu` / `drift` / `apsisd` | Epoch-based RCU, split/online conformal calibration, power-martingale drift alarm, daemon, line protocol and Prometheus export |
+
+`apsis perceive`, `apsis shard`, and `apsis daemon` (also shipped as the standalone `apsisd` binary) expose these from the unified CLI.
+
 ---
 
 ## 5. Three-Stage Sovereign Bootstrap Roadmap (30 Months)

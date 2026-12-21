@@ -859,6 +859,10 @@ fn smt_check_expr_aorte(inout ctx: ~Arena, expr: i64, is_total: i64) {
 
         // SPARK AoRTE Division / Modulo by Zero (`E0509`)
         if (op == TOK_SLASH || op == TOK_PERCENT) && ty_kind(inout ctx, ast_c(inout ctx, expr)) != TYK_FLOAT {
+            omega_cc_close(inout ctx)
+            if arena_get(ctx, CTX_SMT_UNSAT) == 1 {
+                return
+            }
             zero_e := ast_new(inout ctx, EXPR_INT, 0, 0, TY_I64)
             eq_zero := ast_new(inout ctx, EXPR_BINARY, TOK_EQEQ, (re << 24) | zero_e, TY_BOOL)
             if smt_check_goal(inout ctx, eq_zero, 0) == 1 {

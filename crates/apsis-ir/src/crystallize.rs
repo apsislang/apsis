@@ -112,6 +112,15 @@ impl CrystallizeTable {
     }
 }
 
+/// Distills a student kernel from verified `(x, y)` traces (linear or ridge-quadratic, whichever
+/// has the tighter conformal residual), or returns `None` when the fit fails the 15% guardrail.
+///
+/// This is the same fitter the in-VM `@crystallize` table uses; `apsisd` calls it on the
+/// fit half of a split-conformal partition and recalibrates `conformal_q_hat` on held-out traces.
+pub fn distill_traces(traces: &[(f64, f64)]) -> Option<DistilledKernel> {
+    fit_best_polynomial_with_conformal(traces)
+}
+
 fn fit_best_polynomial_with_conformal(traces: &[(f64, f64)]) -> Option<DistilledKernel> {
     if traces.len() < 2 {
         return None;

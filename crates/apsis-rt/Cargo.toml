@@ -1,0 +1,17 @@
+[package]
+name = "apsis-rt"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "libapsis_rt: zero-dependency Stage-3 silicon & cluster runtime (CSI-2/LiDAR DMA rings, RoCEv2/InfiniBand RDMA collectives, apsisd RCU crystallization daemon)"
+
+[lib]
+path = "src/lib.rs"
+
+[[bin]]
+name = "apsisd"
+path = "src/bin/apsisd.rs"
+
+[dependencies]
+apsis-core = { path = "../apsis-core" }
+apsis-ir = { path = "../apsis-ir" }

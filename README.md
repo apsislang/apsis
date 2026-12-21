@@ -1,6 +1,6 @@
 <div align="center">
   <a href="https://apsislang.org">
-    <img src="docs/assets/apsis-hero.svg" alt="Apsis — Sovereign Systems & Verified Intelligence Programming Language" width="100%" />
+    <img src="docs/assets/apsis-hero.svg" alt="Apsis — Systems Programming with Contracts and Automated Proofs" width="100%" />
   </a>
 
   <br />
@@ -27,18 +27,40 @@
 
 ---
 
-**Apsis** (`.apsis`) is a statically typed, zero-garbage-collection, sovereign systems and verified intelligence programming language.
+## Systems programming with contracts and automated proofs.
 
-In orbital mechanics, an **apsis** marks the two extreme points of a single orbit:
+**Apsis** (`.apsis`) is an experimental systems language with Ada/SPARK-style safety checks. Write what a function requires and what it guarantees. The compiler checks those contracts alongside physical units, 3D coordinate frames, linear resources, and memory budgets. **Zero GC. Zero LLVM.**
 
-- **Periapsis (Bare Silicon)** — `@profile(freestanding)`, bit-exact `@layout` MMIO hardware registers, zero-heap `~Arena` regions, interrupt service routines (`@isr`), and static `@envelope(wcet, max_heap, watts)` cycle/power bounds.
-- **Apoapsis (Verified Intelligence)** — compile-time shape-checked `Tensor` algebra, stateless 1st- and 2nd-order `value_and_grad` autodiff, chain-canceling 3D `Pose[A -> B]` coordinate frames, linear `~Qubit` quantum circuits, and `Claim[T]` epistemic safety gates.
+```apsis
+@total
+@envelope(max_heap: 0_B, max_stack: 192_B)
+fn boost(throttle: i64) -> i64
+requires { throttle >= 0 && throttle <= 90 }
+ensures { result.now <= 100 }
+{
+    return throttle + 10
+}
 
-Apsis unifies both extremes under **one conserved mathematical type system**—and compiles directly to **23 native CPU, Solana sBPF, Linux Kernel eBPF, Ethereum EVM, PolkaVM/zkVM, GPU, Quantum, WebAssembly, and Zero-Knowledge targets** with **zero external Rust crates, zero C++, zero LLVM, zero Clang, zero NVCC, and zero system linker dependency**.
+fn main() -> i64 {
+    return boost(90)
+}
+```
+
+Design by contract gives each side a job:
+- **Caller preconditions (`requires`):** every caller must prove `throttle` lies in `0..=90` (`E0507`).
+- **Return guarantees (`ensures`):** `boost` must prove its return value is at most `100` (`E0501`) within `0 B` of heap and `192 B` of machine stack (`E0414`).
+- **Automated proofs (`@total`):** for a `@total` function, Apsis's built-in `omega` / `grind` / `cc` prover requires constructive proofs of preconditions, postconditions, array/slice bounds (`E0508`), loop `invariant`s (`E0506`), and `decreases` termination (`E0512`). [**Try changing `+ 10` to `+ 11` in the browser playground →**](https://apsislang.org/playground/#contracts)
 
 ---
 
-## At a Glance: Periapsis to Apoapsis in One Language
+## Periapsis to Apoapsis in One Conserved Type System
+
+In orbital mechanics, an **apsis** marks the two extreme points of a single orbit:
+
+- **Periapsis (Bare Silicon)** — `@profile(freestanding)`, bit-exact `@layout` MMIO hardware registers, zero-heap `~Arena` regions, interrupt service routines (`@isr`), and static `@envelope(wcet, max_heap, max_stack, watts)` cycle/stack/power bounds.
+- **Apoapsis (Verified Compute)** — compile-time SI `unit` algebra, chain-canceling 3D `Pose[A -> B]` coordinate frames, shape-checked `Tensor` algebra with stateless 1st- and 2nd-order `value_and_grad` autodiff, linear `~Qubit` quantum circuits, and `Claim[T]` epistemic safety gates.
+
+Apsis checks both under **one type system and contract prover**—and compiles directly to **23 native CPU, Solana sBPF, Linux Kernel eBPF, Ethereum EVM, PolkaVM/zkVM, GPU, Quantum, WebAssembly, and Zero-Knowledge targets** with **zero external Rust crates, zero C++, zero LLVM, zero Clang, zero NVCC, and zero system linker dependency**.
 
 ```apsis
 import std.units
@@ -153,6 +175,13 @@ apsis verify-codegen examples/70_solana_ebpf_evm_and_chain.apsis
 # Emit native Mach-O/ELF64/PE32+, Solana .so, Kernel eBPF .o, EVM + ABI, Wasm, GPU, Quantum, or ZK R1CS
 apsis build examples/70_solana_ebpf_evm_and_chain.apsis --target solana-sbpf -o /tmp/vault.so
 apsis build examples/70_solana_ebpf_evm_and_chain.apsis --target ebpf        -o /tmp/xdp_fw.o
+apsis build examples/70_solana_ebpf_evm_and_chain.apsis --target evm --emit-header -o /tmp/vault.evm.bin
+apsis build examples/66_orbital_safety_sim.apsis --target macos-arm64 -o /tmp/orbital_sim
+apsis build examples/66_orbital_safety_sim.apsis --target wasm32      -o /tmp/orbital_sim.wasm
+apsis build examples/08_gpu_shader_kernel.apsis  --target ptx         -o /tmp/spring.ptx
+apsis build examples/08_gpu_shader_kernel.apsis  --target wgsl        -o /tmp/spring.wgsl
+apsis build examples/05_quantum_vqe.apsis        --target qasm3       -o /tmp/vqe.qasm
+apsis build examples/26_zk_r1cs_circuit.apsis    --target r1cs        -o /tmp/circuit.r1cs
 ```
 
 ### 4. AI Coding Agent & Built-In MCP Server (`apsis mcp` / `apsis context`)
@@ -168,13 +197,27 @@ apsis context --search lamports --json
 apsis run -e 'pub fn main() -> i64 { let x = 21; x * 2 }' --target all --json
 apsis repair path/to/file.apsis --apply --json
 ```
-apsis build examples/70_solana_ebpf_evm_and_chain.apsis --target evm --emit-header -o /tmp/vault.evm.bin
-apsis build examples/66_orbital_safety_sim.apsis --target macos-arm64 -o /tmp/orbital_sim
-apsis build examples/66_orbital_safety_sim.apsis --target wasm32      -o /tmp/orbital_sim.wasm
-apsis build examples/08_gpu_shader_kernel.apsis  --target ptx         -o /tmp/spring.ptx
-apsis build examples/08_gpu_shader_kernel.apsis  --target wgsl        -o /tmp/spring.wgsl
-apsis build examples/05_quantum_vqe.apsis        --target qasm3       -o /tmp/vqe.qasm
-apsis build examples/26_zk_r1cs_circuit.apsis    --target r1cs        -o /tmp/circuit.r1cs
+
+### 5. Stage-3 Silicon DMA & Cluster Runtime (`apsis perceive` / `apsis shard` / `apsis daemon`)
+
+The `apsis-rt` crate (`libapsis_rt`, pure `std`, 0 crates) backs `@perceive`, `@shard(tp, dp)`, and `@crystallize` at run time:
+
+```bash
+# Bind every @perceive function to a zero-copy DMA ring and verify each Claim[Frame]
+# (sim:csi2 by default; --hardware maps csi_camN -> V4L2 /dev/videoN, lidarN -> VLP-16 UDP 2368+N)
+apsis perceive examples/60_with_ancilla_perceive_and_stage1_elf.apsis --frames 8
+apsis perceive "sim:csi2?width=1920&height=1080&dt=raw10&errors" --frames 9 --json
+apsis perceive "v4l2:/dev/video0?fourcc=YUYV" --frames 30        # Linux MMAP DMA buffers
+apsis perceive udp:0.0.0.0:2368 --frames 10                        # Velodyne VLP-16
+
+# Plan @shard(tp, dp) collectives (α-β cost model, ring vs halving-doubling, bucket overlap)
+# and execute them as real RDMA WRITE-with-immediate traffic over RC queue pairs
+apsis shard examples/36_match_expr_soa_shard_db.apsis --link ib-ndr --simulate --loss 0.01
+
+# Always-on apsisd: RCU hot-swapped @crystallize kernels, split-conformal q̂, drift martingale
+apsis daemon serve --load examples/02_epistemic_triage.apsis --metrics 127.0.0.1:9464 &
+apsis daemon ctl STATS
+apsis daemon demo        # crystallize -> covariate shift -> alarm -> demote -> re-distill
 ```
 
 <details>
@@ -199,15 +242,15 @@ cargo build --release -p apsis-cli
   <img src="docs/assets/apsis-pipeline.svg" alt="Apsis Zero-LLVM Compiler and Multi-ISA Equivalence Prover Pipeline" width="100%" />
 </div>
 
-### Stage-2 Self-Hosted Fixed Point (`selfhost/`)
+### Stage-2 & Stage-3 Self-Hosted Fixed Point (`selfhost/`)
 
-Unlike toy self-hosting demos that shell out to C, `ld`, `codesign`, or LLVM, the 10-module pure-Apsis self-hosted toolchain in [`selfhost/`](selfhost/compiler.apsis) (~15,700 lines, 309 functions, zero external dependencies) implements the full `apsisc` compiler and formal verifier in 100% pure `.apsis`:
+Unlike toy self-hosting demos that shell out to C, `ld`, `codesign`, or LLVM, the 11-module pure-Apsis self-hosted toolchain in [`selfhost/`](selfhost/compiler.apsis) (~18,200 lines, 384 functions, zero external dependencies) implements the full `apsisc` compiler, formal verifier, 23 backends, and Stage-3 runtime in 100% pure `.apsis`:
 
-- **Frontend & Multi-File Driver:** [`selfhost/lexer.apsis`](selfhost/lexer.apsis) (10 `@literal` domain validators), [`selfhost/parser.apsis`](selfhost/parser.apsis) (full LL(k) + Pratt surface grammar & 60-bit 15-dimension SI unit group), and [`selfhost/compiler.apsis`](selfhost/compiler.apsis) (topological `.apsis` `import` resolver & standalone `apsisc check|smt|build` CLI).
-- **Tier-1 Unifier & `omega`/`cc`/`grind` Prover:** [`selfhost/unifier.apsis`](selfhost/unifier.apsis) (SI units `E0204`, `Pose[A -> B]` frames `E0205`, `Tensor` `matmul` shapes `E0211`, MVS `inout` `E0304`, linear `~T` `E0302`, effects `E0401`/`E0433`, `Claim`/`Secret`) and [`selfhost/smt.apsis`](selfhost/smt.apsis) (weighted-DBM `omega` + congruence closure `cc` + `grind` + `@lemma` + `ghost calc` `E0519` + `@total` `decreases` `E0512` + SPARK AoRTE `E0501`–`E0509`).
-- **16-Byte `ApsisIR`, Crypto & All 23 Backends:** [`selfhost/ir.apsis`](selfhost/ir.apsis) (IR lowerer + pure-Apsis `SHA-256` & `Keccak-256`/`SHA3-256`), [`selfhost/codegen_arm64.apsis`](selfhost/codegen_arm64.apsis), [`selfhost/codegen_x86_rv64.apsis`](selfhost/codegen_x86_rv64.apsis), [`selfhost/codegen_wasm_chain.apsis`](selfhost/codegen_wasm_chain.apsis), and [`selfhost/codegen_accel.apsis`](selfhost/codegen_accel.apsis).
+- **Frontend & Multi-File Driver:** [`selfhost/lexer.apsis`](selfhost/lexer.apsis) (10 `@literal` domain validators), [`selfhost/parser.apsis`](selfhost/parser.apsis) (full LL(k) + Pratt surface grammar & 60-bit 15-dimension SI unit group), and [`selfhost/compiler.apsis`](selfhost/compiler.apsis) (topological `.apsis` `import` resolver & standalone `apsisc check|smt|build|perceive|shard|daemon` CLI).
+- **Tier-1 Unifier & `omega`/`cc`/`grind` Prover:** [`selfhost/unifier.apsis`](selfhost/unifier.apsis) (SI units `E0204`, `Pose[A -> B]` frames `E0205`, `Tensor` `matmul` shapes `E0211`, MVS `inout` `E0304`, linear `~T` `E0302`, effects `E0401`/`E0433`, `@shard` `E0424`, `@isr` `E0427`, `@perceive` `E0428`, `Claim`/`Secret`) and [`selfhost/smt.apsis`](selfhost/smt.apsis) (weighted-DBM `omega` + congruence closure `cc` + `grind` + `@lemma` + `ghost calc` `E0519` + `@total` `decreases` `E0512` + SPARK AoRTE `E0501`–`E0509`).
+- **16-Byte `ApsisIR`, Crypto, All 23 Backends & Stage-3 Runtime:** [`selfhost/ir.apsis`](selfhost/ir.apsis) (IR lowerer + pure-Apsis `SHA-256` & `Keccak-256`/`SHA3-256`), [`selfhost/codegen_arm64.apsis`](selfhost/codegen_arm64.apsis), [`selfhost/codegen_x86_rv64.apsis`](selfhost/codegen_x86_rv64.apsis), [`selfhost/codegen_wasm_chain.apsis`](selfhost/codegen_wasm_chain.apsis), [`selfhost/codegen_accel.apsis`](selfhost/codegen_accel.apsis), and [`selfhost/runtime.apsis`](selfhost/runtime.apsis) (CSI-2 SEC-DED ECC/CRC-16 & VLP-16 zero-copy DMA rings, RoCEv2/InfiniBand RC queue-pair RDMA all-reduce with loss recovery, and epoch-RCU `@crystallize` split/online-conformal drift engine).
 
-In CI (`proves_stage2_stage3_selfhost_fixed_point_all_23_targets_and_prover`), Stage-0 builds `apsisc_stage1`, `apsisc_stage1` compiles all 10 `selfhost/*.apsis` modules into pure-Apsis `apsisc_stage2`, `apsisc_stage2` compiles itself into `apsisc_stage3` with **byte-identical `SHA-256(apsisc_stage2) == SHA-256(apsisc_stage3)`**, and `apsisc_stage2` emits and verifies artifacts across **all 23 compilation targets** plus positive and negative formal proof suites.
+In CI (`proves_stage2_stage3_selfhost_fixed_point_all_23_targets_and_prover`), Stage-0 builds `apsisc_stage1`, `apsisc_stage1` compiles all 11 `selfhost/*.apsis` modules into pure-Apsis `apsisc_stage2`, `apsisc_stage2` compiles itself into `apsisc_stage3` with **byte-identical `SHA-256(apsisc_stage2) == SHA-256(apsisc_stage3)`**, and `apsisc_stage2` emits and verifies artifacts across **all 23 compilation targets**, formal proof suites, and `perceive`/`shard`/`daemon` Stage-3 workloads.
 
 ---
 
@@ -278,6 +321,15 @@ All subsystems in [`docs/SPECIFICATION.md`](docs/SPECIFICATION.md) (§1–§13) 
 
 </details>
 
+<details>
+<summary><strong>5. Stage-3 Silicon DMA, RDMA Collectives &amp; <code>apsisd</code> (<code>apsis-rt</code>)</strong></summary>
+
+- **Zero-Copy Sensor Drivers (`@perceive`):** Page-aligned DMA arenas with wait-free SPSC frame rings (leases are borrowed slices of the arena; overruns drop the newest frame instead of tearing one in use), a streaming MIPI CSI-2 depacketizer (6-bit SEC-DED header ECC that corrects every single-bit and flags every double-bit error, CRC-16 payload footers checked against the spec's worked vectors, RAW8/10/12/14, YUV422 and RGB888 line packing, FS/FE/LS framing, truncated-frame recovery), a Velodyne VLP-16 rotation assembler that `recv`s datagrams straight into ring slots, and Linux V4L2 `MMAP` streaming (`VIDIOC_REQBUFS`/`QBUF`/`DQBUF` against kernel DMA buffers via `std`-linked libc ioctls). Every frame becomes a `Claim[Frame]` whose confidence is its wire integrity (intact lines ÷ expected lines).
+- **RDMA Collectives (`@shard(tp, dp)`):** Bit-exact RoCEv2 (UDP 4791) and native InfiniBand (LRH + VCRC) transport packets with BTH/RETH/AETH/ImmDt and masked ICRC, a software RC HCA (`RESET→INIT→RTR→RTS`, 24-bit PSNs, MTU segmentation, rkey/bounds checks, cumulative ACKs, PSN-sequence and RNR NAKs, go-back-N retransmission), loopback and real UDP fabrics, `tp × dp` mesh grouping, ring and recursive halving-doubling all-reduce schedules priced by an intra/inter-node α-β model, DDP-style gradient-bucket overlap, and an executor that runs every transfer as an RDMA WRITE-with-immediate and leaves every rank with bit-identical buffers.
+- **`apsisd` (`@crystallize`):** Epoch-based RCU cells (wait-free readers, grace-period reclamation), split-conformal distillation (fit on half the traces, calibrate `q̂` on the held-out half, refuse kernels wider than 15% of output scale), input-support OOD fallback, shadow verification of sampled fast-path hits against the ApsisIR slow path, a power-martingale mixture over online conformal p-values that alarms at `1/δ` (Ville's inequality), automatic demotion and re-distillation, a Unix-socket/TCP line protocol (`CALL`, `TRACE`, `QUERY`, `VERIFY`, `STATS`, ...), and Prometheus `/metrics` with a fast-path latency histogram.
+
+</details>
+
 ---
 
 ## Repository Layout
@@ -289,8 +341,9 @@ apsis/
 │   ├── apsis-ir/       # 16-byte SoA ApsisIR, O3 optimizer, autodiff, @crystallize, quantum sim & VM
 │   ├── apsis-codegen/  # Zero-LLVM ARM64/x86_64/RV64/Wasm/GPU/QPU/R1CS emitters, emulators & lifter
 │   ├── apsis-wasm/     # Zero-dependency WebAssembly compiler + 6-tab codegen/prover inspector bridge
+│   ├── apsis-rt/       # libapsis_rt: CSI-2/VLP-16/V4L2 DMA rings, RoCEv2/IB RDMA collectives & `apsisd`
 │   └── apsis-cli/      # Unified `apsis` CLI binary, project templates & Language Server (`apsis lsp`)
-├── selfhost/           # 10-module pure-Apsis `apsisc` compiler, prover & 23 backends (`Stage-2 == Stage-3` SHA-256)
+├── selfhost/           # 11-module pure-Apsis `apsisc` compiler, prover, 23 backends & Stage-3 runtime (`Stage-2 == Stage-3`)
 ├── examples/           # 70 verified golden `.apsis` programs across every target domain (`01`..`70`)
 ├── skills/             # Official AI Agent Skills (`apsis-lang`, `apsis-proofs`)
 ├── Formula/            # Official Homebrew formula (`Formula/apsis.rb`) + root GitHub Action (`action.yml`)

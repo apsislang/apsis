@@ -9,6 +9,7 @@ dependencies = [
  "apsis-codegen",
  "apsis-core",
  "apsis-ir",
+ "apsis-rt",
 ]
 
 [[package]]
@@ -28,6 +29,14 @@ name = "apsis-ir"
 version = "0.3.0"
 dependencies = [
  "apsis-core",
+]
+
+[[package]]
+name = "apsis-rt"
+version = "0.3.0"
+dependencies = [
+ "apsis-core",
+ "apsis-ir",
 ]
 
 [[package]]

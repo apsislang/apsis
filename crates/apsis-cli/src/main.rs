@@ -2,6 +2,7 @@ mod lsp;
 mod mcp;
 mod playground;
 mod repl;
+mod runtime;
 
 use std::env;
 use std::fs;
@@ -126,7 +127,10 @@ fn print_usage() {
          \x20 apsis ir <file.apsis>                                     Dump 16-byte packed SoA ApsisIR SSA & synthesized `@grad_*`\n\
          \x20 apsis smt <file.apsis>                                    Emit SMT-LIB2 (`QF_NRA`) contract proof obligations for Z3/CVC5\n\
          \x20 apsis ast <file.apsis>                                    Dump parsed AST\n\
-         \x20 apsis tokens <file.apsis>                                 Dump lexical token stream"
+         \x20 apsis tokens <file.apsis>                                 Dump lexical token stream\n\
+         \x20 apsis perceive <file.apsis | source> [--frames N] [--hardware] [--json] Bind `@perceive` to CSI-2/V4L2/VLP-16 DMA rings & verify `Claim[Frame]`s\n\
+         \x20 apsis shard <file.apsis> [--link ib-ndr|roce-400g] [--simulate] [--json] Plan & run `@shard(tp, dp)` RDMA all-reduce collectives\n\
+         \x20 apsis daemon serve|ctl|demo [...]                         Run `apsisd`: lock-free RCU `@crystallize` hot-swap + conformal drift telemetry"
     );
 }
 
@@ -186,6 +190,9 @@ fn main() -> ExitCode {
         "smt" => cmd_smt(&args[1..]),
         "ast" => cmd_ast(&args[1..]),
         "tokens" => cmd_tokens(&args[1..]),
+        "perceive" => runtime::cmd_perceive(&args[1..]),
+        "shard" => runtime::cmd_shard(&args[1..]),
+        "daemon" | "apsisd" => runtime::cmd_daemon(&args[1..]),
         other => {
             eprintln!("error: unknown subcommand `{other}`\n");
             print_usage();

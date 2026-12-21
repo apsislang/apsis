@@ -6,6 +6,7 @@ members = [
     "crates/apsis-codegen",
     "crates/apsis-cli",
     "crates/apsis-wasm",
+    "crates/apsis-rt",
 ]
 
 [workspace.package]

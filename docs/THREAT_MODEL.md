@@ -34,10 +34,11 @@ Like any verified systems toolchain, Apsis relies on an explicit, auditable Trus
 
 | Layer | Status | Trust Boundary & Mitigation |
 | :--- | :--- | :--- |
-| **Stage-0 Rust Seed (`crates/*`) & Stage-2 Pure-Apsis `apsisc` (`selfhost/*`)** | Trusted Seed + Self-Hosted Fixed Point (`0` external crates) | Zero third-party crates.io dependencies (`Cargo.lock` contains only workspace crates); the 10-module pure-Apsis `selfhost/` compiler, Tier-1 unifier, `omega`/`cc`/`grind` prover, and 23 target emitters compile themselves to a byte-identical `SHA-256(apsisc_stage2) == SHA-256(apsisc_stage3)` Mach-O ARM64 fixed point in CI. |
+| **Stage-0 Rust Seed (`crates/*`) & Stage-2/3 Pure-Apsis `apsisc` (`selfhost/*`)** | Trusted Seed + Self-Hosted Fixed Point (`0` external crates) | Zero third-party crates.io dependencies (`Cargo.lock` contains only workspace crates); the 11-module pure-Apsis `selfhost/` compiler, Tier-1 unifier, `omega`/`cc`/`grind` prover, 23 target emitters, and `runtime.apsis` Stage-3 engine compile themselves to a byte-identical `SHA-256(apsisc_stage2) == SHA-256(apsisc_stage3)` Mach-O ARM64 fixed point in CI. |
 | **Surface AST -> `ApsisIR` Lowering** | Trusted Frontend | Mitigated by end-to-end `@test` / `@fuzz` execution parity across `ApsisVM` and 4 independent native CPU ISAs in `apsis verify-codegen`. |
 | **Tier-1 / Tier-2 Prover (`apsis-core::smt`)** | Trusted Proof Kernel | Small, deterministic `omega` + `grind` + `cc` + interval abstract interpreter; optional `apsis smt` exports standard SMT-LIB2 obligations for independent checking by Z3 or CVC5. |
 | **Foreign C Declarations (`@import_c`)** | Unverified Axiom Boundary | External C functions imported via `@import_c` are trusted to satisfy their declared Apsis signatures and effects. Enumerated by `apsis audit --tcb`. |
+| **Stage-3 Runtime (`crates/apsis-rt`)** | Tested, Not Proven | The CSI-2 depacketizer, VLP-16 assembler, DMA rings, RC queue pairs, collective executor, RCU cells, and `apsisd` are ordinary Rust covered by unit and integration tests (spec CRC/ECC vectors, 20%-loss go-back-N recovery, bit-identical all-reduce, concurrent RCU stress, drift false-alarm and detection tests). They are not checked by the Apsis prover. Sensor confidence measures *wire integrity* (CRC/ECC/truncation), not scene correctness. `@perceive` results still have to pass `.verify(...)`. |
 | **Hardware & OS Environment** | Assumed Faithful | Proofs assume CPU instructions implement architectural `ARMv8-A`, `x86-64`, or `RV64IMFD` semantics, no hostile kernel/`/proc/self/mem` debugger mutates process memory, and physical stack pointers start with at least `@envelope(max_stack)` free bytes. |
 
 ---
@@ -50,3 +51,13 @@ Like any verified systems toolchain, Apsis relies on an explicit, auditable Trus
   `apsis.lock` hashes each module with **domain-separated `SHA3-256`** across `(compiler_version, source_bytes, transitive_local_imports)` and signs the entire sorted table with a root `seal = "<sha3-256>"`. Running `apsis check --frozen` in CI rejects missing, stale, or hand-edited `apsis.lock` files immediately.
 - **Offline Binary Attestation (`apsis build --cert` / `apsis verify-cert`):**
   Binds the emitted native binary’s `SHA3-256` digest to the source semantic Merkle root and verified contract count for air-gapped deployment verification.
+
+---
+
+## 4. Stage-3 Runtime Boundaries (`apsis perceive` / `apsis shard` / `apsisd`)
+
+- **What runs on real hardware today:** Linux V4L2 `MMAP` capture (any CSI-2 sensor exposed by a SoC receiver driver as `/dev/videoN`), Velodyne VLP-16 UDP datagrams, and RoCEv2-framed RDMA traffic between processes or hosts over UDP sockets (`UdpPort`). The CSI-2 packet layer is exercised through a byte-exact simulated transmitter (`sim:csi2`) or recorded byte streams (`csi2:<file>`), because macOS and most SoCs do not expose raw D-PHY packets to user space.
+- **What is software-emulated:** The RC transport engine is a software HCA. It produces bit-exact BTH/RETH/AETH/ImmDt headers and ICRC, but it does not program a ConnectX/EFA NIC through `libibverbs`. Software endpoints compute the RoCEv2 ICRC over a canonical IPv4/UDP header (ID 0, DF) because user-space sockets cannot see the header the kernel writes. `rocev2_ethernet_frame` emits a full frame whose ICRC stays valid after DSCP/TTL/checksum rewrites, ready for raw-socket or NIC TX-ring injection.
+- **Cost-model scope:** `apsis shard` estimates use a two-level (intra-/inter-node) α-β model. They ignore congestion, adaptive routing, and SHARP/in-network reduction, so treat them as a schedule-ranking heuristic, not a performance guarantee.
+- **`apsisd` statistics:** Conformal coverage (`1 - α`) holds marginally under exchangeability. The drift alarm uses online conformal p-values, so its false-alarm probability is bounded by `δ` (Ville's inequality) for as long as the input stream stays exchangeable. Deterministic covariate shift *inside* the calibrated support is caught by the martingale; inputs *outside* the support always take the verified slow path.
+

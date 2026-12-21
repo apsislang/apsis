@@ -4798,6 +4798,106 @@ fn physics_pose(
             assert_eq!(code, Some(433), "expected E0433 on {det_t}");
         }
 
+        // 6. Stage-3 static checks (`E0424`, `E0427`, `E0428`) and pure-Apsis runtime (`perceive`, `shard`, `daemon`) via `apsisc_stage2`!
+        assert_eq!(
+            check_with_stage2(
+                "e0428_missing_eff",
+                "@perceive(source: \"csi_cam0\")\nfn bad_cam(x: i64) -> Claim[i64] { return Claim(x) }\n"
+            ),
+            428
+        );
+        assert_eq!(
+            check_with_stage2(
+                "e0428_missing_claim",
+                "@perceive(source: \"csi_cam0\")\nfn bad_cam2(x: i64) -> i64 with !Sensor { return x }\n"
+            ),
+            428
+        );
+        assert_eq!(
+            check_with_stage2(
+                "e0424_non_pow2",
+                "@shard(tp: 3, dp: 4)\nfn bad_shard(x: Tensor[bf16, [8, 12]]) -> Tensor[bf16, [8, 12]] { return x }\n"
+            ),
+            424
+        );
+        assert_eq!(
+            check_with_stage2(
+                "e0424_bad_dim",
+                "@shard(tp: 8, dp: 2)\nfn bad_shard_dim(x: Tensor[bf16, [8, 12]]) -> Tensor[bf16, [8, 12]] { return x }\n"
+            ),
+            424
+        );
+        assert_eq!(
+            check_with_stage2(
+                "e0427_bad_isr",
+                "@isr(irq: 4)\nfn bad_isr() with !IO { print_i64(1) }\n"
+            ),
+            427
+        );
+
+        let s3_prog = work_dir.join("stage3_mod.apsis");
+        std::fs::write(
+            &s3_prog,
+            r#"@perceive(source: "csi_cam0", dma: "unified")
+fn sample_cam(raw: i64) -> Claim[i64] with !Sensor {
+    return Claim(raw)
+}
+
+@perceive(source: "lidar0", dma: "unified")
+fn sample_lidar(raw: i64) -> Claim[i64] with !DMA {
+    return Claim(raw)
+}
+
+@shard(tp: 4, dp: 8)
+fn sharded_proj(x: Tensor[bf16, [8, 16]]) -> Tensor[bf16, [8, 16]] {
+    return x
+}
+
+@crystallize(min_traces: 64)
+fn thrust_curve(x: i64) -> i64 {
+    return x * 2 + 1
+}
+"#,
+        )
+        .unwrap();
+
+        for (subcmd, arg, needle) in [
+            (
+                "perceive",
+                s3_prog.to_str().unwrap(),
+                "\"fn\":\"sample_cam\",\"frames\":6,\"verified\":6",
+            ),
+            (
+                "shard",
+                s3_prog.to_str().unwrap(),
+                "\"fn\":\"sharded_proj\",\"tp\":4,\"dp\":8,\"ranks\":32",
+            ),
+            (
+                "daemon",
+                "demo",
+                "\"daemon\":\"apsisd-selfhost\",\"promotions\":2,\"demotions\":1",
+            ),
+        ] {
+            let rep_p = work_dir.join(format!("stage3_{subcmd}.json"));
+            let out = std::process::Command::new(&stage2_bin)
+                .arg(subcmd)
+                .arg(arg)
+                .arg("-o")
+                .arg(&rep_p)
+                .output()
+                .unwrap_or_else(|e| panic!("stage2 {subcmd}: {e}"));
+            assert!(
+                out.status.success() && String::from_utf8_lossy(&out.stdout).trim() == "OK",
+                "apsisc_stage2 {subcmd} failed: {}",
+                String::from_utf8_lossy(&out.stdout)
+            );
+            let rep_json = std::fs::read_to_string(&rep_p).expect("read stage3 report");
+            assert!(
+                rep_json.contains(needle),
+                "unexpected apsisc_stage2 {subcmd} report: {rep_json}"
+            );
+        }
+
         let _ = std::fs::remove_dir_all(&work_dir);
     }
 

@@ -23,6 +23,11 @@ apsis run   -e 'fn main() -> i64 { let x = 21; x * 2 }' --target all --json
 apsis check  path/to/file.apsis --json
 apsis test   path/to/file.apsis --json
 apsis repair path/to/file.apsis --apply --json   # Auto-inserts missing `import std.*`, `inout`, `take` & `clamp_*`
+
+# Stage-3 runtime: @perceive DMA rings, @shard RDMA collectives, apsisd @crystallize daemon
+apsis perceive path/to/file.apsis --frames 8 --json
+apsis shard path/to/file.apsis --simulate --json
+apsis daemon demo
 ```
 
 ---
@@ -56,4 +61,4 @@ apsis repair path/to/file.apsis --apply --json   # Auto-inserts missing `import 
   cargo run -p apsis-cli -- check examples selfhost/compiler.apsis
   cargo run -p apsis-cli -- test examples
   ```
-- **Pure-Apsis Stage-2 Self-Hosted Compiler (`selfhost/*.apsis`):** Keep all 10 `selfhost/` modules (`lexer`, `parser`, `unifier`, `smt`, `ir`, `codegen_arm64`, `codegen_x86_rv64`, `codegen_wasm_chain`, `codegen_accel`, `compiler`) 100% pure `.apsis` (`<= 8` register parameters per function, zero shelling out to `clang`/`ld`/`codesign`/Rust) and preserve the `SHA-256(apsisc_stage2) == SHA-256(apsisc_stage3)` fixed point.
+- **Pure-Apsis Stage-2 & Stage-3 Self-Hosted Toolchain (`selfhost/*.apsis`):** Keep all 11 `selfhost/` modules (`lexer`, `parser`, `unifier`, `smt`, `ir`, `codegen_arm64`, `codegen_x86_rv64`, `codegen_wasm_chain`, `codegen_accel`, `runtime`, `compiler`) 100% pure `.apsis` (`<= 8` register parameters per function, zero shelling out to `clang`/`ld`/`codesign`/Rust) and preserve the `SHA-256(apsisc_stage2) == SHA-256(apsisc_stage3)` fixed point.

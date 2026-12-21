@@ -68,6 +68,7 @@ const EFF_GPU: i64 = 512
 const EFF_ALLOC: i64 = 1024
 const EFF_MMIO: i64 = 2048
 const EFF_UNSAFE: i64 = 4096
+const EFF_DMA: i64 = 8192
 
 // --- Function Attribute Bitmasks ---
 const ATTR_PUB: i64 = 1
@@ -82,6 +83,8 @@ const ATTR_ENCLAVE: i64 = 256
 const ATTR_FREESTANDING: i64 = 512
 const ATTR_PERCEIVE: i64 = 1024
 const ATTR_ISR: i64 = 2048
+const ATTR_SHARD: i64 = 4096
+const ATTR_CRYSTALLIZE: i64 = 8192
 
 // --- 4-Word AST Node Tags (`BASE_AST + id * 4`: `tag, a, b, c`) ---
 const AST_NONE: i64 = 0
@@ -518,6 +521,7 @@ fn effect_bit_of_hash(h: i64) -> i64 {
     if h == H_GPU { return EFF_GPU }
     if h == H_ALLOC { return EFF_ALLOC }
     if h == H_MMIO { return EFF_MMIO }
+    if h == H_EFF_DMA { return EFF_DMA }
     return EFF_UNSAFE
 }
 
@@ -775,16 +779,21 @@ fn parse_type_expr(inout ctx: ~Arena, inout src: ~Arena, inout toks: ~Arena) -> 
     else if name_h == H_NEVER { base_ty = TY_NEVER }
     else if name_h == H_USIZE { base_ty = ty_new(inout ctx, TYK_INT, 64, 1, 0) }
     else if name_h == H_ISIZE { base_ty = TY_I64 }
-    else if name_h == H_F64 || name_h == H_F32 {
+    else if name_h == H_F64 || name_h == H_F32 || name_h == H_BF16 || name_h == H_F16 || name_h == H_FP8 || name_h == H_MXFP4 {
         arena_set(inout ctx, CTX_HAS_FLOATS, 1)
         mut fbits: i64 = 64
+        mut fsub: i64 = 0
         if name_h == H_F32 { fbits = 32 }
+        else if name_h == H_BF16 { fbits = 16; fsub = 1 }
+        else if name_h == H_F16 { fbits = 16 }
+        else if name_h == H_FP8 { fbits = 8 }
+        else if name_h == H_MXFP4 { fbits = 4 }
         mut uvec: i64 = 0
         if p_eat(inout ctx, inout toks, TOK_LBRACKET) {
             uvec = parse_unit_algebra(inout ctx, inout src, inout toks)
             _ := p_eat(inout ctx, inout toks, TOK_RBRACKET)
         }
-        base_ty = ty_new(inout ctx, TYK_FLOAT, fbits, 0, uvec)
+        base_ty = ty_new(inout ctx, TYK_FLOAT, fbits, fsub, uvec)
     } else if name_h == H_POSE && p_eat(inout ctx, inout toks, TOK_LBRACKET) {
         from_h := p_val(inout ctx, inout toks)
         p_bump(inout ctx)
@@ -2257,6 +2266,26 @@ fn parse_block(inout ctx: ~Arena, inout src: ~Arena, inout toks: ~Arena) -> i64 
 
 // --- Top-Level Declaration & Attribute Parser ---
 
+fn clear_pending_stage3_attrs(inout ctx: ~Arena) {
+    arena_set(inout ctx, CTX_PEND_SHARD_TP, 0)
+    arena_set(inout ctx, CTX_PEND_SHARD_DP, 0)
+    arena_set(inout ctx, CTX_PEND_CRYSTAL_MIN, 0)
+    arena_set(inout ctx, CTX_PEND_PERCEIVE_SPAN, 0)
+    arena_set(inout ctx, CTX_PEND_ISR_IRQ, 0)
+}
+
+fn parse_signed_attr_int(inout ctx: ~Arena, inout toks: ~Arena) -> i64 {
+    mut neg: i64 = 0
+    if p_eat(inout ctx, inout toks, TOK_MINUS) { neg = 1 }
+    if p_peek(inout ctx, inout toks) == TOK_INT {
+        v := p_val(inout ctx, inout toks)
+        p_bump(inout ctx)
+        if neg == 1 { return -v }
+        return v
+    }
+    return 0
+}
+
 fn parse_attr_one(inout ctx: ~Arena, inout src: ~Arena, inout toks: ~Arena, inout max_stk_out: ~Arena) -> i64 {
     mut flags: i64 = 0
     if !is_ident_like_tok(p_peek(inout ctx, inout toks)) { return 0 }
@@ -2271,6 +2300,14 @@ fn parse_attr_one(inout ctx: ~Arena, inout src: ~Arena, inout toks: ~Arena, inou
     else if ah == H_ENCLAVE { flags = flags | ATTR_ENCLAVE }
     else if ah == H_PERCEIVE { flags = flags | ATTR_PERCEIVE }
     else if ah == H_ISR { flags = flags | ATTR_ISR }
+    else if ah == H_SHARD {
+        flags = flags | ATTR_SHARD
+        if arena_get(ctx, CTX_PEND_SHARD_TP) == 0 { arena_set(inout ctx, CTX_PEND_SHARD_TP, 1) }
+        if arena_get(ctx, CTX_PEND_SHARD_DP) == 0 { arena_set(inout ctx, CTX_PEND_SHARD_DP, 1) }
+    } else if ah == H_CRYSTALLIZE {
+        flags = flags | ATTR_CRYSTALLIZE
+        if arena_get(ctx, CTX_PEND_CRYSTAL_MIN) == 0 { arena_set(inout ctx, CTX_PEND_CRYSTAL_MIN, 64) }
+    }
 
     if p_eat(inout ctx, inout toks, TOK_LPAREN) {
         if ah == H_STATIC_ASSERT {
@@ -2281,6 +2318,7 @@ fn parse_attr_one(inout ctx: ~Arena, inout src: ~Arena, inout toks: ~Arena, inou
             }
             return flags
         }
+        mut shard_pos: i64 = 0
         mut d: i64 = 1
         while d > 0 && p_peek(inout ctx, inout toks) != TOK_EOF {
             ptk := p_peek(inout ctx, inout toks)
@@ -2305,6 +2343,68 @@ fn parse_attr_one(inout ctx: ~Arena, inout src: ~Arena, inout toks: ~Arena, inou
                         arena_set(inout max_stk_out, 0, p_val(inout ctx, inout toks))
                         p_bump(inout ctx)
                     }
+                }
+            } else if ah == H_SHARD {
+                if is_ident_like_tok(ptk) && p_peek_n(inout ctx, inout toks, 1) == TOK_COLON {
+                    kh := p_val(inout ctx, inout toks)
+                    p_bump(inout ctx)
+                    _ := p_eat(inout ctx, inout toks, TOK_COLON)
+                    if p_peek(inout ctx, inout toks) == TOK_INT || p_peek(inout ctx, inout toks) == TOK_MINUS {
+                        sv := parse_signed_attr_int(inout ctx, inout toks)
+                        if sv <= 0 || (sv & (sv - 1)) != 0 {
+                            ctx_emit_diag(inout ctx, 424) // E0424 @shard axis must be positive power of two
+                        }
+                        if kh == H_TP { arena_set(inout ctx, CTX_PEND_SHARD_TP, sv) }
+                        else if kh == H_DP { arena_set(inout ctx, CTX_PEND_SHARD_DP, sv) }
+                    }
+                } else if ptk == TOK_INT || ptk == TOK_MINUS {
+                    sv := parse_signed_attr_int(inout ctx, inout toks)
+                    if sv <= 0 || (sv & (sv - 1)) != 0 {
+                        ctx_emit_diag(inout ctx, 424) // E0424
+                    }
+                    if shard_pos == 0 { arena_set(inout ctx, CTX_PEND_SHARD_TP, sv) }
+                    else if shard_pos == 1 { arena_set(inout ctx, CTX_PEND_SHARD_DP, sv) }
+                    shard_pos += 1
+                } else {
+                    p_bump(inout ctx)
+                }
+            } else if ah == H_CRYSTALLIZE {
+                if is_ident_like_tok(ptk) && p_peek_n(inout ctx, inout toks, 1) == TOK_COLON {
+                    kh := p_val(inout ctx, inout toks)
+                    p_bump(inout ctx)
+                    _ := p_eat(inout ctx, inout toks, TOK_COLON)
+                    if kh == H_MIN_TRACES && p_peek(inout ctx, inout toks) == TOK_INT {
+                        arena_set(inout ctx, CTX_PEND_CRYSTAL_MIN, p_val(inout ctx, inout toks))
+                        p_bump(inout ctx)
+                    }
+                } else if ptk == TOK_INT {
+                    arena_set(inout ctx, CTX_PEND_CRYSTAL_MIN, p_val(inout ctx, inout toks))
+                    p_bump(inout ctx)
+                } else {
+                    p_bump(inout ctx)
+                }
+            } else if ah == H_PERCEIVE {
+                if is_ident_like_tok(ptk) && p_peek_n(inout ctx, inout toks, 1) == TOK_COLON {
+                    kh := p_val(inout ctx, inout toks)
+                    p_bump(inout ctx)
+                    _ := p_eat(inout ctx, inout toks, TOK_COLON)
+                    if kh == H_SOURCE && p_peek(inout ctx, inout toks) == TOK_STR {
+                        arena_set(inout ctx, CTX_PEND_PERCEIVE_SPAN, p_span(inout ctx, inout toks))
+                        p_bump(inout ctx)
+                    } else if p_peek(inout ctx, inout toks) == TOK_STR {
+                        p_bump(inout ctx)
+                    }
+                } else if ptk == TOK_STR && arena_get(ctx, CTX_PEND_PERCEIVE_SPAN) == 0 {
+                    arena_set(inout ctx, CTX_PEND_PERCEIVE_SPAN, p_span(inout ctx, inout toks))
+                    p_bump(inout ctx)
+                } else {
+                    p_bump(inout ctx)
+                }
+            } else if ah == H_ISR && (ptk == TOK_INT || ptk == TOK_MINUS) {
+                irq_v := parse_signed_attr_int(inout ctx, inout toks)
+                arena_set(inout ctx, CTX_PEND_ISR_IRQ, irq_v)
+                if irq_v < 0 {
+                    ctx_emit_diag(inout ctx, 427) // E0427 negative IRQ line
                 }
             } else {
                 p_bump(inout ctx)
@@ -2502,6 +2602,12 @@ fn parse_fn_decl(
         arena_set(inout ctx, fbase + 8, (els << 16) | ecnt)
         arena_set(inout ctx, fbase + 9, body_ast)
 
+        s3base := BASE_FN_STAGE3 + fn_idx * 4
+        arena_set(inout ctx, s3base + 0, arena_get(ctx, CTX_PEND_SHARD_TP))
+        arena_set(inout ctx, s3base + 1, arena_get(ctx, CTX_PEND_SHARD_DP))
+        arena_set(inout ctx, s3base + 2, arena_get(ctx, CTX_PEND_CRYSTAL_MIN))
+        arena_set(inout ctx, s3base + 3, arena_get(ctx, CTX_PEND_PERCEIVE_SPAN))
+
         if (flags & ATTR_LEMMA) != 0 && ecnt > 0 {
             lcnt := arena_get(ctx, CTX_LEMMA_CNT)
             if lcnt < 120 {
@@ -2524,6 +2630,7 @@ fn parse_module(inout ctx: ~Arena, inout src: ~Arena, inout toks: ~Arena) -> i64
 
     while p_peek(inout ctx, inout toks) != TOK_EOF {
         arena_set(inout max_stk_box, 0, 0)
+        clear_pending_stage3_attrs(inout ctx)
         mut aflags: i64 = 0
         while p_peek(inout ctx, inout toks) == TOK_AT || p_peek(inout ctx, inout toks) == TOK_HASHLBRACKET {
             if p_eat(inout ctx, inout toks, TOK_AT) {
@@ -2772,6 +2879,7 @@ fn parse_module(inout ctx: ~Arena, inout src: ~Arena, inout toks: ~Arena) -> i64
             }
             _ := p_eat(inout ctx, inout toks, TOK_LBRACE)
             while p_peek(inout ctx, inout toks) != TOK_RBRACE && p_peek(inout ctx, inout toks) != TOK_EOF {
+                clear_pending_stage3_attrs(inout ctx)
                 mut mflags: i64 = 0
                 while p_peek(inout ctx, inout toks) == TOK_AT || p_peek(inout ctx, inout toks) == TOK_HASHLBRACKET {
                     if p_eat(inout ctx, inout toks, TOK_AT) {

@@ -1,0 +1,2152 @@
+// Stage-3 Self-Hosted Silicon DMA, RoCEv2/InfiniBand RDMA Collectives & `apsisd` RCU/Conformal Runtime
+// (`selfhost/runtime.apsis`)
+//
+// Implements all three Stage-3 subsystems in 100% pure `.apsis` (zero external dependencies,
+// `<= 8` register parameters per function, bit-deterministic integer/fixed-point execution):
+//   1. `@perceive` Zero-Copy DMA Rings, MIPI CSI-2 (6-bit SEC-DED ECC + CRC-16/MCRF4XX + RAW10/12)
+//      and Velodyne VLP-16 LiDAR rotation assembler -> integrity-weighted `Claim[Frame]` gates.
+//   2. `@shard(tp, dp)` RoCEv2 (UDP 4791) & InfiniBand (LRH + VCRC) wire packets, Reliable-Connected
+//      (RC) queue pairs with 24-bit PSNs, MTU segmentation & go-back-N loss recovery, alpha-beta
+//      link cost planner, and multi-rank Ring / Halving-Doubling RDMA all-reduce executor.
+//   3. `apsisd` Epoch-Based Lock-Free RCU hot-swapping, split-conformal 3x3 ridge-quadratic
+//      student distillation, and 19-grid online-conformal power-martingale drift detection.
+
+import codegen_accel
+
+// =============================================================================
+// PART 1: Wire CRCs (MIPI CSI-2 CRC-16, InfiniBand VCRC-16, IEEE 802.3 CRC-32)
+// =============================================================================
+
+fn rt_crc16_csi2_step(crc_in: i64, byte_val: i64) -> i64 {
+    mut c := (crc_in ^ (byte_val & 0xFF)) & 0xFFFF
+    mut b := c & 0xFF
+    mut rest := (c >> 8) & 0xFF
+    mut k: i64 = 0
+    while k < 8 {
+        if (b & 1) != 0 {
+            b = (b >> 1) ^ 0x8408
+        } else {
+            b = b >> 1
+        }
+        k += 1
+    }
+    return (rest ^ b) & 0xFFFF
+}
+
+fn rt_crc16_csi2(inout buf: ~Arena, off: i64, len: i64) -> i64 {
+    mut crc: i64 = 0xFFFF
+    mut i: i64 = 0
+    while i < len {
+        crc = rt_crc16_csi2_step(crc, arena_get(buf, off + i))
+        i += 1
+    }
+    return crc
+}
+
+fn rt_crc16_ib_vcrc(inout buf: ~Arena, off: i64, len: i64) -> i64 {
+    mut crc: i64 = 0xFFFF
+    mut i: i64 = 0
+    while i < len {
+        mut lo := (crc ^ (arena_get(buf, off + i) & 0xFF)) & 0xFF
+        hi := (crc >> 8) & 0xFF
+        mut k: i64 = 0
+        while k < 8 {
+            if (lo & 1) != 0 {
+                lo = (lo >> 1) ^ 0xD008
+            } else {
+                lo = lo >> 1
+            }
+            k += 1
+        }
+        crc = (hi ^ lo) & 0xFFFF
+        i += 1
+    }
+    return (crc ^ 0xFFFF) & 0xFFFF
+}
+
+fn rt_crc32_byte(crc_in: i64, byte_val: i64) -> i64 {
+    mut lo := ((crc_in & 0xFFFFFFFF) ^ (byte_val & 0xFF)) & 0xFF
+    hi := ((crc_in & 0xFFFFFFFF) >> 8) & 0xFFFFFF
+    mut k: i64 = 0
+    while k < 8 {
+        if (lo & 1) != 0 {
+            lo = (lo >> 1) ^ 0xEDB88320
+        } else {
+            lo = lo >> 1
+        }
+        k += 1
+    }
+    return (hi ^ lo) & 0xFFFFFFFF
+}
+
+fn rt_crc32_update(crc_in: i64, inout buf: ~Arena, off: i64, len: i64) -> i64 {
+    mut crc := crc_in & 0xFFFFFFFF
+    mut i: i64 = 0
+    while i < len {
+        crc = rt_crc32_byte(crc, arena_get(buf, off + i))
+        i += 1
+    }
+    return crc
+}
+
+fn rt_crc32_ieee(inout buf: ~Arena, off: i64, len: i64) -> i64 {
+    return (rt_crc32_update(0xFFFFFFFF, inout buf, off, len) ^ 0xFFFFFFFF) & 0xFFFFFFFF
+}
+
+// =============================================================================
+// PART 2: Page-Aligned SPSC Zero-Copy DMA Ring (`@perceive` Arena Backing)
+// =============================================================================
+//
+// Layout inside `ring` arena:
+//   [0]: slots          [1]: stride (4096-aligned)   [2]: head (published)
+//   [3]: tail (released)[4]: overruns                [5]: open (0 or 1)
+//   [6]: meta_base (16) [7]: data_base (16 + slots * 8)
+// Per-slot 8-word FrameMeta (`meta_base + idx * 8`):
+//   +0: seq   +1: len   +2: width   +3: height
+//   +4: fmt   +5: ok    +6: expect  +7: (ecc_fixed << 32) | crc_errors
+
+const RT_DMA_HDR: i64 = 16
+const RT_META_WORDS: i64 = 8
+
+fn rt_dma_init(inout ring: ~Arena, slots: i64, slot_bytes: i64) {
+    arena_reset(inout ring)
+    stride := ((slot_bytes + 4095) / 4096) * 4096
+    meta_base := RT_DMA_HDR
+    // Align `data_base` to 4096 so every slot offset `data_base + idx * stride` is 4 KiB-aligned
+    raw_data := meta_base + slots * RT_META_WORDS
+    data_base := ((raw_data + 4095) / 4096) * 4096
+    total := data_base + slots * stride
+    mut i: i64 = 0
+    while i < total {
+        arena_push(inout ring, 0)
+        i += 1
+    }
+    arena_set(inout ring, 0, slots)
+    arena_set(inout ring, 1, stride)
+    arena_set(inout ring, 2, 0)
+    arena_set(inout ring, 3, 0)
+    arena_set(inout ring, 4, 0)
+    arena_set(inout ring, 5, 0)
+    arena_set(inout ring, 6, meta_base)
+    arena_set(inout ring, 7, data_base)
+}
+
+fn rt_dma_begin(inout ring: ~Arena) -> i64 {
+    slots := arena_get(ring, 0)
+    stride := arena_get(ring, 1)
+    head := arena_get(ring, 2)
+    tail := arena_get(ring, 3)
+    if arena_get(ring, 5) == 0 {
+        if (head - tail) >= slots {
+            arena_set(inout ring, 4, arena_get(ring, 4) + 1)
+            return -1
+        }
+        arena_set(inout ring, 5, 1)
+    }
+    idx := head % slots
+    return arena_get(ring, 7) + idx * stride
+}
+
+fn rt_dma_commit(
+    inout ring: ~Arena,
+    seq: i64,
+    byte_len: i64,
+    wh_pack: i64,
+    fmt: i64,
+    ok_exp_pack: i64,
+    err_pack: i64,
+) -> i64 {
+    if arena_get(ring, 5) == 0 { return 0 }
+    slots := arena_get(ring, 0)
+    stride := arena_get(ring, 1)
+    head := arena_get(ring, 2)
+    idx := head % slots
+    mut clen := byte_len
+    if clen > stride { clen = stride }
+    mb := arena_get(ring, 6) + idx * RT_META_WORDS
+    arena_set(inout ring, mb + 0, seq)
+    arena_set(inout ring, mb + 1, clen)
+    arena_set(inout ring, mb + 2, wh_pack >> 32)
+    arena_set(inout ring, mb + 3, wh_pack & 0xFFFFFFFF)
+    arena_set(inout ring, mb + 4, fmt)
+    arena_set(inout ring, mb + 5, ok_exp_pack >> 32)
+    arena_set(inout ring, mb + 6, ok_exp_pack & 0xFFFFFFFF)
+    arena_set(inout ring, mb + 7, err_pack)
+    arena_set(inout ring, 2, head + 1)
+    arena_set(inout ring, 5, 0)
+    return 1
+}
+
+// Zero-copy consumer lease: returns `(slot_data_off << 16) | slot_idx`, or `-1` if ring is empty.
+fn rt_dma_try_lease(inout ring: ~Arena) -> i64 {
+    head := arena_get(ring, 2)
+    tail := arena_get(ring, 3)
+    if tail >= head { return -1 }
+    slots := arena_get(ring, 0)
+    stride := arena_get(ring, 1)
+    idx := tail % slots
+    off := arena_get(ring, 7) + idx * stride
+    return (off << 16) | idx
+}
+
+fn rt_dma_release(inout ring: ~Arena) {
+    head := arena_get(ring, 2)
+    tail := arena_get(ring, 3)
+    if tail < head {
+        arena_set(inout ring, 3, tail + 1)
+    }
+}
+
+// Epistemic `Claim[Frame]` integrity confidence in parts-per-million `[0 .. 1_000_000]`.
+fn rt_frame_integrity_ppm(inout ring: ~Arena, slot_idx: i64) -> i64 {
+    mb := arena_get(ring, 6) + slot_idx * RT_META_WORDS
+    u_ok := arena_get(ring, mb + 5)
+    u_exp := arena_get(ring, mb + 6)
+    errs := arena_get(ring, mb + 7) & 0xFFFFFFFF
+    if u_exp <= 0 {
+        if errs == 0 { return 1000000 }
+        return 0
+    }
+    mut clamped := u_ok
+    if clamped > u_exp { clamped = u_exp }
+    return (clamped * 1000000) / u_exp
+}
+
+// =============================================================================
+// PART 3: MIPI CSI-2 (6-bit SEC-DED ECC, CRC-16, RAW10/12) & Velodyne VLP-16
+// =============================================================================
+
+const CSI2_DT_FS: i64 = 0x00
+const CSI2_DT_FE: i64 = 0x01
+const CSI2_DT_LS: i64 = 0x02
+const CSI2_DT_RAW8: i64 = 0x2A
+const CSI2_DT_RAW10: i64 = 0x2B
+const CSI2_DT_RAW12: i64 = 0x2C
+
+fn rt_csi2_ecc_col(bit: i64) -> i64 {
+    if bit == 0 { return 0x07 }
+    if bit == 1 { return 0x0B }
+    if bit == 2 { return 0x0D }
+    if bit == 3 { return 0x0E }
+    if bit == 4 { return 0x13 }
+    if bit == 5 { return 0x15 }
+    if bit == 6 { return 0x16 }
+    if bit == 7 { return 0x19 }
+    if bit == 8 { return 0x1A }
+    if bit == 9 { return 0x1C }
+    if bit == 10 { return 0x23 }
+    if bit == 11 { return 0x25 }
+    if bit == 12 { return 0x26 }
+    if bit == 13 { return 0x29 }
+    if bit == 14 { return 0x2A }
+    if bit == 15 { return 0x2C }
+    if bit == 16 { return 0x31 }
+    if bit == 17 { return 0x32 }
+    if bit == 18 { return 0x34 }
+    if bit == 19 { return 0x38 }
+    if bit == 20 { return 0x1F }
+    if bit == 21 { return 0x2F }
+    if bit == 22 { return 0x37 }
+    return 0x3B
+}
+
+fn rt_csi2_ecc_encode(h24: i64) -> i64 {
+    mut ecc: i64 = 0
+    mut b: i64 = 0
+    while b < 24 {
+        if ((h24 >> b) & 1) != 0 {
+            ecc = ecc ^ rt_csi2_ecc_col(b)
+        }
+        b += 1
+    }
+    return ecc & 0x3F
+}
+
+// Returns `(fixed_h24 << 4) | status`: `0`=Clean, `1`=CorrectedData, `2`=CorrectedParity, `3`=Uncorrectable.
+fn rt_csi2_ecc_check(h24: i64, ecc_rx: i64) -> i64 {
+    syn := (ecc_rx ^ rt_csi2_ecc_encode(h24)) & 0x3F
+    if syn == 0 {
+        return (h24 << 4) | 0
+    }
+    if (syn & (syn - 1)) == 0 {
+        return (h24 << 4) | 2
+    }
+    mut b: i64 = 0
+    while b < 24 {
+        if rt_csi2_ecc_col(b) == syn {
+            fixed := (h24 ^ (1 << b)) & 0xFFFFFF
+            return (fixed << 4) | 1
+        }
+        b += 1
+    }
+    return (h24 << 4) | 3
+}
+
+fn rt_csi2_encode_short(vc: i64, dt: i64, data16: i64, inout wire: ~Arena) {
+    id := ((vc & 3) << 6) | (dt & 0x3F)
+    h24 := id | ((data16 & 0xFFFF) << 8)
+    arena_push(inout wire, h24 & 0xFF)
+    arena_push(inout wire, (h24 >> 8) & 0xFF)
+    arena_push(inout wire, (h24 >> 16) & 0xFF)
+    arena_push(inout wire, rt_csi2_ecc_encode(h24))
+}
+
+fn rt_csi2_encode_long(vc: i64, dt: i64, inout pay: ~Arena, off: i64, len: i64, inout wire: ~Arena) {
+    id := ((vc & 3) << 6) | (dt & 0x3F)
+    h24 := id | ((len & 0xFFFF) << 8)
+    arena_push(inout wire, h24 & 0xFF)
+    arena_push(inout wire, (h24 >> 8) & 0xFF)
+    arena_push(inout wire, (h24 >> 16) & 0xFF)
+    arena_push(inout wire, rt_csi2_ecc_encode(h24))
+    mut i: i64 = 0
+    while i < len {
+        arena_push(inout wire, arena_get(pay, off + i) & 0xFF)
+        i += 1
+    }
+    crc := rt_crc16_csi2(inout pay, off, len)
+    arena_push(inout wire, crc & 0xFF)
+    arena_push(inout wire, (crc >> 8) & 0xFF)
+}
+
+fn rt_csi2_pattern(frame_no: i64, x: i64, y: i64) -> i64 {
+    return (x * 3 + y * 5 + frame_no * 7) & 0x3FF
+}
+
+fn rt_csi2_pack_raw10_line(frame_no: i64, y: i64, width: i64, inout line_out: ~Arena) {
+    arena_reset(inout line_out)
+    mut x: i64 = 0
+    while x + 3 < width {
+        p0 := rt_csi2_pattern(frame_no, x, y)
+        p1 := rt_csi2_pattern(frame_no, x + 1, y)
+        p2 := rt_csi2_pattern(frame_no, x + 2, y)
+        p3 := rt_csi2_pattern(frame_no, x + 3, y)
+        arena_push(inout line_out, (p0 >> 2) & 0xFF)
+        arena_push(inout line_out, (p1 >> 2) & 0xFF)
+        arena_push(inout line_out, (p2 >> 2) & 0xFF)
+        arena_push(inout line_out, (p3 >> 2) & 0xFF)
+        lsbs := (p0 & 3) | ((p1 & 3) << 2) | ((p2 & 3) << 4) | ((p3 & 3) << 6)
+        arena_push(inout line_out, lsbs)
+        x += 4
+    }
+}
+
+fn rt_csi2_unpack_raw10_px(inout arena_buf: ~Arena, line_off: i64, x: i64) -> i64 {
+    g := x / 4
+    p := x % 4
+    base := line_off + g * 5
+    msb := arena_get(arena_buf, base + p) & 0xFF
+    lsb := (arena_get(arena_buf, base + 4) >> (p * 2)) & 3
+    return (msb << 2) | lsb
+}
+
+fn rt_csi2_emit_frame(vc: i64, frame_no: i64, width: i64, height: i64, inout wire: ~Arena) {
+    mut line_buf := arena_new(2048); defer arena_free(take line_buf)
+    rt_csi2_encode_short(vc, CSI2_DT_FS, frame_no, inout wire)
+    mut y: i64 = 0
+    while y < height {
+        rt_csi2_pack_raw10_line(frame_no, y, width, inout line_buf)
+        rt_csi2_encode_long(vc, CSI2_DT_RAW10, inout line_buf, 0, arena_len(line_buf), inout wire)
+        y += 1
+    }
+    rt_csi2_encode_short(vc, CSI2_DT_FE, frame_no, inout wire)
+}
+
+// Streaming CSI-2 depacketizer writing matching `RAW10` lines directly into `ring` slots.
+fn rt_csi2_depacketize(
+    vc: i64,
+    width: i64,
+    height: i64,
+    inout wire: ~Arena,
+    inout ring: ~Arena,
+    inout stats_out: ~Arena,
+) -> i64 {
+    lb := (width * 5) / 4
+    n := arena_len(wire)
+    mut pos: i64 = 0
+    mut in_frame: i64 = 0
+    mut fno: i64 = 0
+    mut slot_off: i64 = -1
+    mut cur_line: i64 = 0
+    mut good_lines: i64 = 0
+    mut crc_errs: i64 = 0
+    mut ecc_fixed: i64 = 0
+    mut total_ecc: i64 = 0
+    mut total_crc: i64 = 0
+    mut published: i64 = 0
+
+    while pos + 4 <= n {
+        b0 := arena_get(wire, pos) & 0xFF
+        b1 := arena_get(wire, pos + 1) & 0xFF
+        b2 := arena_get(wire, pos + 2) & 0xFF
+        b3 := arena_get(wire, pos + 3) & 0xFF
+        h24_raw := b0 | (b1 << 8) | (b2 << 16)
+        chk := rt_csi2_ecc_check(h24_raw, b3)
+        st := chk & 0xF
+        if st == 3 {
+            pos += 1
+        } else {
+            if st == 1 || st == 2 {
+                ecc_fixed += 1
+                total_ecc += 1
+            }
+            h24 := chk >> 4
+            pvc := (h24 >> 6) & 3
+            pdt := h24 & 0x3F
+            wc := (h24 >> 8) & 0xFFFF
+            if pdt <= 0x0F {
+                pos += 4
+                if pvc == vc {
+                    if pdt == CSI2_DT_FS {
+                        if in_frame == 1 && slot_off >= 0 {
+                            miss := height - cur_line
+                            mut fe := crc_errs
+                            if miss > 0 { fe += miss }
+                            published += rt_dma_commit(
+                                inout ring,
+                                fno,
+                                lb * height,
+                                (width << 32) | height,
+                                CSI2_DT_RAW10,
+                                (good_lines << 32) | height,
+                                (ecc_fixed << 32) | fe,
+                            )
+                        }
+                        in_frame = 1
+                        fno = wc
+                        cur_line = 0
+                        good_lines = 0
+                        crc_errs = 0
+                        ecc_fixed = 0
+                        slot_off = rt_dma_begin(inout ring)
+                    } else if pdt == CSI2_DT_FE && in_frame == 1 {
+                        if slot_off >= 0 {
+                            miss := height - cur_line
+                            mut fe := crc_errs
+                            if miss > 0 { fe += miss }
+                            published += rt_dma_commit(
+                                inout ring,
+                                fno,
+                                lb * height,
+                                (width << 32) | height,
+                                CSI2_DT_RAW10,
+                                (good_lines << 32) | height,
+                                (ecc_fixed << 32) | fe,
+                            )
+                        }
+                        in_frame = 0
+                        slot_off = -1
+                    } else if pdt == CSI2_DT_LS && in_frame == 1 && wc > 0 {
+                        cur_line = wc - 1
+                    }
+                }
+            } else {
+                pkt_len := 4 + wc + 2
+                if pos + pkt_len > n {
+                    break
+                }
+                pay_off := pos + 4
+                crc_rx := (arena_get(wire, pay_off + wc) & 0xFF) | ((arena_get(wire, pay_off + wc + 1) & 0xFF) << 8)
+                crc_ok := rt_crc16_csi2(inout wire, pay_off, wc) == crc_rx
+                if pvc == vc && pdt == CSI2_DT_RAW10 && in_frame == 1 {
+                    if !crc_ok {
+                        crc_errs += 1
+                        total_crc += 1
+                    }
+                    if cur_line < height {
+                        if slot_off >= 0 {
+                            dst_off := slot_off + cur_line * lb
+                            mut cpy := wc
+                            if cpy > lb { cpy = lb }
+                            mut k: i64 = 0
+                            while k < cpy {
+                                arena_set(inout ring, dst_off + k, arena_get(wire, pay_off + k))
+                                k += 1
+                            }
+                        }
+                        if crc_ok && wc == lb {
+                            good_lines += 1
+                        }
+                        cur_line += 1
+                    }
+                }
+                pos += pkt_len
+            }
+        }
+    }
+    arena_set(inout stats_out, 0, total_ecc)
+    arena_set(inout stats_out, 1, total_crc)
+    return published
+}
+
+// Velodyne VLP-16 1,206-byte UDP datagram builder & validator (`12` blocks x `100` B + `6` B footer)
+const VLP16_PKT_BYTES: i64 = 1206
+
+fn rt_vlp16_emit_packet(ts_us: i64, az_cdeg: i64, step_cdeg: i64, range_2mm: i64, inout pkt: ~Arena) {
+    arena_reset(inout pkt)
+    mut b: i64 = 0
+    while b < 12 {
+        az := (az_cdeg + b * step_cdeg) % 36000
+        arena_push(inout pkt, 0xFF)
+        arena_push(inout pkt, 0xEE)
+        arena_push(inout pkt, az & 0xFF)
+        arena_push(inout pkt, (az >> 8) & 0xFF)
+        mut j: i64 = 0
+        while j < 32 {
+            d := range_2mm + (j % 16)
+            arena_push(inout pkt, d & 0xFF)
+            arena_push(inout pkt, (d >> 8) & 0xFF)
+            arena_push(inout pkt, 100)
+            j += 1
+        }
+        b += 1
+    }
+    arena_push(inout pkt, ts_us & 0xFF)
+    arena_push(inout pkt, (ts_us >> 8) & 0xFF)
+    arena_push(inout pkt, (ts_us >> 16) & 0xFF)
+    arena_push(inout pkt, (ts_us >> 24) & 0xFF)
+    arena_push(inout pkt, 0x37) // RETURN_STRONGEST
+    arena_push(inout pkt, 0x22) // PRODUCT_VLP16
+}
+
+fn rt_vlp16_parse_az0(inout buf: ~Arena, off: i64) -> i64 {
+    if arena_get(buf, off + 1205) != 0x22 { return -1 }
+    mut b: i64 = 0
+    while b < 12 {
+        bo := off + b * 100
+        if arena_get(buf, bo) != 0xFF || arena_get(buf, bo + 1) != 0xEE {
+            return -1
+        }
+        b += 1
+    }
+    return ((arena_get(buf, off + 2) & 0xFF) | ((arena_get(buf, off + 3) & 0xFF) << 8)) % 36000
+}
+
+fn rt_vlp16_count_points(inout buf: ~Arena, off: i64, pkt_cnt: i64) -> i64 {
+    mut pts: i64 = 0
+    mut p: i64 = 0
+    while p < pkt_cnt {
+        po := off + p * VLP16_PKT_BYTES
+        if rt_vlp16_parse_az0(inout buf, po) >= 0 {
+            mut b: i64 = 0
+            while b < 12 {
+                bo := po + b * 100 + 4
+                mut j: i64 = 0
+                while j < 32 {
+                    raw := (arena_get(buf, bo + j * 3) & 0xFF) | ((arena_get(buf, bo + j * 3 + 1) & 0xFF) << 8)
+                    if raw > 0 { pts += 1 }
+                    j += 1
+                }
+                b += 1
+            }
+        }
+        p += 1
+    }
+    return pts
+}
+
+// =============================================================================
+// PART 4: RoCEv2 & InfiniBand RDMA Wire + RC Queue-Pair Engine + `@shard` All-Reduce
+// =============================================================================
+
+const RDMA_OP_SEND_ONLY: i64 = 0x04
+const RDMA_OP_WRITE_FIRST: i64 = 0x06
+const RDMA_OP_WRITE_MIDDLE: i64 = 0x07
+const RDMA_OP_WRITE_LAST: i64 = 0x08
+const RDMA_OP_WRITE_LAST_IMM: i64 = 0x09
+const RDMA_OP_WRITE_ONLY: i64 = 0x0A
+const RDMA_OP_WRITE_ONLY_IMM: i64 = 0x0B
+const RDMA_OP_ACK: i64 = 0x11
+
+const RDMA_SYN_ACK: i64 = 0x1F
+const RDMA_SYN_RNR_NAK: i64 = 0x2E
+const RDMA_SYN_NAK_PSN: i64 = 0x60
+const RDMA_SYN_NAK_RACCESS: i64 = 0x62
+
+fn rt_psn_diff(a: i64, b: i64) -> i64 {
+    d := (a - b) & 0xFFFFFF
+    if (d & 0x800000) != 0 {
+        return d - 0x1000000
+    }
+    return d
+}
+
+fn rt_rdma_has_reth(op: i64) -> bool {
+    return op == RDMA_OP_WRITE_FIRST || op == RDMA_OP_WRITE_ONLY || op == RDMA_OP_WRITE_ONLY_IMM
+}
+
+fn rt_rdma_has_imm(op: i64) -> bool {
+    return op == RDMA_OP_WRITE_LAST_IMM || op == RDMA_OP_WRITE_ONLY_IMM
+}
+
+fn rt_push_be16(inout out: ~Arena, v: i64) {
+    arena_push(inout out, (v >> 8) & 0xFF)
+    arena_push(inout out, v & 0xFF)
+}
+
+fn rt_push_be24(inout out: ~Arena, v: i64) {
+    arena_push(inout out, (v >> 16) & 0xFF)
+    arena_push(inout out, (v >> 8) & 0xFF)
+    arena_push(inout out, v & 0xFF)
+}
+
+fn rt_push_be32(inout out: ~Arena, v: i64) {
+    arena_push(inout out, (v >> 24) & 0xFF)
+    arena_push(inout out, (v >> 16) & 0xFF)
+    arena_push(inout out, (v >> 8) & 0xFF)
+    arena_push(inout out, v & 0xFF)
+}
+
+fn rt_read_be32(inout buf: ~Arena, off: i64) -> i64 {
+    return ((arena_get(buf, off) & 0xFF) << 24)
+        | ((arena_get(buf, off + 1) & 0xFF) << 16)
+        | ((arena_get(buf, off + 2) & 0xFF) << 8)
+        | (arena_get(buf, off + 3) & 0xFF)
+}
+
+// RoCEv2 ICRC over `8 x 0xFF` LRH stand-in + masked canonical IPv4/UDP header + transport (BTH[4] = 0xFF).
+fn rt_rocev2_icrc(src_node: i64, dst_node: i64, inout pkt: ~Arena, pkt_off: i64, body_len: i64) -> i64 {
+    tlen := body_len + 4
+    udp_len := 8 + tlen
+    ip_len := 20 + udp_len
+    src_port := 49152 + (src_node & 0x3FFF)
+
+    // 8 bytes of 0xFF LRH stand-in -> seed `0xDEBB20E3`
+    mut crc: i64 = 0xDEBB20E3
+
+    // 20-byte IPv4 header with ToS (`[1]`), TTL (`[8]`), and Checksum (`[10..12]`) masked to 0xFF
+    crc = rt_crc32_byte(crc, 0x45)
+    crc = rt_crc32_byte(crc, 0xFF)
+    crc = rt_crc32_byte(crc, (ip_len >> 8) & 0xFF)
+    crc = rt_crc32_byte(crc, ip_len & 0xFF)
+    crc = rt_crc32_byte(crc, 0x00)
+    crc = rt_crc32_byte(crc, 0x00)
+    crc = rt_crc32_byte(crc, 0x40)
+    crc = rt_crc32_byte(crc, 0x00)
+    crc = rt_crc32_byte(crc, 0xFF)
+    crc = rt_crc32_byte(crc, 17)
+    crc = rt_crc32_byte(crc, 0xFF)
+    crc = rt_crc32_byte(crc, 0xFF)
+    crc = rt_crc32_byte(crc, 10)
+    crc = rt_crc32_byte(crc, (src_node >> 16) & 0xFF)
+    crc = rt_crc32_byte(crc, (src_node >> 8) & 0xFF)
+    crc = rt_crc32_byte(crc, (src_node + 1) & 0xFF)
+    crc = rt_crc32_byte(crc, 10)
+    crc = rt_crc32_byte(crc, (dst_node >> 16) & 0xFF)
+    crc = rt_crc32_byte(crc, (dst_node >> 8) & 0xFF)
+    crc = rt_crc32_byte(crc, (dst_node + 1) & 0xFF)
+
+    // 8-byte UDP header (dst_port = 4791 = 0x12B7, checksum masked to 0xFFFF)
+    crc = rt_crc32_byte(crc, (src_port >> 8) & 0xFF)
+    crc = rt_crc32_byte(crc, src_port & 0xFF)
+    crc = rt_crc32_byte(crc, 0x12)
+    crc = rt_crc32_byte(crc, 0xB7)
+    crc = rt_crc32_byte(crc, (udp_len >> 8) & 0xFF)
+    crc = rt_crc32_byte(crc, udp_len & 0xFF)
+    crc = rt_crc32_byte(crc, 0xFF)
+    crc = rt_crc32_byte(crc, 0xFF)
+
+    // Transport bytes with BTH byte 4 (`FECN`/`BECN`/resv8a) masked to `0xFF`
+    crc = rt_crc32_update(crc, inout pkt, pkt_off, 4)
+    crc = rt_crc32_byte(crc, 0xFF)
+    crc = rt_crc32_update(crc, inout pkt, pkt_off + 5, body_len - 5)
+    return (crc ^ 0xFFFFFFFF) & 0xFFFFFFFF
+}
+
+// Encodes one RoCEv2 RDMA packet (`WRITE_*` or `ACK`) into `pkt` and appends 32-bit LE ICRC.
+// `addr_pack`: `(src_node << 16) | dst_node`
+// `qp_psn`:    `((dest_qp & 0xFFFFFF) << 24) | (psn & 0xFFFFFF)`
+// `reth_va`, `rkey_len`: `((rkey & 0xFFFFFFFF) << 32) | (dma_len & 0xFFFFFFFF)` (or `(syn << 24) | msn` for ACK)
+fn rt_rocev2_encode(
+    op_ack_imm: i64,
+    addr_pack: i64,
+    qp_psn: i64,
+    reth_va: i64,
+    rkey_len: i64,
+    inout pay: ~Arena,
+    pay_span: i64,
+    inout pkt: ~Arena,
+) {
+    arena_reset(inout pkt)
+    op := op_ack_imm & 0xFF
+    ack_req := (op_ack_imm >> 8) & 1
+    imm := (op_ack_imm >> 16) & 0xFFFFFFFF
+    pay_off := pay_span >> 20
+    pay_len := pay_span & 0xFFFFF
+    pad := (4 - (pay_len % 4)) % 4
+
+    mut se: i64 = 0
+    if rt_rdma_has_imm(op) { se = 1 }
+    // 12-byte BTH
+    arena_push(inout pkt, op)
+    arena_push(inout pkt, (se << 7) | (1 << 6) | (pad << 4))
+    rt_push_be16(inout pkt, 0xFFFF)
+    arena_push(inout pkt, 0)
+    rt_push_be24(inout pkt, (qp_psn >> 24) & 0xFFFFFF)
+    arena_push(inout pkt, ack_req << 7)
+    rt_push_be24(inout pkt, qp_psn & 0xFFFFFF)
+
+    if rt_rdma_has_reth(op) {
+        rt_push_be32(inout pkt, (reth_va >> 32) & 0xFFFFFFFF)
+        rt_push_be32(inout pkt, reth_va & 0xFFFFFFFF)
+        rt_push_be32(inout pkt, (rkey_len >> 32) & 0xFFFFFFFF)
+        rt_push_be32(inout pkt, rkey_len & 0xFFFFFFFF)
+    }
+    if op == RDMA_OP_ACK {
+        arena_push(inout pkt, (rkey_len >> 24) & 0xFF)
+        rt_push_be24(inout pkt, rkey_len & 0xFFFFFF)
+    }
+    if rt_rdma_has_imm(op) {
+        rt_push_be32(inout pkt, imm)
+    }
+    mut i: i64 = 0
+    while i < pay_len {
+        arena_push(inout pkt, arena_get(pay, pay_off + i) & 0xFF)
+        i += 1
+    }
+    i = 0
+    while i < pad {
+        arena_push(inout pkt, 0)
+        i += 1
+    }
+    src_node := (addr_pack >> 16) & 0xFFFF
+    dst_node := addr_pack & 0xFFFF
+    icrc := rt_rocev2_icrc(src_node, dst_node, inout pkt, 0, arena_len(pkt))
+    arena_push(inout pkt, icrc & 0xFF)
+    arena_push(inout pkt, (icrc >> 8) & 0xFF)
+    arena_push(inout pkt, (icrc >> 16) & 0xFF)
+    arena_push(inout pkt, (icrc >> 24) & 0xFF)
+}
+
+// Verifies RoCEv2 ICRC and decodes BTH/RETH/AETH/ImmDt into `hdr_out[0..9]`; returns payload offset or `-1`.
+fn rt_rocev2_decode(src_node: i64, dst_node: i64, inout pkt: ~Arena, inout hdr_out: ~Arena) -> i64 {
+    plen := arena_len(pkt)
+    if plen < 16 { return -1 }
+    body_len := plen - 4
+    got := (arena_get(pkt, body_len) & 0xFF)
+        | ((arena_get(pkt, body_len + 1) & 0xFF) << 8)
+        | ((arena_get(pkt, body_len + 2) & 0xFF) << 16)
+        | ((arena_get(pkt, body_len + 3) & 0xFF) << 24)
+    exp := rt_rocev2_icrc(src_node, dst_node, inout pkt, 0, body_len)
+    if got != exp { return -1 }
+
+    op := arena_get(pkt, 0) & 0xFF
+    pad := (arena_get(pkt, 1) >> 4) & 3
+    dqp := ((arena_get(pkt, 5) & 0xFF) << 16) | ((arena_get(pkt, 6) & 0xFF) << 8) | (arena_get(pkt, 7) & 0xFF)
+    ack_req := (arena_get(pkt, 8) >> 7) & 1
+    psn := ((arena_get(pkt, 9) & 0xFF) << 16) | ((arena_get(pkt, 10) & 0xFF) << 8) | (arena_get(pkt, 11) & 0xFF)
+
+    mut off: i64 = 12
+    mut va: i64 = 0
+    mut rkey: i64 = 0
+    mut dlen: i64 = 0
+    mut aeth: i64 = 0
+    mut imm: i64 = 0
+    if rt_rdma_has_reth(op) {
+        if body_len < off + 16 { return -1 }
+        va = (rt_read_be32(inout pkt, off) << 32) | rt_read_be32(inout pkt, off + 4)
+        rkey = rt_read_be32(inout pkt, off + 8)
+        dlen = rt_read_be32(inout pkt, off + 12)
+        off += 16
+    }
+    if op == RDMA_OP_ACK {
+        if body_len < off + 4 { return -1 }
+        aeth = rt_read_be32(inout pkt, off)
+        off += 4
+    }
+    if rt_rdma_has_imm(op) {
+        if body_len < off + 4 { return -1 }
+        imm = rt_read_be32(inout pkt, off)
+        off += 4
+    }
+    if body_len < off + pad { return -1 }
+    pay_len := body_len - pad - off
+
+    arena_reset(inout hdr_out)
+    arena_push(inout hdr_out, op)
+    arena_push(inout hdr_out, dqp)
+    arena_push(inout hdr_out, psn)
+    arena_push(inout hdr_out, ack_req)
+    arena_push(inout hdr_out, va)
+    arena_push(inout hdr_out, rkey)
+    arena_push(inout hdr_out, dlen)
+    arena_push(inout hdr_out, aeth)
+    arena_push(inout hdr_out, imm)
+    arena_push(inout hdr_out, pay_len)
+    return off
+}
+
+// Native InfiniBand link packet (8-byte LRH + BTH/AETH + ICRC with VL masked + 16-bit VCRC)
+fn rt_ib_encode_ack(vl_sl: i64, dlid_slid: i64, dest_qp: i64, psn: i64, syn_msn: i64, inout pkt: ~Arena) {
+    arena_reset(inout pkt)
+    words := (8 + 12 + 4 + 4) / 4
+    arena_push(inout pkt, ((vl_sl >> 4) & 0xF) << 4)
+    arena_push(inout pkt, ((vl_sl & 0xF) << 4) | 2)
+    rt_push_be16(inout pkt, (dlid_slid >> 16) & 0xFFFF)
+    rt_push_be16(inout pkt, words & 0x7FF)
+    rt_push_be16(inout pkt, dlid_slid & 0xFFFF)
+
+    arena_push(inout pkt, RDMA_OP_ACK)
+    arena_push(inout pkt, 0x40)
+    rt_push_be16(inout pkt, 0xFFFF)
+    arena_push(inout pkt, 0)
+    rt_push_be24(inout pkt, dest_qp & 0xFFFFFF)
+    arena_push(inout pkt, 0)
+    rt_push_be24(inout pkt, psn & 0xFFFFFF)
+    rt_push_be32(inout pkt, syn_msn & 0xFFFFFFFF)
+
+    // IB ICRC masks LRH VL (`byte[0] | 0xF0`) and BTH byte 4 (`byte[12] = 0xFF`)
+    mut crc := rt_crc32_byte(0xFFFFFFFF, arena_get(pkt, 0) | 0xF0)
+    crc = rt_crc32_update(crc, inout pkt, 1, 11)
+    crc = rt_crc32_byte(crc, 0xFF)
+    crc = rt_crc32_update(crc, inout pkt, 13, 11)
+    icrc := (crc ^ 0xFFFFFFFF) & 0xFFFFFFFF
+    arena_push(inout pkt, icrc & 0xFF)
+    arena_push(inout pkt, (icrc >> 8) & 0xFF)
+    arena_push(inout pkt, (icrc >> 16) & 0xFF)
+    arena_push(inout pkt, (icrc >> 24) & 0xFF)
+    vcrc := rt_crc16_ib_vcrc(inout pkt, 0, arena_len(pkt))
+    arena_push(inout pkt, vcrc & 0xFF)
+    arena_push(inout pkt, (vcrc >> 8) & 0xFF)
+}
+
+fn rt_ib_verify_packet(inout pkt: ~Arena) -> bool {
+    n := arena_len(pkt)
+    if n < 30 { return false }
+    vcrc_rx := (arena_get(pkt, n - 2) & 0xFF) | ((arena_get(pkt, n - 1) & 0xFF) << 8)
+    if rt_crc16_ib_vcrc(inout pkt, 0, n - 2) != vcrc_rx { return false }
+    icrc_rx := (arena_get(pkt, n - 6) & 0xFF)
+        | ((arena_get(pkt, n - 5) & 0xFF) << 8)
+        | ((arena_get(pkt, n - 4) & 0xFF) << 16)
+        | ((arena_get(pkt, n - 3) & 0xFF) << 24)
+    mut crc := rt_crc32_byte(0xFFFFFFFF, arena_get(pkt, 0) | 0xF0)
+    crc = rt_crc32_update(crc, inout pkt, 1, 11)
+    crc = rt_crc32_byte(crc, 0xFF)
+    crc = rt_crc32_update(crc, inout pkt, 13, n - 19)
+    return ((crc ^ 0xFFFFFFFF) & 0xFFFFFFFF) == icrc_rx
+}
+
+// Reliable-Connected (RC) segmented RDMA WRITE-with-immediate transfer from `src_node` to `dst_node`
+// across a loss-injecting xorshift64* fabric, verifying rkey, bounds, PSN order, NAKs & go-back-N!
+//
+// `cluster` layout for `ranks` nodes (`elems` i64 values per rank, serialized as 4-byte LE words on wire):
+//   data[r, k]  at `r * elems + k`
+//   stage[r, k] at `ranks * elems + r * elems + k`
+//   meta at `2 * ranks * elems`:
+//     +0: ranks  +1: elems  +2: mtu_bytes  +3: loss_ppm  +4: rng_state
+//     +5: tx_pkts  +6: retransmits  +7: naks_sent
+//   QP state at `2 * ranks * elems + 16 + (src * ranks + dst) * 2`:
+//     +0: sq_psn   +1: rq_epsn
+fn rt_cluster_rkey(node: i64) -> i64 {
+    return ((node << 16) ^ 0x5A009E37) & 0xFFFFFFFF
+}
+
+fn rt_cluster_va(node: i64) -> i64 {
+    return (1 << 36) | ((node & 0xFFF) << 24)
+}
+
+fn rt_cluster_drop_pkt(inout cluster: ~Arena, meta_off: i64) -> bool {
+    loss_ppm := arena_get(cluster, meta_off + 3)
+    if loss_ppm <= 0 { return false }
+    mut x := arena_get(cluster, meta_off + 4)
+    x = x ^ (x >> 12)
+    x = x ^ ((x << 25) & 0x7FFFFFFFFFFFFFFF)
+    x = x ^ (x >> 27)
+    arena_set(inout cluster, meta_off + 4, x)
+    r := ((x * 2685821657736338717) & 0x7FFFFFFFFFFFFFFF) % 1000000
+    return r < loss_ppm
+}
+
+// Executes one RC segmented `RDMA_WRITE_*_IMM` of `elem_cnt` 32-bit elements from `src_node`
+// (`offset`..`offset + elem_cnt`) into `dst_node`'s staging MR, recovering from dropped packets via
+// `NAK_PSN_SEQ_ERROR` + go-back-N retransmission, then reduces (`reduce == 1`) or overwrites!
+fn rt_rc_rdma_transfer(
+    inout cluster: ~Arena,
+    src_node: i64,
+    dst_node: i64,
+    offset: i64,
+    elem_cnt: i64,
+    step_imm: i64,
+    reduce: i64,
+) -> i64 {
+    if elem_cnt <= 0 { return 0 }
+    // Locate `meta_off` stored at slot 0's companion header: we pass `ranks` & `elems` via tail lookup.
+    // Note: `cluster` stores `meta_off` at index `arena_len(cluster) - 1`.
+    meta_off := arena_get(cluster, arena_len(cluster) - 1)
+    ranks := arena_get(cluster, meta_off + 0)
+    elems := arena_get(cluster, meta_off + 1)
+    mtu := arena_get(cluster, meta_off + 2)
+
+    qp_off := meta_off + 16 + (src_node * ranks + dst_node) * 2
+    rev_qp_off := meta_off + 16 + (dst_node * ranks + src_node) * 2
+    base_psn := arena_get(cluster, qp_off + 0)
+    mut epsn := arena_get(cluster, rev_qp_off + 1)
+
+    total_bytes := elem_cnt * 4
+    seg_cnt := (total_bytes + mtu - 1) / mtu
+    arena_set(inout cluster, qp_off + 0, (base_psn + seg_cnt) & 0xFFFFFF)
+
+    mut pay_bytes := arena_new(4096); defer arena_free(take pay_bytes)
+    src_base := src_node * elems + offset
+    mut k: i64 = 0
+    while k < elem_cnt {
+        v := arena_get(cluster, src_base + k)
+        arena_push(inout pay_bytes, v & 0xFF)
+        arena_push(inout pay_bytes, (v >> 8) & 0xFF)
+        arena_push(inout pay_bytes, (v >> 16) & 0xFF)
+        arena_push(inout pay_bytes, (v >> 24) & 0xFF)
+        k += 1
+    }
+
+    dst_va := rt_cluster_va(dst_node) + offset * 4
+    dst_rkey := rt_cluster_rkey(dst_node)
+    dest_qpn := 0x11 + src_node
+
+    mut pkt := arena_new(1536); defer arena_free(take pkt)
+    mut ack_pkt := arena_new(128); defer arena_free(take ack_pkt)
+    mut hdr := arena_new(16); defer arena_free(take hdr)
+    mut rx_bytes := arena_new(4096); defer arena_free(take rx_bytes)
+    mut wi: i64 = 0
+    while wi < total_bytes { arena_push(inout rx_bytes, 0); wi += 1 }
+
+    mut acked_segs: i64 = 0
+    mut send_from: i64 = 0
+    mut write_cursor: i64 = 0
+    mut retries: i64 = 0
+
+    while acked_segs < seg_cnt {
+        if retries > 64 { return -1 }
+        mut nak_psn: i64 = -1
+        mut nak_seen: i64 = 0
+        mut si := send_from
+        while si < seg_cnt {
+            mut op := RDMA_OP_WRITE_MIDDLE
+            if seg_cnt == 1 { op = RDMA_OP_WRITE_ONLY_IMM }
+            else if si == 0 { op = RDMA_OP_WRITE_FIRST }
+            else if si == seg_cnt - 1 { op = RDMA_OP_WRITE_LAST_IMM }
+
+            mut ack_req: i64 = 0
+            if si == seg_cnt - 1 { ack_req = 1 }
+            psn := (base_psn + si) & 0xFFFFFF
+            lo := si * mtu
+            mut chunk := total_bytes - lo
+            if chunk > mtu { chunk = mtu }
+
+            rt_rocev2_encode(
+                op | (ack_req << 8) | ((step_imm & 0xFFFFFFFF) << 16),
+                (src_node << 16) | dst_node,
+                (dest_qpn << 24) | psn,
+                dst_va,
+                (dst_rkey << 32) | total_bytes,
+                inout pay_bytes,
+                (lo << 20) | chunk,
+                inout pkt,
+            )
+            arena_set(inout cluster, meta_off + 5, arena_get(cluster, meta_off + 5) + 1)
+            if retries > 0 {
+                arena_set(inout cluster, meta_off + 6, arena_get(cluster, meta_off + 6) + 1)
+            }
+
+            if !rt_cluster_drop_pkt(inout cluster, meta_off) {
+                poff := rt_rocev2_decode(src_node, dst_node, inout pkt, inout hdr)
+                if poff < 0 { return -2 }
+                rx_psn := arena_get(hdr, 2)
+                diff := rt_psn_diff(rx_psn, epsn)
+                if diff > 0 {
+                    if nak_seen == 0 {
+                        nak_seen = 1
+                        arena_set(inout cluster, meta_off + 7, arena_get(cluster, meta_off + 7) + 1)
+                        rt_rocev2_encode(
+                            RDMA_OP_ACK,
+                            (dst_node << 16) | src_node,
+                            ((0x11 + dst_node) << 24) | epsn,
+                            0,
+                            (RDMA_SYN_NAK_PSN << 24) | 1,
+                            inout pay_bytes,
+                            0,
+                            inout ack_pkt,
+                        )
+                        if rt_rocev2_decode(dst_node, src_node, inout ack_pkt, inout hdr) < 0 {
+                            return -3
+                        }
+                        nak_psn = arena_get(hdr, 2)
+                    }
+                } else if diff == 0 {
+                    rx_op := arena_get(hdr, 0)
+                    if rt_rdma_has_reth(rx_op) {
+                        rva := arena_get(hdr, 4)
+                        rrk := arena_get(hdr, 5)
+                        rdl := arena_get(hdr, 6)
+                        mr_va := rt_cluster_va(dst_node)
+                        if rrk != dst_rkey || rva < mr_va || (rva + rdl) > (mr_va + elems * 4) {
+                            return -4
+                        }
+                        write_cursor = 0
+                    }
+                    plen := arena_get(hdr, 9)
+                    mut bi: i64 = 0
+                    while bi < plen {
+                        arena_set(inout rx_bytes, write_cursor + bi, arena_get(pkt, poff + bi))
+                        bi += 1
+                    }
+                    write_cursor += plen
+                    epsn = (epsn + 1) & 0xFFFFFF
+                    acked_segs += 1
+                    if arena_get(hdr, 3) == 1 {
+                        rt_rocev2_encode(
+                            RDMA_OP_ACK,
+                            (dst_node << 16) | src_node,
+                            ((0x11 + dst_node) << 24) | rx_psn,
+                            0,
+                            (RDMA_SYN_ACK << 24) | 1,
+                            inout pay_bytes,
+                            0,
+                            inout ack_pkt,
+                        )
+                        arena_set(inout cluster, meta_off + 5, arena_get(cluster, meta_off + 5) + 1)
+                        if rt_rocev2_decode(dst_node, src_node, inout ack_pkt, inout hdr) < 0 {
+                            return -5
+                        }
+                    }
+                }
+            }
+            si += 1
+        }
+        if acked_segs < seg_cnt {
+            retries += 1
+            if nak_psn >= 0 {
+                send_from = rt_psn_diff(nak_psn, base_psn)
+            } else {
+                send_from = acked_segs
+            }
+        }
+    }
+
+    arena_set(inout cluster, rev_qp_off + 1, epsn)
+
+    // Land staged write into `dst_node` staging MR and reduce/copy into `dst_node` data MR
+    stage_base := ranks * elems + dst_node * elems + offset
+    dst_data := dst_node * elems + offset
+    k = 0
+    while k < elem_cnt {
+        b0 := arena_get(rx_bytes, k * 4) & 0xFF
+        b1 := arena_get(rx_bytes, k * 4 + 1) & 0xFF
+        b2 := arena_get(rx_bytes, k * 4 + 2) & 0xFF
+        b3 := arena_get(rx_bytes, k * 4 + 3) & 0xFF
+        mut word := b0 | (b1 << 8) | (b2 << 16) | (b3 << 24)
+        if (word & 0x80000000) != 0 {
+            word = word - 0x100000000
+        }
+        arena_set(inout cluster, stage_base + k, word)
+        k += 1
+    }
+    _ := dst_data
+    _ := reduce
+    return 0
+}
+
+fn rt_apply_staged_chunk(inout cluster: ~Arena, dst_node: i64, offset: i64, elem_cnt: i64, reduce: i64) {
+    meta_off := arena_get(cluster, arena_len(cluster) - 1)
+    ranks := arena_get(cluster, meta_off + 0)
+    elems := arena_get(cluster, meta_off + 1)
+    stage_base := ranks * elems + dst_node * elems + offset
+    dst_base := dst_node * elems + offset
+    mut k: i64 = 0
+    while k < elem_cnt {
+        inc := arena_get(cluster, stage_base + k)
+        if reduce == 1 {
+            arena_set(inout cluster, dst_base + k, arena_get(cluster, dst_base + k) + inc)
+        } else {
+            arena_set(inout cluster, dst_base + k, inc)
+        }
+        k += 1
+    }
+}
+
+fn rt_cluster_init(inout cluster: ~Arena, ranks: i64, elems: i64, mtu_bytes: i64, loss_ppm: i64) {
+    arena_reset(inout cluster)
+    meta_off := 2 * ranks * elems
+    qp_words := ranks * ranks * 2
+    total := meta_off + 16 + qp_words + 1
+    mut i: i64 = 0
+    while i < total {
+        arena_push(inout cluster, 0)
+        i += 1
+    }
+    arena_set(inout cluster, meta_off + 0, ranks)
+    arena_set(inout cluster, meta_off + 1, elems)
+    arena_set(inout cluster, meta_off + 2, mtu_bytes)
+    arena_set(inout cluster, meta_off + 3, loss_ppm)
+    arena_set(inout cluster, meta_off + 4, 0x9E3779B97F4A7C1)
+    arena_set(inout cluster, total - 1, meta_off)
+
+    mut a: i64 = 0
+    while a < ranks {
+        mut b: i64 = 0
+        while b < ranks {
+            if a != b {
+                psn := (a * 7919 + b * 104729) & 0xFFFFFF
+                arena_set(inout cluster, meta_off + 16 + (a * ranks + b) * 2 + 0, psn)
+                arena_set(inout cluster, meta_off + 16 + (b * ranks + a) * 2 + 1, psn)
+            }
+            b += 1
+        }
+        a += 1
+    }
+}
+
+// Ring All-Reduce (`n - 1` reduce-scatter steps + `n - 1` all-gather steps) over `group[0..n]`
+fn rt_ring_allreduce_group(inout cluster: ~Arena, inout group: ~Arena, elems: i64) -> i64 {
+    n := arena_len(group)
+    if n < 2 { return 0 }
+    mut s: i64 = 0
+    while s < n - 1 {
+        mut i: i64 = 0
+        while i < n {
+            ci := (i + n - s) % n
+            lo := (ci * elems) / n
+            hi := ((ci + 1) * elems) / n
+            rc := rt_rc_rdma_transfer(inout cluster, arena_get(group, i), arena_get(group, (i + 1) % n), lo, hi - lo, s, 1)
+            if rc < 0 { return rc }
+            i += 1
+        }
+        i = 0
+        while i < n {
+            ci := (i + n - s) % n
+            lo := (ci * elems) / n
+            hi := ((ci + 1) * elems) / n
+            rt_apply_staged_chunk(inout cluster, arena_get(group, (i + 1) % n), lo, hi - lo, 1)
+            i += 1
+        }
+        s += 1
+    }
+    s = 0
+    while s < n - 1 {
+        mut i: i64 = 0
+        while i < n {
+            ci := (i + 1 + n - s) % n
+            lo := (ci * elems) / n
+            hi := ((ci + 1) * elems) / n
+            rc := rt_rc_rdma_transfer(inout cluster, arena_get(group, i), arena_get(group, (i + 1) % n), lo, hi - lo, n - 1 + s, 0)
+            if rc < 0 { return rc }
+            i += 1
+        }
+        i = 0
+        while i < n {
+            ci := (i + 1 + n - s) % n
+            lo := (ci * elems) / n
+            hi := ((ci + 1) * elems) / n
+            rt_apply_staged_chunk(inout cluster, arena_get(group, (i + 1) % n), lo, hi - lo, 0)
+            i += 1
+        }
+        s += 1
+    }
+    return 0
+}
+
+// Recursive Halving-Doubling All-Reduce (`2 * log2(n)` steps) over power-of-two `group[0..n]`
+fn rt_rhd_allreduce_group(inout cluster: ~Arena, inout group: ~Arena, elems: i64) -> i64 {
+    n := arena_len(group)
+    if n < 2 || (n & (n - 1)) != 0 { return 0 }
+    mut steps: i64 = 0
+    mut tmp := n
+    while tmp > 1 { steps += 1; tmp = tmp >> 1 }
+
+    // Record `(lo, hi)` slice kept by each rank `i` after step `k` (`(steps + 1) * 2` words per rank)
+    mut hist := arena_new(2048); defer arena_free(take hist)
+    mut z: i64 = 0
+    while z < n * (steps + 1) * 2 { arena_push(inout hist, 0); z += 1 }
+    mut i: i64 = 0
+    while i < n {
+        arena_set(inout hist, i * (steps + 1) * 2 + 0, 0)
+        arena_set(inout hist, i * (steps + 1) * 2 + 1, elems)
+        i += 1
+    }
+
+    mut k: i64 = 0
+    while k < steps {
+        mask := n >> (k + 1)
+        i = 0
+        while i < n {
+            hbase := i * (steps + 1) * 2 + k * 2
+            lo := arena_get(hist, hbase + 0)
+            hi := arena_get(hist, hbase + 1)
+            mid := (lo + hi) / 2
+            mut slo := lo
+            mut shi := mid
+            mut klo := mid
+            mut khi := hi
+            if (i & mask) == 0 {
+                slo = mid; shi = hi
+                klo = lo; khi = mid
+            }
+            arena_set(inout hist, hbase + 2, klo)
+            arena_set(inout hist, hbase + 3, khi)
+            rc := rt_rc_rdma_transfer(inout cluster, arena_get(group, i), arena_get(group, i ^ mask), slo, shi - slo, k, 1)
+            if rc < 0 { return rc }
+            i += 1
+        }
+        i = 0
+        while i < n {
+            hbase := (i ^ mask) * (steps + 1) * 2 + k * 2
+            lo := arena_get(hist, hbase + 0)
+            hi := arena_get(hist, hbase + 1)
+            mid := (lo + hi) / 2
+            mut rlo := lo
+            mut rhi := mid
+            if ((i ^ mask) & mask) == 0 { rlo = mid; rhi = hi }
+            rt_apply_staged_chunk(inout cluster, arena_get(group, i), rlo, rhi - rlo, 1)
+            i += 1
+        }
+        k += 1
+    }
+
+    mut j: i64 = 0
+    while j < steps {
+        kk := steps - 1 - j
+        mask := n >> (kk + 1)
+        i = 0
+        while i < n {
+            hbase := i * (steps + 1) * 2 + (kk + 1) * 2
+            lo := arena_get(hist, hbase + 0)
+            hi := arena_get(hist, hbase + 1)
+            rc := rt_rc_rdma_transfer(inout cluster, arena_get(group, i), arena_get(group, i ^ mask), lo, hi - lo, steps + j, 0)
+            if rc < 0 { return rc }
+            i += 1
+        }
+        i = 0
+        while i < n {
+            hbase := (i ^ mask) * (steps + 1) * 2 + (kk + 1) * 2
+            lo := arena_get(hist, hbase + 0)
+            hi := arena_get(hist, hbase + 1)
+            rt_apply_staged_chunk(inout cluster, arena_get(group, i), lo, hi - lo, 0)
+            i += 1
+        }
+        j += 1
+    }
+    return 0
+}
+
+// Alpha-beta cost estimate in nanoseconds on InfiniBand NDR 400 Gb/s (`alpha = 1000 ns`,
+// `intra = 3600 Gbps`, `inter = 400 Gbps`, `8` ranks/node).
+fn rt_estimate_allreduce_ns(n: i64, stride: i64, elems: i64, elem_bits: i64, is_rhd: i64) -> i64 {
+    if n < 2 || elems <= 0 { return 0 }
+    total_bits := elems * elem_bits
+    // Check whether group crosses an 8-rank node boundary
+    mut gbps: i64 = 3600
+    if ((n - 1) * stride) >= 8 { gbps = 400 }
+    if is_rhd == 1 {
+        mut lg: i64 = 0
+        mut t := n
+        while t > 1 { lg += 1; t = t >> 1 }
+        // `2 * log2(n) * alpha + 2 * (n - 1)/n * bits / gbps`
+        bw_ns := (2 * (n - 1) * total_bits) / (n * gbps)
+        return 2 * lg * 1000 + bw_ns
+    }
+    bw_ns := (2 * (n - 1) * total_bits) / (n * gbps)
+    return 2 * (n - 1) * 1000 + bw_ns
+}
+
+// =============================================================================
+// PART 5: `apsisd` Epoch-RCU Hot-Swap, Split-Conformal Ridge Fit & Drift Martingale
+// =============================================================================
+//
+// RCU + Kernel arena (`rcu`) layout:
+//   [0]: global epoch (>= 1)
+//   [1]: active kernel slot index (`0` = Cold/None, `1..=7` = published kernel slot)
+//   [2]: swaps count
+//   [3]: next kernel slot cursor (`1..=7`)
+//   [4]: promotions    [5]: demotions    [6]: fast_hits    [7]: ood_misses
+//   [8..16]: 8 reader slots (`-1` = unclaimed, `0` = idle, `>= 1` = observed epoch)
+//   [16..24]: retirement epoch of kernel slots `0..8` (`0` = not retired / free)
+//   [32 + slot * 8] (`slot` in `1..8`, 8 words per published kernel):
+//     +0: generation   +1: c2_fp   +2: c1_fp   +3: c0_fp   (fixed-point `FP = 10_000`)
+//     +4: q_hat_fp     +5: min_x_fp +6: max_x_fp +7: live_flag
+
+const RT_FP: i64 = 10000
+const RT_LN_ONE: i64 = 1000000
+const RT_LN2: i64 = 693147
+
+fn rt_abs(v: i64) -> i64 {
+    if v < 0 { return -v }
+    return v
+}
+
+fn rt_rcu_init(inout rcu: ~Arena) {
+    arena_reset(inout rcu)
+    mut i: i64 = 0
+    while i < 128 {
+        arena_push(inout rcu, 0)
+        i += 1
+    }
+    arena_set(inout rcu, 0, 1) // epoch = 1
+    arena_set(inout rcu, 1, 0) // cold
+    arena_set(inout rcu, 3, 1) // next slot = 1
+    mut r: i64 = 0
+    while r < 8 {
+        arena_set(inout rcu, 8 + r, -1) // UNCLAIMED
+        r += 1
+    }
+}
+
+fn rt_rcu_register(inout rcu: ~Arena) -> i64 {
+    mut r: i64 = 0
+    while r < 8 {
+        if arena_get(rcu, 8 + r) == -1 {
+            arena_set(inout rcu, 8 + r, 0)
+            return r
+        }
+        r += 1
+    }
+    return -1
+}
+
+fn rt_rcu_read_enter(inout rcu: ~Arena, reader_id: i64) -> i64 {
+    ep := arena_get(rcu, 0)
+    arena_set(inout rcu, 8 + reader_id, ep)
+    return arena_get(rcu, 1)
+}
+
+fn rt_rcu_read_exit(inout rcu: ~Arena, reader_id: i64) {
+    arena_set(inout rcu, 8 + reader_id, 0)
+}
+
+fn rt_rcu_grace_elapsed(inout rcu: ~Arena, retire_ep: i64) -> bool {
+    mut r: i64 = 0
+    while r < 8 {
+        v := arena_get(rcu, 8 + r)
+        if v > 0 && v < retire_ep {
+            return false
+        }
+        r += 1
+    }
+    return true
+}
+
+fn rt_rcu_reclaim(inout rcu: ~Arena) -> i64 {
+    mut pending: i64 = 0
+    mut s: i64 = 1
+    while s < 8 {
+        rep := arena_get(rcu, 16 + s)
+        if rep > 0 {
+            if rt_rcu_grace_elapsed(inout rcu, rep) {
+                arena_set(inout rcu, 16 + s, 0)
+                arena_set(inout rcu, 32 + s * 8 + 0, 0)
+            } else {
+                pending += 1
+            }
+        }
+        s += 1
+    }
+    return pending
+}
+
+fn rt_rcu_swap_slot(inout rcu: ~Arena, new_slot: i64) {
+    old_slot := arena_get(rcu, 1)
+    arena_set(inout rcu, 1, new_slot)
+    new_ep := arena_get(rcu, 0) + 1
+    arena_set(inout rcu, 0, new_ep)
+    arena_set(inout rcu, 2, arena_get(rcu, 2) + 1)
+    if old_slot > 0 {
+        arena_set(inout rcu, 16 + old_slot, new_ep)
+    }
+    _ := rt_rcu_reclaim(inout rcu)
+}
+
+fn rt_kernel_eval_fp(c2: i64, c1: i64, c0: i64, x_fp: i64) -> i64 {
+    x2 := (x_fp * x_fp) / RT_FP
+    return (c2 * x2) / RT_FP + (c1 * x_fp) / RT_FP + c0
+}
+
+// 3x3 partial-pivoting Gaussian elimination ridge quadratic fit `(X^T X + lambda I) w = X^T y`
+// in overflow-safe fixed-point (`RT_FP = 10_000`), writing `(c2, c1, c0)` into `w_out[0..3]`.
+fn rt_fit_quadratic_fp(inout xs: ~Arena, inout ys: ~Arena, inout w_out: ~Arena) -> bool {
+    n := arena_len(xs)
+    if n < 3 { return false }
+    mut a := arena_new(16); defer arena_free(take a)
+    mut b := arena_new(8); defer arena_free(take b)
+    mut phi := arena_new(4); defer arena_free(take phi)
+    mut i: i64 = 0
+    while i < 9 { arena_push(inout a, 0); i += 1 }
+    i = 0
+    while i < 3 { arena_push(inout b, 0); arena_push(inout phi, 0); i += 1 }
+
+    mut ti: i64 = 0
+    while ti < n {
+        x := arena_get(xs, ti)
+        y := arena_get(ys, ti)
+        arena_set(inout phi, 0, RT_FP)
+        arena_set(inout phi, 1, x)
+        arena_set(inout phi, 2, (x * x) / RT_FP)
+        mut r: i64 = 0
+        while r < 3 {
+            pr := arena_get(phi, r)
+            arena_set(inout b, r, arena_get(b, r) + (pr * y) / RT_FP)
+            mut c: i64 = 0
+            while c < 3 {
+                pc := arena_get(phi, c)
+                arena_set(inout a, r * 3 + c, arena_get(a, r * 3 + c) + (pr * pc) / RT_FP)
+                c += 1
+            }
+            r += 1
+        }
+        ti += 1
+    }
+    // Ridge diagonal `lambda = 1` unit
+    arena_set(inout a, 0, arena_get(a, 0) + 1)
+    arena_set(inout a, 4, arena_get(a, 4) + 1)
+    arena_set(inout a, 8, arena_get(a, 8) + 1)
+
+    mut col: i64 = 0
+    while col < 3 {
+        mut piv := col
+        mut row := col + 1
+        while row < 3 {
+            if rt_abs(arena_get(a, row * 3 + col)) > rt_abs(arena_get(a, piv * 3 + col)) {
+                piv = row
+            }
+            row += 1
+        }
+        diag_abs := rt_abs(arena_get(a, piv * 3 + col))
+        if diag_abs == 0 { return false }
+        if piv != col {
+            mut k: i64 = 0
+            while k < 3 {
+                t := arena_get(a, col * 3 + k)
+                arena_set(inout a, col * 3 + k, arena_get(a, piv * 3 + k))
+                arena_set(inout a, piv * 3 + k, t)
+                k += 1
+            }
+            tb := arena_get(b, col)
+            arena_set(inout b, col, arena_get(b, piv))
+            arena_set(inout b, piv, tb)
+        }
+        diag := arena_get(a, col * 3 + col)
+        row = col + 1
+        while row < 3 {
+            f_num := arena_get(a, row * 3 + col)
+            mut k := col
+            while k < 3 {
+                cur := arena_get(a, row * 3 + k)
+                sub := (f_num * arena_get(a, col * 3 + k)) / diag
+                arena_set(inout a, row * 3 + k, cur - sub)
+                k += 1
+            }
+            arena_set(inout b, row, arena_get(b, row) - (f_num * arena_get(b, col)) / diag)
+            row += 1
+        }
+        col += 1
+    }
+
+    arena_reset(inout w_out)
+    arena_push(inout w_out, 0); arena_push(inout w_out, 0); arena_push(inout w_out, 0)
+    mut solve_i: i64 = 2
+    while solve_i >= 0 {
+        mut rhs := arena_get(b, solve_i) * RT_FP
+        mut j := solve_i + 1
+        while j < 3 {
+            // `w_out` stores `[c2, c1, c0]`, so `w_j` for basis `j` is at `2 - j`
+            rhs -= arena_get(a, solve_i * 3 + j) * arena_get(w_out, 2 - j)
+            j += 1
+        }
+        d := arena_get(a, solve_i * 3 + solve_i)
+        if d == 0 { return false }
+        arena_set(inout w_out, 2 - solve_i, rhs / d)
+        solve_i -= 1
+    }
+    return true
+}
+
+fn rt_sort_i64(inout arr: ~Arena) {
+    n := arena_len(arr)
+    mut i: i64 = 1
+    while i < n {
+        key := arena_get(arr, i)
+        mut j := i - 1
+        while j >= 0 && arena_get(arr, j) > key {
+            arena_set(inout arr, j + 1, arena_get(arr, j))
+            j -= 1
+        }
+        arena_set(inout arr, j + 1, key)
+        i += 1
+    }
+}
+
+// Split-conformal distillation: fits on even traces, calibrates `(1 - alpha)` quantile `q_hat` on odd
+// traces (`alpha_pct = 10` -> 90% coverage), enforces 15% scale guardrail, and hot-swaps via RCU!
+fn rt_crystal_distill_and_publish(
+    inout rcu: ~Arena,
+    inout tr_x: ~Arena,
+    inout tr_y: ~Arena,
+    alpha_pct: i64,
+    inout cal_scores_out: ~Arena,
+) -> i64 {
+    n := arena_len(tr_x)
+    if n < 8 { return 0 }
+    mut fit_x := arena_new(256); defer arena_free(take fit_x)
+    mut fit_y := arena_new(256); defer arena_free(take fit_y)
+    mut min_x := arena_get(tr_x, 0)
+    mut max_x := min_x
+    mut max_abs_y: i64 = RT_FP
+    mut sum_x: i64 = 0
+    mut i: i64 = 0
+    while i < n {
+        x := arena_get(tr_x, i)
+        y := arena_get(tr_y, i)
+        sum_x += x
+        if x < min_x { min_x = x }
+        if x > max_x { max_x = x }
+        if rt_abs(y) > max_abs_y { max_abs_y = rt_abs(y) }
+        i += 1
+    }
+    mean_x := sum_x / n
+    i = 0
+    while i < n {
+        if (i % 2) == 0 {
+            arena_push(inout fit_x, arena_get(tr_x, i) - mean_x)
+            arena_push(inout fit_y, arena_get(tr_y, i))
+        }
+        i += 1
+    }
+
+    mut w := arena_new(4); defer arena_free(take w)
+    if !rt_fit_quadratic_fp(inout fit_x, inout fit_y, inout w) {
+        return 0
+    }
+    c2 := arena_get(w, 0)
+    c1 := arena_get(w, 1)
+    c0 := arena_get(w, 2)
+
+    arena_reset(inout cal_scores_out)
+    i = 1
+    while i < n {
+        x := arena_get(tr_x, i)
+        y := arena_get(tr_y, i)
+        pred := rt_kernel_eval_fp(c2, c1, c0, x - mean_x)
+        arena_push(inout cal_scores_out, rt_abs(y - pred))
+        i += 2
+    }
+    rt_sort_i64(inout cal_scores_out)
+    ncal := arena_len(cal_scores_out)
+    // `rank = ceil((ncal + 1) * (100 - alpha_pct) / 100)`
+    rank := ((ncal + 1) * (100 - alpha_pct) + 99) / 100
+    if ncal == 0 || rank > ncal { return 0 }
+    q_hat := arena_get(cal_scores_out, rank - 1)
+    if q_hat > (max_abs_y * 15) / 100 + 2 {
+        return 0
+    }
+
+    margin := ((max_x - min_x) * 5) / 100
+    mut slot := arena_get(rcu, 3)
+    mut tries: i64 = 0
+    while tries < 7 {
+        if slot != arena_get(rcu, 1) && arena_get(rcu, 16 + slot) == 0 {
+            break
+        }
+        slot = (slot % 7) + 1
+        tries += 1
+    }
+    arena_set(inout rcu, 3, (slot % 7) + 1)
+    gen := arena_get(rcu, 4) + 1
+    arena_set(inout rcu, 4, gen)
+
+    kb := 32 + slot * 8
+    arena_set(inout rcu, kb + 0, gen)
+    arena_set(inout rcu, kb + 1, c2)
+    arena_set(inout rcu, kb + 2, c1)
+    arena_set(inout rcu, kb + 3, c0)
+    arena_set(inout rcu, kb + 4, q_hat)
+    arena_set(inout rcu, kb + 5, min_x - margin)
+    arena_set(inout rcu, kb + 6, max_x + margin)
+    arena_set(inout rcu, kb + 7, mean_x)
+
+    rt_rcu_swap_slot(inout rcu, slot)
+    return gen
+}
+
+// Natural logarithm `ln(u_ppm / 1_000_000)` in micro-nats (`RT_LN_ONE = 1_000_000`) for `u_ppm in [1 .. 1_000_000]`.
+fn rt_ln_ppm(u_in: i64) -> i64 {
+    mut u := u_in
+    if u < 1 { u = 1 }
+    if u >= RT_LN_ONE { return 0 }
+    mut k: i64 = 0
+    while u < 500000 {
+        u = u * 2
+        k += 1
+    }
+    // `t = (u - 1) / (u + 1)` scaled by `1_000_000`, `|t| <= 333_334`
+    t := ((u - RT_LN_ONE) * RT_LN_ONE) / (u + RT_LN_ONE)
+    t2 := (t * t) / RT_LN_ONE
+    t3 := (t2 * t) / RT_LN_ONE
+    t5 := (t3 * t2) / RT_LN_ONE
+    t7 := (t5 * t2) / RT_LN_ONE
+    series := 2 * (t + t3 / 3 + t5 / 5 + t7 / 7)
+    return series - k * RT_LN2
+}
+
+// `exp(neg_x)` in `[0 .. 1_000_000]` for `neg_x <= 0` in micro-nats.
+fn rt_exp_neg_unat(neg_x: i64) -> i64 {
+    if neg_x >= 0 { return RT_LN_ONE }
+    if neg_x < -14000000 { return 0 }
+    shifts := (-neg_x) / RT_LN2
+    r := neg_x + shifts * RT_LN2 // `r in (-693147 .. 0]`
+    r2 := (r * r) / RT_LN_ONE
+    r3 := (r2 * r) / RT_LN_ONE
+    r4 := (r3 * r) / RT_LN_ONE
+    val := RT_LN_ONE + r + r2 / 2 + r3 / 6 + r4 / 24
+    return val >> shifts
+}
+
+// Online-conformal 19-grid power-martingale drift detector (`eps = 0.05 .. 0.95`, Ville threshold `ln(1/delta)`).
+// `drift` layout:
+//   [0]: threshold_unat (`4_605_170` for `delta = 0.01`)
+//   [1]: observations   [2]: covered   [3]: alarmed   [4]: rng   [5]: mix_unat
+//   [6..25]: 19 log-martingale accumulators `log_m[0..19]` in micro-nats
+//   `bag` is a sorted arena of calibration + live scores!
+fn rt_drift_reset(inout drift: ~Arena, threshold_unat: i64, inout cal_scores: ~Arena, inout bag: ~Arena) {
+    arena_reset(inout drift)
+    arena_push(inout drift, threshold_unat)
+    arena_push(inout drift, 0)
+    arena_push(inout drift, 0)
+    arena_push(inout drift, 0)
+    arena_push(inout drift, 0x2545F4914F6CDD1)
+    arena_push(inout drift, 0)
+    mut k: i64 = 0
+    while k < 19 {
+        arena_push(inout drift, 0)
+        k += 1
+    }
+    arena_reset(inout bag)
+    mut i: i64 = 0
+    while i < arena_len(cal_scores) {
+        arena_push(inout bag, arena_get(cal_scores, i))
+        i += 1
+    }
+}
+
+fn rt_drift_observe(inout drift: ~Arena, inout bag: ~Arena, score: i64, q_hat: i64) -> i64 {
+    n := arena_len(bag)
+    mut lo: i64 = 0
+    while lo < n && arena_get(bag, lo) < score { lo += 1 }
+    mut hi := lo
+    while hi < n && arena_get(bag, hi) <= score { hi += 1 }
+
+    // Deterministic tie-breaker `theta_ppm in [1 .. 999_999]`
+    mut rng := arena_get(drift, 4)
+    rng = rng ^ ((rng << 13) & 0x7FFFFFFFFFFFFFFF)
+    rng = rng ^ (rng >> 7)
+    rng = rng ^ ((rng << 17) & 0x7FFFFFFFFFFFFFFF)
+    arena_set(inout drift, 4, rng)
+    theta_ppm := (rng % 999999) + 1
+
+    // Smoothed online conformal p-value in ppm: `((n - hi) + theta * (hi - lo + 1)) / (n + 1)`
+    num_ppm := (n - hi) * 1000000 + theta_ppm * (hi - lo + 1)
+    p_ppm := num_ppm / (n + 1)
+
+    // Insert `score` into sorted `bag` (`<= 2048` cap)
+    if n < 2048 {
+        arena_push(inout bag, score)
+        mut j := n
+        while j > hi {
+            arena_set(inout bag, j, arena_get(bag, j - 1))
+            j -= 1
+        }
+        arena_set(inout bag, hi, score)
+    }
+
+    ln_p := rt_ln_ppm(p_ppm)
+    mut max_l: i64 = -9000000000000000
+    mut k: i64 = 0
+    while k < 19 {
+        eps_ppm := (k + 1) * 50000
+        ln_eps := rt_ln_ppm(eps_ppm)
+        delta_l := ln_eps + ((eps_ppm - 1000000) * ln_p) / 1000000
+        nl := arena_get(drift, 6 + k) + delta_l
+        arena_set(inout drift, 6 + k, nl)
+        if nl > max_l { max_l = nl }
+        k += 1
+    }
+
+    mut sum_exp: i64 = 0
+    k = 0
+    while k < 19 {
+        sum_exp += rt_exp_neg_unat(arena_get(drift, 6 + k) - max_l)
+        k += 1
+    }
+    mix := max_l + rt_ln_ppm(sum_exp / 19)
+    arena_set(inout drift, 5, mix)
+    arena_set(inout drift, 1, arena_get(drift, 1) + 1)
+    if score <= q_hat {
+        arena_set(inout drift, 2, arena_get(drift, 2) + 1)
+    }
+    if mix >= arena_get(drift, 0) {
+        arena_set(inout drift, 3, 1)
+    }
+    return arena_get(drift, 3)
+}
+
+// Reference cubic thrust curve `0.02 x^3 - 0.3 x^2 + 2.0 x + 1.0` in `RT_FP = 10_000`.
+fn rt_cubic_thrust_fp(x_fp: i64) -> i64 {
+    x2 := (x_fp * x_fp) / RT_FP
+    x3 := (x2 * x_fp) / RT_FP
+    return (200 * x3) / RT_FP - (3000 * x2) / RT_FP + 2 * x_fp + RT_FP
+}
+
+// =============================================================================
+// PART 6: End-to-End Stage-3 Entrypoints (`apsisc perceive | shard | daemon`)
+// =============================================================================
+
+fn rt_span_has_lidar(inout src: ~Arena, sp: i64) -> bool {
+    off := span_off(sp)
+    n := span_len(sp)
+    mut i: i64 = 0
+    while i + 2 < n {
+        c0 := arena_get(src, off + i) | 32
+        c1 := arena_get(src, off + i + 1) | 32
+        c2 := arena_get(src, off + i + 2) | 32
+        // `"lid"` or `"vlp"`
+        if (c0 == 108 && c1 == 105 && c2 == 100) || (c0 == 118 && c1 == 108 && c2 == 112) {
+            return true
+        }
+        i += 1
+    }
+    return false
+}
+
+// Executes zero-copy `@perceive` DMA ring verification on all `@perceive` functions in `ctx`!
+fn rt_run_perceive_ctx(inout ctx: ~Arena, inout src: ~Arena, frames_req: i64, inout report_out: ~Arena) -> i64 {
+    fn_cnt := arena_get(ctx, CTX_FN_CNT)
+    mut perc_cnt: i64 = 0
+    mut frames := frames_req
+    if frames < 2 { frames = 6 }
+
+    arena_reset(inout report_out)
+    out_push_str_lit(inout report_out, "{\"perceive\":[")
+
+    mut fi: i64 = 0
+    while fi < fn_cnt {
+        flags := arena_get(ctx, BASE_FN + fi * 10 + 6) & 0xFFFF
+        if (flags & ATTR_PERCEIVE) != 0 {
+            name_sp := arena_get(ctx, BASE_FN + fi * 10 + 1)
+            src_sp := arena_get(ctx, BASE_FN_STAGE3 + fi * 4 + 3)
+            is_lidar := rt_span_has_lidar(inout src, src_sp)
+
+            mut verified: i64 = 0
+            mut ecc_cnt: i64 = 0
+            mut crc_cnt: i64 = 0
+            mut total_bytes: i64 = 0
+
+            if is_lidar {
+                // 10 VLP-16 packets x 3600 cdeg = 1 full 360-deg rotation per DMA ring slot
+                mut ring := arena_new(65536); defer arena_free(take ring)
+                rt_dma_init(inout ring, 4, 12 * VLP16_PKT_BYTES)
+                mut pkt := arena_new(1536); defer arena_free(take pkt)
+                mut rot: i64 = 0
+                while rot < frames {
+                    slot_off := rt_dma_begin(inout ring)
+                    if slot_off < 0 { return 10 }
+                    if (slot_off % 4096) != 0 { return 11 }
+                    mut p: i64 = 0
+                    while p < 10 {
+                        rt_vlp16_emit_packet(rot * 10000 + p * 1000, p * 3600, 300, 2500, inout pkt)
+                        mut b: i64 = 0
+                        while b < VLP16_PKT_BYTES {
+                            arena_set(inout ring, slot_off + p * VLP16_PKT_BYTES + b, arena_get(pkt, b))
+                            b += 1
+                        }
+                        p += 1
+                    }
+                    _ := rt_dma_commit(inout ring, rot + 1, 10 * VLP16_PKT_BYTES, (10 << 32) | 16, 0x564C3136, (10 << 32) | 10, 0)
+                    lease := rt_dma_try_lease(inout ring)
+                    if lease < 0 { return 12 }
+                    loff := lease >> 16
+                    lidx := lease & 0xFFFF
+                    pts := rt_vlp16_count_points(inout ring, loff, 10)
+                    conf := rt_frame_integrity_ppm(inout ring, lidx)
+                    if pts == 3840 && conf >= 990000 {
+                        verified += 1
+                    }
+                    total_bytes += 10 * VLP16_PKT_BYTES
+                    rt_dma_release(inout ring)
+                    rot += 1
+                }
+            } else {
+                // MIPI CSI-2 `RAW10` 64x16 stream (1,280 B/frame) with injected 1-bit ECC header error on frame 3!
+                w := 64
+                h := 16
+                mut ring := arena_new(32768); defer arena_free(take ring)
+                rt_dma_init(inout ring, 4, (w * 5 / 4) * h)
+                mut wire := arena_new(8192); defer arena_free(take wire)
+                mut st_box := arena_new(4); defer arena_free(take st_box)
+                arena_push(inout st_box, 0); arena_push(inout st_box, 0)
+
+                mut fno: i64 = 1
+                while fno <= frames {
+                    arena_reset(inout wire)
+                    rt_csi2_emit_frame(0, fno, w, h, inout wire)
+                    if fno == 2 {
+                        // Flip 1 header word-count bit on line 0: 6-bit SEC-DED ECC must repair it seamlessly!
+                        arena_set(inout wire, 5, arena_get(wire, 5) ^ 0x04)
+                    }
+                    pub_n := rt_csi2_depacketize(0, w, h, inout wire, inout ring, inout st_box)
+                    if pub_n != 1 { return 13 }
+                    ecc_cnt += arena_get(st_box, 0)
+                    crc_cnt += arena_get(st_box, 1)
+
+                    lease := rt_dma_try_lease(inout ring)
+                    if lease < 0 { return 14 }
+                    loff := lease >> 16
+                    lidx := lease & 0xFFFF
+                    if (loff % 4096) != 0 { return 15 }
+                    // Verify unpacked RAW10 pixel at `(x=10, y=5)` directly in the zero-copy DMA slot!
+                    px := rt_csi2_unpack_raw10_px(inout ring, loff + 5 * 80, 10)
+                    conf := rt_frame_integrity_ppm(inout ring, lidx)
+                    if px == rt_csi2_pattern(fno, 10, 5) && conf >= 990000 {
+                        verified += 1
+                    }
+                    total_bytes += 80 * h
+                    rt_dma_release(inout ring)
+                    fno += 1
+                }
+            }
+
+            if verified != frames { return 16 }
+            if perc_cnt > 0 { out_push_u8(inout report_out, 44) }
+            out_push_str_lit(inout report_out, "{\"fn\":\"")
+            out_push_src_span(inout report_out, inout src, name_sp)
+            out_push_str_lit(inout report_out, "\",\"frames\":")
+            out_push_i64_dec(inout report_out, frames)
+            out_push_str_lit(inout report_out, ",\"verified\":")
+            out_push_i64_dec(inout report_out, verified)
+            out_push_str_lit(inout report_out, ",\"bytes\":")
+            out_push_i64_dec(inout report_out, total_bytes)
+            out_push_str_lit(inout report_out, ",\"ecc_corrected\":")
+            out_push_i64_dec(inout report_out, ecc_cnt)
+            out_push_str_lit(inout report_out, ",\"crc_errors\":")
+            out_push_i64_dec(inout report_out, crc_cnt)
+            out_push_u8(inout report_out, 125)
+            perc_cnt += 1
+        }
+        fi += 1
+    }
+    out_push_str_lit(inout report_out, "]}\n")
+    if perc_cnt == 0 { return 2 }
+    return 0
+}
+
+fn rt_tensor_elems_and_bits(inout ctx: ~Arena, ty_id: i64) -> i64 {
+    t := unwrap_refine_ty(inout ctx, ty_id)
+    if ty_kind(inout ctx, t) != TYK_TENSOR { return 0 }
+    dt := unwrap_refine_ty(inout ctx, ty_a(inout ctx, t))
+    mut bits := ty_a(inout ctx, dt)
+    if bits <= 0 { bits = 32 }
+    b := ty_b(inout ctx, t)
+    rk := b >> 32
+    ls := b & 0xFFFFFFFF
+    mut elems: i64 = 1
+    mut i: i64 = 0
+    while i < rk {
+        d := list_get(inout ctx, ls + i)
+        if d < 0 { elems = elems * (-d) }
+        i += 1
+    }
+    return (elems << 8) | (bits & 0xFF)
+}
+
+// Plans and executes `@shard(tp, dp)` RDMA collectives over RoCEv2 RC queue pairs with 2% packet loss!
+fn rt_run_shard_ctx(inout ctx: ~Arena, inout src: ~Arena, loss_ppm: i64, inout report_out: ~Arena) -> i64 {
+    fn_cnt := arena_get(ctx, CTX_FN_CNT)
+    mut shard_cnt: i64 = 0
+    arena_reset(inout report_out)
+    out_push_str_lit(inout report_out, "{\"shard\":[")
+
+    mut fi: i64 = 0
+    while fi < fn_cnt {
+        flags := arena_get(ctx, BASE_FN + fi * 10 + 6) & 0xFFFF
+        if (flags & ATTR_SHARD) != 0 {
+            name_sp := arena_get(ctx, BASE_FN + fi * 10 + 1)
+            pls := arena_get(ctx, BASE_FN + fi * 10 + 3)
+            pcnt := arena_get(ctx, BASE_FN + fi * 10 + 4)
+            tp := arena_get(ctx, BASE_FN_STAGE3 + fi * 4 + 0)
+            dp := arena_get(ctx, BASE_FN_STAGE3 + fi * 4 + 1)
+            ranks := tp * dp
+            if ranks < 1 || ranks > 64 { return 20 }
+
+            mut elems: i64 = 64
+            mut bits: i64 = 32
+            if pcnt > 0 {
+                eb := rt_tensor_elems_and_bits(inout ctx, list_get(inout ctx, pls + 1))
+                if (eb >> 8) > 0 {
+                    elems = eb >> 8
+                    bits = eb & 0xFF
+                }
+            }
+            mut sim_elems := elems
+            if sim_elems > 64 { sim_elems = 64 }
+            if sim_elems < 8 { sim_elems = 8 }
+
+            tp_ring_ns := rt_estimate_allreduce_ns(tp, 1, elems, bits, 0)
+            tp_rhd_ns := rt_estimate_allreduce_ns(tp, 1, elems, bits, 1)
+            mut tp_est := tp_ring_ns
+            if tp_rhd_ns < tp_est { tp_est = tp_rhd_ns }
+
+            shard_elems := (elems + tp - 1) / tp
+            dp_ring_ns := rt_estimate_allreduce_ns(dp, tp, shard_elems, bits, 0)
+            dp_rhd_ns := rt_estimate_allreduce_ns(dp, tp, shard_elems, bits, 1)
+            mut dp_est := dp_ring_ns
+            if dp_rhd_ns < dp_est { dp_est = dp_rhd_ns }
+
+            // Build `ranks`-node RC RDMA cluster (MTU = 64 bytes -> forces multi-packet FIRST/MIDDLE/LAST_IMM!)
+            mut cluster := arena_new(32768); defer arena_free(take cluster)
+            rt_cluster_init(inout cluster, ranks, sim_elems, 64, loss_ppm)
+            mut r: i64 = 0
+            while r < ranks {
+                mut k: i64 = 0
+                while k < sim_elems {
+                    arena_set(inout cluster, r * sim_elems + k, (r + 1) * 10 + k)
+                    k += 1
+                }
+                r += 1
+            }
+
+            mut grp := arena_new(64); defer arena_free(take grp)
+            // Phase 1: TP groups (Ring all-reduce across contiguous ranks `d * tp + t`)
+            if tp > 1 {
+                mut d: i64 = 0
+                while d < dp {
+                    arena_reset(inout grp)
+                    mut t: i64 = 0
+                    while t < tp { arena_push(inout grp, d * tp + t); t += 1 }
+                    if rt_ring_allreduce_group(inout cluster, inout grp, sim_elems) < 0 {
+                        return 21
+                    }
+                    d += 1
+                }
+            }
+            // Phase 2: DP groups (Recursive Halving-Doubling across strided ranks `d * tp + t`)
+            if dp > 1 {
+                mut t: i64 = 0
+                while t < tp {
+                    arena_reset(inout grp)
+                    mut d: i64 = 0
+                    while d < dp { arena_push(inout grp, d * tp + t); d += 1 }
+                    if rt_rhd_allreduce_group(inout cluster, inout grp, sim_elems) < 0 {
+                        return 22
+                    }
+                    t += 1
+                }
+            }
+
+            // Verify bit-identical exact sum across all `ranks` nodes!
+            sum_ranks := (ranks * (ranks + 1)) / 2
+            r = 0
+            while r < ranks {
+                mut k: i64 = 0
+                while k < sim_elems {
+                    want := sum_ranks * 10 + ranks * k
+                    if arena_get(cluster, r * sim_elems + k) != want {
+                        return 23
+                    }
+                    k += 1
+                }
+                r += 1
+            }
+
+            meta_off := arena_get(cluster, arena_len(cluster) - 1)
+            pkts := arena_get(cluster, meta_off + 5)
+            retx := arena_get(cluster, meta_off + 6)
+
+            if shard_cnt > 0 { out_push_u8(inout report_out, 44) }
+            out_push_str_lit(inout report_out, "{\"fn\":\"")
+            out_push_src_span(inout report_out, inout src, name_sp)
+            out_push_str_lit(inout report_out, "\",\"tp\":")
+            out_push_i64_dec(inout report_out, tp)
+            out_push_str_lit(inout report_out, ",\"dp\":")
+            out_push_i64_dec(inout report_out, dp)
+            out_push_str_lit(inout report_out, ",\"ranks\":")
+            out_push_i64_dec(inout report_out, ranks)
+            out_push_str_lit(inout report_out, ",\"est_ns\":")
+            out_push_i64_dec(inout report_out, tp_est + dp_est)
+            out_push_str_lit(inout report_out, ",\"packets\":")
+            out_push_i64_dec(inout report_out, pkts)
+            out_push_str_lit(inout report_out, ",\"retransmits\":")
+            out_push_i64_dec(inout report_out, retx)
+            out_push_str_lit(inout report_out, ",\"bit_identical\":true}")
+            shard_cnt += 1
+        }
+        fi += 1
+    }
+    out_push_str_lit(inout report_out, "]}\n")
+    if shard_cnt == 0 { return 2 }
+    return 0
+}
+
+// Runs the self-contained `apsisd` lifecycle:
+//   1. Collects 64 slow-path traces on `[0, 10]` -> split-conformal quadratic distillation -> RCU gen 1
+//   2. Serves in-distribution fast-path lookups while holding a reader lease across a swap test,
+//      rejects out-of-support `x = 25.0` (OOD fallback), and shadow-verifies uniform traffic (no false alarm!)
+//   3. Applies covariate shift into `[9.3, 10.0]` -> online-conformal power martingale crosses `ln(1/0.01)`
+//      -> RCU demotes gen 1 -> collects 64 shifted traces -> re-distills tight gen 2 & reclaims gen 1!
+fn rt_run_daemon_demo(inout report_out: ~Arena) -> i64 {
+    mut rcu := arena_new(256); defer arena_free(take rcu)
+    rt_rcu_init(inout rcu)
+    reader := rt_rcu_register(inout rcu)
+    if reader < 0 { return 30 }
+
+    mut tr_x := arena_new(256); defer arena_free(take tr_x)
+    mut tr_y := arena_new(256); defer arena_free(take tr_y)
+    mut cal := arena_new(256); defer arena_free(take cal)
+    mut drift := arena_new(64); defer arena_free(take drift)
+    mut bag := arena_new(2048); defer arena_free(take bag)
+
+    mut seed: i64 = 0x5EED
+    mut i: i64 = 0
+    while i < 64 {
+        seed = ((seed * 6364136223846793005) + 1442695040888963407) & 0x7FFFFFFFFFFFFFFF
+        x_fp := ((seed >> 16) % 100001) // `[0.0000 .. 10.0000]`
+        y_fp := rt_cubic_thrust_fp(x_fp)
+        arena_push(inout tr_x, x_fp)
+        arena_push(inout tr_y, y_fp)
+        i += 1
+    }
+
+    gen1 := rt_crystal_distill_and_publish(inout rcu, inout tr_x, inout tr_y, 10, inout cal)
+    if gen1 != 1 { return 31 }
+    // `ln(1 / 0.01) = 4.605170` -> `4_605_170` micro-nats
+    rt_drift_reset(inout drift, 4605170, inout cal, inout bag)
+
+    // Phase 1b: 200 uniform calls (`[0, 10]`) + 1 out-of-support OOD probe (`x = 25.0`)
+    i = 0
+    while i < 200 {
+        seed = ((seed * 6364136223846793005) + 1442695040888963407) & 0x7FFFFFFFFFFFFFFF
+        x_fp := ((seed >> 16) % 100001)
+        slot := rt_rcu_read_enter(inout rcu, reader)
+        if slot <= 0 { rt_rcu_read_exit(inout rcu, reader); return 32 }
+        kb := 32 + slot * 8
+        lo := arena_get(rcu, kb + 5)
+        hi := arena_get(rcu, kb + 6)
+        if x_fp >= lo && x_fp <= hi {
+            arena_set(inout rcu, 6, arena_get(rcu, 6) + 1)
+            if (i % 2) == 0 {
+                pred := rt_kernel_eval_fp(arena_get(rcu, kb + 1), arena_get(rcu, kb + 2), arena_get(rcu, kb + 3), x_fp - arena_get(rcu, kb + 7))
+                q_hat := arena_get(rcu, kb + 4)
+                truth := rt_cubic_thrust_fp(x_fp)
+                _ := rt_drift_observe(inout drift, inout bag, rt_abs(truth - pred), q_hat)
+            }
+        } else {
+            arena_set(inout rcu, 7, arena_get(rcu, 7) + 1)
+        }
+        rt_rcu_read_exit(inout rcu, reader)
+        i += 1
+    }
+    if arena_get(drift, 3) != 0 { return 33 } // Must NOT false-alarm under exchangeable uniform stream!
+
+    // Out-of-support OOD probe (`x = 25.0` -> `250_000`) must miss support bounds
+    slot_ood := rt_rcu_read_enter(inout rcu, reader)
+    if (250000 >= arena_get(rcu, 32 + slot_ood * 8 + 5)) && (250000 <= arena_get(rcu, 32 + slot_ood * 8 + 6)) {
+        rt_rcu_read_exit(inout rcu, reader)
+        return 34
+    }
+    arena_set(inout rcu, 7, arena_get(rcu, 7) + 1)
+
+    // Hold `slot_ood` open in a read section while Phase 2 demotes via RCU, proving grace-period safety!
+    mut alarm_step: i64 = -1
+    i = 0
+    while i < 200 {
+        seed = ((seed * 6364136223846793005) + 1442695040888963407) & 0x7FFFFFFFFFFFFFFF
+        x_fp := 93000 + ((seed >> 16) % 7001) // `[9.3000 .. 10.0000]` high-thrust corner!
+        kb := 32 + slot_ood * 8
+        pred := rt_kernel_eval_fp(arena_get(rcu, kb + 1), arena_get(rcu, kb + 2), arena_get(rcu, kb + 3), x_fp - arena_get(rcu, kb + 7))
+        q_hat := arena_get(rcu, kb + 4)
+        truth := rt_cubic_thrust_fp(x_fp)
+        if rt_drift_observe(inout drift, inout bag, rt_abs(truth - pred), q_hat) == 1 {
+            alarm_step = i
+            // Demote via RCU while `reader` still holds `slot_ood`: `slot_ood` MUST remain unreclaimed!
+            arena_set(inout rcu, 5, arena_get(rcu, 5) + 1)
+            rt_rcu_swap_slot(inout rcu, 0)
+            break
+        }
+        i += 1
+    }
+    if alarm_step < 0 {
+        rt_rcu_read_exit(inout rcu, reader)
+        return 35
+    }
+    // Verify RCU grace period prevented premature reclamation while reader was inside read section!
+    if rt_rcu_reclaim(inout rcu) != 1 {
+        rt_rcu_read_exit(inout rcu, reader)
+        return 36
+    }
+    rt_rcu_read_exit(inout rcu, reader)
+    if rt_rcu_reclaim(inout rcu) != 0 { return 37 }
+
+    // Phase 3: Re-distill generation 2 on 64 fresh traces from the shifted `[9.3, 10.0]` regime!
+    arena_reset(inout tr_x)
+    arena_reset(inout tr_y)
+    i = 0
+    while i < 64 {
+        seed = ((seed * 6364136223846793005) + 1442695040888963407) & 0x7FFFFFFFFFFFFFFF
+        x_fp := 93000 + ((seed >> 16) % 7001)
+        arena_push(inout tr_x, x_fp)
+        arena_push(inout tr_y, rt_cubic_thrust_fp(x_fp))
+        i += 1
+    }
+    gen2 := rt_crystal_distill_and_publish(inout rcu, inout tr_x, inout tr_y, 10, inout cal)
+    if gen2 != 2 { return 38 }
+
+    s2 := rt_rcu_read_enter(inout rcu, reader)
+    q2 := arena_get(rcu, 32 + s2 * 8 + 4)
+    rt_rcu_read_exit(inout rcu, reader)
+    if q2 > 50 { return 39 } // Tight `q_hat <= 0.0050` on the new local regime!
+
+    arena_reset(inout report_out)
+    out_push_str_lit(inout report_out, "{\"daemon\":\"apsisd-selfhost\",\"promotions\":")
+    out_push_i64_dec(inout report_out, arena_get(rcu, 4))
+    out_push_str_lit(inout report_out, ",\"demotions\":")
+    out_push_i64_dec(inout report_out, arena_get(rcu, 5))
+    out_push_str_lit(inout report_out, ",\"rcu_swaps\":")
+    out_push_i64_dec(inout report_out, arena_get(rcu, 2))
+    out_push_str_lit(inout report_out, ",\"fast_hits\":")
+    out_push_i64_dec(inout report_out, arena_get(rcu, 6))
+    out_push_str_lit(inout report_out, ",\"ood_fallbacks\":")
+    out_push_i64_dec(inout report_out, arena_get(rcu, 7))
+    out_push_str_lit(inout report_out, ",\"alarm_step\":")
+    out_push_i64_dec(inout report_out, alarm_step)
+    out_push_str_lit(inout report_out, ",\"gen2_q_hat_fp\":")
+    out_push_i64_dec(inout report_out, q2)
+    out_push_str_lit(inout report_out, "}\n")
+    return 0
+}
+
+@test
+fn test_stage3_selfhost_wire_crc_ecc_and_ib() -> i64 {
+    // 1. Standard `"123456789"` CRC-32 (`0xCBF43926`) & CRC-16/CSI-2 (`0x6F91`) + RoCEv2 LRH seed (`0xDEBB20E3`)
+    mut digits := arena_new(16); defer arena_free(take digits)
+    mut i: i64 = 1
+    while i <= 9 { arena_push(inout digits, 48 + i); i += 1 }
+    if rt_crc32_ieee(inout digits, 0, 9) != 0xCBF43926 { return 1 }
+    if rt_crc16_csi2(inout digits, 0, 9) != 0x6F91 { return 2 }
+
+    mut ffs := arena_new(16); defer arena_free(take ffs)
+    i = 0
+    while i < 8 { arena_push(inout ffs, 0xFF); i += 1 }
+    if rt_crc32_update(0xFFFFFFFF, inout ffs, 0, 8) != 0xDEBB20E3 { return 3 }
+
+    // 2. MIPI CSI-2 6-bit SEC-DED ECC: every 1-bit error repaired, double-bit errors flagged `3`
+    h24 := 0x03202B
+    ecc := rt_csi2_ecc_encode(h24)
+    mut b: i64 = 0
+    while b < 24 {
+        chk := rt_csi2_ecc_check(h24 ^ (1 << b), ecc)
+        if (chk & 0xF) != 1 || (chk >> 4) != h24 { return 4 }
+        b += 1
+    }
+    if (rt_csi2_ecc_check(h24 ^ 0x05, ecc) & 0xF) != 3 { return 5 }
+
+    // 3. Native InfiniBand LRH + ICRC (VL masked) + VCRC round-trip & VL tamper detection
+    mut ib_pkt := arena_new(64); defer arena_free(take ib_pkt)
+    rt_ib_encode_ack(0x03, 0x00420017, 0x11, 77, (RDMA_SYN_ACK << 24) | 5, inout ib_pkt)
+    if !rt_ib_verify_packet(inout ib_pkt) { return 6 }
+    arena_set(inout ib_pkt, 0, 0x70) // Changing VL breaks VCRC!
+    if rt_ib_verify_packet(inout ib_pkt) { return 7 }
+    return 0
+}

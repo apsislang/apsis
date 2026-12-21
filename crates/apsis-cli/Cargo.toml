@@ -13,3 +13,4 @@ path = "src/main.rs"
 apsis-core = { path = "../apsis-core" }
 apsis-ir = { path = "../apsis-ir" }
 apsis-codegen = { path = "../apsis-codegen" }
+apsis-rt = { path = "../apsis-rt" }
