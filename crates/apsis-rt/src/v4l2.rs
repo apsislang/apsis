@@ -196,13 +196,13 @@ mod sys {
     #[cfg(all(test, target_pointer_width = "64"))]
     #[test]
     fn ioctl_numbers_match_linux_headers() {
-        assert_eq!(VIDIOC_QUERYCAP as u64, 0x8068_5600);
-        assert_eq!(VIDIOC_S_FMT as u64, 0xC0D0_5605);
-        assert_eq!(VIDIOC_REQBUFS as u64, 0xC014_5608);
-        assert_eq!(VIDIOC_QUERYBUF as u64, 0xC058_5609);
-        assert_eq!(VIDIOC_QBUF as u64, 0xC058_560F);
-        assert_eq!(VIDIOC_DQBUF as u64, 0xC058_5611);
-        assert_eq!(VIDIOC_STREAMON as u64, 0x4004_5612);
+        assert_eq!(VIDIOC_QUERYCAP, 0x8068_5600u32 as IoctlReq);
+        assert_eq!(VIDIOC_S_FMT, 0xC0D0_5605u32 as IoctlReq);
+        assert_eq!(VIDIOC_REQBUFS, 0xC014_5608u32 as IoctlReq);
+        assert_eq!(VIDIOC_QUERYBUF, 0xC058_5609u32 as IoctlReq);
+        assert_eq!(VIDIOC_QBUF, 0xC058_560Fu32 as IoctlReq);
+        assert_eq!(VIDIOC_DQBUF, 0xC058_5611u32 as IoctlReq);
+        assert_eq!(VIDIOC_STREAMON, 0x4004_5612u32 as IoctlReq);
     }
 }
 
