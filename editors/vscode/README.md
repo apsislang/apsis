@@ -17,11 +17,11 @@ fn main() -> i64 {
 
 ## Install
 
-Download [Apsis Language 0.3.1](https://apsislang.org/assets/apsis-lang-0.3.1.vsix), then run **Extensions: Install from VSIX…** from the Command Palette. Restart the extension host if prompted. For a terminal install, use your editor's CLI (`code`, `codium`, `cursor`, `agy` or `windsurf`).
+Download [Apsis Language 0.4.0](https://apsislang.org/assets/apsis-lang-0.4.0.vsix), then run **Extensions: Install from VSIX…** from the Command Palette. Restart the extension host if prompted. For a terminal install, use your editor's CLI (`code`, `codium`, `cursor`, `agy` or `windsurf`).
 
 ```sh
-curl -fsSL https://apsislang.org/assets/apsis-lang-0.3.1.vsix -o /tmp/apsis-lang-0.3.1.vsix
-code --install-extension /tmp/apsis-lang-0.3.1.vsix
+curl -fsSL https://apsislang.org/assets/apsis-lang-0.4.0.vsix -o /tmp/apsis-lang-0.4.0.vsix
+code --install-extension /tmp/apsis-lang-0.4.0.vsix
 ```
 
 ## Editor features
@@ -51,7 +51,7 @@ The extension has no runtime npm dependencies. From the repository root, run the
 cargo build -p apsis-cli
 target/debug/apsis doc --std-json > editors/vscode/std-reference.json
 APSIS_BIN="$PWD/target/debug/apsis" node --test editors/vscode/test/*.test.js
-python3 editors/vscode/build_vsix.py /tmp/apsis-lang-0.3.1.vsix
+python3 editors/vscode/build_vsix.py /tmp/apsis-lang-0.4.0.vsix
 ```
 
 Use `editors/vscode/test/editor.js` as the extension host's `--extensionTestsPath` with `--extensionDevelopmentPath` pointing to `editors/vscode`. Set `APSIS_BIN` and configure the test profile's compiler path to include formatting checks.

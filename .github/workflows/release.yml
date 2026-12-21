@@ -40,16 +40,17 @@ jobs:
         if: runner.os == 'Linux'
         run: sudo apt-get update && sudo apt-get install -y musl-tools
 
-      - name: Build release binary
-        run: cargo build --release -p apsis-cli --target ${{ matrix.target }}
+      - name: Build release binaries (`apsis` & `apsisd`)
+        run: cargo build --release -p apsis-cli -p apsis-rt --target ${{ matrix.target }}
 
       - name: Package tarball
         shell: bash
         run: |
           mkdir -p dist
           cp "target/${{ matrix.target }}/release/apsis" dist/apsis
-          chmod +x dist/apsis
-          tar -C dist -czf "apsis-${{ matrix.name }}.tar.gz" apsis
+          cp "target/${{ matrix.target }}/release/apsisd" dist/apsisd
+          chmod +x dist/apsis dist/apsisd
+          tar -C dist -czf "apsis-${{ matrix.name }}.tar.gz" apsis apsisd
 
       - uses: actions/upload-artifact@v4
         with:

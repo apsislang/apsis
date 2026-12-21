@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.4.0
+
+- Aligned with Apsis v0.4.0 (Stage-3 silicon DMA, RoCEv2/InfiniBand RDMA collectives, live `apsisd` RCU/conformal daemon, and 11-module pure-Apsis `selfhost/` parity).
+
 ## 0.3.1
 
 - Added the Apsis icon, hover documentation, signature help, navigation, completions and snippets.

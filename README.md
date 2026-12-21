@@ -6,7 +6,7 @@
   <br />
 
   <p>
-    <a href="https://github.com/apsislang/apsis/releases/tag/v0.3.0"><img src="https://img.shields.io/badge/release-v0.3.0-38bdf8?style=flat-square&logoColor=white" alt="Release v0.3.0" /></a>
+    <a href="https://github.com/apsislang/apsis/releases/tag/v0.4.0"><img src="https://img.shields.io/badge/release-v0.4.0-38bdf8?style=flat-square&logoColor=white" alt="Release v0.4.0" /></a>
     <a href="https://github.com/apsislang/apsis/actions"><img src="https://img.shields.io/github/actions/workflow/status/apsislang/apsis/ci.yml?branch=main&style=flat-square&label=CI%20%26%20Prover" alt="CI & Prover" /></a>
     <a href="https://apsislang.org/playground/"><img src="https://img.shields.io/badge/playground-Godbolt%20%2B%20SMT%20Live-a78bfa?style=flat-square" alt="Live WebAssembly Playground" /></a>
     <a href="docs/SPECIFICATION.md"><img src="https://img.shields.io/badge/dependencies-0%20crates%20%C2%B7%200%20LLVM-f59e0b?style=flat-square" alt="Zero External Dependencies & Zero LLVM" /></a>
@@ -143,8 +143,8 @@ curl -fsSL https://apsislang.org/install.sh | sh
 # Or via Homebrew (Formula/apsis.rb) or GitHub Actions (`uses: apsislang/apsis@main`)
 
 # Install the VS Code / Cursor / Windsurf / VSCodium / Antigravity extension (offline hover docs, completions and `apsis lsp`):
-curl -fsSL https://apsislang.org/assets/apsis-lang-0.3.1.vsix -o /tmp/apsis-lang-0.3.1.vsix
-code --install-extension /tmp/apsis-lang-0.3.1.vsix   # or `cursor` / `agy` / `windsurf` / `codium`
+curl -fsSL https://apsislang.org/assets/apsis-lang-0.4.0.vsix -o /tmp/apsis-lang-0.4.0.vsix
+code --install-extension /tmp/apsis-lang-0.4.0.vsix   # or `cursor` / `agy` / `windsurf` / `codium`
 ```
 
 ### 2. Scaffold a Domain Project & Pin Git Packages (`apsis new` / `apsis add`)
@@ -348,7 +348,7 @@ apsis/
 ├── skills/             # Official AI Agent Skills (`apsis-lang`, `apsis-proofs`)
 ├── Formula/            # Official Homebrew formula (`Formula/apsis.rb`) + root GitHub Action (`action.yml`)
 ├── benches/            # Reproducible native ARM64 benchmark suite vs `clang++ -O3` & `rustc -O`
-├── editors/vscode/     # VS Code / Open VSX extension v0.3.1 (hover docs, signatures, completions, LSP + VSIX)
+├── editors/vscode/     # VS Code / Open VSX extension v0.4.0 (hover docs, signatures, completions, LSP + VSIX)
 └── docs/               # Formal Specification, Threat Model, Architecture, EBNF Grammar, Tour & SVGs
 ```
 

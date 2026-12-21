@@ -810,7 +810,7 @@ pub fn search_std_symbols(query: &str, limit: usize) -> Vec<(String, String, Str
 /// (`apsis context`) so coding agents can write verified `.apsis` on the first turn.
 pub fn render_agent_context(include_std: bool, project_module: Option<(&str, &Module)>) -> String {
     let mut out = String::from(
-        "# Apsis Agent Context Cheat-Sheet (v0.3.0 — Stage-2 Self-Hosted, Zero-GC, Zero-LLVM)\n\n\
+        "# Apsis Agent Context Cheat-Sheet (v0.4.0 — Stage-3 Self-Hosted, Zero-GC, Zero-LLVM)\n\n\
          ## 1. Fast Agent Feedback Loop (CLI & MCP)\n\
          - Inline one-liner check/run (no temp file): `apsis run -e 'fn main() -> i64 { 21 * 2 }' --json`\n\
          - Machine-readable diagnostics + fix hints: `apsis check <file.apsis> --json`\n\

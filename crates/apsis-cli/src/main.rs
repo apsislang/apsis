@@ -92,7 +92,7 @@ fn parallel_map<T: Sync, R: Send>(items: &[T], f: impl Fn(&T) -> R + Sync) -> Ve
 
 fn print_usage() {
     eprintln!(
-        "apsis 0.3.0 — Zero-LLVM Sovereign Compiler, LSP & Verifier (https://apsislang.org)\n\
+        "apsis {} — Zero-LLVM Sovereign Compiler, LSP & Verifier (https://apsislang.org)\n\
          \n\
          USAGE:\n\
          \x20 apsis check [file | dir]... [--json] [-e <code> | --stdin] [--lock] [--frozen] Verify MVS, linearity, SI units, Pose frames, WCET & contracts\n\
@@ -130,7 +130,8 @@ fn print_usage() {
          \x20 apsis tokens <file.apsis>                                 Dump lexical token stream\n\
          \x20 apsis perceive <file.apsis | source> [--frames N] [--hardware] [--json] Bind `@perceive` to CSI-2/V4L2/VLP-16 DMA rings & verify `Claim[Frame]`s\n\
          \x20 apsis shard <file.apsis> [--link ib-ndr|roce-400g] [--simulate] [--json] Plan & run `@shard(tp, dp)` RDMA all-reduce collectives\n\
-         \x20 apsis daemon serve|ctl|demo [...]                         Run `apsisd`: lock-free RCU `@crystallize` hot-swap + conformal drift telemetry"
+         \x20 apsis daemon serve|ctl|demo [...]                         Run `apsisd`: lock-free RCU `@crystallize` hot-swap + conformal drift telemetry",
+        env!("CARGO_PKG_VERSION")
     );
 }
 
@@ -138,6 +139,10 @@ fn main() -> ExitCode {
     let args: Vec<String> = env::args().skip(1).collect();
     if args.is_empty() || matches!(args[0].as_str(), "-h" | "--help" | "help") {
         print_usage();
+        return ExitCode::SUCCESS;
+    }
+    if matches!(args[0].as_str(), "-V" | "--version" | "version") {
+        println!("apsis {}", env!("CARGO_PKG_VERSION"));
         return ExitCode::SUCCESS;
     }
 

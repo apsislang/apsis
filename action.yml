@@ -7,7 +7,7 @@ branding:
 
 inputs:
   version:
-    description: "Apsis release tag (e.g. `v0.3.0`) or `latest`."
+    description: "Apsis release tag (e.g. `v0.4.0`) or `latest`."
     required: false
     default: "latest"
   check:
@@ -62,6 +62,9 @@ runs:
         fi
         tar -xzf "${INSTALL_DIR}/${ARTIFACT}" -C "${INSTALL_DIR}"
         chmod +x "${INSTALL_DIR}/apsis"
+        if [ -f "${INSTALL_DIR}/apsisd" ]; then
+          chmod +x "${INSTALL_DIR}/apsisd"
+        fi
         echo "${INSTALL_DIR}" >> "${GITHUB_PATH}"
         "${INSTALL_DIR}/apsis" --help | head -n 1
 

@@ -207,7 +207,8 @@ pub fn run_interactive_repl() -> io::Result<()> {
 
     writeln!(
         writer,
-        "Apsis 0.1.0 Sovereign REPL (type :help for commands, :quit to exit)"
+        "Apsis {} Sovereign REPL (type :help for commands, :quit to exit)",
+        env!("CARGO_PKG_VERSION")
     )?;
     let mut buf = String::new();
     loop {

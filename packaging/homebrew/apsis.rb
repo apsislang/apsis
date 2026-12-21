@@ -3,7 +3,7 @@
 class Apsis < Formula
   desc "Zero-GC, zero-LLVM systems & intelligence programming language"
   homepage "https://apsislang.org"
-  version "0.1.0"
+  version "0.4.0"
   license "Apache-2.0 WITH LLVM-exception"
 
   on_macos do
@@ -26,6 +26,7 @@ class Apsis < Formula
 
   def install
     bin.install "apsis"
+    bin.install "apsisd" if File.exist?("apsisd")
   end
 
   test do

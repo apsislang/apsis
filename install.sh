@@ -68,6 +68,10 @@ fi
 mkdir -p "$INSTALL_DIR"
 tar -xzf "${TMP_DIR}/${ARCHIVE}" -C "$INSTALL_DIR" apsis
 chmod +x "${INSTALL_DIR}/apsis"
+if tar -tzf "${TMP_DIR}/${ARCHIVE}" apsisd >/dev/null 2>&1; then
+  tar -xzf "${TMP_DIR}/${ARCHIVE}" -C "$INSTALL_DIR" apsisd
+  chmod +x "${INSTALL_DIR}/apsisd"
+fi
 
 echo "Installed apsis -> ${INSTALL_DIR}/apsis"
 case ":${PATH}:" in

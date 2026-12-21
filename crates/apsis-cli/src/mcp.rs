@@ -102,7 +102,7 @@ pub fn handle_mcp_request(msg: &str) -> Option<String> {
                 "2024-11-05".to_string()
             };
             Some(format!(
-                "{{\"jsonrpc\":\"2.0\",\"id\":{id},\"result\":{{\"protocolVersion\":\"{}\",\"capabilities\":{{\"tools\":{{\"listChanged\":false}}}},\"serverInfo\":{{\"name\":\"apsis-mcp\",\"version\":\"0.3.0\"}},\"instructions\":\"Use apsis_check / apsis_run / apsis_test for instant <5ms formal verification and execution, apsis_search_std to discover the 31 std.* modules, apsis_repair to auto-fix missing imports/inout/take/ensures clamps, and apsis_context for the Apsis syntax & contract cheat-sheet.\"}}}}",
+                "{{\"jsonrpc\":\"2.0\",\"id\":{id},\"result\":{{\"protocolVersion\":\"{}\",\"capabilities\":{{\"tools\":{{\"listChanged\":false}}}},\"serverInfo\":{{\"name\":\"apsis-mcp\",\"version\":\"0.4.0\"}},\"instructions\":\"Use apsis_check / apsis_run / apsis_test for instant <5ms formal verification and execution, apsis_search_std to discover the 31 std.* modules, apsis_repair to auto-fix missing imports/inout/take/ensures clamps, and apsis_context for the Apsis syntax & contract cheat-sheet.\"}}}}",
                 json_esc(&proto)
             ))
         }
