@@ -1,5 +1,5 @@
 name: "Setup & Verify Apsis"
-description: "Install the zero-LLVM Apsis compiler & formal prover (`apsis`) and optionally run `check --frozen`, `test`, and `verify-codegen` in < 5s."
+description: "Install Apsis (zero-LLVM compiler & formal prover) and optionally run `check --frozen`, `test`, and `verify-codegen`."
 author: "Apsis Contributors"
 branding:
   icon: "shield"
