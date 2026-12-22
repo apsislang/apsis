@@ -1,6 +1,6 @@
 # Tour of Apsis
 
-**Apsis** is a zero-dependency, memory-safe, formally verified systems programming language that compiles directly to **16 native CPU, GPU, WebAssembly, Quantum, and Zero-Knowledge targets** — with no LLVM, no C toolchain, and no external crate dependencies.
+**Apsis** is a zero-dependency, memory-safe, formally verified systems programming language that compiles directly to **23 native CPU, Solana sBPF, Linux Kernel eBPF, Ethereum EVM, PolkaVM/zkVM, GPU, WebAssembly, Quantum, and Zero-Knowledge targets** — with no LLVM, no C toolchain, and zero external crate dependencies, backed by dual independent `.apc` proof-certificate kernels.
 
 ---
 
@@ -85,21 +85,20 @@ fn classify(temp: i64, phase: FlightPhase) -> i64 {
 
 ---
 
-## 5. Formal Verification: SMT Contracts, Loop Invariants & Array Bounds
+## 5. Formal Verification: Dual-Kernel `.apc` Proofs, Quantifiers, Universal Retries & Fleet Skew
 
-Apsis ships a built-in zero-dependency SMT & interval verifier (`apsis-smt`):
-- `requires` / `ensures` function contracts (`E0501`)
-- Inter-procedural call-site `requires` verification (`E0507`)
-- Static array bounds checking (`E0508`)
-- `while ... invariant <expr>` loop invariants (`E0506`)
-- `ghost { ... }` zero-cost proof blocks (100% erased from IR and machine code)
+Apsis ships a sound, certificate-producing deductive verification suite directly on executable `.apsis` source code:
+- **Deductive Hoare Prover (`apsis prove`):** Proves `requires` / `ensures` (`E0501`), bounded `forall(lo, hi, |i| P)` & `exists(lo, hi, |i| P)` quantifiers, recursive & loop `decreases` termination (`E0512`), `@idempotent` exact-once transitions (`E0526`), and SPARK-class Absence of Runtime Errors (`E0503`–`E0524`), emitting `.apc` proof certificates checked by **two independent ~350-LOC kernels** (`prove::kernel` in Rust and `selfhost/proof_kernel.apsis` in native ARM64).
+- **Universal Concurrent Retry & Fault Model Checker (`apsis model`):** Exhaustively explores multi-actor concurrent retries, RF retransmissions, cell-handover replays, and mid-flight timeouts (`@step`, `@fault`, `@replay`) across spaceflight CCSDS FARM-1, aviation/ATC CPDLC, SIL-4 rail ERTMS/ETCS, IEC 62304 medical pumps, and enterprise EFT payments.
+- **Rolling-Deploy Version-Skew Analyzer (`apsis impact`):** Proves Liskov Behavioral Subtyping (`requires_old ⊢ requires_new`, `ensures_new ⊢ ensures_old`) and wire compatibility across independently deployed service fleets.
 
 ```apsis
-fn safe_throttle(pct: i64) -> i64
-    requires pct >= 0 && pct <= 100
-    ensures result >= 0 && result <= 100
+@verified
+fn sorted4_max(a: Array[i64, 4]) -> i64
+    requires forall(0, 3, |i| a[i] <= a[i + 1])
+    ensures |r| forall(0, 4, |k| a[k] <= r) && exists(0, 4, |k| a[k] == r)
 {
-    return pct
+    return a[3]
 }
 ```
 
@@ -114,10 +113,10 @@ fn safe_throttle(pct: i64) -> i64
 
 ---
 
-## 7. Standard Library Modules
+## 7. Standard Library Modules (37 Modules)
 
-Importable with `import std.<module>`:
-`std.units`, `std.space`, `std.simd`, `std.quantum`, `std.io`, `std.sync`, `std.arena`, `std.os`, `std.optim`, `std.world`, `std.dsp`, `std.net`, `std.db`, `std.chem`, `std.quant`, `std.fin`, `std.bio`, `std.dist`, `std.safety`, `std.gui`.
+Importable with `import std.<module>` (with optional Austral capability firewalls `allow !Pure`):
+`std.units`, `std.space`, `std.math`, `std.bits`, `std.core`, `std.vec`, `std.text` (6.5 GB/s 64-bit SWAR scanners), `std.arena` (proved generational handles), `std.simd`, `std.nn`, `std.optim`, `std.quantum`, `std.crypto`, `std.io`, `std.sync`, `std.os`, `std.net`, `std.db` (zero-GC MVCC & O(1) live queries), `std.arrow`, `std.dsp`, `std.world`, `std.control`, `std.ui`, `std.chem`, `std.fin`, `std.bio`, `std.dist`, `std.orbit`, `std.safety`, `std.bpf`, `std.chain`, `std.c`, `std.enterprise`, `std.aviation`, `std.launch`, `std.rail`, `std.medical`.
 
 ---
 

@@ -625,7 +625,7 @@ impl Parser {
         })
     }
 
-    fn parse_fn_sig(&mut self, attrs: Vec<Attribute>) -> Result<FnDecl, Diagnostic> {
+    fn parse_fn_sig(&mut self, mut attrs: Vec<Attribute>) -> Result<FnDecl, Diagnostic> {
         let start = self.expect(&TokenKind::Fn, "`fn`")?;
         let (name, _) = self.expect_ident("function name")?;
 
@@ -748,6 +748,14 @@ impl Parser {
                 requires.push(self.parse_contract_clause(false)?);
             } else if self.eat(&TokenKind::Ensures) {
                 ensures.push(self.parse_contract_clause(true)?);
+            } else if matches!(self.peek().kind, TokenKind::Decreases) {
+                let dspan = self.bump().span;
+                let dexpr = self.parse_contract_clause(false)?;
+                attrs.push(Attribute {
+                    name: "decreases".to_string(),
+                    args: vec![(None, dexpr)],
+                    span: dspan,
+                });
             } else {
                 break;
             }

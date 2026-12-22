@@ -506,7 +506,11 @@ fn ir_lower_expr(inout ctx: ~Arena, expr: i64, cur_len_hint: i64) -> i64 {
     if tag == EXPR_FIELD {
         base_e := ast_a(inout ctx, expr)
         fh := ast_b(inout ctx, expr)
-        bty := unwrap_refine_ty(inout ctx, ast_c(inout ctx, base_e))
+        mut bty := unwrap_refine_ty(inout ctx, ast_c(inout ctx, base_e))
+        if ast_tag(inout ctx, base_e) == EXPR_STRUCT_LIT {
+            bs_idx := find_struct_idx(inout ctx, ast_a(inout ctx, base_e))
+            if bs_idx >= 0 { bty = ty_new(inout ctx, TYK_STRUCT, bs_idx, 0, 0) }
+        }
         base_v := ir_lower_expr(inout ctx, base_e, cur_len_hint)
         if fh == H_LEN && ty_kind(inout ctx, bty) == TYK_ARRAY {
             return ir_const_i64(inout ctx, ty_b(inout ctx, bty))
@@ -689,6 +693,68 @@ fn ir_lower_expr(inout ctx: ~Arena, expr: i64, cur_len_hint: i64) -> i64 {
         sidx := find_struct_idx(inout ctx, ch)
         if sidx >= 0 && (arena_get(ctx, BASE_STRUCT + sidx * 4 + 1) & 2) != 0 && acnt == 1 {
             return ir_lower_expr(inout ctx, list_get(inout ctx, als) & 0xFFFFFFFFFFFF, cur_len_hint)
+        }
+
+        // Bounded First-Order Quantifiers `forall(lo, hi, |i| pred)` & `exists(lo, hi, |i| pred)`
+        if (ch == H_FORALL || ch == H_EXISTS) && acnt == 3 {
+            lo_e := list_get(inout ctx, als + 0) & 0xFFFFFFFFFFFF
+            hi_e := list_get(inout ctx, als + 1) & 0xFFFFFFFFFFFF
+            cl_e := list_get(inout ctx, als + 2) & 0xFFFFFFFFFFFF
+            lo_v := ir_lower_expr(inout ctx, lo_e, cur_len_hint)
+            hi_v := ir_lower_expr(inout ctx, hi_e, cur_len_hint)
+            i_slot := ir_alloc_slot(inout ctx)
+            res_slot := ir_alloc_slot(inout ctx)
+            _ := ir_emit(inout ctx, OP_STORE_SLOT, IR_I64, 0, i_slot, lo_v)
+            mut init_b: i64 = 1
+            if ch == H_EXISTS { init_b = 0 }
+            init_op := ir_emit(inout ctx, OP_CONST_BOOL, IR_BOOL, 0, init_b, 0)
+            _ := ir_emit(inout ctx, OP_STORE_SLOT, IR_BOOL, 0, res_slot, init_op)
+
+            hdr_lbl := ir_alloc_lbl(inout ctx)
+            end_lbl := ir_alloc_lbl(inout ctx)
+            _ := ir_emit(inout ctx, OP_LABEL, IR_VOID, 0, hdr_lbl, 0)
+            cur_i := ir_emit(inout ctx, OP_LOAD_SLOT, IR_I64, 0, i_slot, 0)
+            in_rng := ir_emit(inout ctx, OP_LT, IR_BOOL, 0, cur_i, hi_v)
+            _ := ir_emit(inout ctx, OP_BRZ, IR_VOID, 0, in_rng, end_lbl)
+
+            mut pred_v := init_op
+            if ast_tag(inout ctx, cl_e) == EXPR_CLOSURE {
+                saved_ql := arena_get(ctx, CTX_LOCAL_CNT)
+                cp := ast_a(inout ctx, cl_e)
+                if (cp & 0xFFFF) >= 1 {
+                    ir_bind_local(inout ctx, list_get(inout ctx, cp >> 16), TY_I64, i_slot, 99)
+                }
+                pred_v = ir_lower_expr(inout ctx, ast_b(inout ctx, cl_e), cur_len_hint)
+                arena_set(inout ctx, CTX_LOCAL_CNT, saved_ql)
+            } else {
+                pred_v = ir_lower_expr(inout ctx, cl_e, cur_len_hint)
+            }
+
+            if ch == H_FORALL {
+                // Short-circuit to `false` as soon as `pred_v == 0`
+                keep_lbl := ir_alloc_lbl(inout ctx)
+                not_p := ir_emit(inout ctx, OP_NOT, IR_BOOL, 0, pred_v, 0)
+                _ := ir_emit(inout ctx, OP_BRZ, IR_VOID, 0, not_p, keep_lbl)
+                f_op := ir_emit(inout ctx, OP_CONST_BOOL, IR_BOOL, 0, 0, 0)
+                _ := ir_emit(inout ctx, OP_STORE_SLOT, IR_BOOL, 0, res_slot, f_op)
+                _ := ir_emit(inout ctx, OP_JUMP, IR_VOID, 0, end_lbl, 0)
+                _ := ir_emit(inout ctx, OP_LABEL, IR_VOID, 0, keep_lbl, 0)
+            } else {
+                // Short-circuit to `true` as soon as `pred_v != 0`
+                next_lbl := ir_alloc_lbl(inout ctx)
+                _ := ir_emit(inout ctx, OP_BRZ, IR_VOID, 0, pred_v, next_lbl)
+                t_op := ir_emit(inout ctx, OP_CONST_BOOL, IR_BOOL, 0, 1, 0)
+                _ := ir_emit(inout ctx, OP_STORE_SLOT, IR_BOOL, 0, res_slot, t_op)
+                _ := ir_emit(inout ctx, OP_JUMP, IR_VOID, 0, end_lbl, 0)
+                _ := ir_emit(inout ctx, OP_LABEL, IR_VOID, 0, next_lbl, 0)
+            }
+
+            one_v := ir_const_i64(inout ctx, 1)
+            nxt_i := ir_emit(inout ctx, OP_ADD, IR_I64, 0, cur_i, one_v)
+            _ := ir_emit(inout ctx, OP_STORE_SLOT, IR_I64, 0, i_slot, nxt_i)
+            _ := ir_emit(inout ctx, OP_JUMP, IR_VOID, 0, hdr_lbl, 0)
+            _ := ir_emit(inout ctx, OP_LABEL, IR_VOID, 0, end_lbl, 0)
+            return ir_emit(inout ctx, OP_LOAD_SLOT, IR_BOOL, 0, res_slot, 0)
         }
 
         // Clojure Transducer Reduction (`range |> sum()`, `range |> filter(...) |> map(...) |> sum()`)

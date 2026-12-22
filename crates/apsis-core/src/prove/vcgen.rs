@@ -581,6 +581,7 @@ fn collect_calls_expr(e: &Expr, out: &mut BTreeSet<String>) {
             collect_calls_expr(scrutinee, out);
             arms.iter().for_each(|a| collect_calls_stmts(&a.body, out));
         }
+        Expr::Closure { body, .. } => collect_calls_expr(body, out),
         Expr::Block { stmts, .. } => collect_calls_stmts(stmts, out),
         _ => {}
     }
@@ -638,10 +639,41 @@ fn collect_calls_stmts(stmts: &[Stmt], out: &mut BTreeSet<String>) {
             Stmt::Return { expr: Some(e), .. }
             | Stmt::Expr { expr: e, .. }
             | Stmt::Defer { expr: e, .. } => collect_calls_expr(e, out),
+            Stmt::Calc {
+                start_expr, steps, ..
+            } => {
+                collect_calls_expr(start_expr, out);
+                for (_, e, _) in steps {
+                    collect_calls_expr(e, out);
+                }
+            }
             Stmt::GhostBlock { body, .. } => collect_calls_stmts(body, out),
             _ => {}
         }
     }
+}
+
+/// Collects direct user-defined callees referenced in `f` (body + contracts + decreases)
+/// for deterministic `ca:<sha256>` closure hashing before VC generation.
+pub fn direct_user_callees(ctx: &ModCtx<'_>, f: &FnDecl) -> BTreeSet<String> {
+    let mut raw = BTreeSet::new();
+    for r in &f.requires {
+        collect_calls_expr(r, &mut raw);
+    }
+    for e in &f.ensures {
+        collect_calls_expr(e, &mut raw);
+    }
+    for a in &f.attrs {
+        if a.name == "decreases" {
+            for (_, e) in &a.args {
+                collect_calls_expr(e, &mut raw);
+            }
+        }
+    }
+    collect_calls_stmts(&f.body, &mut raw);
+    raw.into_iter()
+        .filter(|c| ctx.fns.contains_key(c) || ctx.methods.keys().any(|(_, m)| m == c))
+        .collect()
 }
 
 // ---------------------------------------------------------------------------------------
@@ -679,6 +711,15 @@ pub struct Gen<'m, 'a> {
     loops: Vec<LoopCtx>,
     dollar: Vec<Lin>,
     inline_depth: usize,
+    cur_fn_name: String,
+    cur_fn_decreases: Option<(Expr, Lin)>,
+}
+
+fn fn_decreases_expr(f: &FnDecl) -> Option<&Expr> {
+    f.attrs
+        .iter()
+        .find(|a| a.name == "decreases")
+        .and_then(|a| a.args.first().map(|(_, e)| e))
 }
 
 const MAX_KNOWN_ELEMS: usize = 64;
@@ -728,6 +769,8 @@ impl<'m, 'a> Gen<'m, 'a> {
             loops: Vec::new(),
             dollar: Vec::new(),
             inline_depth: 0,
+            cur_fn_name: String::new(),
+            cur_fn_decreases: None,
         }
     }
 
@@ -849,9 +892,19 @@ impl<'m, 'a> Gen<'m, 'a> {
                         v
                     }
                 };
+                let elems = match len {
+                    Some(n) if (0..=32).contains(n) && depth <= 2 => Some(
+                        (0..*n)
+                            .map(|i| {
+                                self.havoc(elem, &format!("{name}[{i}]"), st, assume_inv, depth + 1)
+                            })
+                            .collect(),
+                    ),
+                    _ => None,
+                };
                 Val::Arr(Box::new(ArrV {
                     len: l,
-                    elems: None,
+                    elems,
                     elem: (**elem).clone(),
                 }))
             }
@@ -1082,6 +1135,24 @@ impl<'m, 'a> Gen<'m, 'a> {
         for r in &f.requires {
             let fr = self.spec(r, &mut st);
             st.facts.push(fr);
+        }
+        self.cur_fn_name = f.name.clone();
+        if let Some(dec_expr) = fn_decreases_expr(f) {
+            let entry_m = self.spec_int(dec_expr, &mut st);
+            self.cur_fn_decreases = Some((dec_expr.clone(), entry_m));
+        } else if self.m.recursive.contains(&f.name)
+            && (is_lemma || f.attrs.iter().any(|a| a.name == "verified"))
+        {
+            self.oblige(
+                &st,
+                CheckKind::LoopVariant,
+                f.span,
+                format!(
+                    "recursive function `{}` must declare a `decreases` termination measure",
+                    f.name
+                ),
+                F::False,
+            );
         }
         let init_snapshot = st.clone();
         let ret_dty = if is_void(&f.ret_ty) {
@@ -3670,6 +3741,9 @@ impl<'m, 'a> Gen<'m, 'a> {
                 return Val::Unit;
             }
             "old" if args.len() == 1 => return self.eval_old(&args[0].expr, st),
+            "forall" | "exists" if args.len() == 3 => {
+                return self.eval_quantifier(&name, args, span, st);
+            }
             "static_assert" | "proof_hole" | "consume_linear" => return Val::Unit,
             "print" | "println" | "print_str" | "print_i64" => {
                 for a in args {
@@ -3831,6 +3905,45 @@ impl<'m, 'a> Gen<'m, 'a> {
             );
             st.facts = cs.facts;
             st.facts.push(g);
+        }
+        // Recursive termination check (`decreases` measure strictly decreases & is non-negative).
+        let is_rec_edge = f.name == self.cur_fn_name
+            || (self.m.recursive.contains(&self.cur_fn_name) && self.m.recursive.contains(&f.name));
+        if is_rec_edge && self.inline_depth == 0 {
+            if let (Some((_, entry_m)), Some(callee_dec)) =
+                (self.cur_fn_decreases.clone(), fn_decreases_expr(f))
+            {
+                let g_nn = F::ge(entry_m.clone());
+                self.oblige(
+                    st,
+                    CheckKind::LoopVariant,
+                    span,
+                    format!(
+                        "recursive termination measure of `{}` is non-negative",
+                        self.cur_fn_name
+                    ),
+                    g_nn,
+                );
+                let mut cs = St {
+                    facts: std::mem::take(&mut st.facts),
+                    env: cenv.clone(),
+                    live: true,
+                    approx: st.approx,
+                };
+                let call_m = self.spec_int(callee_dec, &mut cs);
+                let g_dec = F::lt(&call_m, &entry_m).unwrap_or(F::False);
+                self.oblige(
+                    &cs,
+                    CheckKind::LoopVariant,
+                    span,
+                    format!(
+                        "recursive call to `{}` strictly decreases termination measure",
+                        f.name
+                    ),
+                    g_dec,
+                );
+                st.facts = cs.facts;
+            }
         }
         let can_inline = f.ensures.is_empty()
             && !self.m.recursive.contains(&f.name)
@@ -3995,6 +4108,185 @@ impl<'m, 'a> Gen<'m, 'a> {
             self.pure_calls
                 .push((fname.to_string(), args_l.clone(), ret_l.clone()));
         }
+    }
+
+    /// Evaluates bounded universal (`forall(lo, hi, |i| P(i))`) and existential
+    /// (`exists(lo, hi, |i| P(i))`) quantifiers into exact kernel-certifiable formulas.
+    fn eval_quantifier(&mut self, name: &str, args: &[CallArg], span: Span, st: &mut St) -> Val {
+        let is_all = name == "forall";
+        let lo_v = self.eval(&args[0].expr, st);
+        let hi_v = self.eval(&args[1].expr, st);
+        let (lo, _) = self.as_int(lo_v, st, span);
+        let (hi, _) = self.as_int(hi_v, st, span);
+        let Expr::Closure { params, body, .. } = &args[2].expr else {
+            self.unsupported(span, format!("`{name}` requires a closure predicate"));
+            st.approx = true;
+            return Val::Bool(self.fresh_bool(st, name));
+        };
+        let Some(binder) = params.first().cloned() else {
+            self.unsupported(span, format!("`{name}` closure requires a binder variable"));
+            st.approx = true;
+            return Val::Bool(self.fresh_bool(st, name));
+        };
+
+        // Determine an exact static enclosure `[min_lo, max_hi]` for `[lo, hi)`.
+        let enclosure: Option<(i128, i128, bool)> = match (lo.as_const(), hi.as_const()) {
+            (Some(a), Some(b)) if b <= a => {
+                return Val::Bool(if is_all { F::True } else { F::False })
+            }
+            (Some(a), Some(b)) if b - a <= 128 => Some((a, b, true)),
+            _ => {
+                let min_lo = Self::static_lower_bound(&lo, &st.facts);
+                let max_hi = Self::static_upper_bound(&hi, &st.facts);
+                match (min_lo, max_hi) {
+                    (Some(a), Some(b)) if b <= a => {
+                        return Val::Bool(if is_all { F::True } else { F::False })
+                    }
+                    (Some(a), Some(b)) if b - a <= 64 => Some((a, b, false)),
+                    _ => None,
+                }
+            }
+        };
+
+        let Some((min_lo, max_hi, exact_const)) = enclosure else {
+            self.unsupported(
+                span,
+                format!("`{name}` over unbounded or >64-element symbolic domain"),
+            );
+            st.approx = true;
+            return Val::Bool(self.fresh_bool(st, name));
+        };
+
+        let saved_slot = st.env.get(&binder).cloned();
+        let base_fact_len = st.facts.len();
+        let mut terms = Vec::with_capacity((max_hi - min_lo) as usize);
+
+        for k in min_lo..max_hi {
+            let kl = Lin::constant(k);
+            let in_dom = if exact_const {
+                F::True
+            } else {
+                F::and(vec![
+                    F::le(&lo, &kl).unwrap_or(F::False),
+                    F::lt(&kl, &hi).unwrap_or(F::False),
+                ])
+            };
+            let mut sub_st = st.clone();
+            if !exact_const {
+                sub_st.facts.push(in_dom.clone());
+            }
+            sub_st.env.insert(
+                binder.clone(),
+                Slot {
+                    val: Val::Int(kl, Some(I64)),
+                    dty: DTy::int(I64),
+                },
+            );
+            let pv = self.eval(body, &mut sub_st);
+            let pf = self.as_bool(pv, &mut sub_st);
+            let extra_start = if exact_const {
+                base_fact_len
+            } else {
+                base_fact_len + 1
+            };
+            for aux in sub_st.facts.drain(extra_start..) {
+                if exact_const {
+                    st.facts.push(aux);
+                } else {
+                    st.facts.push(F::implies(in_dom.clone(), aux));
+                }
+            }
+            st.approx |= sub_st.approx;
+            if exact_const {
+                terms.push(pf);
+            } else if is_all {
+                terms.push(F::implies(in_dom, pf));
+            } else {
+                terms.push(F::and(vec![in_dom, pf]));
+            }
+        }
+
+        match saved_slot {
+            Some(s) => {
+                st.env.insert(binder, s);
+            }
+            None => {
+                st.env.remove(&binder);
+            }
+        }
+        Val::Bool(if is_all { F::and(terms) } else { F::or(terms) })
+    }
+
+    fn static_lower_bound(l: &Lin, facts: &[F]) -> Option<i128> {
+        if let Some(c) = l.as_const() {
+            return Some(c);
+        }
+        if l.terms.len() != 1 || l.terms[0].1 != 1 {
+            return None;
+        }
+        let v = l.terms[0].0;
+        let mut best: Option<i128> = None;
+        fn scan_lo(f: &F, v: Var, best: &mut Option<i128>) {
+            match f {
+                F::Ge(lin) if lin.terms.len() == 1 && lin.terms[0] == (v, 1) => {
+                    let b = -lin.k;
+                    if best.is_none_or(|cur| b > cur) {
+                        *best = Some(b);
+                    }
+                }
+                F::Eq(lin) if lin.terms.len() == 1 && lin.terms[0].0 == v => {
+                    let c = lin.terms[0].1;
+                    if c == 1 || c == -1 {
+                        let b = if c == 1 { -lin.k } else { lin.k };
+                        if best.is_none_or(|cur| b > cur) {
+                            *best = Some(b);
+                        }
+                    }
+                }
+                F::And(fs) => fs.iter().for_each(|x| scan_lo(x, v, best)),
+                _ => {}
+            }
+        }
+        for f in facts {
+            scan_lo(f, v, &mut best);
+        }
+        best.and_then(|b| b.checked_add(l.k))
+    }
+
+    fn static_upper_bound(l: &Lin, facts: &[F]) -> Option<i128> {
+        if let Some(c) = l.as_const() {
+            return Some(c);
+        }
+        if l.terms.len() != 1 || l.terms[0].1 != 1 {
+            return None;
+        }
+        let v = l.terms[0].0;
+        let mut best: Option<i128> = None;
+        fn scan_hi(f: &F, v: Var, best: &mut Option<i128>) {
+            match f {
+                F::Ge(lin) if lin.terms.len() == 1 && lin.terms[0] == (v, -1) => {
+                    let b = lin.k;
+                    if best.is_none_or(|cur| b < cur) {
+                        *best = Some(b);
+                    }
+                }
+                F::Eq(lin) if lin.terms.len() == 1 && lin.terms[0].0 == v => {
+                    let c = lin.terms[0].1;
+                    if c == 1 || c == -1 {
+                        let b = if c == 1 { -lin.k } else { lin.k };
+                        if best.is_none_or(|cur| b < cur) {
+                            *best = Some(b);
+                        }
+                    }
+                }
+                F::And(fs) => fs.iter().for_each(|x| scan_hi(x, v, best)),
+                _ => {}
+            }
+        }
+        for f in facts {
+            scan_hi(f, v, &mut best);
+        }
+        best.and_then(|b| b.checked_add(l.k))
     }
 
     /// Verifies each step of a Dafny-style `calc { e0; == e1; <= e2; ... }` equational /
@@ -4173,6 +4465,10 @@ impl<'m, 'a> Gen<'m, 'a> {
     /// Deductively proves `@idempotent` (`E0526`): applying `f` a second time with the
     /// exact same request inputs leaves every `inout` state parameter and the return
     /// value unchanged (`f(f(s, req), req) == f(s, req)`).
+    ///
+    /// Soundness note: we deliberately do NOT re-assume `f.requires` on the post-first-call
+    /// state `s_1` (`entry2.facts` inherits only `st1.facts`), preventing vacuous UNSAT
+    /// proofs when `requires` restricts `s` to pre-execution state (e.g. `requires !s.paid`).
     fn verify_idempotency(&mut self, f: &FnDecl, init_st: St) {
         let inout_params: Vec<String> = f
             .params
@@ -4202,18 +4498,26 @@ impl<'m, 'a> Gen<'m, 'a> {
                         dty: first_dty,
                     },
                 );
+            } else {
+                self.unsupported(
+                    f.span,
+                    "`@idempotent` requires an `inout` state parameter or pure transition `fn(S, ...) -> S`",
+                );
+                return;
             }
+        } else {
+            self.unsupported(
+                f.span,
+                "`@idempotent` requires at least one state parameter (`inout s: S` or `fn(s: S, ...) -> S`)",
+            );
+            return;
         }
-        let mut entry2 = St {
+        let entry2 = St {
             facts: st1.facts.clone(),
             env: env2,
             live: true,
             approx: st1.approx,
         };
-        for r in &f.requires {
-            let rf = self.spec(r, &mut entry2);
-            entry2.facts.push(rf);
-        }
         let (st2, ret2) = self.run_body_once_for_composition(f, entry2);
         if !st2.live {
             return;

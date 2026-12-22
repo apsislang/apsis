@@ -115,6 +115,63 @@ pub fn allocate_registers_opts(
                     let v = f.int_pool[op.a as usize];
                     (0..=4095).contains(&v)
                         || (v > 0 && ((v as u64) & ((v as u64).wrapping_add(1))) == 0)
+                        || crate::arm64::encode_arm64_logical_imm(v as u64).is_some_and(|_| {
+                            // Only treat general repeating bitmask immediates as zero-register
+                            // when every consumer in `f` is a bitwise logical op (`&`, `|`, `^`).
+                            let cid = vid;
+                            let mut has_use = false;
+                            let mut all_logic = true;
+                            for cbb in &f.blocks {
+                                for &u in &cbb.insts {
+                                    let uop = f.ops[u as usize];
+                                    let uses_cid = match uop.opcode {
+                                        OpCode::Move if uop.flags == 0 => uop.b == cid,
+                                        OpCode::Neg
+                                        | OpCode::Not
+                                        | OpCode::Ret
+                                        | OpCode::ClaimWrap => uop.a == cid,
+                                        OpCode::Add
+                                        | OpCode::Sub
+                                        | OpCode::Mul
+                                        | OpCode::Div
+                                        | OpCode::Rem
+                                        | OpCode::BitAnd
+                                        | OpCode::BitOr
+                                        | OpCode::BitXor
+                                        | OpCode::Shl
+                                        | OpCode::Shr
+                                        | OpCode::Eq
+                                        | OpCode::NotEq
+                                        | OpCode::Lt
+                                        | OpCode::LtEq
+                                        | OpCode::Gt
+                                        | OpCode::GtEq
+                                        | OpCode::And
+                                        | OpCode::Or
+                                        | OpCode::ArrayGet => uop.a == cid || uop.b == cid,
+                                        OpCode::BranchIf => f.branches[uop.a as usize].cond == cid,
+                                        OpCode::Call | OpCode::EffectCall => {
+                                            f.calls[uop.a as usize].args.contains(&cid)
+                                        }
+                                        _ => false,
+                                    };
+                                    if uses_cid {
+                                        has_use = true;
+                                        if !matches!(
+                                            uop.opcode,
+                                            OpCode::BitAnd | OpCode::BitOr | OpCode::BitXor
+                                        ) {
+                                            all_logic = false;
+                                            break;
+                                        }
+                                    }
+                                }
+                                if !all_logic {
+                                    break;
+                                }
+                            }
+                            has_use && all_logic
+                        })
                 };
                 if !is_cheap_const {
                     let start_p = if op.opcode == OpCode::Param { 0 } else { pos };
@@ -231,10 +288,12 @@ pub fn allocate_registers_opts(
     // 2b. Promote hottest mutable local slots (`OpCode::Move`) into dedicated registers,
     // sharing physical registers across slots with provably disjoint live intervals.
     let mut slot_weight: BTreeMap<u32, usize> = BTreeMap::new();
+    let mut slot_has_read: BTreeSet<u32> = BTreeSet::new();
     let mut slot_bounds: BTreeMap<u32, (usize, usize)> = BTreeMap::new();
     for (pi, (_, _, is_inout)) in f.params.iter().enumerate() {
         if *is_inout {
             slot_bounds.insert(pi as u32, (0, pos));
+            slot_has_read.insert(pi as u32);
         }
     }
     let mut scan_pos = 0usize;
@@ -247,6 +306,9 @@ pub fn allocate_registers_opts(
                     .any(|&(ls, le)| scan_pos >= ls && scan_pos < le);
                 let w = if in_loop { 16 } else { 1 };
                 *slot_weight.entry(op.a).or_insert(0) += w;
+                if op.flags == 1 {
+                    slot_has_read.insert(op.a);
+                }
                 let end_p = if op.flags == 1 {
                     last_use
                         .get(&vid)
@@ -261,6 +323,7 @@ pub fn allocate_registers_opts(
                 e.1 = e.1.max(end_p);
             } else if matches!(op.opcode, OpCode::Call | OpCode::EffectCall) {
                 for &(_, s) in &f.calls[op.a as usize].inout_slots {
+                    slot_has_read.insert(s);
                     let e = slot_bounds.entry(s).or_insert((scan_pos, scan_pos));
                     e.0 = e.0.min(scan_pos);
                     e.1 = e.1.max(scan_pos);
@@ -343,7 +406,10 @@ pub fn allocate_registers_opts(
         }
     }
 
-    let mut ranked_slots: Vec<(u32, usize)> = slot_weight.into_iter().collect();
+    let mut ranked_slots: Vec<(u32, usize)> = slot_weight
+        .into_iter()
+        .filter(|(s, _)| slot_has_read.contains(s))
+        .collect();
     ranked_slots.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
 
     let mut slot_regs: BTreeMap<u32, u8> = BTreeMap::new();

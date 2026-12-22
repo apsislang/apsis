@@ -867,6 +867,17 @@ impl Checker {
         let authorize_role = extract_authorize_role(&f.attrs);
         let param_names = f.params.iter().map(|p| p.name.clone()).collect();
         let has_default = f.params.iter().map(|p| p.default.is_some()).collect();
+        if f.name.contains("__mm__") && self.fns.contains_key(&f.name) {
+            let base = f.name.split("__mm__").next().unwrap_or(&f.name);
+            self.diagnostics.push(Diagnostic::error(
+                "E0215",
+                format!(
+                    "duplicate `@multimethod` overload for `{base}` with identical parameter types (`{}`)",
+                    f.name
+                ),
+                f.span,
+            ));
+        }
         self.fns.insert(
             f.name.clone(),
             FnSigInfo {
@@ -1816,6 +1827,31 @@ impl Checker {
             authorize_role,
             envelope,
         };
+        for attr in &f.attrs {
+            if attr.name == "decreases" {
+                if let Some((_, dexpr)) = attr.args.first() {
+                    let mut dec_scope = scope.clone();
+                    let mut dec_ctx = ctx.clone();
+                    dec_ctx.in_ghost = true;
+                    let dty = self.check_expr(dexpr, &mut dec_scope, &dec_ctx);
+                    let is_int = matches!(
+                        &dty,
+                        Ty::Scalar { base, .. }
+                            if parse_arb_int_type(base).is_some()
+                    );
+                    if !is_int {
+                        self.diagnostics.push(Diagnostic::error(
+                            "E0512",
+                            format!(
+                                "`decreases` termination measure on `{}` must be an integer expression, found `{dty:?}`",
+                                f.name
+                            ),
+                            dexpr.span(),
+                        ));
+                    }
+                }
+            }
+        }
         self.check_stmts(&f.body, &mut scope, &ctx);
 
         if matches!(ctx.expected_ret, Ty::Never) && !stmts_always_diverge(&f.body, &self.fns) {
@@ -4374,6 +4410,7 @@ impl Checker {
                 span,
             } => {
                 let recv_ty = self.check_expr(receiver, scope, ctx);
+
                 let mut arg_tys = Vec::new();
                 for a in args {
                     arg_tys.push((a.span, self.check_call_arg(a, scope, ctx)));
@@ -5671,6 +5708,52 @@ impl Checker {
                     return Ty::UnitVoid;
                 }
 
+                if matches!(callee_name.as_str(), "forall" | "exists") && args.len() == 3 {
+                    let lo_ty = self.check_call_arg(&args[0], scope, ctx);
+                    let hi_ty = self.check_call_arg(&args[1], scope, ctx);
+                    let i64_ty = Ty::Scalar {
+                        base: "i64".to_string(),
+                        unit: BTreeMap::new(),
+                    };
+                    self.verify_assignable(&i64_ty, &lo_ty, args[0].span);
+                    self.verify_assignable(&i64_ty, &hi_ty, args[1].span);
+                    if let Expr::Closure { params, body, .. } = &args[2].expr {
+                        let mut inner_scope = scope.clone();
+                        for p in params {
+                            inner_scope.insert(
+                                p.clone(),
+                                VarBinding {
+                                    ty: i64_ty.clone(),
+                                    is_mutable: false,
+                                    is_ghost: ctx.in_ghost,
+                                    owned_linear: false,
+                                    consumed_at: None,
+                                    decl_span: args[2].span,
+                                },
+                            );
+                        }
+                        let body_ty = self.check_expr(body, &mut inner_scope, ctx);
+                        self.verify_assignable(
+                            &Ty::Named {
+                                name: "bool".to_string(),
+                            },
+                            &body_ty,
+                            args[2].span,
+                        );
+                    } else {
+                        self.diagnostics.push(Diagnostic::error(
+                            "E0312",
+                            format!(
+                                "`{callee_name}(lo, hi, |i| pred)` expects a single-parameter boolean closure as its third argument"
+                            ),
+                            args[2].span,
+                        ));
+                    }
+                    return Ty::Named {
+                        name: "bool".to_string(),
+                    };
+                }
+
                 let mut arg_tys = Vec::new();
                 for a in args {
                     arg_tys.push((a.span, self.check_call_arg(a, scope, ctx)));
@@ -6533,9 +6616,27 @@ impl Checker {
                     return sig.ret;
                 }
 
-                // Helpful missing-import (`std.*`) and `@total` / typo diagnostics for agents
+                // Helpful missing-import (`std.*`), `@multimethod`, and `@total` / typo diagnostics
                 if !callee_name.is_empty() && !callee_name.starts_with("__") {
-                    if let Some((std_mod, sig_str, _)) =
+                    let mm_prefix = format!("{callee_name}__mm__");
+                    let mm_cands: Vec<String> = self
+                        .fns
+                        .keys()
+                        .filter_map(|k| {
+                            k.strip_prefix(&mm_prefix)
+                                .map(|s| format!("{callee_name}({})", s.replace("__", ", ")))
+                        })
+                        .collect();
+                    if !mm_cands.is_empty() {
+                        self.diagnostics.push(Diagnostic::error(
+                            "E0215",
+                            format!(
+                                "no matching `@multimethod` overload for `{callee_name}` with given argument types; available overloads: {}",
+                                mm_cands.join(", ")
+                            ),
+                            *span,
+                        ));
+                    } else if let Some((std_mod, sig_str, _)) =
                         crate::docgen::lookup_std_symbol(&callee_name)
                     {
                         self.diagnostics.push(

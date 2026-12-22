@@ -6,8 +6,15 @@
 
 Module          = { Attribute } { Item } ;
 
-(* --- Attributes & Annotations --- *)
-Attribute       = "@" Ident [ "(" [ ArgList ] ")" ] ;
+(* --- Attributes & Annotations (`@attr(...)` and agent-friendly `#[attr(...)]`) --- *)
+Attribute       = "@" Ident [ "(" [ ArgList ] ")" ]
+                | "#[" Ident [ "(" [ ArgList ] ")" ] "]" ;
+(* Core attributes: @total, @verified, @lemma, @idempotent, @multimethod, @depends(...),
+   @profile(freestanding | do178c_a | do278a_al1 | ecss_cat_b | nasa_class_a | en50128_sil4
+            | iec62304_c | iso26262_d | iec61508_sil4 | enterprise_eft),
+   @envelope(wcet, max_heap, max_stack, watts, ...), @layout(...), @soa, @shard(tp, dp),
+   @perceive(source, dma), @crystallize(min_traces), @isr(irq), @enclave, @shader,
+   @protocol_state, @protocol_init, @step(phase), @fault, @replay, @protocol_invariant *)
 
 (* --- Top-Level Items --- *)
 Item            = ImportDecl

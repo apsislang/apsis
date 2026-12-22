@@ -610,3 +610,212 @@ fn cross_service_pr_blast_radius_and_rolling_deploy_skew_analysis() {
         "expected 0..100 counterexample, got {amt_cex}"
     );
 }
+
+#[test]
+fn proves_bounded_forall_exists_quantifiers_and_refutes_bad_quantifier() {
+    let ok_src = r#"
+        @verified
+        fn sorted4_peak(a: Array[i64, 4], n: i64) -> i64
+            requires n >= 1 && n <= 4
+            requires forall(0, 3, |i| a[i] <= a[i + 1])
+            ensures |r| forall(0, n, |k| a[k] <= r) && exists(0, 4, |k| a[k] == r)
+        {
+            return a[3]
+        }
+    "#;
+    let m = crate::check_source_for_proof(ok_src).expect("typecheck");
+    let rep = prove_module(&m, &ProveOptions::default());
+    assert!(rep.all_proved(), "expected proved: {rep:?}");
+    let cert = rep.certificate("quant_test");
+    kernel::check_certificate(&cert).expect("kernel checks quantifier certificate");
+
+    let bad_src = r#"
+        @verified
+        fn unsorted_wrong_peak(a: Array[i64, 4]) -> i64
+            ensures |r| forall(0, 4, |k| a[k] <= r)
+        {
+            return a[0]
+        }
+    "#;
+    let m_bad = crate::check_source_for_proof(bad_src).expect("typecheck");
+    let rep_bad = prove_module(&m_bad, &ProveOptions::default());
+    assert!(!rep_bad.all_proved(), "unsorted peak must be refuted");
+}
+
+#[test]
+fn proves_recursive_decreases_and_rejects_circular_lemma() {
+    let ok_rec = r#"
+        @verified
+        fn sum_down(n: i64) -> i64
+            requires n >= 0 && n <= 1000
+            decreases n
+            ensures |r| r >= n && r <= n * 1000
+        {
+            if n == 0 {
+                return 0
+            }
+            prev := sum_down(n - 1)
+            return n + prev
+        }
+    "#;
+    let m = crate::check_source_for_proof(ok_rec).expect("typecheck");
+    let rep = prove_module(&m, &ProveOptions::default());
+    assert!(rep.all_proved(), "recursive sum_down should prove: {rep:?}");
+    kernel::check_certificate(&rep.certificate("rec_test")).expect("kernel checks recursive proof");
+
+    // Circular @lemma without `decreases` MUST fail so `false` cannot be proved by self-call!
+    let circular = r#"
+        @lemma
+        fn bogus(n: i64) -> i64
+            ensures 0 == 1
+        {
+            return bogus(n)
+        }
+    "#;
+    let mc = crate::check_source_for_proof(circular).expect("typecheck");
+    let rep_c = prove_module(&mc, &ProveOptions::default());
+    assert!(
+        !rep_c.all_proved(),
+        "circular lemma without decreases must fail"
+    );
+
+    // Non-decreasing recursive measure must fail E0512!
+    let non_dec = r#"
+        @verified
+        fn diverge(n: i64) -> i64
+            requires n >= 0
+            decreases n
+        {
+            if n == 0 { return 0 }
+            return diverge(n)
+        }
+    "#;
+    let md = crate::check_source_for_proof(non_dec).expect("typecheck");
+    let rep_d = prove_module(&md, &ProveOptions::default());
+    assert!(!rep_d.all_proved(), "non-decreasing recursion must fail");
+}
+
+#[test]
+fn proves_zero_vtable_multimethods_and_fn_ca_hash_cache() {
+    let mm_src = r#"
+        type Circle = { r: i64 }
+        type Box2D  = { w: i64, h: i64 }
+
+        @multimethod
+        @verified
+        fn contact_bound(a: Circle, b: Circle) -> i64
+            requires a.r >= 0 && a.r <= 5000 && b.r >= 0 && b.r <= 5000
+            ensures |res| res == a.r + b.r && res >= 0
+        {
+            return a.r + b.r
+        }
+
+        @multimethod
+        @verified
+        fn contact_bound(a: Circle, b: Box2D) -> i64
+            requires a.r >= 0 && a.r <= 5000 && b.w >= 0 && b.w <= 5000 && b.h >= 0 && b.h <= 5000
+            ensures |res| res == a.r + b.w + b.h && res >= 0
+        {
+            return a.r + b.w + b.h
+        }
+
+        @verified
+        fn dispatch_scene(c: Circle, bx: Box2D) -> i64
+            requires c.r >= 1 && c.r <= 100 && bx.w >= 1 && bx.w <= 100 && bx.h >= 1 && bx.h <= 100
+            ensures |tot| tot >= 5
+        {
+            d1 := contact_bound(c, c)
+            d2 := contact_bound(c, bx)
+            return d1 + d2
+        }
+    "#;
+    let m = crate::check_source_for_proof(mm_src).expect("multimethods typecheck");
+    let tmp_dir = std::env::temp_dir().join(format!("apsis_fnproof_test_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+    let opts = ProveOptions {
+        cache_dir: Some(tmp_dir.clone()),
+        ..ProveOptions::default()
+    };
+    let rep1 = prove_module(&m, &opts);
+    assert!(rep1.all_proved(), "multimethods must prove: {rep1:?}");
+    assert_eq!(rep1.cache_hits, 0);
+
+    // Warm run hits whole-function ca_hash cache AND still produces a kernel-valid certificate!
+    let rep2 = prove_module(&m, &opts);
+    assert!(rep2.all_proved());
+    assert!(rep2.cache_hits >= rep1.totals().0);
+    kernel::check_certificate(&rep2.certificate("mm_test")).expect("cached fn certificate valid");
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+}
+
+#[test]
+fn prevents_idempotent_vacuity_and_verifies_multi_domain_retry_models() {
+    // 1. Soundness regression guard: a buggy `@idempotent` function whose `requires` only holds
+    //    pre-settlement (`s.settled == 0`) MUST NOT pass vacuously on retry!
+    let vacuous_trap = r#"
+        type Ledger = { bal: i64, settled: i64 }
+        @idempotent
+        fn buggy_vacuous_pay(inout s: Ledger, amt: i64)
+            requires s.settled == 0 && amt > 0 && amt <= 1000 && s.bal >= 2000 && s.bal <= 100000
+        {
+            s.bal -= amt
+            s.settled = 1
+        }
+    "#;
+    let rv = prove_src(vacuous_trap);
+    assert!(
+        !fn_report(&rv, "buggy_vacuous_pay").fully_proved(),
+        "UNSOUND: vacuous @idempotent precondition trap must be refuted!"
+    );
+
+    // 2. Pure value-returning `@idempotent fn(S, Cmd) -> S` proves cleanly and emits `.apc` cert!
+    let pure_idem = r#"
+        type ActuatorState = { pos: i64, seq: i64 }
+        @idempotent
+        fn step_cmd(s: ActuatorState, cmd_seq: i64, target: i64) -> ActuatorState
+            requires cmd_seq > 0 && s.seq >= 0
+        {
+            if cmd_seq <= s.seq {
+                return s
+            }
+            return ActuatorState { pos: target, seq: cmd_seq }
+        }
+    "#;
+    let rp = prove_src(pure_idem);
+    assert!(fn_report(&rp, "step_cmd").fully_proved());
+    kernel::check_certificate(&rp.certificate("pure_idem"))
+        .expect("kernel checks pure @idempotent");
+
+    // 3. Multi-domain `examples/76_universal_retry_space_atc_rail_medical.apsis`:
+    //    proves 100% of deductive obligations AND verifies all 4 concurrent retry protocols!
+    let ex76_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../examples/76_universal_retry_space_atc_rail_medical.apsis");
+    let (_, m76) = crate::check_file_for_proof(&ex76_path).expect("check example 76");
+    let p76 = prove_module(&m76, &ProveOptions::default());
+    assert!(
+        p76.all_proved(),
+        "example 76 deductive proof failed: {p76:?}"
+    );
+    kernel::check_certificate(&p76.certificate("example76")).expect("kernel checks example 76");
+
+    let mopts = model::ModelOptions {
+        actors: 3,
+        max_faults: 2,
+        ..Default::default()
+    };
+    let mreps = model::check_protocol_models(&m76, &mopts);
+    assert_eq!(
+        mreps.len(),
+        4,
+        "expected 4 domain protocol models (Space CCSDS, ATC CPDLC, Rail ETCS, Medical Bolus)"
+    );
+    for mr in &mreps {
+        assert!(
+            mr.passed(),
+            "protocol `{}` failed concurrent retry model check: {:?}",
+            mr.state_type,
+            mr.violation
+        );
+        assert!(mr.explored_states > 5);
+    }
+}

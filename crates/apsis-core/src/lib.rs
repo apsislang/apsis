@@ -1524,6 +1524,12 @@ mod tests {
             "../../examples/68_twelve_types_and_features.apsis",
             "../../examples/69_rattle_totality_stack_and_at.apsis",
             "../../examples/70_solana_ebpf_evm_and_chain.apsis",
+            "../../examples/71_agent_native_workflow.apsis",
+            "../../examples/72_sound_prove_certified_infusion.apsis",
+            "../../examples/73_enterprise_payment_retry_and_eft.apsis",
+            "../../examples/74_aviation_atc_space_rail_medical_auto.apsis",
+            "../../examples/75_beyond_spark_dafny_blood_dovy.apsis",
+            "../../examples/76_universal_retry_space_atc_rail_medical.apsis",
         ] {
             let src = std::fs::read_to_string(
                 std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(file),

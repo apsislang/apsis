@@ -26,7 +26,7 @@ print(f"{times[1]:.1f} ms (exit={rc})")
 ' "$bin"
 }
 
-for name in bench_lcg bench_hash_mix bench_arena bench_arena_32 bench_arena_256 bench_verified_index bench_transducer; do
+for name in bench_lcg bench_hash_mix bench_arena bench_arena_32 bench_arena_256 bench_verified_index bench_transducer bench_ndjson; do
     echo "=== $name ==="
     "$APSIS" build "$ROOT/benches/${name}.apsis" -o "$OUT/${name}_apsis" >/dev/null
     clang++ -O3 -std=c++20 "$ROOT/benches/${name}.cpp" -o "$OUT/${name}_cpp"

@@ -11,9 +11,23 @@ fn has_type_generics(f: &FnDecl) -> bool {
     f.generics.iter().any(|(g, _)| !g.starts_with('!'))
 }
 
+fn is_multimethod(f: &FnDecl) -> bool {
+    f.attrs.iter().any(|a| a.name == "multimethod")
+}
+
+fn mangle_type_expr_mm(te: &TypeExpr) -> String {
+    if te.args.is_empty() {
+        te.name.clone()
+    } else {
+        let sub: Vec<String> = te.args.iter().map(mangle_type_arg).collect();
+        format!("{}__{}", te.name, sub.join("_"))
+    }
+}
+
 pub fn monomorphize_module(module: &Module) -> Module {
     let mut generic_types: BTreeMap<String, Item> = BTreeMap::new();
     let mut generic_fns: BTreeMap<String, FnDecl> = BTreeMap::new();
+    let mut has_mm = false;
 
     for item in &module.items {
         match item {
@@ -23,12 +37,61 @@ pub fn monomorphize_module(module: &Module) -> Module {
             Item::FnDecl(f) if has_type_generics(f) => {
                 generic_fns.insert(f.name.clone(), f.clone());
             }
+            Item::FnDecl(f) if is_multimethod(f) => {
+                has_mm = true;
+            }
             _ => {}
         }
     }
 
-    if generic_types.is_empty() && generic_fns.is_empty() {
+    if generic_types.is_empty() && generic_fns.is_empty() && !has_mm {
         return module.clone();
+    }
+
+    let mut struct_fields: BTreeMap<(String, String), String> = BTreeMap::new();
+    let mut const_types: BTreeMap<String, String> = BTreeMap::new();
+    let mut fn_ret_types: BTreeMap<String, String> = BTreeMap::new();
+    let mut multimethods: BTreeMap<(String, Vec<String>), String> = BTreeMap::new();
+
+    for item in &module.items {
+        match item {
+            Item::TypeDecl {
+                name,
+                generics,
+                body: TypeDefBody::Struct(fields),
+                ..
+            } if generics.is_empty() => {
+                for fd in fields {
+                    struct_fields
+                        .insert((name.clone(), fd.name.clone()), mangle_type_expr_mm(&fd.ty));
+                }
+            }
+            Item::ConstDecl { name, ty, .. } => {
+                const_types.insert(name.clone(), mangle_type_expr_mm(ty));
+            }
+            Item::FnDecl(f) if !has_type_generics(f) => {
+                let ret_name = f.ret_ty.as_ref().map(mangle_type_expr_mm);
+                if is_multimethod(f) {
+                    let ptys: Vec<String> = f
+                        .params
+                        .iter()
+                        .map(|p| mangle_type_expr_mm(&p.ty))
+                        .collect();
+                    let mangled = if ptys.is_empty() {
+                        format!("{}__mm__unit", f.name)
+                    } else {
+                        format!("{}__mm__{}", f.name, ptys.join("__"))
+                    };
+                    multimethods.insert((f.name.clone(), ptys), mangled.clone());
+                    if let Some(rt) = ret_name {
+                        fn_ret_types.insert(mangled, rt);
+                    }
+                } else if let Some(rt) = ret_name {
+                    fn_ret_types.insert(f.name.clone(), rt);
+                }
+            }
+            _ => {}
+        }
     }
 
     let mut mono = Monomorphizer {
@@ -39,6 +102,11 @@ pub fn monomorphize_module(module: &Module) -> Module {
         used_generic_types: BTreeSet::new(),
         used_generic_fns: BTreeSet::new(),
         new_items: Vec::new(),
+        multimethods,
+        struct_fields,
+        const_types,
+        fn_ret_types,
+        local_types: BTreeMap::new(),
     };
 
     let mut out_items = Vec::new();
@@ -46,6 +114,21 @@ pub fn monomorphize_module(module: &Module) -> Module {
         match item {
             Item::TypeDecl { generics, .. } if !generics.is_empty() => {}
             Item::FnDecl(f) if has_type_generics(f) => {}
+            Item::FnDecl(f) if is_multimethod(f) => {
+                let mut cloned = f.clone();
+                let ptys: Vec<String> = cloned
+                    .params
+                    .iter()
+                    .map(|p| mangle_type_expr_mm(&p.ty))
+                    .collect();
+                cloned.name = if ptys.is_empty() {
+                    format!("{}__mm__unit", cloned.name)
+                } else {
+                    format!("{}__mm__{}", cloned.name, ptys.join("__"))
+                };
+                mono.rewrite_fn(&mut cloned);
+                out_items.push(Item::FnDecl(cloned));
+            }
             other => {
                 let mut cloned = other.clone();
                 mono.rewrite_item(&mut cloned);
@@ -107,6 +190,11 @@ struct Monomorphizer {
     used_generic_types: BTreeSet<String>,
     used_generic_fns: BTreeSet<String>,
     new_items: Vec<Item>,
+    multimethods: BTreeMap<(String, Vec<String>), String>,
+    struct_fields: BTreeMap<(String, String), String>,
+    const_types: BTreeMap<String, String>,
+    fn_ret_types: BTreeMap<String, String>,
+    local_types: BTreeMap<String, String>,
 }
 
 fn mangle_type_arg(arg: &TypeArg) -> String {
@@ -158,15 +246,22 @@ impl Monomorphizer {
                 }
             }
             let new_body = match body {
-                TypeDefBody::Struct(fields) => TypeDefBody::Struct(
-                    fields
+                TypeDefBody::Struct(fields) => {
+                    let concrete_fields: Vec<FieldDecl> = fields
                         .into_iter()
                         .map(|mut f| {
                             subst_type_expr(&mut f.ty, &subst);
                             f
                         })
-                        .collect(),
-                ),
+                        .collect();
+                    for fd in &concrete_fields {
+                        self.struct_fields.insert(
+                            (mangled.clone(), fd.name.clone()),
+                            mangle_type_expr_mm(&fd.ty),
+                        );
+                    }
+                    TypeDefBody::Struct(concrete_fields)
+                }
                 TypeDefBody::Alias(mut inner) => {
                     subst_type_expr(&mut inner, &subst);
                     TypeDefBody::Alias(inner)
@@ -256,14 +351,80 @@ impl Monomorphizer {
     }
 
     fn rewrite_fn(&mut self, f: &mut FnDecl) {
+        let saved_locals = std::mem::take(&mut self.local_types);
         for p in &mut f.params {
             self.rewrite_type(&mut p.ty);
+            self.local_types
+                .insert(p.name.clone(), mangle_type_expr_mm(&p.ty));
         }
         if let Some(rt) = &mut f.ret_ty {
             self.rewrite_type(rt);
+            self.fn_ret_types
+                .insert(f.name.clone(), mangle_type_expr_mm(rt));
         }
         for s in &mut f.body {
             self.rewrite_stmt(s);
+        }
+        self.local_types = saved_locals;
+    }
+
+    fn infer_mm_expr_type(&self, expr: &Expr) -> Option<String> {
+        match expr {
+            Expr::IntLit { .. } => Some("i64".to_string()),
+            Expr::FloatLit { .. } => Some("f64".to_string()),
+            Expr::BoolLit { .. } => Some("bool".to_string()),
+            Expr::CharLit { .. } => Some("char".to_string()),
+            Expr::StringLit { .. } => Some("str".to_string()),
+            Expr::Path { segments, .. } => {
+                if segments.len() == 1 {
+                    self.local_types
+                        .get(&segments[0])
+                        .or_else(|| self.const_types.get(&segments[0]))
+                        .cloned()
+                } else if segments.len() == 2 {
+                    Some(segments[0].clone())
+                } else {
+                    None
+                }
+            }
+            Expr::StructInit { path, .. } => path.last().cloned(),
+            Expr::FieldAccess {
+                receiver, field, ..
+            } => {
+                let rty = self.infer_mm_expr_type(receiver)?;
+                self.struct_fields.get(&(rty, field.clone())).cloned()
+            }
+            Expr::Call { callee, .. } => {
+                if let Expr::Path { segments, .. } = callee.as_ref() {
+                    if segments.len() == 1 {
+                        if let Some(rt) = self.fn_ret_types.get(&segments[0]) {
+                            return Some(rt.clone());
+                        }
+                        if crate::checker::parse_arb_int_type(&segments[0]).is_some()
+                            || matches!(segments[0].as_str(), "f16" | "bf16" | "f32" | "f64")
+                        {
+                            return Some(segments[0].clone());
+                        }
+                    }
+                }
+                None
+            }
+            Expr::UnaryNeg { inner, .. } => self.infer_mm_expr_type(inner),
+            Expr::UnaryNot { .. } => Some("bool".to_string()),
+            Expr::Binary { op, lhs, .. } => match op {
+                BinOp::Eq
+                | BinOp::NotEq
+                | BinOp::Lt
+                | BinOp::LtEq
+                | BinOp::Gt
+                | BinOp::GtEq
+                | BinOp::And
+                | BinOp::Or
+                | BinOp::In => Some("bool".to_string()),
+                _ => self.infer_mm_expr_type(lhs),
+            },
+            Expr::IfExpr { then_expr, .. } => self.infer_mm_expr_type(then_expr),
+            _ => None,
         }
     }
 
@@ -285,11 +446,18 @@ impl Monomorphizer {
 
     fn rewrite_stmt(&mut self, stmt: &mut Stmt) {
         match stmt {
-            Stmt::Let { ty, init, .. } => {
+            Stmt::Let { name, ty, init, .. } => {
                 if let Some(t) = ty {
                     self.rewrite_type(t);
                 }
                 self.rewrite_expr(init);
+                let inferred = ty
+                    .as_ref()
+                    .map(|t| mangle_type_expr_mm(t))
+                    .or_else(|| self.infer_mm_expr_type(init));
+                if let Some(tn) = inferred {
+                    self.local_types.insert(name.clone(), tn);
+                }
             }
             Stmt::TupleLet { init, .. }
             | Stmt::ArrayLet { init, .. }
@@ -449,6 +617,30 @@ impl Monomorphizer {
                             if let Some(mangled) = self.instantiate_fn(&segments[0], type_args) {
                                 segments[0] = mangled;
                                 type_args.clear();
+                            }
+                        } else if segments.len() == 1 && !self.multimethods.is_empty() {
+                            let ptys: Vec<String> = type_args.iter().map(mangle_type_arg).collect();
+                            if let Some(mangled) =
+                                self.multimethods.get(&(segments[0].clone(), ptys)).cloned()
+                            {
+                                segments[0] = mangled;
+                                type_args.clear();
+                            }
+                        }
+                    }
+                } else if !self.multimethods.is_empty() {
+                    if let Expr::Path { segments, .. } = callee.as_mut() {
+                        if segments.len() == 1 {
+                            let inferred: Option<Vec<String>> = args
+                                .iter()
+                                .map(|a| self.infer_mm_expr_type(&a.expr))
+                                .collect();
+                            if let Some(ptys) = inferred {
+                                if let Some(mangled) =
+                                    self.multimethods.get(&(segments[0].clone(), ptys)).cloned()
+                                {
+                                    segments[0] = mangled;
+                                }
                             }
                         }
                     }

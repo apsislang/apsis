@@ -12,7 +12,7 @@ use crate::ast::{Item, Module};
 use crate::diag::{Diagnostic, Span};
 use crate::parse_source;
 
-/// Canonical registry of all 36 embedded `std.*` modules: `(path, category, description)`.
+/// Canonical registry of all 37 embedded `std.*` modules: `(path, category, description)`.
 pub const STD_MODULES: &[(&str, &str, &str)] = &[
     ("std.core", "Core & Numerics", "Freestanding integer utilities: min, max, abs, sign, clamp, div_ceil, power-of-2 math."),
     ("std.math", "Core & Numerics", "Pure scalar math primitives: abs, clamp, lerp, square, cube, polynomial helpers."),
@@ -28,7 +28,7 @@ pub const STD_MODULES: &[(&str, &str, &str)] = &[
     ("std.rail", "Aerospace & Safety", "CENELEC EN 50128 SIL-4 railway interlocking (TGV/SNCF/Siemens/Alstom) and ERTMS/ETCS & London Underground ATO braking curves."),
     ("std.medical", "Aerospace & Safety", "IEC 62304 Class C life-critical medical devices: Therac-25-proof radiation beam interlocks, pacemaker timing, and bolus-capped infusion."),
     ("std.os", "Systems & Bare Metal", "OS kernel primitives: 4K page alignment, lock-free SPSC ring-buffer math, EDF RTOS scheduler."),
-    ("std.arena", "Systems & Bare Metal", "Deterministic region sizing, 8-byte alignment, capacity checks, and utilization metrics."),
+    ("std.arena", "Systems & Bare Metal", "Deterministic region sizing, 8-byte alignment, capacity checks, and Blood/Vale-surpassing generational slot handles."),
     ("std.vec", "Systems & Bare Metal", "Zero-GC growable linear ~Arena buffer helpers: sum, max, min, dot, find, reverse, fill."),
     ("std.sync", "Systems & Bare Metal", "Freestanding synchronization: seqlock consistency, exponential backoff, and barrier checks."),
     ("std.io", "Systems & Bare Metal", "Wire-format framing: ZigZag encoding, LEB128 varint lengths, and RFC 1071 16-bit checksums."),
@@ -36,7 +36,8 @@ pub const STD_MODULES: &[(&str, &str, &str)] = &[
     ("std.dsp", "Systems & Bare Metal", "Real-time digital signal processing: EMA, 3-tap FIR, biquad IIR, RMS, and zero-crossing."),
     ("std.bpf", "Systems & Bare Metal", "Linux kernel eBPF & XDP packet filtering: XDP action verdicts, @layout flow headers, token-bucket rate limiters, and RFC 1071 checksum folding."),
     ("std.tx", "Data & Distributed", "JADE-inspired deterministic transaction helpers paired with linear ~Tx handles."),
-    ("std.db", "Data & Distributed", "Storage engine primitives: 64-bit hash mixer, B-tree fanout, MVCC visibility, WAL & Bloom probes."),
+    ("std.db", "Data & Distributed", "Embedded zero-GC MVCC tables, live reactive query views, 64-bit hash mixer, B-tree fanout, WAL & Bloom probes."),
+    ("std.text", "Data & Distributed", "64-bit SWAR parallel byte-lane scanning (Mycroft zero-byte mask, newline/quote/delimiter counts) & zero-copy NDJSON field parsing."),
     ("std.arrow", "Data & Distributed", "Columnar memory layout: 64-byte SIMD alignment, validity bitmaps, and slice lengths."),
     ("std.dist", "Data & Distributed", "Distributed consensus & replication: Raft quorum/term checks and CRDT merge primitives."),
     ("std.nn", "AI & Scientific", "Neural network activations, loss primitives, and sub-byte i4/i2 quantization & dequantization."),
@@ -688,8 +689,11 @@ pub fn builtin_std_module(path: &[String]) -> Option<&'static str> {
             fn tmr_disagreement_mask(a: i64, b: i64, c: i64) -> i64 {
                 return (a ^ b) | (b ^ c)
             }
-            /// Returns `true` if elapsed time since `last_kick_ms` is within `timeout_ms`.
+            /// Returns `true` if non-negative elapsed time since `last_kick_ms` is within `timeout_ms` (overflow-safe for all `i64` inputs).
             fn watchdog_ok(now_ms: i64, last_kick_ms: i64, timeout_ms: i64) -> bool {
+                if now_ms < 0 || last_kick_ms < 0 || timeout_ms < 0 {
+                    return false
+                }
                 return (now_ms - last_kick_ms) <= timeout_ms
             }
             /// Updates a Modbus RTU CRC-16 checksum (reflected poly `0xA001`) with one input byte.
@@ -731,7 +735,7 @@ pub fn builtin_std_module(path: &[String]) -> Option<&'static str> {
                 s4 := b4 ^ b5 ^ b6 ^ b7
                 syn := s1 | (s2 << 1) | (s4 << 2)
                 mut fixed: i64 = code
-                if syn != 0 {
+                if syn >= 1 && syn <= 7 {
                     fixed = fixed ^ (1 << (syn - 1))
                 }
                 d0 := (fixed >> 2) & 1
@@ -739,6 +743,55 @@ pub fn builtin_std_module(path: &[String]) -> Option<&'static str> {
                 d2 := (fixed >> 5) & 1
                 d3 := (fixed >> 6) & 1
                 return d0 | (d1 << 1) | (d2 << 2) | (d3 << 3)
+            }
+            /// Universal sliding-window anti-replay check for RF/CAN/AFDX/network frames: accepts `seq > highest_seq` (strictly newer) and rejects duplicates or frames older than `highest_seq - window_span`.
+            fn replay_window_accept(
+                seq: i64 in 0..=1000000000,
+                highest_seq: i64 in 0..=1000000000,
+                window_span: i64 in 0..=1048576,
+            ) -> bool
+                ensures |ok| ((!ok) || (seq > 0 && (seq > highest_seq || (highest_seq - seq) < window_span)))
+            {
+                if seq <= 0 {
+                    return false
+                }
+                if seq > highest_seq {
+                    return true
+                }
+                if seq == highest_seq {
+                    return false
+                }
+                return (highest_seq - seq) < window_span
+            }
+            /// Universal monotonic fencing epoch gate across buses, actuators, and services: rejects zombie/stale retries whose `cmd_epoch < active_epoch`.
+            fn monotonic_epoch_accept(cmd_epoch: i64, active_epoch: i64) -> bool
+                ensures |ok| (ok == (cmd_epoch > 0 && cmd_epoch >= active_epoch))
+            {
+                return cmd_epoch > 0 && cmd_epoch >= active_epoch
+            }
+            /// Real-time control-loop retry budget guard: permits a retry only when `elapsed_ms + next_delay_ms <= budget_ms` (preventing retry storms past WCET/control deadlines).
+            fn retry_deadline_allows(
+                elapsed_ms: i64 in 0..=10000000,
+                next_delay_ms: i64 in 0..=10000000,
+                budget_ms: i64 in 0..=10000000,
+            ) -> bool
+                ensures |ok| (ok == ((elapsed_ms + next_delay_ms) <= budget_ms))
+            {
+                return (elapsed_ms + next_delay_ms) <= budget_ms
+            }
+            /// Universal exact-once command state transition: returns `next_state` iff `cmd_seq > last_applied_seq`, else preserves `cur_state` under duplicate retries.
+            fn idempotent_cmd_apply(
+                cur_state: i64,
+                next_state: i64,
+                cmd_seq: i64,
+                last_applied_seq: i64,
+            ) -> i64
+                ensures |st| ((cmd_seq > last_applied_seq && st == next_state) || (cmd_seq <= last_applied_seq && st == cur_state))
+            {
+                if cmd_seq > last_applied_seq {
+                    return next_state
+                }
+                return cur_state
             }
             "#,
         ),
@@ -1104,6 +1157,128 @@ pub fn builtin_std_module(path: &[String]) -> Option<&'static str> {
                 h := db_hash_i64(key ^ seed)
                 return h % num_bits
             }
+            /// Inserts a 3-word MVCC row `(key, val, tx_id)` into a zero-GC `~Arena` embedded table and returns the new row count.
+            fn db_table_insert(inout tbl: ~Arena, key: i64, val: i64, tx_id: i64) -> i64 {
+                arena_push(inout tbl, key)
+                arena_push(inout tbl, val)
+                arena_push(inout tbl, tx_id)
+                return arena_len(tbl) / 3
+            }
+            /// Returns the number of 3-word MVCC rows currently stored in embedded table `tbl`.
+            fn db_table_rows(inout tbl: ~Arena) -> i64 {
+                return arena_len(tbl) / 3
+            }
+            /// Reads the latest MVCC-visible value for `key` at `snapshot_tx` (`xmin <= snapshot_tx`), or `fallback` if absent.
+            fn db_table_get_latest(inout tbl: ~Arena, key: i64, snapshot_tx: i64, fallback: i64) -> i64 {
+                rows := arena_len(tbl) / 3
+                mut r := rows - 1
+                while r >= 0 {
+                    base := r * 3
+                    k := arena_get(tbl, base)
+                    v := arena_get(tbl, base + 1)
+                    xmin := arena_get(tbl, base + 2)
+                    if k == key && xmin <= snapshot_tx {
+                        return v
+                    }
+                    r -= 1
+                }
+                return fallback
+            }
+            /// Executes a zero-heap reactive aggregate query (`SUM(val) WHERE xmin <= snapshot_tx AND val >= min_val`) over embedded table `tbl`.
+            fn db_live_sum_above(inout tbl: ~Arena, min_val: i64, snapshot_tx: i64) -> i64 {
+                rows := arena_len(tbl) / 3
+                mut acc := 0
+                for r in 0..rows {
+                    base := r * 3
+                    v := arena_get(tbl, base + 1)
+                    xmin := arena_get(tbl, base + 2)
+                    if xmin <= snapshot_tx && v >= min_val {
+                        acc += v
+                    }
+                }
+                return acc
+            }
+            /// Incrementally maintains a materialized live-query sum in O(1) when a non-negative row `new_val` is inserted.
+            fn db_live_delta_maintain(
+                cur_view_sum: i64 in 0..=1000000000,
+                new_val: i64 in 0..=1000000,
+                min_val: i64 in 0..=1000000,
+            ) -> i64
+                ensures {
+                    result.now >= cur_view_sum
+                        && result.now <= cur_view_sum + new_val
+                        && ((new_val >= min_val && result.now == cur_view_sum + new_val)
+                            || (new_val < min_val && result.now == cur_view_sum))
+                }
+            {
+                if new_val >= min_val {
+                    return cur_view_sum + new_val
+                }
+                return cur_view_sum
+            }
+            "#,
+        ),
+        "std.text" => Some(
+            r#"
+            // 64-bit SWAR (SIMD Within A Register) parallel 8-byte lane scanner & zero-copy NDJSON primitives
+            const SWAR_LO_ONES: i64 = 72340172838076673
+            const SWAR_HI_BITS: i64 = -9187201950435737472
+            const ASCII_NEWLINE: i64 = 10
+            const ASCII_QUOTE: i64 = 34
+            const ASCII_COMMA: i64 = 44
+            const ASCII_COLON: i64 = 58
+
+            /// Broadcasts a 7-bit ASCII byte `b` across all eight lanes of a 64-bit word (`b * 0x0101010101010101`).
+            @total
+            fn swar_broadcast_u8(b: i64 in 0..=127) -> i64
+                ensures { result.now >= 0 }
+            {
+                return b * 72340172838076673
+            }
+
+            /// Mycroft's branchless 8-byte parallel zero-lane detector: sets bit 7 (`0x80`) of every zero byte lane in `word`.
+            fn swar_has_zero_lane(word: i64) -> i64 {
+                return (word -% 72340172838076673) & ((-1 ^ word) & (-9187201950435737472))
+            }
+
+            /// Branchlessly tests 8 ASCII bytes in parallel for `needle_ascii`, setting bit 7 (`0x80`) in each matching lane.
+            fn swar_match_ascii_mask(word: i64, needle_ascii: i64 in 0..=127) -> i64 {
+                xored := word ^ (needle_ascii * 72340172838076673)
+                return (xored -% 72340172838076673) & ((-1 ^ xored) & (-9187201950435737472))
+            }
+
+            /// Counts how many of the 8 bytes in `word` equal `needle_ascii` (`0..=8`) in 6 branchless ALU ops (zero loops).
+            fn swar_count_matches_word(word: i64, needle_ascii: i64 in 0..=127) -> i64 {
+                mask := swar_match_ascii_mask(word, needle_ascii)
+                lanes01 := (mask >> 7) & 72340172838076673
+                summed := lanes01 *% 72340172838076673
+                return (summed >> 56) & 15
+            }
+
+            /// Parses 4 little-endian ASCII decimal digits (`"1234"`) into an integer `0..=9999` with zero branches.
+            fn swar_parse_4digits_le(d0: i64 in 48..=57, d1: i64 in 48..=57, d2: i64 in 48..=57, d3: i64 in 48..=57) -> i64
+                ensures {
+                    result.now == (d0 - 48) * 1000 + (d1 - 48) * 100 + (d2 - 48) * 10 + (d3 - 48)
+                        && result.now >= 0
+                        && result.now <= 9999
+                }
+            {
+                return (d0 - 48) * 1000 + (d1 - 48) * 100 + (d2 - 48) * 10 + (d3 - 48)
+            }
+
+            /// Scans a linear `~Arena` of 64-bit packed text/NDJSON words at 8 bytes per iteration, counting occurrences of `needle_ascii`.
+            fn ndjson_scan_arena_words(inout words: ~Arena, needle_ascii: i64 in 0..=127) -> i64 {
+                n := arena_len(words)
+                pat := needle_ascii * 72340172838076673
+                mut total := 0
+                for i in 0..n {
+                    xored := arena_get(words, i) ^ pat
+                    mask := (xored -% 72340172838076673) & ((-1 ^ xored) & (-9187201950435737472))
+                    lanes01 := (mask >> 7) & 72340172838076673
+                    total += ((lanes01 *% 72340172838076673) >> 56) & 15
+                }
+                return total
+            }
             "#,
         ),
         "std.arrow" => Some(
@@ -1302,6 +1477,93 @@ pub fn builtin_std_module(path: &[String]) -> Option<&'static str> {
                     return 0
                 }
                 return (used * 100) / cap
+            }
+            /// Packs a zero-GC generational memory handle `(gen << 32) | slot` with positive generation epoch.
+            @total
+            fn gen_pack(slot: i64 in 0..=1048575, gen: i64 in 1..=1048575) -> i64
+                ensures { result.now >= 4294967296 }
+            {
+                return gen * 4294967296 + slot
+            }
+            /// Extracts the slot index from a packed generational handle.
+            fn gen_slot(h: i64) -> i64 {
+                return h & 2147483647
+            }
+            /// Extracts the generation epoch from a packed generational handle.
+            fn gen_epoch(h: i64) -> i64 {
+                return (h >> 32) & 2147483647
+            }
+            /// Validates in O(1) whether `handle_gen` matches the slot's current `live_gen` (`1` = valid, `0` = stale/freed).
+            fn gen_is_alive(handle_gen: i64 in 1..=1048575, live_gen: i64 in 1..=1048576) -> i64
+                ensures {
+                    result.now >= 0
+                        && result.now <= 1
+                        && ((handle_gen == live_gen && result.now == 1)
+                            || (handle_gen != live_gen && result.now == 0))
+                }
+            {
+                if handle_gen == live_gen {
+                    return 1
+                }
+                return 0
+            }
+            /// Retires a generational slot by monotonically bumping `live_gen + 1`, invalidating all pre-existing handles without GC.
+            @total
+            fn gen_retire_epoch(live_gen: i64 in 1..=1048575) -> i64
+                ensures { result.now == live_gen + 1 && result.now > live_gen }
+            {
+                return live_gen + 1
+            }
+            /// Initializes `slots` generational entries `[gen=1, val=0]` inside a zero-GC linear `~Arena`.
+            fn gen_pool_init(inout pool: ~Arena, slots: i64) {
+                for _i in 0..slots {
+                    arena_push(inout pool, 1)
+                    arena_push(inout pool, 0)
+                }
+            }
+            /// Reads `h` from generational `pool`, returning `fallback` if the slot was retired (zero ABA use-after-free).
+            fn gen_pool_read(inout pool: ~Arena, h: i64, fallback: i64) -> i64 {
+                slot := h & 2147483647
+                g := (h >> 32) & 2147483647
+                base := slot * 2
+                if base + 1 >= arena_len(pool) {
+                    return fallback
+                }
+                if arena_get(pool, base) != g {
+                    return fallback
+                }
+                return arena_get(pool, base + 1)
+            }
+            /// Writes `val` through `h` iff its generation still matches `pool`; returns `1` on success, `0` if stale.
+            fn gen_pool_write(inout pool: ~Arena, h: i64, val: i64) -> i64 {
+                slot := h & 2147483647
+                g := (h >> 32) & 2147483647
+                base := slot * 2
+                if base + 1 >= arena_len(pool) {
+                    return 0
+                }
+                if arena_get(pool, base) != g {
+                    return 0
+                }
+                arena_set(inout pool, base + 1, val)
+                return 1
+            }
+            /// Frees `h` by bumping its slot generation in `pool`; returns the new generation or `0` on double-free.
+            fn gen_pool_free(inout pool: ~Arena, h: i64) -> i64 {
+                slot := h & 2147483647
+                g := (h >> 32) & 2147483647
+                base := slot * 2
+                if base + 1 >= arena_len(pool) {
+                    return 0
+                }
+                live := arena_get(pool, base)
+                if live != g {
+                    return 0
+                }
+                next_g := live + 1
+                arena_set(inout pool, base, next_g)
+                arena_set(inout pool, base + 1, 0)
+                return next_g
             }
             "#,
         ),
@@ -1913,6 +2175,21 @@ pub fn builtin_std_module(path: &[String]) -> Option<&'static str> {
                 }
                 return -1
             }
+
+            /// DO-278A AL-1 / DO-178C CPDLC & redundant AFDX uplink retry fence: prevents delayed VHF/Satcom retried clearances (`msg_id <= last_applied_id`) or standby packets during a tactical voice/RA override from overwriting active flight level.
+            @profile(do278a_al1)
+            fn cpdlc_uplink_fenced_accept(
+                msg_id: i64 in 0..=1000000,
+                last_applied_id: i64 in 0..=1000000,
+                tactical_override_active: bool,
+            ) -> bool
+                ensures |ok| (ok == ((!tactical_override_active) && msg_id > last_applied_id))
+            {
+                if tactical_override_active {
+                    return false
+                }
+                return msg_id > last_applied_id
+            }
             "#,
         ),
         "std.launch" => Some(
@@ -1995,6 +2272,22 @@ pub fn builtin_std_module(path: &[String]) -> Option<&'static str> {
                 }
                 return raw
             }
+
+            /// CCSDS 232.1-B-2 COP-1 FARM-1 deep-space telecommand retry & lockout gate: accepts Type-AD frame iff `!lockout && !wait_flag && frame_seq == expected_vr`, preventing duplicate thruster burn or stage-sep pyro fire on DSN uplink retransmission.
+            @profile(ecss_cat_b)
+            fn ccsds_farm1_accept(
+                frame_seq: i64 in 0..=255,
+                expected_vr: i64 in 0..=255,
+                lockout: bool,
+                wait_flag: bool,
+            ) -> bool
+                ensures |ok| (ok == ((!lockout) && (!wait_flag) && frame_seq == expected_vr))
+            {
+                if lockout || wait_flag {
+                    return false
+                }
+                return frame_seq == expected_vr
+            }
             "#,
         ),
         "std.rail" => Some(
@@ -2049,6 +2342,31 @@ pub fn builtin_std_module(path: &[String]) -> Option<&'static str> {
                 flank_protected: bool,
             ) -> bool {
                 return (!track_occupied) && point_locked && (!conflicting_route_active) && flank_protected
+            }
+
+            /// EN 50128 SIL-4 ERTMS/ETCS Euroradio Radio Block Centre (RBC) Movement Authority retry & handover fence: latched emergency brake forces `0 cm`, and any stale/retried GSM-R/FRMCS packet (`msg_ts <= last_ts`) preserves `cur_ma_cm` without re-extending authority.
+            @profile(en50128_sil4)
+            fn etcs_ma_fenced_limit_cm(
+                cur_ma_cm: i64 in 0..=10000000,
+                retry_ma_cm: i64 in 0..=10000000,
+                msg_ts: i64 in 0..=1000000000,
+                last_ts: i64 in 0..=1000000000,
+                ebrake_latched: bool,
+            ) -> i64
+                ensures |ma| (
+                    ma >= 0
+                    && ma <= 10000000
+                    && ((!ebrake_latched) || ma == 0)
+                    && ((ebrake_latched || msg_ts > last_ts) || ma == cur_ma_cm)
+                )
+            {
+                if ebrake_latched {
+                    return 0
+                }
+                if msg_ts <= last_ts {
+                    return cur_ma_cm
+                }
+                return retry_ma_cm
             }
             "#,
         ),
@@ -2130,6 +2448,31 @@ pub fn builtin_std_module(path: &[String]) -> Option<&'static str> {
                     return rem_hr
                 }
                 return capped_single
+            }
+
+            /// IEC 62304 Class C PCA / wireless infusion bolus retry & refractory lockout gate: duplicate packet retransmission or button bounce (`cmd_seq <= last_seq` or `elapsed_since_bolus_s < lockout_s`) delivers exactly `0 uL`.
+            @profile(iec62304_c)
+            fn bolus_retry_safe_ul(
+                requested_ul: i64 in 0..=50000,
+                cmd_seq: i64 in 0..=10000000,
+                last_seq: i64 in 0..=10000000,
+                elapsed_since_bolus_s: i64 in 0..=86400,
+                lockout_s: i64 in 1..=86400,
+                single_bolus_max_ul: i64 in 0..=20000,
+            ) -> i64
+                ensures |b| (
+                    b >= 0
+                    && b <= single_bolus_max_ul
+                    && ((cmd_seq > last_seq && elapsed_since_bolus_s >= lockout_s) || b == 0)
+                )
+            {
+                if cmd_seq <= last_seq || elapsed_since_bolus_s < lockout_s {
+                    return 0
+                }
+                if requested_ul > single_bolus_max_ul {
+                    return single_bolus_max_ul
+                }
+                return requested_ul
             }
             "#,
         ),

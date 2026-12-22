@@ -25,18 +25,28 @@ pub struct OptStats {
 
 pub fn optimize_module(module: &mut IrModule) -> OptStats {
     let mut total = OptStats::default();
-    // Pass 0: First optimize each function so pure leaf helpers shrink before inlining.
+    // Pass 0: First optimize each function to fixpoint (up to 3 rounds) so immutable slot
+    // constants, bitwise algebraic identities, and dead loop-local stores collapse before unrolling.
     for f in &mut module.functions {
-        let s = optimize_fn(f);
-        total.folded_constants += s.folded_constants;
-        total.algebraic_rewrites += s.algebraic_rewrites;
-        total.cse_eliminated += s.cse_eliminated;
-        total.forwarded_loads += s.forwarded_loads;
-        total.dead_stores_eliminated += s.dead_stores_eliminated;
-        total.folded_branches += s.folded_branches;
-        total.threaded_jumps += s.threaded_jumps;
-        total.licm_hoisted += s.licm_hoisted;
-        total.eliminated_dead_ops += s.eliminated_dead_ops;
+        for _ in 0..3 {
+            let s = optimize_fn(f);
+            total.folded_constants += s.folded_constants;
+            total.algebraic_rewrites += s.algebraic_rewrites;
+            total.cse_eliminated += s.cse_eliminated;
+            total.forwarded_loads += s.forwarded_loads;
+            total.dead_stores_eliminated += s.dead_stores_eliminated;
+            total.folded_branches += s.folded_branches;
+            total.threaded_jumps += s.threaded_jumps;
+            total.licm_hoisted += s.licm_hoisted;
+            total.eliminated_dead_ops += s.eliminated_dead_ops;
+            if s.folded_constants == 0
+                && s.algebraic_rewrites == 0
+                && s.forwarded_loads == 0
+                && s.dead_stores_eliminated == 0
+            {
+                break;
+            }
+        }
     }
 
     // Pass 1: Bottom-up inlining of pure leaf DAGs (up to 3 levels) + small multi-block helpers
@@ -910,7 +920,7 @@ fn unroll_4x_loops(f: &mut IrFunction) -> usize {
             }
 
             let body_insts = &f.blocks[body_idx].insts;
-            if body_insts.len() < 2 || body_insts.len() > 20 {
+            if body_insts.len() < 2 || body_insts.len() > 48 {
                 continue;
             }
             let body_last = f.ops[*body_insts.last().unwrap() as usize];
@@ -2856,6 +2866,55 @@ pub fn optimize_fn(f: &mut IrFunction) -> OptStats {
         v
     };
 
+    // Pass 1a: Whole-function forwarding for single-assignment entry-block (`bb0`) immutable slots.
+    // Any local slot written once in `bb0` (never written in `bb1..` and never passed `inout`)
+    // dominates all blocks, allowing loop headers/bodies to see hoisted constants & params directly!
+    if !f.blocks.is_empty() {
+        let mut store_counts: BTreeMap<u32, usize> = BTreeMap::new();
+        let mut bb0_store_val: BTreeMap<u32, (usize, ValueId)> = BTreeMap::new();
+        let mut inout_mutated: BTreeSet<u32> = BTreeSet::new();
+        for (pi, (_, _, is_inout)) in f.params.iter().enumerate() {
+            if *is_inout {
+                inout_mutated.insert(pi as u32);
+            }
+        }
+        for (bi, bb) in f.blocks.iter().enumerate() {
+            for (ii, &vid) in bb.insts.iter().enumerate() {
+                let op = f.ops[vid as usize];
+                if op.opcode == OpCode::Move && op.flags == 0 {
+                    *store_counts.entry(op.a).or_insert(0) += 1;
+                    if bi == 0 {
+                        bb0_store_val.insert(op.a, (ii, op.b));
+                    }
+                } else if matches!(op.opcode, OpCode::Call | OpCode::EffectCall) {
+                    for &(_, s) in &f.calls[op.a as usize].inout_slots {
+                        inout_mutated.insert(s);
+                    }
+                }
+            }
+        }
+        for (bi, bb) in f.blocks.iter().enumerate() {
+            for (ii, &vid) in bb.insts.iter().enumerate() {
+                let op = f.ops[vid as usize];
+                if op.opcode == OpCode::Move
+                    && op.flags == 1
+                    && store_counts.get(&op.a) == Some(&1)
+                    && !inout_mutated.contains(&op.a)
+                {
+                    if let Some(&(st_ii, val_vid)) = bb0_store_val.get(&op.a) {
+                        if bi > 0 || ii > st_ii {
+                            alias_of[vid as usize] = resolve(val_vid, &alias_of);
+                            stats.forwarded_loads += 1;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    let mut known_zero: Vec<u64> = vec![0; f.ops.len()];
+    let mut pending_bitor_inserts: Vec<(ValueId, ValueId)> = Vec::new();
+
     for vid in 0..f.ops.len() {
         let mut op = f.ops[vid];
         match op.opcode {
@@ -2997,6 +3056,21 @@ pub fn optimize_fn(f: &mut IrFunction) -> OptStats {
         } else if op.ty == IrType::I64 {
             let ca = const_i64_of(f, op.a);
             let cb = const_i64_of(f, op.b);
+            if op.opcode == OpCode::Neg {
+                if let Some(va) = ca {
+                    let pidx = f.int_pool.len() as u32;
+                    f.int_pool.push(va.wrapping_neg());
+                    f.ops[vid] = IrOp {
+                        opcode: OpCode::ConstInt,
+                        ty: IrType::I64,
+                        flags: 0,
+                        a: pidx,
+                        b: 0,
+                    };
+                    stats.folded_constants += 1;
+                    continue;
+                }
+            }
             if let (Some(va), Some(vb)) = (ca, cb) {
                 let folded = match op.opcode {
                     OpCode::Add => Some(va.wrapping_add(vb)),
@@ -3243,9 +3317,69 @@ pub fn optimize_fn(f: &mut IrFunction) -> OptStats {
                     alias_of[vid] = op.a;
                     stats.algebraic_rewrites += 1;
                 } else if let Some(mask) = cb {
-                    // `(x ^ C1) & mask` / `(x | C1) & mask` -> `x & mask` when `(C1 & mask) == 0`
+                    // 1. Known-zero-bits identities:
+                    //    - `x & mask == x` if every 0-bit of `mask` is already known zero in `x`
+                    //    - `(-1 ^ x) & mask == mask` if every 1-bit of `mask` is known zero in `x`
+                    // 2. Shift-mask absorption: `((u & M1) >> sh) & M2 -> (u >> sh) & M2`
+                    // 3. `(x ^ C1) & mask` / `(x | C1) & mask` -> `x & mask` when `(C1 & mask) == 0`
+                    let kz_a = known_zero.get(op.a as usize).copied().unwrap_or(0);
                     let lhs = f.ops[op.a as usize];
-                    if matches!(lhs.opcode, OpCode::BitXor | OpCode::BitOr) {
+                    let neg_inner = if lhs.opcode == OpCode::BitXor
+                        && const_i64_of(f, lhs.a) == Some(-1)
+                    {
+                        Some(resolve(lhs.b, &alias_of))
+                    } else if lhs.opcode == OpCode::BitXor && const_i64_of(f, lhs.b) == Some(-1) {
+                        Some(resolve(lhs.a, &alias_of))
+                    } else {
+                        None
+                    };
+                    if ((!(mask as u64)) & !kz_a) == 0 {
+                        alias_of[vid] = op.a;
+                        stats.algebraic_rewrites += 1;
+                    } else if let Some(x) = neg_inner.filter(|&x| {
+                        let kzx = known_zero.get(x as usize).copied().unwrap_or(0);
+                        ((mask as u64) & !kzx) == 0
+                    }) {
+                        let _ = x;
+                        alias_of[vid] = op.b;
+                        stats.algebraic_rewrites += 1;
+                    } else if lhs.opcode == OpCode::Shr {
+                        let sh_src = resolve(lhs.a, &alias_of);
+                        if let (Some(sh), true) = (
+                            const_i64_of(f, lhs.b).filter(|&s| (1..64).contains(&s)),
+                            f.ops[sh_src as usize].opcode == OpCode::BitAnd,
+                        ) {
+                            let inner_and = f.ops[sh_src as usize];
+                            let (u_vid, m1_opt) = if let Some(c1) = const_i64_of(f, inner_and.b) {
+                                (resolve(inner_and.a, &alias_of), Some(c1))
+                            } else if let Some(c1) = const_i64_of(f, inner_and.a) {
+                                (resolve(inner_and.b, &alias_of), Some(c1))
+                            } else {
+                                (sh_src, None)
+                            };
+                            if let Some(c1) = m1_opt {
+                                let sh_u = sh as u32;
+                                let m2_u = mask as u64;
+                                let m1_u = c1 as u64;
+                                let sign_safe = (m2_u >> (64 - sh_u)) == 0 || (m1_u >> 63) == 1;
+                                if sign_safe && ((m2_u << sh_u) & !m1_u) == 0 {
+                                    let new_shr = f.ops.len() as ValueId;
+                                    f.ops.push(IrOp {
+                                        opcode: OpCode::Shr,
+                                        ty: IrType::I64,
+                                        flags: 0,
+                                        a: u_vid,
+                                        b: lhs.b,
+                                    });
+                                    alias_of.push(new_shr);
+                                    known_zero.push(0);
+                                    pending_bitor_inserts.push((vid as ValueId, new_shr));
+                                    f.ops[vid].a = new_shr;
+                                    stats.algebraic_rewrites += 1;
+                                }
+                            }
+                        }
+                    } else if matches!(lhs.opcode, OpCode::BitXor | OpCode::BitOr) {
                         if const_i64_of(f, lhs.b).is_some_and(|c1| (c1 & mask) == 0) {
                             f.ops[vid].a = lhs.a;
                             stats.algebraic_rewrites += 1;
@@ -3253,6 +3387,28 @@ pub fn optimize_fn(f: &mut IrFunction) -> OptStats {
                             f.ops[vid].a = lhs.b;
                             stats.algebraic_rewrites += 1;
                         }
+                    }
+                } else if let Some(mask) = ca {
+                    let kz_b = known_zero.get(op.b as usize).copied().unwrap_or(0);
+                    let rhs = f.ops[op.b as usize];
+                    let neg_inner = if rhs.opcode == OpCode::BitXor
+                        && const_i64_of(f, rhs.a) == Some(-1)
+                    {
+                        Some(resolve(rhs.b, &alias_of))
+                    } else if rhs.opcode == OpCode::BitXor && const_i64_of(f, rhs.b) == Some(-1) {
+                        Some(resolve(rhs.a, &alias_of))
+                    } else {
+                        None
+                    };
+                    if ((!(mask as u64)) & !kz_b) == 0 {
+                        alias_of[vid] = op.b;
+                        stats.algebraic_rewrites += 1;
+                    } else if neg_inner.is_some_and(|x| {
+                        let kzx = known_zero.get(x as usize).copied().unwrap_or(0);
+                        ((mask as u64) & !kzx) == 0
+                    }) {
+                        alias_of[vid] = op.a;
+                        stats.algebraic_rewrites += 1;
                     }
                 }
             } else if op.opcode == OpCode::BitOr {
@@ -3262,6 +3418,47 @@ pub fn optimize_fn(f: &mut IrFunction) -> OptStats {
                 } else if ca == Some(0) {
                     alias_of[vid] = op.b;
                     stats.algebraic_rewrites += 1;
+                } else {
+                    // Distributive factoring: `(ua & M) | (ub & M) -> (ua | ub) & M`
+                    let la = f.ops[op.a as usize];
+                    let lb = f.ops[op.b as usize];
+                    if la.opcode == OpCode::BitAnd && lb.opcode == OpCode::BitAnd {
+                        let ma = const_i64_of(f, la.b)
+                            .map(|c| (resolve(la.a, &alias_of), la.b, c))
+                            .or_else(|| {
+                                const_i64_of(f, la.a).map(|c| (resolve(la.b, &alias_of), la.a, c))
+                            });
+                        let mb = const_i64_of(f, lb.b)
+                            .map(|c| (resolve(lb.a, &alias_of), c))
+                            .or_else(|| {
+                                const_i64_of(f, lb.a).map(|c| (resolve(lb.b, &alias_of), c))
+                            });
+                        if let (Some((ua, m_vid, c1)), Some((ub, c2))) = (ma, mb) {
+                            if c1 == c2 {
+                                let or_vid = f.ops.len() as ValueId;
+                                f.ops.push(IrOp {
+                                    opcode: OpCode::BitOr,
+                                    ty: IrType::I64,
+                                    flags: 0,
+                                    a: ua,
+                                    b: ub,
+                                });
+                                alias_of.push(or_vid);
+                                let kza = known_zero.get(ua as usize).copied().unwrap_or(0);
+                                let kzb = known_zero.get(ub as usize).copied().unwrap_or(0);
+                                known_zero.push(kza & kzb);
+                                pending_bitor_inserts.push((vid as ValueId, or_vid));
+                                f.ops[vid] = IrOp {
+                                    opcode: OpCode::BitAnd,
+                                    ty: IrType::I64,
+                                    flags: 0,
+                                    a: or_vid,
+                                    b: m_vid,
+                                };
+                                stats.algebraic_rewrites += 1;
+                            }
+                        }
+                    }
                 }
             } else if op.opcode == OpCode::BitXor {
                 if cb == Some(0) {
@@ -3385,6 +3582,32 @@ pub fn optimize_fn(f: &mut IrFunction) -> OptStats {
                     }
                 }
                 _ => {}
+            }
+        }
+        // Maintain sound forward `known_zero` bitmask for `vid` (following aliases).
+        let rvid = resolve(vid as ValueId, &alias_of) as usize;
+        if rvid != vid && rvid < known_zero.len() {
+            known_zero[vid] = known_zero[rvid];
+        } else {
+            let cur = f.ops[vid];
+            if cur.ty == IrType::I64 {
+                let kza = known_zero.get(cur.a as usize).copied().unwrap_or(0);
+                let kzb = known_zero.get(cur.b as usize).copied().unwrap_or(0);
+                known_zero[vid] = match cur.opcode {
+                    OpCode::ConstInt => !(f.int_pool[cur.a as usize] as u64),
+                    OpCode::BitAnd => kza | kzb,
+                    OpCode::BitOr | OpCode::BitXor => kza & kzb,
+                    _ => 0,
+                };
+            }
+        }
+    }
+    if !pending_bitor_inserts.is_empty() {
+        for bb in &mut f.blocks {
+            for &(before_vid, new_vid) in &pending_bitor_inserts {
+                if let Some(pos) = bb.insts.iter().position(|&v| v == before_vid) {
+                    bb.insts.insert(pos, new_vid);
+                }
             }
         }
     }
@@ -4154,11 +4377,12 @@ pub fn optimize_fn(f: &mut IrFunction) -> OptStats {
         }
     }
 
-    // Pass 3.5: Unused-Slot Dead-Store Elimination (DSE)
-    // Any local slot never loaded by a reachable un-forwarded `Move(flags=1)` and never mutated
-    // via `inout_slots` does not need its `Move(flags=0)` stores seeded as DCE roots.
+    // Pass 3.5: Demand-Driven Unused-Slot Dead-Store Elimination (DSE)
+    // Only mark a local slot `s` live when an actually-live `Move(flags=1, a=s)` load is reached
+    // from observable roots (or `s` is an `inout` parameter / `Call.inout_slots` argument).
+    // This eliminates dead `reload_slots` loads AND loop-local temporary slot stores in one pass!
     let mut used_slots: BTreeSet<u32> = BTreeSet::new();
-    // Writes to `inout` parameters are observable by the caller on function return.
+    let mut stores_by_slot: BTreeMap<u32, Vec<ValueId>> = BTreeMap::new();
     for (pi, (_, _, is_inout)) in f.params.iter().enumerate() {
         if *is_inout {
             used_slots.insert(pi as u32);
@@ -4170,8 +4394,8 @@ pub fn optimize_fn(f: &mut IrFunction) -> OptStats {
         }
         for &vid in &bb.insts {
             let op = f.ops[vid as usize];
-            if op.opcode == OpCode::Move && op.flags == 1 && alias_of[vid as usize] == vid {
-                used_slots.insert(op.a);
+            if op.opcode == OpCode::Move && op.flags == 0 {
+                stores_by_slot.entry(op.a).or_default().push(vid);
             } else if matches!(op.opcode, OpCode::Call | OpCode::EffectCall) {
                 for &(_, slot) in &f.calls[op.a as usize].inout_slots {
                     used_slots.insert(slot);
@@ -4183,20 +4407,13 @@ pub fn optimize_fn(f: &mut IrFunction) -> OptStats {
     let mut live: BTreeSet<ValueId> = BTreeSet::new();
     let mut worklist: Vec<ValueId> = Vec::new();
 
-    // Seed roots: terminators, calls, live slot writes, parameters in reachable blocks
-    // (For unreachable blocks, keep only their terminator so all CFG blocks remain well-formed for GPU/CPU emitters.)
     for (bi, bb) in f.blocks.iter().enumerate() {
         let is_reachable = reachable_bbs.contains(&bi);
         for &vid in &bb.insts {
             let op = f.ops[vid as usize];
             let is_root = if is_reachable {
                 if op.opcode == OpCode::Move && op.flags == 0 {
-                    if used_slots.contains(&op.a) {
-                        true
-                    } else {
-                        stats.dead_stores_eliminated += 1;
-                        false
-                    }
+                    used_slots.contains(&op.a)
                 } else {
                     matches!(
                         op.opcode,
@@ -4222,6 +4439,15 @@ pub fn optimize_fn(f: &mut IrFunction) -> OptStats {
 
     while let Some(vid) = worklist.pop() {
         let op = f.ops[vid as usize];
+        if op.opcode == OpCode::Move && op.flags == 1 && used_slots.insert(op.a) {
+            if let Some(sts) = stores_by_slot.get(&op.a) {
+                for &st_vid in sts {
+                    if live.insert(st_vid) {
+                        worklist.push(st_vid);
+                    }
+                }
+            }
+        }
         let mut mark = |dep: ValueId| {
             if (dep as usize) < f.ops.len() && live.insert(dep) {
                 worklist.push(dep);
@@ -4294,8 +4520,16 @@ pub fn optimize_fn(f: &mut IrFunction) -> OptStats {
         }
     }
 
-    for bb in &mut f.blocks {
+    for (bi, bb) in f.blocks.iter_mut().enumerate() {
         let before = bb.insts.len();
+        if reachable_bbs.contains(&bi) {
+            for &vid in &bb.insts {
+                let op = f.ops[vid as usize];
+                if op.opcode == OpCode::Move && op.flags == 0 && !live.contains(&vid) {
+                    stats.dead_stores_eliminated += 1;
+                }
+            }
+        }
         bb.insts.retain(|vid| live.contains(vid));
         stats.eliminated_dead_ops += before - bb.insts.len();
     }

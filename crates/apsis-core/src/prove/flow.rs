@@ -124,6 +124,18 @@ impl<'a> Flow<'a> {
                 ) {
                     return out;
                 }
+                if matches!(name.as_str(), "forall" | "exists") && args.len() == 3 {
+                    out.extend(self.expr(&args[0].expr, env, pc));
+                    out.extend(self.expr(&args[1].expr, env, pc));
+                    if let Expr::Closure { params, body, .. } = &args[2].expr {
+                        let mut sub_env = env.clone();
+                        for p in params {
+                            sub_env.insert(p.clone(), BTreeSet::new());
+                        }
+                        out.extend(self.expr(body, &mut sub_env, pc));
+                    }
+                    return out;
+                }
                 out = self.call(&name, args, env, pc);
             }
             Expr::MethodCall { receiver, args, .. } => {

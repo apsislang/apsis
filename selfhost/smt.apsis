@@ -452,6 +452,95 @@ fn smt_decompose_linear(inout ctx: ~Arena, expr: i64, scale: i64, binder_h: i64,
     return 0
 }
 
+// Substitutes `EXPR_IDENT(target_h)` with `repl_e` inside an AST expression tree for bounded quantifier & recursive `decreases` instantiation.
+fn smt_subst_ident_expr(inout ctx: ~Arena, expr: i64, target_h: i64, repl_e: i64) -> i64 {
+    if expr <= 0 { return expr }
+    tag := ast_tag(inout ctx, expr)
+    if tag == EXPR_IDENT {
+        if ast_a(inout ctx, expr) == target_h {
+            return repl_e
+        }
+        return expr
+    }
+    if tag == EXPR_UNARY {
+        sub := smt_subst_ident_expr(inout ctx, ast_b(inout ctx, expr), target_h, repl_e)
+        return ast_new(inout ctx, EXPR_UNARY, ast_a(inout ctx, expr), sub, ast_c(inout ctx, expr))
+    }
+    if tag == EXPR_BINARY {
+        b := ast_b(inout ctx, expr)
+        nl := smt_subst_ident_expr(inout ctx, b >> 24, target_h, repl_e)
+        nr := smt_subst_ident_expr(inout ctx, b & 0xFFFFFF, target_h, repl_e)
+        return ast_new(inout ctx, EXPR_BINARY, ast_a(inout ctx, expr), (nl << 24) | nr, ast_c(inout ctx, expr))
+    }
+    if tag == EXPR_INDEX {
+        nb := smt_subst_ident_expr(inout ctx, ast_a(inout ctx, expr), target_h, repl_e)
+        b := ast_b(inout ctx, expr)
+        ni0 := smt_subst_ident_expr(inout ctx, b >> 24, target_h, repl_e)
+        mut ni1: i64 = 0
+        if (b & 0xFFFFFF) != 0 {
+            ni1 = smt_subst_ident_expr(inout ctx, b & 0xFFFFFF, target_h, repl_e)
+        }
+        return ast_new(inout ctx, EXPR_INDEX, nb, (ni0 << 24) | ni1, ast_c(inout ctx, expr))
+    }
+    if tag == EXPR_FIELD {
+        nb := smt_subst_ident_expr(inout ctx, ast_a(inout ctx, expr), target_h, repl_e)
+        return ast_new(inout ctx, EXPR_FIELD, nb, ast_b(inout ctx, expr), ast_c(inout ctx, expr))
+    }
+    if tag == EXPR_CALL {
+        packed := ast_b(inout ctx, expr)
+        als := packed >> 16
+        acnt := packed & 0xFFFF
+        nls := list_alloc(inout ctx, acnt)
+        mut i: i64 = 0
+        while i < acnt {
+            raw := list_get(inout ctx, als + i)
+            ae := raw & 0xFFFFFFFFFFFF
+            nae := smt_subst_ident_expr(inout ctx, ae, target_h, repl_e)
+            list_set(inout ctx, nls + i, ((raw >> 48) << 48) | nae)
+            i += 1
+        }
+        return ast_new(inout ctx, EXPR_CALL, ast_a(inout ctx, expr), (nls << 16) | acnt, ast_c(inout ctx, expr))
+    }
+    return expr
+}
+
+// Resolves `(lo_val, hi_ub)` for bounded `forall(lo, hi, |i| P)` / `exists(lo, hi, |i| P)` (returns `-1` if unbounded > 16).
+fn smt_quant_range(inout ctx: ~Arena, lo_e: i64, hi_e: i64, binder_h: i64, inout bounds_out: ~Arena) -> i64 {
+    mut lo_v: i64 = 0
+    if ast_tag(inout ctx, lo_e) == EXPR_INT {
+        lo_v = ast_a(inout ctx, lo_e)
+    } else {
+        ln := smt_term_node(inout ctx, lo_e, binder_h)
+        if ln <= 0 { return -1 }
+        omega_cc_close(inout ctx)
+        lb := dbm_get(inout ctx, ln, 0)
+        if lb <= SMT_NEG_INF / 2 { return -1 }
+        lo_v = lb
+    }
+    mut hi_v: i64 = 0
+    mut hi_exact: i64 = 0
+    if ast_tag(inout ctx, hi_e) == EXPR_INT {
+        hi_v = ast_a(inout ctx, hi_e)
+        hi_exact = 1
+    } else {
+        hn := smt_term_node(inout ctx, hi_e, binder_h)
+        if hn <= 0 { return -1 }
+        omega_cc_close(inout ctx)
+        neg_ub := dbm_get(inout ctx, 0, hn)
+        pos_lb := dbm_get(inout ctx, hn, 0)
+        if neg_ub <= SMT_NEG_INF / 2 { return -1 }
+        hi_v = -neg_ub
+        if pos_lb == hi_v { hi_exact = 1 }
+    }
+    if hi_v < lo_v || (hi_v - lo_v) > 16 {
+        return -1
+    }
+    arena_set(inout bounds_out, 0, lo_v)
+    arena_set(inout bounds_out, 1, hi_v)
+    arena_set(inout bounds_out, 2, hi_exact)
+    return 1
+}
+
 // Asserts a boolean predicate (`polarity == 1` for true, `0` for false) into the `omega`/`cc` DBM!
 fn smt_assume_pred(inout ctx: ~Arena, pred: i64, polarity: i64, binder_h: i64) {
     if pred <= 0 { return }
@@ -479,6 +568,28 @@ fn smt_assume_pred(inout ctx: ~Arena, pred: i64, polarity: i64, binder_h: i64) {
             ch = ast_b(inout ctx, pred)
             als = ast_c(inout ctx, pred) >> 16
             acnt = ast_c(inout ctx, pred) & 0xFFFF
+        }
+        if ((ch == H_FORALL && polarity == 1) || (ch == H_EXISTS && polarity == 0)) && acnt == 3 {
+            lo_e := list_get(inout ctx, als) & 0xFFFFFFFFFFFF
+            hi_e := list_get(inout ctx, als + 1) & 0xFFFFFFFFFFFF
+            cl_e := list_get(inout ctx, als + 2) & 0xFFFFFFFFFFFF
+            if ast_tag(inout ctx, cl_e) == EXPR_CLOSURE && (ast_a(inout ctx, cl_e) & 0xFFFF) >= 1 {
+                mut q_b := arena_new(4); defer arena_free(take q_b)
+                arena_push(inout q_b, 0); arena_push(inout q_b, 0); arena_push(inout q_b, 0)
+                if smt_quant_range(inout ctx, lo_e, hi_e, binder_h, inout q_b) == 1 && arena_get(q_b, 2) == 1 {
+                    qh := list_get(inout ctx, ast_a(inout ctx, cl_e) >> 16)
+                    qbody := ast_b(inout ctx, cl_e)
+                    mut k := arena_get(q_b, 0)
+                    hi_lim := arena_get(q_b, 1)
+                    while k < hi_lim {
+                        ke := ast_new(inout ctx, EXPR_INT, k, 0, TY_I64)
+                        inst := smt_subst_ident_expr(inout ctx, qbody, qh, ke)
+                        smt_assume_pred(inout ctx, inst, polarity, binder_h)
+                        k += 1
+                    }
+                }
+            }
+            return
         }
         if ch == H_ISAT && acnt == 3 && polarity == 1 {
             xs_n := smt_term_node(inout ctx, list_get(inout ctx, als) & 0xFFFFFFFFFFFF, binder_h)
@@ -655,6 +766,50 @@ fn smt_check_goal(inout ctx: ~Arena, goal: i64, binder_h: i64) -> i64 {
             ch = ast_b(inout ctx, goal)
             als = ast_c(inout ctx, goal) >> 16
             acnt = ast_c(inout ctx, goal) & 0xFFFF
+        }
+        if (ch == H_FORALL || ch == H_EXISTS) && acnt == 3 {
+            lo_e := list_get(inout ctx, als) & 0xFFFFFFFFFFFF
+            hi_e := list_get(inout ctx, als + 1) & 0xFFFFFFFFFFFF
+            cl_e := list_get(inout ctx, als + 2) & 0xFFFFFFFFFFFF
+            if ast_tag(inout ctx, cl_e) == EXPR_CLOSURE && (ast_a(inout ctx, cl_e) & 0xFFFF) >= 1 {
+                mut q_b := arena_new(4); defer arena_free(take q_b)
+                arena_push(inout q_b, 0); arena_push(inout q_b, 0); arena_push(inout q_b, 0)
+                if smt_quant_range(inout ctx, lo_e, hi_e, binder_h, inout q_b) == 1 {
+                    qh := list_get(inout ctx, ast_a(inout ctx, cl_e) >> 16)
+                    qbody := ast_b(inout ctx, cl_e)
+                    lo_v := arena_get(q_b, 0)
+                    hi_v := arena_get(q_b, 1)
+                    hi_ex := arena_get(q_b, 2)
+                    if ch == H_FORALL {
+                        mut all_ok: i64 = 1
+                        mut k := lo_v
+                        while k < hi_v {
+                            ke := ast_new(inout ctx, EXPR_INT, k, 0, TY_I64)
+                            inst := smt_subst_ident_expr(inout ctx, qbody, qh, ke)
+                            sub_r := smt_check_goal(inout ctx, inst, binder_h)
+                            if sub_r == -1 && hi_ex == 1 { return -1 }
+                            if sub_r != 1 { all_ok = 0 }
+                            k += 1
+                        }
+                        if all_ok == 1 { return 1 }
+                        return 0
+                    } else {
+                        mut all_false: i64 = 1
+                        mut k := lo_v
+                        while k < hi_v {
+                            ke := ast_new(inout ctx, EXPR_INT, k, 0, TY_I64)
+                            inst := smt_subst_ident_expr(inout ctx, qbody, qh, ke)
+                            sub_r := smt_check_goal(inout ctx, inst, binder_h)
+                            if sub_r == 1 && (hi_ex == 1 || k == lo_v) { return 1 }
+                            if sub_r != -1 { all_false = 0 }
+                            k += 1
+                        }
+                        if all_false == 1 && hi_ex == 1 { return -1 }
+                        return 0
+                    }
+                }
+            }
+            return 0
         }
         if ch == H_ISAT && acnt == 3 {
             xs_n := smt_term_node(inout ctx, list_get(inout ctx, als) & 0xFFFFFFFFFFFF, binder_h)
@@ -1060,6 +1215,30 @@ fn smt_check_expr_aorte(inout ctx: ~Arena, expr: i64, is_total: i64) {
             els := ens_p >> 16
             ecnt := ens_p & 0xFFFF
 
+            // Recursive function `decreases <expr>` termination verification (`E0512`)!
+            if fidx == arena_get(ctx, CTX_CUR_FN) {
+                fn_decr := arena_get(ctx, BASE_FN_DECR + fidx)
+                if fn_decr != 0 && acnt == pcnt {
+                    zero_e := ast_new(inout ctx, EXPR_INT, 0, 0, TY_I64)
+                    ge0_d := ast_new(inout ctx, EXPR_BINARY, TOK_GE, (fn_decr << 24) | zero_e, TY_BOOL)
+                    if smt_check_goal(inout ctx, ge0_d, 0) != 1 {
+                        ctx_emit_diag(inout ctx, 512) // E0512 recursive decreases measure not proven >= 0
+                    }
+                    mut sub_decr := fn_decr
+                    mut dpi: i64 = 0
+                    while dpi < pcnt {
+                        dph := list_get(inout ctx, pls + dpi * 3)
+                        dae := list_get(inout ctx, als + dpi) & 0xFFFFFFFFFFFF
+                        sub_decr = smt_subst_ident_expr(inout ctx, sub_decr, dph, dae)
+                        dpi += 1
+                    }
+                    lt_d := ast_new(inout ctx, EXPR_BINARY, TOK_LT, (sub_decr << 24) | fn_decr, TY_BOOL)
+                    if smt_check_goal(inout ctx, lt_d, 0) != 1 {
+                        ctx_emit_diag(inout ctx, 512) // E0512 recursive call fails to strictly decrease measure!
+                    }
+                }
+            }
+
             if rcnt > 0 && acnt == pcnt {
                 mut snap := arena_new(1700)
                 defer arena_free(take snap)
@@ -1185,7 +1364,11 @@ fn smt_verify_return_ensures(inout ctx: ~Arena, fn_idx: i64, ret_expr: i64, is_t
     mut ei: i64 = 0
     while ei < ecnt {
         bh := list_get(inout ctx, els + ei * 2)
-        ee := list_get(inout ctx, els + ei * 2 + 1)
+        mut ee := list_get(inout ctx, els + ei * 2 + 1)
+        if ret_expr != 0 && bh != 0 {
+            ee = smt_subst_ident_expr(inout ctx, ee, bh, ret_expr)
+            ee = smt_subst_ident_expr(inout ctx, ee, H_RESULT, ret_expr)
+        }
         verd := smt_check_goal(inout ctx, ee, bh)
         if verd == -1 || (is_total == 1 && verd != 1) || verd == 0 {
             ctx_emit_diag(inout ctx, 501) // E0501 `ensures` postcondition failed!
@@ -1502,6 +1685,7 @@ fn verify_module_smt(inout ctx: ~Arena) -> i64 {
     saved_list_cnt := arena_get(ctx, CTX_LIST_CNT)
     mut fi: i64 = 0
     while fi < fn_cnt {
+        arena_set(inout ctx, CTX_CUR_FN, fi)
         arena_set(inout ctx, CTX_AST_CNT, saved_ast_cnt)
         arena_set(inout ctx, CTX_LIST_CNT, saved_list_cnt)
         fbase := BASE_FN + fi * 10
@@ -1539,11 +1723,13 @@ fn verify_module_smt(inout ctx: ~Arena) -> i64 {
         }
 
         mut is_tot: i64 = 0
-        if (flags & ATTR_TOTAL) != 0 { is_tot = 1 }
+        if (flags & (ATTR_TOTAL | ATTR_VERIFIED)) != 0 || arena_get(ctx, BASE_FN_DECR + fi) != 0 {
+            is_tot = 1
+        }
         mut split_b: i64 = 0
         if ecnt > 0 || is_tot == 1 { split_b = 6 }
 
-        if arena_get(ctx, CTX_SMT_UNSAT) == 0 && (flags & ATTR_LEMMA) == 0 {
+        if arena_get(ctx, CTX_SMT_UNSAT) == 0 && ((flags & ATTR_LEMMA) == 0 || arena_get(ctx, BASE_FN_DECR + fi) != 0) {
             _ := smt_verify_stmts_range(
                 inout ctx,
                 fi,

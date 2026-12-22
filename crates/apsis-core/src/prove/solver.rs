@@ -358,6 +358,106 @@ impl<'a> Solver<'a> {
                 return Theory::Unsat(tb.steps);
             }
         }
+        // O(n) fast-path Farkas certificate synthesis:
+        // 1. Conflicting single-variable bounds (e.g. `x >= 5` and `x <= 3`).
+        // 2. Direct opposite multi-variable inequalities (`T + k1 >= 0` and `-T + k2 >= 0` with `k1 + k2 < 0`).
+        {
+            let mut unit_lo: HashMap<Var, (i128, BoundRef)> = HashMap::new();
+            let mut unit_hi: HashMap<Var, (i128, BoundRef)> = HashMap::new();
+            for (i, f) in lits.iter().enumerate() {
+                if f.lin.terms.len() == 1 {
+                    let (v, c) = f.lin.terms[0];
+                    let k = f.lin.k;
+                    if c == 1 {
+                        let b = -k;
+                        if unit_lo.get(&v).is_none_or(|(cur, _)| b > *cur) {
+                            unit_lo.insert(v, (b, BoundRef::Direct(i)));
+                        }
+                        if f.eq && unit_hi.get(&v).is_none_or(|(cur, _)| b < *cur) {
+                            unit_hi.insert(v, (b, BoundRef::Negate(i)));
+                        }
+                    } else if c == -1 {
+                        let b = k;
+                        if unit_hi.get(&v).is_none_or(|(cur, _)| b < *cur) {
+                            unit_hi.insert(v, (b, BoundRef::Direct(i)));
+                        }
+                        if f.eq && unit_lo.get(&v).is_none_or(|(cur, _)| b > *cur) {
+                            unit_lo.insert(v, (b, BoundRef::Negate(i)));
+                        }
+                    }
+                    if let (Some(&(lo_v, lo_ref)), Some(&(hi_v, hi_ref))) =
+                        (unit_lo.get(&v), unit_hi.get(&v))
+                    {
+                        if lo_v > hi_v {
+                            if let (Some(li), Some(hi_idx)) =
+                                (tb.get_bound_fact(lo_ref), tb.get_bound_fact(hi_ref))
+                            {
+                                if let Some(sum) = tb.facts[li].lin.add(&tb.facts[hi_idx].lin) {
+                                    tb.derive(
+                                        Step::Comb(vec![(li, 1), (hi_idx, 1)]),
+                                        Fact::ge(sum),
+                                    );
+                                    let final_idx = tb.facts.len() - 1;
+                                    return Theory::Unsat(prune(tb.n_lits, &tb.steps, final_idx));
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            for i in 0..n {
+                if lits[i].lin.terms.len() < 2 {
+                    continue;
+                }
+                for j in (i + 1)..n {
+                    if lits[i].lin.terms.len() != lits[j].lin.terms.len() {
+                        continue;
+                    }
+                    let same = lits[i]
+                        .lin
+                        .terms
+                        .iter()
+                        .zip(&lits[j].lin.terms)
+                        .all(|(&(v1, c1), &(v2, c2))| v1 == v2 && c1 == c2);
+                    let opp =
+                        !same
+                            && lits[i].lin.terms.iter().zip(&lits[j].lin.terms).all(
+                                |(&(v1, c1), &(v2, c2))| v1 == v2 && c1.checked_neg() == Some(c2),
+                            );
+                    if opp {
+                        if let Some(ksum) = lits[i].lin.k.checked_add(lits[j].lin.k) {
+                            if ksum < 0 || ((lits[i].eq && lits[j].eq) && ksum != 0) {
+                                let both_eq = lits[i].eq && lits[j].eq;
+                                tb.derive(
+                                    Step::Comb(vec![(i, 1), (j, 1)]),
+                                    Fact {
+                                        eq: both_eq,
+                                        lin: Lin::constant(ksum),
+                                    },
+                                );
+                                return Theory::Unsat(tb.steps);
+                            }
+                        }
+                    } else if same && (lits[i].eq || lits[j].eq) {
+                        // e.g. `T + k1 == 0` and `T + k2 >= 0` (negate eq so `-T - k1 + T + k2 = k2 - k1 < 0`)
+                        let (eq_idx, other_idx) = if lits[i].eq { (i, j) } else { (j, i) };
+                        if let Some(kdiff) = lits[other_idx].lin.k.checked_sub(lits[eq_idx].lin.k) {
+                            let both_eq = lits[other_idx].eq;
+                            if kdiff < 0 || (both_eq && kdiff != 0) {
+                                tb.derive(
+                                    Step::Comb(vec![(eq_idx, -1), (other_idx, 1)]),
+                                    Fact {
+                                        eq: both_eq,
+                                        lin: Lin::constant(kdiff),
+                                    },
+                                );
+                                return Theory::Unsat(tb.steps);
+                            }
+                        }
+                    }
+                }
+            }
+        }
         // McCormick envelopes for products whose result variable is constrained.
         let mut used = BTreeSet::new();
         for l in lits {

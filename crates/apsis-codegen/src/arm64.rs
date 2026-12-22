@@ -5,6 +5,101 @@
 use apsis_ir::{BlockId, IrFunction, IrModule, IrType, OpCode, ValueId};
 use std::collections::BTreeMap;
 
+/// Encodes a 64-bit integer into ARMv8-A `(N << 22) | (immr << 16) | (imms << 10)` bitmask
+/// immediate format for `AND`/`ORR`/`EOR`/`ANDS` (`sf = 1`), covering all 2-, 4-, 8-, 16-, 32-,
+/// and 64-bit repeating rotated contiguous 1-bit patterns (e.g. `0x0101010101010101`, `0x8080808080808080`).
+pub(crate) fn encode_arm64_logical_imm(val: u64) -> Option<u32> {
+    if val == 0 || val == u64::MAX {
+        return None;
+    }
+    let mut size = 64u32;
+    for s in [2u32, 4, 8, 16, 32] {
+        let emask = (1u64 << s) - 1;
+        let elem = val & emask;
+        let mut rep = 0u64;
+        let mut sh = 0u32;
+        while sh < 64 {
+            rep |= elem << sh;
+            sh += s;
+        }
+        if rep == val {
+            size = s;
+            break;
+        }
+    }
+    let emask = if size == 64 {
+        u64::MAX
+    } else {
+        (1u64 << size) - 1
+    };
+    let elem = val & emask;
+    let ones = elem.count_ones();
+    if ones == 0 || ones >= size {
+        return None;
+    }
+    let base = (1u64 << ones) - 1;
+    for r in 0..size {
+        let rot = if r == 0 {
+            base
+        } else {
+            ((base >> r) | (base << (size - r))) & emask
+        };
+        if rot == elem {
+            let s = ones - 1;
+            let (n, imms) = if size == 64 {
+                (1u32, s)
+            } else {
+                let prefix = (!((size * 2) - 1)) & 0x3F;
+                (0u32, prefix | s)
+            };
+            return Some((n << 22) | (r << 16) | (imms << 10));
+        }
+    }
+    None
+}
+
+/// Inverse of [`encode_arm64_logical_imm`] (`DecodeBitMasks` for 64-bit `sf = 1`).
+pub(crate) fn decode_arm64_logical_imm(n: u32, immr: u32, imms: u32) -> Option<u64> {
+    let combined = ((n & 1) << 6) | ((!imms) & 0x3F);
+    if combined == 0 {
+        return None;
+    }
+    let len = 31 - combined.leading_zeros();
+    if len < 1 {
+        return None;
+    }
+    let size = 1u32 << len;
+    let levels = size - 1;
+    let s = imms & levels;
+    if s == levels {
+        return None;
+    }
+    let r = immr & levels;
+    let ones = s + 1;
+    let emask = if size == 64 {
+        u64::MAX
+    } else {
+        (1u64 << size) - 1
+    };
+    let base = if ones == 64 {
+        u64::MAX
+    } else {
+        (1u64 << ones) - 1
+    };
+    let rot = if r == 0 {
+        base
+    } else {
+        ((base >> r) | (base << (size - r))) & emask
+    };
+    let mut out = 0u64;
+    let mut sh = 0u32;
+    while sh < 64 {
+        out |= rot << sh;
+        sh += size;
+    }
+    Some(out)
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Arm64Abi {
     Macos {
@@ -411,6 +506,7 @@ fn compile_fn_arm64(
         (ValueId, OpCode, ValueId, ValueId, ValueId, ValueId),
     > = BTreeMap::new();
     let mut ubfx_fusion: BTreeMap<ValueId, (ValueId, u32, u32)> = BTreeMap::new();
+    let mut bic_fusion: BTreeMap<ValueId, (ValueId, ValueId)> = BTreeMap::new();
     let mut shifted_logic_fusion: BTreeMap<ValueId, (ValueId, ValueId, u32, u32)> = BTreeMap::new();
     let mut tst_fusion: BTreeMap<ValueId, (ValueId, u32, u32)> = BTreeMap::new();
     #[derive(Clone, Copy)]
@@ -426,7 +522,13 @@ fn compile_fn_arm64(
             let v1 = win[1];
             let op0 = f.ops[v0 as usize];
             let op1 = f.ops[v1 as usize];
-            if op0.opcode == OpCode::Mul
+            let v0_already_fused = madd_fusion.contains_key(&v0)
+                || fmadd_fusion.contains_key(&v0)
+                || ubfx_fusion.contains_key(&v0)
+                || bic_fusion.contains_key(&v0)
+                || shifted_logic_fusion.contains_key(&v0);
+            if !v0_already_fused
+                && op0.opcode == OpCode::Mul
                 && op0.ty != IrType::F64
                 && op1.opcode == OpCode::Add
                 && op1.ty != IrType::F64
@@ -436,7 +538,8 @@ fn compile_fn_arm64(
                 let acc = if op1.a == v0 { op1.b } else { op1.a };
                 madd_fusion.insert(v1, (op0.a, op0.b, acc));
                 skip_insts.insert(v0);
-            } else if op0.opcode == OpCode::Mul
+            } else if !v0_already_fused
+                && op0.opcode == OpCode::Mul
                 && op0.ty == IrType::F64
                 && op1.opcode == OpCode::Add
                 && op1.ty == IrType::F64
@@ -446,7 +549,8 @@ fn compile_fn_arm64(
                 let acc = if op1.a == v0 { op1.b } else { op1.a };
                 fmadd_fusion.insert(v1, (op0.a, op0.b, acc));
                 skip_insts.insert(v0);
-            } else if op0.opcode == OpCode::Shr
+            } else if !v0_already_fused
+                && op0.opcode == OpCode::Shr
                 && op1.opcode == OpCode::BitAnd
                 && use_counts[v0 as usize] == 1
                 && (op1.a == v0 || op1.b == v0)
@@ -460,7 +564,23 @@ fn compile_fn_arm64(
                         }
                     }
                 }
-            } else if matches!(op0.opcode, OpCode::Shr | OpCode::Shl)
+            } else if !v0_already_fused
+                && op0.opcode == OpCode::BitXor
+                && op1.opcode == OpCode::BitAnd
+                && use_counts[v0 as usize] == 1
+                && (op1.a == v0 || op1.b == v0)
+                && (const_i64(op0.a) == Some(-1) || const_i64(op0.b) == Some(-1))
+            {
+                let neg_x = if const_i64(op0.a) == Some(-1) {
+                    op0.b
+                } else {
+                    op0.a
+                };
+                let other = if op1.a == v0 { op1.b } else { op1.a };
+                bic_fusion.insert(v1, (other, neg_x));
+                skip_insts.insert(v0);
+            } else if !v0_already_fused
+                && matches!(op0.opcode, OpCode::Shr | OpCode::Shl)
                 && matches!(op1.opcode, OpCode::BitXor | OpCode::BitOr | OpCode::BitAnd)
                 && use_counts[v0 as usize] == 1
                 && (op1.a == v0 || op1.b == v0)
@@ -564,6 +684,8 @@ fn compile_fn_arm64(
                     if and_op.opcode == OpCode::BitAnd
                         && use_counts[cmp_op.a as usize] == 1
                         && !direct_slot_dst.contains_key(&cmp_op.a)
+                        && !bic_fusion.contains_key(&cmp_op.a)
+                        && !shifted_logic_fusion.contains_key(&cmp_op.a)
                     {
                         if let Some(&(src, s, w)) = ubfx_fusion.get(&cmp_op.a) {
                             tst_fusion.insert(cmp_vid, (src, s, w));
@@ -592,13 +714,17 @@ fn compile_fn_arm64(
                     if const_i64(idx_v).is_none() {
                         let idx_op = f.ops[idx_v as usize];
                         let base_live_at = |bv: ValueId| -> bool {
-                            (ii > 0 && bb.insts[ii - 1] == idx_v)
-                                || (bv as usize) < use_blocks.len()
-                                    && use_blocks[bv as usize]
-                                        .iter()
-                                        .any(|&(ub, uii)| ub != bi || uii >= ii)
+                            !skip_insts.contains(&bv)
+                                && ((ii > 0 && bb.insts[ii - 1] == idx_v)
+                                    || (bv as usize) < use_blocks.len()
+                                        && use_blocks[bv as usize]
+                                            .iter()
+                                            .any(|&(ub, uii)| ub != bi || uii >= ii))
                         };
-                        if idx_op.opcode == OpCode::Add && idx_op.ty != IrType::F64 {
+                        if idx_op.opcode == OpCode::Add
+                            && idx_op.ty != IrType::F64
+                            && !madd_fusion.contains_key(&idx_v)
+                        {
                             if let Some(k) = const_i64(idx_op.b).filter(|v| (1..=4095).contains(v))
                             {
                                 if base_live_at(idx_op.a) {
@@ -1458,6 +1584,16 @@ fn compile_fn_arm64(
                                 | (u32::from(rn & 0x1F) << 5)
                                 | u32::from(rd & 0x1F),
                         );
+                    } else if let Some(&(lhs_v, neg_v)) = bic_fusion.get(&vid) {
+                        let rn = reg_of_val(words, lhs_v, 9);
+                        let rm = reg_of_val(words, neg_v, 10);
+                        // BIC Xd, Xn, Xm (`Xn & ~Xm`)
+                        words.push(
+                            0x8A20_0000
+                                | (u32::from(rm & 0x1F) << 16)
+                                | (u32::from(rn & 0x1F) << 5)
+                                | u32::from(rd & 0x1F),
+                        );
                     } else if let Some(&(unsh_v, sh_v, sh_kind, s)) = shifted_logic_fusion.get(&vid)
                     {
                         let rn = reg_of_val(words, unsh_v, 9);
@@ -1474,25 +1610,41 @@ fn compile_fn_arm64(
                                 | (u32::from(rn & 0x1F) << 5)
                                 | u32::from(rd & 0x1F),
                         );
-                    } else if op.opcode == OpCode::BitAnd && imm_b.and_then(low_mask_bits).is_some()
+                    } else if matches!(op.opcode, OpCode::BitAnd | OpCode::BitOr | OpCode::BitXor)
+                        && rd < 31
+                        && imm_b
+                            .and_then(|v| encode_arm64_logical_imm(v as u64))
+                            .is_some()
                     {
-                        let k = imm_b.and_then(low_mask_bits).unwrap();
+                        let n_immr_imms = imm_b
+                            .and_then(|v| encode_arm64_logical_imm(v as u64))
+                            .unwrap();
                         let rn = reg_of_val(words, op.a, 9);
+                        let base = match op.opcode {
+                            OpCode::BitAnd => 0x9200_0000,
+                            OpCode::BitOr => 0xB200_0000,
+                            _ => 0xD200_0000,
+                        };
                         words.push(
-                            0x9240_0000
-                                | (((k - 1) & 0x3F) << 10)
-                                | (u32::from(rn & 0x1F) << 5)
-                                | u32::from(rd & 0x1F),
+                            base | n_immr_imms | (u32::from(rn & 0x1F) << 5) | u32::from(rd & 0x1F),
                         );
-                    } else if op.opcode == OpCode::BitAnd && imm_a.and_then(low_mask_bits).is_some()
+                    } else if matches!(op.opcode, OpCode::BitAnd | OpCode::BitOr | OpCode::BitXor)
+                        && rd < 31
+                        && imm_a
+                            .and_then(|v| encode_arm64_logical_imm(v as u64))
+                            .is_some()
                     {
-                        let k = imm_a.and_then(low_mask_bits).unwrap();
+                        let n_immr_imms = imm_a
+                            .and_then(|v| encode_arm64_logical_imm(v as u64))
+                            .unwrap();
                         let rn = reg_of_val(words, op.b, 9);
+                        let base = match op.opcode {
+                            OpCode::BitAnd => 0x9200_0000,
+                            OpCode::BitOr => 0xB200_0000,
+                            _ => 0xD200_0000,
+                        };
                         words.push(
-                            0x9240_0000
-                                | (((k - 1) & 0x3F) << 10)
-                                | (u32::from(rn & 0x1F) << 5)
-                                | u32::from(rd & 0x1F),
+                            base | n_immr_imms | (u32::from(rn & 0x1F) << 5) | u32::from(rd & 0x1F),
                         );
                     } else if op.opcode == OpCode::Shr
                         && imm_b.is_some_and(|s| (1..=63).contains(&s))

@@ -696,6 +696,30 @@ fn eval_expr(expr: &Expr, env: &BTreeMap<String, f64>) -> Option<f64> {
                         eval_expr(&args[0].expr, env)?.max(eval_expr(&args[1].expr, env)?),
                     );
                 }
+                if matches!(name.as_str(), "forall" | "exists") && args.len() == 3 {
+                    let lo = eval_expr(&args[0].expr, env)? as i64;
+                    let hi = eval_expr(&args[1].expr, env)? as i64;
+                    if hi - lo > 256 {
+                        return None;
+                    }
+                    if let Expr::Closure { params, body, .. } = &args[2].expr {
+                        if let Some(var) = params.first() {
+                            let is_all = name == "forall";
+                            let mut sub_env = env.clone();
+                            for i in lo..hi {
+                                sub_env.insert(var.clone(), i as f64);
+                                let ok = eval_expr(body, &sub_env)? > 0.5;
+                                if is_all && !ok {
+                                    return Some(0.0);
+                                }
+                                if !is_all && ok {
+                                    return Some(1.0);
+                                }
+                            }
+                            return Some(if is_all { 1.0 } else { 0.0 });
+                        }
+                    }
+                }
             }
             None
         }

@@ -85,6 +85,8 @@ const ATTR_PERCEIVE: i64 = 1024
 const ATTR_ISR: i64 = 2048
 const ATTR_SHARD: i64 = 4096
 const ATTR_CRYSTALLIZE: i64 = 8192
+const ATTR_VERIFIED: i64 = 16384
+const ATTR_EFT_NO_FLOAT: i64 = 32768
 
 // --- 4-Word AST Node Tags (`BASE_AST + id * 4`: `tag, a, b, c`) ---
 const AST_NONE: i64 = 0
@@ -2272,6 +2274,23 @@ fn clear_pending_stage3_attrs(inout ctx: ~Arena) {
     arena_set(inout ctx, CTX_PEND_CRYSTAL_MIN, 0)
     arena_set(inout ctx, CTX_PEND_PERCEIVE_SPAN, 0)
     arena_set(inout ctx, CTX_PEND_ISR_IRQ, 0)
+    arena_set(inout ctx, CTX_PEND_MULTIMETHOD, 0)
+}
+
+fn mm_dispatch_type_key(inout ctx: ~Arena, raw_ty: i64) -> i64 {
+    mut t := raw_ty
+    if t > 0 && arena_get(ctx, BASE_TY + t * 4) == TYK_REFINE {
+        t = arena_get(ctx, BASE_TY + t * 4 + 1)
+    }
+    tk := arena_get(ctx, BASE_TY + t * 4)
+    ta := arena_get(ctx, BASE_TY + t * 4 + 1)
+    if (tk == TYK_STRUCT || tk == TYK_ENUM) && ta >= 0 {
+        return arena_get(ctx, BASE_STRUCT + ta * 4)
+    }
+    if tk == TYK_DISTINCT || tk == TYK_LINEAR {
+        return ta
+    }
+    return 100000 + tk * 256 + ta
 }
 
 fn parse_signed_attr_int(inout ctx: ~Arena, inout toks: ~Arena) -> i64 {
@@ -2307,6 +2326,10 @@ fn parse_attr_one(inout ctx: ~Arena, inout src: ~Arena, inout toks: ~Arena, inou
     } else if ah == H_CRYSTALLIZE {
         flags = flags | ATTR_CRYSTALLIZE
         if arena_get(ctx, CTX_PEND_CRYSTAL_MIN) == 0 { arena_set(inout ctx, CTX_PEND_CRYSTAL_MIN, 64) }
+    } else if ah == H_VERIFIED || ah == H_IDEMPOTENT {
+        flags = flags | ATTR_VERIFIED
+    } else if ah == H_MULTIMETHOD {
+        arena_set(inout ctx, CTX_PEND_MULTIMETHOD, 1)
     }
 
     if p_eat(inout ctx, inout toks, TOK_LPAREN) {
@@ -2325,14 +2348,18 @@ fn parse_attr_one(inout ctx: ~Arena, inout src: ~Arena, inout toks: ~Arena, inou
             if ptk == TOK_LPAREN { d += 1; p_bump(inout ctx) }
             else if ptk == TOK_RPAREN { d -= 1; p_bump(inout ctx) }
             else if ah == H_PROFILE && is_ident_like_tok(ptk) {
-                // `freestanding` profile
                 ph := p_val(inout ctx, inout toks)
-                // "freestanding" starts with 'f','r','e','e'
                 sp := p_span(inout ctx, inout toks)
                 if span_len(sp) == 12 && arena_get(src, span_off(sp)) == 102 && arena_get(src, span_off(sp) + 1) == 114 {
                     flags = flags | ATTR_FREESTANDING
+                } else if ph == H_ENTERPRISE_EFT {
+                    flags = flags | ATTR_EFT_NO_FLOAT | ATTR_FREESTANDING
+                } else if ph == H_DO178C_A || ph == H_DO278A_AL1 || ph == H_ECSS_CAT_B
+                    || ph == H_NASA_CLASS_A || ph == H_EN50128_SIL4 || ph == H_IEC62304_C
+                    || ph == H_ISO26262_D || ph == H_IEC61508_SIL4
+                {
+                    flags = flags | ATTR_FREESTANDING
                 }
-                _ := ph
                 p_bump(inout ctx)
             } else if ah == H_ENVELOPE && is_ident_like_tok(ptk) {
                 // Check `max_stack: N_B`
@@ -2514,6 +2541,7 @@ fn parse_fn_decl(
         while p_peek(inout ctx, inout toks) != TOK_LBRACE
             && p_peek(inout ctx, inout toks) != TOK_REQUIRES
             && p_peek(inout ctx, inout toks) != TOK_ENSURES
+            && p_peek(inout ctx, inout toks) != TOK_DECREASES
             && p_peek(inout ctx, inout toks) != TOK_EOF
         {
             p_bump(inout ctx)
@@ -2524,8 +2552,12 @@ fn parse_fn_decl(
     defer arena_free(take reqs)
     mut enss := arena_new(16)
     defer arena_free(take enss)
+    mut fn_decr_e: i64 = 0
 
-    while p_peek(inout ctx, inout toks) == TOK_REQUIRES || p_peek(inout ctx, inout toks) == TOK_ENSURES {
+    while p_peek(inout ctx, inout toks) == TOK_REQUIRES
+        || p_peek(inout ctx, inout toks) == TOK_ENSURES
+        || p_peek(inout ctx, inout toks) == TOK_DECREASES
+    {
         ck := p_peek(inout ctx, inout toks)
         p_bump(inout ctx)
         mut braced: i64 = 0
@@ -2533,6 +2565,8 @@ fn parse_fn_decl(
         if ck == TOK_REQUIRES {
             re := parse_expr_prec(inout ctx, inout src, inout toks, 1, 0)
             arena_push(inout reqs, re)
+        } else if ck == TOK_DECREASES {
+            fn_decr_e = parse_expr_prec(inout ctx, inout src, inout toks, 1, 0)
         } else {
             mut binder_h := H_RESULT
             if p_eat(inout ctx, inout toks, TOK_PIPE) {
@@ -2587,6 +2621,19 @@ fn parse_fn_decl(
         ei += 1
     }
 
+    mut is_mm: i64 = 0
+    if arena_get(ctx, CTX_PEND_MULTIMETHOD) == 1 && impl_type_hash == 0 {
+        is_mm = 1
+        mut mh := raw_name_h
+        mut mpi: i64 = 0
+        while mpi < pcnt {
+            tk_i := mm_dispatch_type_key(inout ctx, arena_get(params, mpi * 3 + 1))
+            mh = ((mh ^ tk_i) * 16777619) & 9223372036854775807
+            mpi += 1
+        }
+        fn_h = mh
+    }
+
     fn_idx := arena_get(ctx, CTX_FN_CNT)
     if fn_idx < 1020 {
         arena_set(inout ctx, CTX_FN_CNT, fn_idx + 1)
@@ -2607,6 +2654,12 @@ fn parse_fn_decl(
         arena_set(inout ctx, s3base + 1, arena_get(ctx, CTX_PEND_SHARD_DP))
         arena_set(inout ctx, s3base + 2, arena_get(ctx, CTX_PEND_CRYSTAL_MIN))
         arena_set(inout ctx, s3base + 3, arena_get(ctx, CTX_PEND_PERCEIVE_SPAN))
+        arena_set(inout ctx, BASE_FN_DECR + fn_idx, fn_decr_e)
+        if is_mm == 1 {
+            arena_set(inout ctx, BASE_FN_RAW_NAME + fn_idx, raw_name_h)
+        } else {
+            arena_set(inout ctx, BASE_FN_RAW_NAME + fn_idx, 0)
+        }
 
         if (flags & ATTR_LEMMA) != 0 && ecnt > 0 {
             lcnt := arena_get(ctx, CTX_LEMMA_CNT)

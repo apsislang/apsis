@@ -512,18 +512,23 @@ fn lift_single_arm64_fn(
                     lines.push(format!("x{rd} = {a} {op} {b}"));
                 }
             }
-        } else if (w & 0x9F20_0000) == 0x8A00_0000 {
-            // AND / ORR / EOR reg
+        } else if (w & 0x9F00_0000) == 0x8A00_0000 {
+            // AND / BIC / ORR / ORN / EOR / EON reg
             let opc = (w >> 29) & 0x3;
+            let inv = ((w >> 21) & 1) == 1;
             let a = reg_read(rn, &mut used_regs);
             let b = reg_read(rm, &mut used_regs);
-            let (mnem, op) = match opc {
-                0 => ("and", "&"),
-                1 => ("orr", "|"),
-                2 => ("eor", "^"),
-                _ => ("and", "&"),
+            let (mnem, op) = match (opc, inv) {
+                (0, false) => ("and", "&"),
+                (0, true) => ("bic", "&"),
+                (1, false) => ("orr", "|"),
+                (1, true) => ("orn", "|"),
+                (2, false) => ("eor", "^"),
+                (2, true) => ("eon", "^"),
+                (_, false) => ("ands", "&"),
+                (_, true) => ("bics", "&"),
             };
-            if opc == 1 && rn == 31 {
+            if opc == 1 && !inv && rn == 31 {
                 asm = format!("mov x{rd}, {b}");
                 if rd < 31 {
                     used_regs.insert(rd);
@@ -533,23 +538,29 @@ fn lift_single_arm64_fn(
                 asm = format!("{mnem} x{rd}, {a}, {b}");
                 if rd < 31 {
                     used_regs.insert(rd);
-                    lines.push(format!("x{rd} = {a} {op} {b}"));
+                    let rhs = if inv { format!("(-1 ^ {b})") } else { b };
+                    lines.push(format!("x{rd} = {a} {op} {rhs}"));
                 }
             }
-        } else if (w & 0xFFC0_0000) == 0x9240_0000 {
-            // AND imm low mask
+        } else if (w & 0x9F80_0000) == 0x9200_0000 {
+            // AND / ORR / EOR / ANDS 64-bit logical bitmask immediate
+            let opc = (w >> 29) & 0x3;
+            let n_bit = (w >> 22) & 1;
+            let immr = (w >> 16) & 0x3F;
             let imms = (w >> 10) & 0x3F;
-            let k = imms + 1;
-            let mask = if k >= 64 {
-                -1i64
-            } else {
-                ((1u64 << k) - 1) as i64
+            let mask =
+                crate::arm64::decode_arm64_logical_imm(n_bit, immr, imms).unwrap_or(0) as i64;
+            let (mnem, op) = match opc {
+                0 => ("and", "&"),
+                1 => ("orr", "|"),
+                2 => ("eor", "^"),
+                _ => ("ands", "&"),
             };
             let a = reg_read(rn, &mut used_regs);
-            asm = format!("and x{rd}, {a}, #0x{:x}", mask as u64);
+            asm = format!("{mnem} x{rd}, {a}, #0x{:x}", mask as u64);
             if rd < 31 {
                 used_regs.insert(rd);
-                lines.push(format!("x{rd} = {a} & {mask}"));
+                lines.push(format!("x{rd} = {a} {op} ({mask})"));
             }
         } else if (w & 0xFFC0_0000) == 0xD340_0000 {
             // UBFM (LSR / LSL / UBFX)

@@ -387,6 +387,10 @@ fn check_expr(
     tag := ast_tag(inout ctx, expr)
 
     if tag == EXPR_INT || tag == EXPR_FLOAT || tag == EXPR_BOOL || tag == EXPR_CHAR || tag == EXPR_STR || tag == EXPR_DOLLAR {
+        if tag == EXPR_FLOAT {
+            arena_set(inout ctx, CTX_HAS_FLOATS, 1)
+            arena_set(inout ctx, CTX_FN_HAS_FLOATS, 1)
+        }
         return ast_c(inout ctx, expr)
     }
 
@@ -712,7 +716,7 @@ fn check_expr(
             if (sflags & 1) != 0 {
                 sty = ty_new(inout ctx, TYK_LINEAR, sh, 0, sidx + 1)
             }
-            ast_set_c(inout ctx, expr, sty)
+            // Note: keep `ast.c == spread_e` intact for `ir_lower_expr` struct-spread lowering!
             return sty
         }
         return expected_ty
@@ -936,12 +940,39 @@ fn check_expr(
         mut arg_tys := arena_new(16)
         defer arena_free(take arg_tys)
 
-        fidx := find_fn_idx(inout ctx, ch)
+        // Bounded first-order quantifiers `forall(lo, hi, |i| pred)` & `exists(lo, hi, |i| pred)`
+        if (ch == H_FORALL || ch == H_EXISTS) && acnt == 3 {
+            lo_e := list_get(inout ctx, als + 0) & 0xFFFFFFFFFFFF
+            hi_e := list_get(inout ctx, als + 1) & 0xFFFFFFFFFFFF
+            cl_e := list_get(inout ctx, als + 2) & 0xFFFFFFFFFFFF
+            _ := check_expr(inout ctx, inout src, lo_e, TY_I64, caller_eff, caller_flags, in_defer)
+            _ := check_expr(inout ctx, inout src, hi_e, TY_I64, caller_eff, caller_flags, in_defer)
+            if ast_tag(inout ctx, cl_e) == EXPR_CLOSURE {
+                saved_q := arena_get(ctx, CTX_LOCAL_CNT)
+                cp := ast_a(inout ctx, cl_e)
+                if (cp & 0xFFFF) >= 1 {
+                    _ := push_local(inout ctx, list_get(inout ctx, cp >> 16), TY_I64, 0, 99, 0)
+                }
+                bty := check_expr(inout ctx, inout src, ast_b(inout ctx, cl_e), TY_BOOL, caller_eff, caller_flags, in_defer)
+                check_type_assignable(inout ctx, TY_BOOL, bty)
+                arena_set(inout ctx, CTX_LOCAL_CNT, saved_q)
+            } else {
+                bty2 := check_expr(inout ctx, inout src, cl_e, TY_BOOL, caller_eff, caller_flags, in_defer)
+                check_type_assignable(inout ctx, TY_BOOL, bty2)
+            }
+            ast_set_c(inout ctx, expr, TY_BOOL)
+            return TY_BOOL
+        }
+
+        mut fidx := find_fn_idx(inout ctx, ch)
         mut cur_fn := arena_get(ctx, CTX_CUR_FN)
         if fidx >= 0 && fidx == cur_fn {
             arena_set(inout ctx, CTX_HAS_CYCLE, 1)
             if (caller_flags & ATTR_TOTAL) != 0 {
                 ctx_emit_diag(inout ctx, 432) // E0432 @total forbids recursion
+            }
+            if (caller_flags & ATTR_LEMMA) != 0 && arena_get(ctx, BASE_FN_DECR + cur_fn) == 0 {
+                ctx_emit_diag(inout ctx, 512) // E0512 circular @lemma requires `decreases` measure!
             }
         }
         _ := cur_fn
@@ -1099,11 +1130,13 @@ fn check_expr(
         }
         if ch == H_I64_TO_F64 || ch == H_MEASURE_Z_EXPECTATION {
             arena_set(inout ctx, CTX_HAS_FLOATS, 1)
+            arena_set(inout ctx, CTX_FN_HAS_FLOATS, 1)
             ast_set_c(inout ctx, expr, TY_F64)
             return TY_F64
         }
         if ch == H_F64_TO_I64 {
             arena_set(inout ctx, CTX_HAS_FLOATS, 1)
+            arena_set(inout ctx, CTX_FN_HAS_FLOATS, 1)
             ast_set_c(inout ctx, expr, TY_I64)
             return TY_I64
         }
@@ -1138,6 +1171,37 @@ fn check_expr(
             dty := ty_new(inout ctx, TYK_DISTINCT, ch, under, 0)
             ast_set_c(inout ctx, expr, dty)
             return dty
+        }
+
+        // Zero-vtable compile-time `@multimethod` multiple dispatch resolution!
+        if fidx < 0 {
+            mut has_mm_family: i64 = 0
+            total_fns := arena_get(ctx, CTX_FN_CNT)
+            mut mfi: i64 = 0
+            while mfi < total_fns {
+                if arena_get(ctx, BASE_FN_RAW_NAME + mfi) == ch {
+                    has_mm_family = 1
+                    break
+                }
+                mfi += 1
+            }
+            if has_mm_family == 1 {
+                mut mm_h := ch
+                mut mai: i64 = 0
+                while mai < acnt {
+                    tk_a := mm_dispatch_type_key(inout ctx, arena_get(arg_tys, mai))
+                    mm_h = ((mm_h ^ tk_a) * 16777619) & 9223372036854775807
+                    mai += 1
+                }
+                mm_idx := find_fn_idx(inout ctx, mm_h)
+                if mm_idx >= 0 {
+                    // Rewrite `EXPR_CALL` target directly to the resolved monomorphized overload!
+                    arena_set(inout ctx, BASE_AST + expr * 4 + 1, mm_h)
+                    fidx = mm_idx
+                } else {
+                    ctx_emit_diag(inout ctx, 215) // E0215 no matching @multimethod overload
+                }
+            }
         }
 
         if fidx >= 0 {
@@ -1511,8 +1575,12 @@ fn check_module_unifier(inout ctx: ~Arena, inout src: ~Arena) -> i64 {
     while fi < fn_cnt {
         arena_set(inout ctx, CTX_CUR_FN, fi)
         arena_set(inout ctx, CTX_LOCAL_CNT, 0)
+        arena_set(inout ctx, CTX_FN_HAS_FLOATS, 0)
         fbase := BASE_FN + fi * 10
         ret_ty := arena_get(ctx, fbase + 2)
+        if ty_kind(inout ctx, unwrap_refine_ty(inout ctx, ret_ty)) == TYK_FLOAT {
+            arena_set(inout ctx, CTX_FN_HAS_FLOATS, 1)
+        }
         pls := arena_get(ctx, fbase + 3)
         pcnt := arena_get(ctx, fbase + 4)
         eff_mask := arena_get(ctx, fbase + 5)
@@ -1570,6 +1638,9 @@ fn check_module_unifier(inout ctx: ~Arena, inout src: ~Arena) -> i64 {
         while pi < pcnt {
             ph := list_get(inout ctx, pls + pi * 3)
             pty := list_get(inout ctx, pls + pi * 3 + 1)
+            if ty_kind(inout ctx, unwrap_refine_ty(inout ctx, pty)) == TYK_FLOAT {
+                arena_set(inout ctx, CTX_FN_HAS_FLOATS, 1)
+            }
             pmode := list_get(inout ctx, pls + pi * 3 + 2) >> 48
             mut lfl: i64 = 0
             if pmode == MODE_INOUT { lfl = lfl | LOC_INOUT | LOC_MUT }
@@ -1582,7 +1653,15 @@ fn check_module_unifier(inout ctx: ~Arena, inout src: ~Arena) -> i64 {
             pi += 1
         }
 
+        fn_decr := arena_get(ctx, BASE_FN_DECR + fi)
+        if fn_decr != 0 {
+            _ := check_expr(inout ctx, inout src, fn_decr, TY_I64, 0, flags, 0)
+        }
+
         div := check_block_div(inout ctx, inout src, body, ret_ty, eff_mask, flags, 1, 0)
+        if (flags & ATTR_EFT_NO_FLOAT) != 0 && arena_get(ctx, CTX_FN_HAS_FLOATS) == 1 {
+            ctx_emit_diag(inout ctx, 433) // E0433 IEEE-754 floats forbidden under @profile(enterprise_eft)!
+        }
         if div == 0 {
             pop_scope_locals(inout ctx, 1, 1)
         } else {

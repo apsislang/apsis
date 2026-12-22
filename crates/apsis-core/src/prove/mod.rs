@@ -240,6 +240,101 @@ fn compute_fn_ca_hash(
     format!("ca:{}", &hex[..24])
 }
 
+fn fn_cache_path(dir: &std::path::Path, ca_hash: &str, limits: &Limits) -> PathBuf {
+    let tag = ca_hash.strip_prefix("ca:").unwrap_or(ca_hash);
+    dir.join(format!(
+        "fn_{tag}_{}_{}.fnproof",
+        limits.max_nodes, limits.max_fm_facts
+    ))
+}
+
+fn try_load_cached_fn_obs(
+    dir: &std::path::Path,
+    ca_hash: &str,
+    limits: &Limits,
+) -> Option<(Vec<ObResult>, Vec<String>)> {
+    let raw = std::fs::read_to_string(fn_cache_path(dir, ca_hash, limits)).ok()?;
+    let mut blocks = raw.split("\n===APSIS_FN_OB===\n");
+    let header = blocks.next()?;
+    if header != "apsis-fnproof-v1" {
+        return None;
+    }
+    let assump_raw = blocks.next()?;
+    let assumptions: Vec<String> = if assump_raw.is_empty() {
+        Vec::new()
+    } else {
+        assump_raw.lines().map(str::to_string).collect()
+    };
+    let mut obs = Vec::new();
+    for b in blocks {
+        if b.trim().is_empty() {
+            continue;
+        }
+        let mut parts = b.splitn(3, "\n---APSIS_PART---\n");
+        let meta = parts.next()?;
+        let vc = parts.next()?.to_string();
+        let proof = parts.next()?.to_string();
+        let mut mlines = meta.lines();
+        let code = mlines.next()?;
+        let line: usize = mlines.next()?.parse().ok()?;
+        let col: usize = mlines.next()?.parse().ok()?;
+        let desc = mlines.next()?.to_string();
+        let label = mlines.next().unwrap_or("");
+        let kind = CheckKind::from_code_or_name(code)
+            .into_iter()
+            .find(|k| label.is_empty() || k.label() == label)?;
+        // Every cached function obligation is re-verified by the independent proof kernel!
+        if kernel::check_certificate(&single_cert(&vc, &proof)).is_err() {
+            return None;
+        }
+        obs.push(ObResult {
+            kind,
+            span: Span::new(0, 0, line, col),
+            desc,
+            status: Status::Proved,
+            vc,
+            proof: Some(proof),
+            cached: true,
+        });
+    }
+    Some((obs, assumptions))
+}
+
+fn save_cached_fn_obs(
+    dir: &std::path::Path,
+    ca_hash: &str,
+    limits: &Limits,
+    obs: &[ObResult],
+    assumptions: &[String],
+) {
+    if !obs
+        .iter()
+        .all(|o| matches!(o.status, Status::Proved) && o.proof.is_some())
+    {
+        return;
+    }
+    let mut buf = String::from("apsis-fnproof-v1\n===APSIS_FN_OB===\n");
+    buf.push_str(&assumptions.join("\n"));
+    for o in obs {
+        let Some(proof) = &o.proof else {
+            return;
+        };
+        buf.push_str("\n===APSIS_FN_OB===\n");
+        buf.push_str(&format!(
+            "{}\n{}\n{}\n{}\n{}\n---APSIS_PART---\n{}\n---APSIS_PART---\n{}",
+            o.kind.code(),
+            o.span.line,
+            o.span.col,
+            o.desc.replace('\n', " "),
+            o.kind.label(),
+            o.vc,
+            proof
+        ));
+    }
+    let _ = std::fs::create_dir_all(dir);
+    let _ = std::fs::write(fn_cache_path(dir, ca_hash, limits), buf);
+}
+
 /// Runs the full deductive verification over a checked module.
 pub fn prove_module(module: &Module, opts: &ProveOptions) -> ProofReport {
     let ctx = ModCtx::new(module);
@@ -257,7 +352,21 @@ pub fn prove_module(module: &Module, opts: &ProveOptions) -> ProofReport {
     let mod_profiles = extract_profile_names(&module.attrs);
 
     let fns = collect_fns(module);
-    let mut all_vcs: Vec<(FnVcs, &FnDecl)> = Vec::new();
+    enum FnSlot<'a> {
+        Cached {
+            f: &'a FnDecl,
+            ca_hash: String,
+            callees: std::collections::BTreeSet<String>,
+            obs: Vec<ObResult>,
+            assumptions: Vec<String>,
+        },
+        Fresh {
+            vcs: FnVcs,
+            f: &'a FnDecl,
+            ca_hash: String,
+        },
+    }
+    let mut slots: Vec<FnSlot<'_>> = Vec::new();
     for (f, self_ty) in &fns {
         if let Some(only) = &opts.only {
             if &f.name != only {
@@ -276,86 +385,144 @@ pub fn prove_module(module: &Module, opts: &ProveOptions) -> ProofReport {
                 continue;
             }
         }
-        all_vcs.push((vcgen::generate(&ctx, f, self_ty.as_deref()), *f));
+        let ast_callees = vcgen::direct_user_callees(&ctx, f);
+        let ca_hash = compute_fn_ca_hash(&f.name, &ast_callees, &snap, &type_digest);
+        if let Some(dir) = &opts.cache_dir {
+            if let Some((obs, assumptions)) = try_load_cached_fn_obs(dir, &ca_hash, &opts.limits) {
+                slots.push(FnSlot::Cached {
+                    f,
+                    ca_hash,
+                    callees: ast_callees,
+                    obs,
+                    assumptions,
+                });
+                continue;
+            }
+        }
+        slots.push(FnSlot::Fresh {
+            vcs: vcgen::generate(&ctx, f, self_ty.as_deref()),
+            f,
+            ca_hash,
+        });
     }
-    // Build jobs.
+    // Build jobs for non-cached functions.
     let mut jobs = Vec::new();
-    for (fi, (vcs, _)) in all_vcs.iter().enumerate() {
-        for (oi, ob) in vcs.obligations.iter().enumerate() {
-            let mut formulas = ob.hyps.clone();
-            formulas.push(ob.goal.not());
-            jobs.push(Job {
-                fn_idx: fi,
-                ob_idx: oi,
-                vc: encode_vc(vcs, &ob.hyps, &ob.goal),
-                formulas,
-            });
+    for (fi, slot) in slots.iter().enumerate() {
+        if let FnSlot::Fresh { vcs, .. } = slot {
+            for (oi, ob) in vcs.obligations.iter().enumerate() {
+                let mut formulas = ob.hyps.clone();
+                formulas.push(ob.goal.not());
+                jobs.push(Job {
+                    fn_idx: fi,
+                    ob_idx: oi,
+                    vc: encode_vc(vcs, &ob.hyps, &ob.goal),
+                    formulas,
+                });
+            }
         }
     }
     type JobMap = BTreeMap<(usize, usize), (Status, Option<String>, bool)>;
     let results: Mutex<JobMap> = Mutex::new(BTreeMap::new());
     let next = AtomicUsize::new(0);
-    let threads = opts.threads.max(1).min(jobs.len().max(1));
-    std::thread::scope(|sc| {
-        for _ in 0..threads {
-            let worker = || loop {
-                let i = next.fetch_add(1, Ordering::Relaxed);
-                let Some(job) = jobs.get(i) else { break };
-                let (vcs, _) = &all_vcs[job.fn_idx];
+    if !jobs.is_empty() {
+        let threads = opts.threads.max(1).min(jobs.len().max(1));
+        if threads <= 1 || cfg!(target_arch = "wasm32") {
+            for job in &jobs {
+                let FnSlot::Fresh { vcs, .. } = &slots[job.fn_idx] else {
+                    continue;
+                };
                 let ob = &vcs.obligations[job.ob_idx];
                 let r = solve_job(job, vcs, ob.approx, opts);
                 if let Ok(mut g) = results.lock() {
                     g.insert((job.fn_idx, job.ob_idx), r);
                 }
-            };
-            let _ = std::thread::Builder::new()
-                .stack_size(256 << 20)
-                .spawn_scoped(sc, worker);
+            }
+        } else {
+            std::thread::scope(|sc| {
+                for _ in 0..threads {
+                    let worker = || loop {
+                        let i = next.fetch_add(1, Ordering::Relaxed);
+                        let Some(job) = jobs.get(i) else { break };
+                        let FnSlot::Fresh { vcs, .. } = &slots[job.fn_idx] else {
+                            continue;
+                        };
+                        let ob = &vcs.obligations[job.ob_idx];
+                        let r = solve_job(job, vcs, ob.approx, opts);
+                        if let Ok(mut g) = results.lock() {
+                            g.insert((job.fn_idx, job.ob_idx), r);
+                        }
+                    };
+                    let _ = std::thread::Builder::new()
+                        .stack_size(256 << 20)
+                        .spawn_scoped(sc, worker);
+                }
+            });
         }
-    });
+    }
     let results = results.into_inner().unwrap_or_default();
     let mut report = ProofReport {
         module_merkle_root: snap.root_hash.clone(),
         ..ProofReport::default()
     };
-    for (fi, (vcs, f)) in all_vcs.into_iter().enumerate() {
-        let just = justifications(f);
-        let mut obs = Vec::new();
-        for (oi, ob) in vcs.obligations.iter().enumerate() {
-            let (mut status, proof, cached) = results.get(&(fi, oi)).cloned().unwrap_or((
-                Status::Unknown("not run".into()),
-                None,
-                false,
-            ));
-            if cached {
-                report.cache_hits += 1;
+    for (fi, slot) in slots.into_iter().enumerate() {
+        let (f, ca_hash, obs, unsupported, assumptions, callees) = match slot {
+            FnSlot::Cached {
+                f,
+                ca_hash,
+                callees,
+                obs,
+                assumptions,
+            } => {
+                report.cache_hits += obs.len();
+                (f, ca_hash, obs, Vec::new(), assumptions, callees)
             }
-            if !matches!(status, Status::Proved) {
-                if let Some((_, reason)) = just.iter().find(|(ks, _)| ks.contains(&ob.kind)) {
-                    status = Status::Justified(reason.clone());
+            FnSlot::Fresh { vcs, f, ca_hash } => {
+                let just = justifications(f);
+                let mut obs = Vec::new();
+                for (oi, ob) in vcs.obligations.iter().enumerate() {
+                    let (mut status, proof, cached) = results.get(&(fi, oi)).cloned().unwrap_or((
+                        Status::Unknown("not run".into()),
+                        None,
+                        false,
+                    ));
+                    if cached {
+                        report.cache_hits += 1;
+                    }
+                    if !matches!(status, Status::Proved) {
+                        if let Some((_, reason)) = just.iter().find(|(ks, _)| ks.contains(&ob.kind))
+                        {
+                            status = Status::Justified(reason.clone());
+                        }
+                    }
+                    let vc = jobs
+                        .iter()
+                        .find(|j| j.fn_idx == fi && j.ob_idx == oi)
+                        .map(|j| j.vc.clone())
+                        .unwrap_or_default();
+                    obs.push(ObResult {
+                        kind: ob.kind,
+                        span: ob.span,
+                        desc: ob.desc.clone(),
+                        status,
+                        vc,
+                        proof,
+                        cached,
+                    });
                 }
+                let mut assumptions = vcs.assumptions.clone();
+                for (_, reason) in &just {
+                    assumptions.push(format!(
+                        "justified (reviewed) unproved checks: \"{reason}\""
+                    ));
+                }
+                if let Some(dir) = &opts.cache_dir {
+                    if vcs.unsupported.is_empty() {
+                        save_cached_fn_obs(dir, &ca_hash, &opts.limits, &obs, &assumptions);
+                    }
+                }
+                (f, ca_hash, obs, vcs.unsupported, assumptions, vcs.callees)
             }
-            let vc = jobs
-                .iter()
-                .find(|j| j.fn_idx == fi && j.ob_idx == oi)
-                .map(|j| j.vc.clone())
-                .unwrap_or_default();
-            obs.push(ObResult {
-                kind: ob.kind,
-                span: ob.span,
-                desc: ob.desc.clone(),
-                status,
-                vc,
-                proof,
-                cached,
-            });
-        }
-        let mut assumptions = vcs.assumptions.clone();
-        for (_, reason) in &just {
-            assumptions.push(format!(
-                "justified (reviewed) unproved checks: \"{reason}\""
-            ));
-        }
+        };
         let mut f_profs = mod_profiles.clone();
         f_profs.extend(extract_profile_names(&f.attrs));
         let active_profile = [
@@ -378,12 +545,11 @@ pub fn prove_module(module: &Module, opts: &ProveOptions) -> ProofReport {
         } else {
             crate::checker::estimate_stmts_wcet_cycles(&f.body)
         };
-        let ca_hash = compute_fn_ca_hash(&vcs.name, &vcs.callees, &snap, &type_digest);
         report.fns.push(FnReport {
-            name: vcs.name.clone(),
-            span: vcs.span,
+            name: f.name.clone(),
+            span: f.span,
             obligations: obs,
-            unsupported: vcs.unsupported.clone(),
+            unsupported,
             assumptions,
             flow: flow::check_flow(f, &ctx.fns),
             must_verify: f
@@ -394,7 +560,7 @@ pub fn prove_module(module: &Module, opts: &ProveOptions) -> ProofReport {
             profile: active_profile,
             wcet_cycles,
             ca_hash,
-            callees: vcs.callees.iter().cloned().collect(),
+            callees: callees.into_iter().collect(),
         });
     }
     // Callee proof status becomes an explicit assumption of each caller.

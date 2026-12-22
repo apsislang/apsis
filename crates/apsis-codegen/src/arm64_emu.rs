@@ -240,14 +240,21 @@ pub fn execute_freestanding_arm64(image: &[u8], max_steps: usize) -> Result<i64,
                 x[rd] = res;
             }
         }
-        // AND / ANDS (TST) immediate (64-bit, N=1, immr=0 -> low-bit mask (1 << (imms + 1)) - 1)
-        else if (w & 0x9FC0_0000) == 0x9240_0000 {
-            let is_ands = ((w >> 29) & 0x3) == 0x3;
+        // AND / ORR / EOR / ANDS (TST) 64-bit bitmask immediate (`DecodeBitMasks`)
+        else if (w & 0x9F80_0000) == 0x9200_0000 {
+            let opc = (w >> 29) & 0x3;
+            let n_bit = (w >> 22) & 1;
+            let immr = (w >> 16) & 0x3F;
             let imms = (w >> 10) & 0x3F;
-            let k = imms + 1;
-            let mask = if k >= 64 { u64::MAX } else { (1u64 << k) - 1 };
-            let res = read_x_zr(&x, rn) & mask;
-            if is_ands {
+            let mask = crate::arm64::decode_arm64_logical_imm(n_bit, immr, imms).unwrap_or(0);
+            let src = read_x_zr(&x, rn);
+            let res = match opc {
+                0 | 3 => src & mask,
+                1 => src | mask,
+                2 => src ^ mask,
+                _ => src & mask,
+            };
+            if opc == 3 {
                 flags.n = (res as i64) < 0;
                 flags.z = res == 0;
                 flags.c = false;
@@ -384,17 +391,33 @@ pub fn execute_freestanding_arm64(image: &[u8], max_steps: usize) -> Result<i64,
                 x[rd] = res;
             }
         }
-        // AND / ORR / EOR shifted register (64-bit)
-        else if (w & 0x9F20_0000) == 0x8A00_0000 {
+        // AND / BIC / ORR / ORN / EOR / EON / ANDS / BICS shifted register (64-bit)
+        else if (w & 0x9F00_0000) == 0x8A00_0000 {
             let opc = (w >> 29) & 0x3;
+            let inv = ((w >> 21) & 1) == 1;
+            let shift_type = (w >> 22) & 0x3;
+            let imm6 = (w >> 10) & 0x3F;
             let a = read_x_zr(&x, rn);
-            let b = read_x_zr(&x, rm);
+            let raw_b = read_x_zr(&x, rm);
+            let sh_b = match shift_type {
+                0 => raw_b.wrapping_shl(imm6),
+                1 => raw_b.wrapping_shr(imm6),
+                2 => ((raw_b as i64).wrapping_shr(imm6)) as u64,
+                _ => raw_b.rotate_right(imm6),
+            };
+            let b = if inv { !sh_b } else { sh_b };
             let res = match opc {
-                0 => a & b,
+                0 | 3 => a & b,
                 1 => a | b,
                 2 => a ^ b,
                 _ => a & b,
             };
+            if opc == 3 {
+                flags.n = (res as i64) < 0;
+                flags.z = res == 0;
+                flags.c = false;
+                flags.v = false;
+            }
             if rd < 31 {
                 x[rd] = res;
             }

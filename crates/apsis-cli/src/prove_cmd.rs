@@ -8,7 +8,7 @@
 //!    version-skew verifier across multi-service fleets.
 
 use apsis_core::prove::impact::{analyze_fleet_impact, build_service_unit, ServiceUnit, SkewClass};
-use apsis_core::prove::model::{check_protocol_model, ModelOptions};
+use apsis_core::prove::model::{check_protocol_models, ModelOptions};
 use apsis_core::prove::{self, ProveOptions, Status};
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -305,6 +305,10 @@ pub fn cmd_model(args: &[String]) -> ExitCode {
                 }
                 i += 1;
             }
+            "--state" => {
+                opts.state_filter = val;
+                i += 1;
+            }
             "-e" | "--eval" => {
                 inline = val;
                 i += 1;
@@ -345,81 +349,109 @@ pub fn cmd_model(args: &[String]) -> ExitCode {
     };
 
     let t0 = Instant::now();
-    let rep = check_protocol_model(&module, &opts);
+    let reps = check_protocol_models(&module, &opts);
     let elapsed = t0.elapsed().as_secs_f64() * 1000.0;
 
     if json {
-        println!("{}", rep.to_json(&label));
-        return if rep.passed() {
+        if reps.len() <= 1 {
+            let single = reps.into_iter().next().unwrap_or_default();
+            println!("{}", single.to_json(&label));
+            return if single.passed() {
+                ExitCode::SUCCESS
+            } else {
+                ExitCode::FAILURE
+            };
+        }
+        let all_ok = reps.iter().all(|r| r.passed());
+        let items: Vec<String> = reps.iter().map(|r| r.to_json(&label)).collect();
+        println!(
+            "{{\"file\":\"{}\",\"passed\":{all_ok},\"models\":[{}]}}",
+            crate::mcp::json_esc(&label),
+            items.join(",")
+        );
+        return if all_ok {
             ExitCode::SUCCESS
         } else {
             ExitCode::FAILURE
         };
     }
 
-    if rep.state_type.is_empty() {
+    if reps.is_empty() || reps.iter().all(|r| r.state_type.is_empty()) {
         eprintln!("error: no protocol state struct found in `{label}` (annotate `@protocol_state` or define `@step` functions taking `inout s: State`)");
         return ExitCode::FAILURE;
     }
 
     println!(
-        "\x1b[1mapsis model\x1b[0m — concurrent in-flight retry & interleaving verification of `{label}`"
+        "\x1b[1mapsis model\x1b[0m — concurrent in-flight retry & interleaving verification of `{label}` ({} protocol model(s))",
+        reps.len()
     );
-    println!(
-        "  state: `{}` | concurrent actors/retries: {} | fault budget: {} | phases: [{}]",
-        rep.state_type,
-        rep.actors,
-        rep.max_faults,
-        rep.phases.join(" -> ")
-    );
-    if !rep.fault_actions.is_empty() {
-        println!("  async faults: [{}]", rep.fault_actions.join(", "));
-    }
-    println!("  invariants:   [{}]", rep.invariants_checked.join(", "));
-
-    if let Some(v) = &rep.violation {
+    let mut all_passed = true;
+    for rep in &reps {
         println!(
-            "\n  \x1b[31m✗ CONCURRENT SCHEDULE VIOLATION\x1b[0m ({}) at line {}: `{}` failed!",
-            v.kind, v.span.line, v.property
+            "\n  \x1b[1m[{}]\x1b[0m concurrent actors/retries: {} | fault budget: {} | phases: [{}]",
+            rep.state_type,
+            rep.actors,
+            rep.max_faults,
+            rep.phases.join(" -> ")
         );
-        println!(
-            "  Shortest interleaved counterexample trace ({} step(s), explored {} states in {:.2} ms):",
-            v.trace.len().saturating_sub(1),
-            rep.explored_states,
-            elapsed
-        );
-        for (k, st) in v.trace.iter().enumerate() {
-            let who = match st.actor {
-                Some(1) => "actor#1 (attempt 1)".to_string(),
-                Some(a) => format!("actor#{a} (retry #{})", a - 1),
-                None => "system             ".to_string(),
-            };
-            let tok = st
-                .token_out
-                .map(|t| format!(" [token={t}]"))
-                .unwrap_or_default();
-            let race = if st.concurrent_inflight {
-                "  \x1b[33m⚡ concurrent retry while prior attempt still in-flight!\x1b[0m"
-            } else {
-                ""
-            };
+        if !rep.fault_actions.is_empty() {
             println!(
-                "    [{k:>2}] {who} :: {:<22}{tok} -> {}{race}",
-                st.action, st.state_summary
+                "    async faults/replays: [{}]",
+                rep.fault_actions.join(", ")
             );
         }
-        ExitCode::FAILURE
-    } else {
         println!(
-            "\n  \x1b[32m✓\x1b[0m 0 invariant violations across {} reachable interleaved states ({} transitions, {} quiescent states, max depth {}) in {:.2} ms [{}]",
-            rep.explored_states,
-            rep.explored_transitions,
-            rep.quiescent_states,
-            rep.max_depth_reached,
-            elapsed,
-            rep.state_space_hash
+            "    invariants:           [{}]",
+            rep.invariants_checked.join(", ")
         );
+
+        if let Some(v) = &rep.violation {
+            all_passed = false;
+            println!(
+                "    \x1b[31m✗ CONCURRENT SCHEDULE VIOLATION\x1b[0m ({}) at line {}: `{}` failed!",
+                v.kind, v.span.line, v.property
+            );
+            println!(
+                "    Shortest interleaved counterexample trace ({} step(s), explored {} states):",
+                v.trace.len().saturating_sub(1),
+                rep.explored_states
+            );
+            for (k, st) in v.trace.iter().enumerate() {
+                let who = match st.actor {
+                    Some(1) => "actor#1 (attempt 1)".to_string(),
+                    Some(a) => format!("actor#{a} (retry #{})", a - 1),
+                    None => "system             ".to_string(),
+                };
+                let tok = st
+                    .token_out
+                    .map(|t| format!(" [token={t}]"))
+                    .unwrap_or_default();
+                let race = if st.concurrent_inflight {
+                    "  \x1b[33m⚡ concurrent retry while prior attempt still in-flight!\x1b[0m"
+                } else {
+                    ""
+                };
+                println!(
+                    "      [{k:>2}] {who} :: {:<22}{tok} -> {}{race}",
+                    st.action, st.state_summary
+                );
+            }
+        } else {
+            println!(
+                "    \x1b[32m✓\x1b[0m 0 invariant violations across {} reachable interleaved states ({} transitions, {} quiescent, max depth {}) [{}]",
+                rep.explored_states,
+                rep.explored_transitions,
+                rep.quiescent_states,
+                rep.max_depth_reached,
+                rep.state_space_hash
+            );
+        }
+    }
+    println!("\n  Total model-check time: {:.2} ms", elapsed);
+    if all_passed {
         ExitCode::SUCCESS
+    } else {
+        ExitCode::FAILURE
     }
 }
 

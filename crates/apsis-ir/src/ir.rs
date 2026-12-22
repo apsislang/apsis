@@ -6109,6 +6109,86 @@ fn lower_expr(b: &mut FnBuilder<'_>, expr: &Expr) -> (ValueId, IrType) {
                 _ => String::new(),
             };
 
+            if matches!(callee_name.as_str(), "forall" | "exists") && args.len() == 3 {
+                if let Expr::Closure { params, body, .. } = &args[2].expr {
+                    if let Some(bvar) = params.first() {
+                        let is_all = callee_name == "forall";
+                        let (lo_v, _) = lower_expr(b, &args[0].expr);
+                        let (hi_v, _) = lower_expr(b, &args[1].expr);
+                        let saved_var = b.locals.get(bvar).copied();
+                        let idx_slot = b.alloc_slot(bvar, IrType::I64, lo_v);
+                        let end_name = format!("__quant_hi_{}", b.func.num_locals);
+                        b.alloc_slot(&end_name, IrType::I64, hi_v);
+                        let res_name = format!("__quant_res_{}", b.func.num_locals);
+                        let init_res =
+                            b.emit(OpCode::ConstBool, IrType::Bool, 0, u32::from(is_all), 0);
+                        let res_slot = b.alloc_slot(&res_name, IrType::Bool, init_res);
+
+                        let hdr_bb = b.new_block("quant_hdr");
+                        let body_bb = b.new_block("quant_body");
+                        let step_bb = b.new_block("quant_step");
+                        let short_bb = b.new_block("quant_short");
+                        let exit_bb = b.new_block("quant_exit");
+                        b.emit(OpCode::Jump, IrType::Void, 0, hdr_bb, 0);
+
+                        b.cur_bb = hdr_bb;
+                        reload_slots(b);
+                        let (cur_i, _) = b.read_var(bvar);
+                        let (cur_hi, _) = b.read_var(&end_name);
+                        let in_bounds = b.emit(OpCode::Lt, IrType::Bool, 0, cur_i, cur_hi);
+                        let br1 = b.func.branches.len() as u32;
+                        b.func.branches.push(BranchExtra {
+                            cond: in_bounds,
+                            then_bb: body_bb,
+                            else_bb: exit_bb,
+                        });
+                        b.emit(OpCode::BranchIf, IrType::Void, 0, br1, 0);
+
+                        b.cur_bb = body_bb;
+                        reload_slots(b);
+                        let (pv, _) = lower_expr(b, body);
+                        let br2 = b.func.branches.len() as u32;
+                        b.func.branches.push(BranchExtra {
+                            cond: pv,
+                            then_bb: if is_all { step_bb } else { short_bb },
+                            else_bb: if is_all { short_bb } else { step_bb },
+                        });
+                        b.emit(OpCode::BranchIf, IrType::Void, 0, br2, 0);
+
+                        b.cur_bb = short_bb;
+                        let short_val =
+                            b.emit(OpCode::ConstBool, IrType::Bool, 0, u32::from(!is_all), 0);
+                        b.emit(OpCode::Move, IrType::Bool, 0, res_slot, short_val);
+                        b.slot_values.insert(res_slot, short_val);
+                        b.emit(OpCode::Jump, IrType::Void, 0, exit_bb, 0);
+
+                        b.cur_bb = step_bb;
+                        reload_slots(b);
+                        let (cur_i2, _) = b.read_var(bvar);
+                        let one = b.const_int(1);
+                        let next_i = b.emit(OpCode::Add, IrType::I64, 0, cur_i2, one);
+                        b.emit(OpCode::Move, IrType::I64, 0, idx_slot, next_i);
+                        b.slot_values.insert(idx_slot, next_i);
+                        b.emit(OpCode::Jump, IrType::Void, 0, hdr_bb, 0);
+
+                        b.cur_bb = exit_bb;
+                        match saved_var {
+                            Some(old) => {
+                                b.locals.insert(bvar.clone(), old);
+                            }
+                            None => {
+                                b.locals.remove(bvar);
+                            }
+                        }
+                        b.locals.remove(&end_name);
+                        reload_slots(b);
+                        let (out, _) = b.read_var(&res_name);
+                        b.locals.remove(&res_name);
+                        return (out, IrType::Bool);
+                    }
+                }
+            }
+
             if let Some(res) = try_lower_builtin_call(b, &callee_name, type_args, args) {
                 return res;
             }

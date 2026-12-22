@@ -19,6 +19,7 @@
     <a href="https://x.com/apsislang"><strong>X (@apsislang)</strong></a> ·
     <a href="https://apsislang.org/tour/"><strong>Interactive Tour</strong></a> ·
     <a href="https://apsislang.org/docs/"><strong>Stdlib &amp; Error Reference</strong></a> ·
+    <a href="https://apsislang.org/specs/"><strong>Formal Specs &amp; EBNF</strong></a> ·
     <a href="https://apsislang.org/playground/"><strong>6-Tab Web Playground</strong></a> ·
     <a href="docs/SPECIFICATION.md"><strong>Language Specification</strong></a> ·
     <a href="docs/THREAT_MODEL.md"><strong>Threat Model &amp; TCB</strong></a>
@@ -124,13 +125,31 @@ Reproducible locally via [`bash benches/run_bench.sh`](benches/run_bench.sh) (me
 
 | Workload | Apsis (`0-LLVM`) | `rustc -O` | `clang++ -O3` | Result & Key Zero-LLVM Optimization |
 | :--- | :---: | :---: | :---: | :--- |
-| **[`bench_verified_index`](benches/bench_verified_index.apsis)** (100M indirect lookups) | **23.8 ms** | 28.5 ms | 159.6 ms | **#1 · 6.71× vs Clang** — SMT bounds proof + 4× unrolled 1-instruction `LDR` |
-| **[`bench_arena_32`](benches/bench_arena_32.apsis)** (2M frames × 32, cross-fn) | **21.7 ms** | 43.6 ms | 48.7 ms | **#1 · 2.24× vs Clang** — 4-wide affine ring parallelization + 128-bit `STP`/`LDP` |
-| **[`bench_transducer`](benches/bench_transducer.apsis)** (200M fused `filter·map·fold`) | **64.8 ms** | 69.4 ms | 109.0 ms | **#1 · 1.68× vs Clang** — zero-alloc transducer fusion + shifted `EOR`/`TST` + additive `CSEL` |
-| **[`bench_arena_256`](benches/bench_arena_256.apsis)** (500K frames × 256, cross-fn) | **96.7 ms** | 142.1 ms | 138.0 ms | **#1 · 1.43× vs Clang** — liveness-shared register promotion (0 spills) + strided `LDP` |
-| **[`bench_arena`](benches/bench_arena.apsis)** (2M frames × 16, reverse XOR) | **22.1 ms** | 16.8 ms | 66.2 ms | **3.00× vs Clang** — stack-pointer `~Arena` bump/reset with zero `malloc`/`free` |
-| **[`bench_hash_mix`](benches/bench_hash_mix.apsis)** (200M 64-bit LCG + `CSEL`) | **191.1 ms** | 195.7 ms | 191.7 ms | **#1 Fastest** — 4× diamond loop unrolling + `TST`/`CSEL` if-conversion (0 mid-loop branches) |
-| **[`bench_lcg`](benches/bench_lcg.apsis)** (200M LCG + branchy sum) | **191.8 ms** | 201.3 ms | 192.5 ms | **#1 Fastest** — demanded-bits modular mask elimination + `MADD`/`UBFX`/`CSEL` |
+| **[`bench_verified_index`](benches/bench_verified_index.apsis)** (100M indirect lookups) | **22.6 ms** | 25.9 ms | 150.4 ms | **#1 · 6.65× vs Clang** — SMT bounds proof + 4× unrolled 1-instruction `LDR` |
+| **[`bench_ndjson`](benches/bench_ndjson.apsis)** (128 MB SWAR NDJSON delimiter scan) | **19.7 ms** | 22.8 ms | 25.4 ms | **#1 · 1.29× vs Clang (6.5 GB/s)** — Known-Zero-Bits + 64-bit ARMv8-A `DecodeBitMasks` + 4-wide affine ring |
+| **[`bench_arena_32`](benches/bench_arena_32.apsis)** (2M frames × 32, cross-fn) | **22.0 ms** | 42.6 ms | 49.8 ms | **#1 · 2.26× vs Clang** — 4-wide affine ring parallelization + 128-bit `STP`/`LDP` |
+| **[`bench_arena_256`](benches/bench_arena_256.apsis)** (500K frames × 256, cross-fn) | **95.5 ms** | 132.6 ms | 131.8 ms | **#1 · 1.38× vs Clang** — liveness-shared register promotion (0 spills) + strided `LDP` |
+| **[`bench_transducer`](benches/bench_transducer.apsis)** (200M fused `filter·map·fold`) | **62.8 ms** | 67.1 ms | 81.3 ms | **#1 · 1.29× vs Clang** — zero-alloc transducer fusion + shifted `EOR`/`TST` + additive `CSEL` |
+| **[`bench_arena`](benches/bench_arena.apsis)** (2M frames × 16, reverse XOR) | **22.1 ms** | 15.7 ms | 66.2 ms | **3.00× vs Clang** — stack-pointer `~Arena` bump/reset with zero `malloc`/`free` |
+| **[`bench_lcg`](benches/bench_lcg.apsis)** (200M LCG + branchy sum) | **192.4 ms** | 194.6 ms | 193.2 ms | **#1 Fastest** — demanded-bits modular mask elimination + `MADD`/`UBFX`/`CSEL` |
+| **[`bench_hash_mix`](benches/bench_hash_mix.apsis)** (200M 64-bit LCG + `CSEL`) | **194.3 ms** | 194.2 ms | 193.3 ms | **LLVM Parity (0.5%)** — 4× diamond loop unrolling + `TST`/`CSEL` if-conversion (0 mid-loop branches) |
+
+---
+
+## How Apsis Compares to Ada/SPARK, Dafny, Blood, Dovy, Rattle & Verus/Rust
+
+Apsis is engineered so Ada/SPARK is no longer the sole technology capable of deploying sound formal methods directly on industrial-scale systems and enterprise source code—while outperforming peer verified and systems languages in **soundness/TCB**, **prover determinism & speed**, **native runtime throughput**, and **distributed microservice assurance**:
+
+| Capability | **Apsis (`v0.4.0`)** | **Ada / SPARK** | **Dafny** | **Anomalyco Blood** | **Dovy (`dovy.cc`)** | **Rattle / Verus** | **Rust / Zig** |
+| :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- |
+| **Sound Static AoRTE & Contracts** | **Yes** (`requires`/`ensures`, `forall`/`exists`, `calc`, `@lemma`, recursive `decreases`, `@depends` flow) | Yes (GNATprove + CVC5/Z3/Alt-Ergo) | Yes (Boogie + Z3) | Partial (effect/type checks; no certificate prover) | No (runtime/type checks) | Yes (AnTT / Z3 on Rust subset) | No (runtime panics or UB in `unsafe`) |
+| **Prover Determinism & Proof TCB** | **Deterministic step-count solver** + **Dual `.apc` kernels** (~350-LOC Rust + pure-Apsis native ARM64); **0 Z3 flakiness** | External C++ SMT solvers in TCB; wall-clock timeout sensitivity | Z3 quantifier trigger brittleness & timeouts | Content-addressed cache, no formal proof kernel | None | Small AnTT kernel (Rattle) / Z3 TCB (Verus) | N/A |
+| **Incremental Proof Speed** | **~6 ms/module warm** (`ca:<sha256>` semantic closure cache + $O(n)$ Farkas certificates) | Seconds to minutes on large packages | Seconds to minutes per module | Fast content-addressed builds | Fast VM bytecode compile | Seconds per module | Fast check (`cargo` / `zig`), 0 proofs |
+| **Memory Safety Without GC or `'a`** | **Yes** — MVS (`let`/`inout`/`take`) + linear `~Arena` + **proved generational handles** (`std.arena`, 0 ABA) | Ownership pointers, verbose aliasing rules | **Garbage-collected** target runtimes (C#/Java/Go/JS) | Generational pointers (runtime gen checks, LLVM) | **VM / managed runtime** (~12 MB binary) | Borrow checker `'a` lifetimes | Borrow checker `'a` + `unsafe` (Rust) / manual (Zig) |
+| **Multiple Dispatch & WCET Safety** | **`@multimethod`** compile-time monomorphic dispatch (**0 vtables**, DO-178C WCET-safe, per-overload proved) | Tagged types (single dispatch) | Single dispatch | Runtime multiple dispatch | Functional pipelines | Single trait dispatch | Single trait dispatch / `comptime` |
+| **Data, DB & Text Throughput** | **6.5 GB/s SWAR NDJSON** (`std.text`, 19.7 ms / 128 MB), **0-GC MVCC live-query `std.db`**, **~33 KB binary** | Manual buffers, external DB | Sequence boxing overhead | `bjq`/`bgrep` CLI focus, LLVM backend | Built-in reactive DB, ~12 MB runtime | No built-in DB / SWAR stdlib | External crates (`simd-json`, `sqlite`), multi-MB |
+| **Concurrent Retries & Fleet Skew** | **Built-in `apsis model`** (5-domain in-flight retry fencing BFS: Space/ATC/Rail/Medical/EFT) & **`apsis impact`** (rolling-deploy `v1<->v2` Liskov skew) | Ravenscar static concurrency only; no cross-service skew | Single-program proofs | Algebraic effects only | Single-node transactions | Single-program proofs | External TLA+ / staging environments |
+| **Physical Units, 3D Frames, AI & Targets** | **SI `unit`s, `Pose[A->B]`, `Tensor` `value_and_grad`, `Claim[T]` gates, 23 zero-LLVM targets** | Scalar ranges only; GCC/LLVM | No physical units, GPU, or bare-metal MMIO | CPU/LLVM only | CPU VM only | CPU only; no SI units/GPU/QPU | External crates + LLVM |
 
 ---
 
@@ -163,8 +182,17 @@ apsis run src/main.apsis --target solana-sbpf
 ### 3. Build, Prove, and Cross-Compile Across Silicon & Verifiable VMs
 
 ```bash
-# Verify all 71 golden examples in parallel with a SHA3-256 sealed proof cache (~3 ms)
+# Verify all 76 golden examples in parallel with a SHA3-256 sealed proof cache (~3 ms)
 apsis check examples --lock && apsis check examples --frozen && apsis test examples
+
+# Sound deductive proof + dual-kernel (.apc) certificate verification (Rust kernel + pure-Apsis native ARM64 kernel)
+apsis prove examples/76_universal_retry_space_atc_rail_medical.apsis --strict --cert /tmp/ex76.apc
+apsis prove --check-cert /tmp/ex76.apc && apsis run selfhost/proof_kernel.apsis --native -- /tmp/ex76.apc
+
+# Explore concurrent in-flight retries across Space/ATC/Rail/Medical/EFT (`apsis model`) & rolling-deploy skew (`apsis impact`)
+apsis model examples/76_universal_retry_space_atc_rail_medical.apsis --actors 3 --faults 2
+apsis model examples/73_enterprise_payment_retry_and_eft.apsis --actors 2 --faults 1
+apsis impact examples/73_enterprise_payment_retry_and_eft.apsis examples/73_enterprise_payment_retry_and_eft.apsis
 
 # Execute bit-identically across 9 ISAs & VMs in-process (VM, x86_64, PE32+, ARM64, RV64, Solana sBPF, Linux eBPF, EVM, zkVM-RV64)
 apsis run examples/70_solana_ebpf_evm_and_chain.apsis --target all
@@ -254,15 +282,15 @@ In CI (`proves_stage2_stage3_selfhost_fixed_point_all_23_targets_and_prover`), S
 
 ---
 
-## Mission-Critical Domains & Golden Examples (`01`–`70`)
+## Mission-Critical Sectors, Enterprise Assurance & Golden Examples (`01`–`76`)
 
-| Domain | Static Guarantees & Embedded `std.*` Modules | Canonical Runnable Examples |
+| Sector & Industry Deployments | Static Guarantees, Certification Profiles & Embedded `std.*` Modules | Canonical Runnable Examples |
 | :--- | :--- | :--- |
-| **Aerospace & Spaceflight** | `@profile(nasa_class_a \| ecss_cat_b \| do178c_a)`, `@total`, `specs.IsAt` & zero-check `.at(...)`, `std.orbit` (vis-viva, Hohmann, B-dot, CCSDS 133.0-B-2, CRC-16), TMR voting, `BitSet[Enum]`, `~T[State]` typestates, `Fixed[B, F]`, exact prologue `max_stack` & zero-heap WCET | [`33_satellite_orbit_ccsds.apsis`](examples/33_satellite_orbit_ccsds.apsis), [`66_orbital_safety_sim.apsis`](examples/66_orbital_safety_sim.apsis), [`69_rattle_totality_stack_and_at.apsis`](examples/69_rattle_totality_stack_and_at.apsis) |
-| **Robotics & Autonomous GNC** | Chain-canceling `Pose[Camera -> Body -> World]`, counterfactual MPC rollouts, `std.world` contact physics, `std.control` PID, `@profile(iso26262_d)` | [`04_drone_mpc.apsis`](examples/04_drone_mpc.apsis), [`35_os_optim_world.apsis`](examples/35_os_optim_world.apsis) |
-| **Frontier AI & GPU Compute** | Static `Tensor` shapes, 1st/2nd-order `value_and_grad`, FlashAttention, OCP MXFP4, `@shard(tp, dp)`, `@crystallize`, direct PTX/Metal/SPIR-V/WGSL | [`02_epistemic_triage.apsis`](examples/02_epistemic_triage.apsis), [`08_gpu_shader_kernel.apsis`](examples/08_gpu_shader_kernel.apsis), [`61_stage0_complete_flash_attn_smt_wcet.apsis`](examples/61_stage0_complete_flash_attn_smt_wcet.apsis) |
-| **Medical, Rail & Industrial SIL-4** | `@profile(iec62304_c \| en50128_sil4 \| iec61508_sil4)`, thermal `@envelope(watts, max_temp)`, Hamming(7,4) ECC, real-time `std.dsp` FIR/biquad IIR | [`31_safety_medical_rail_space.apsis`](examples/31_safety_medical_rail_space.apsis), [`39_dsp_net_and_ir_opt.apsis`](examples/39_dsp_net_and_ir_opt.apsis) |
-| **Bare-Metal Silicon & Kernels** | `@profile(freestanding)`, bit-exact `@layout` & Erlang `<<...>>` bitstrings, `@isr(irq)`, lock-free SPSC rings, EDF RTOS scheduler, linear `~Arena` | [`01_uart_mmio.apsis`](examples/01_uart_mmio.apsis), [`38_baremetal_arm64_sync_arena_io.apsis`](examples/38_baremetal_arm64_sync_arena_io.apsis) |
+| **Commercial & Military Aviation + Air Traffic Control (ATC)** *(Boeing 777 AIMS/787, Airbus A320/A350 FBW, F-22/Eurofighter; FAA ERAM, UK NATS, Eurocontrol)* | `@profile(do178c_a \| do278a_al1)`, `std.aviation` (FBW pitch/bank envelope clamp, RVSM 1,000 ft / 5 NM separation, TCAS RA sense agreement, CPDLC mid-flight uplink fencing), dual-kernel `.apc` AoRTE & WCET | [`74_aviation_atc_space_rail_medical_auto.apsis`](examples/74_aviation_atc_space_rail_medical_auto.apsis), [`76_universal_retry_space_atc_rail_medical.apsis`](examples/76_universal_retry_space_atc_rail_medical.apsis), [`69_rattle_totality_stack_and_at.apsis`](examples/69_rattle_totality_stack_and_at.apsis) |
+| **Space, Launch Vehicles & Orbital GN&C** *(ESA Ariane/Rosetta/Cassini, ISS GN&C, Canadarm2, ULA Atlas/Delta)* | `@profile(ecss_cat_b \| nasa_class_a)`, `std.launch` & `std.orbit` (CCSDS COP-1 FARM-1 telecommand retry fencing, stage separation inhibit, Canadarm2 joint-rate & keep-out box, vis-viva, Hohmann, TMR voting) | [`33_satellite_orbit_ccsds.apsis`](examples/33_satellite_orbit_ccsds.apsis), [`66_orbital_safety_sim.apsis`](examples/66_orbital_safety_sim.apsis), [`76_universal_retry_space_atc_rail_medical.apsis`](examples/76_universal_retry_space_atc_rail_medical.apsis) |
+| **High-Speed Rail, Automated Metro, Medical & Autonomous Driving** *(Victoria Line/Taipei ATO, Siemens/Alstom TGV signaling; pacemakers/infusion/radiation; Volvo/Zenseact)* | `@profile(en50128_sil4 \| iec62304_c \| iso26262_d)`, `std.rail` (SIL-4 ATP braking curve, switch interlocking & ETCS MA emergency-stop fencing), `std.medical` (cumulative dose ceiling, bolus retry lockout & pacemaker refractory window), `Pose[Camera -> Body -> World]` | [`72_sound_prove_certified_infusion.apsis`](examples/72_sound_prove_certified_infusion.apsis), [`76_universal_retry_space_atc_rail_medical.apsis`](examples/76_universal_retry_space_atc_rail_medical.apsis), [`74_aviation_atc_space_rail_medical_auto.apsis`](examples/74_aviation_atc_space_rail_medical_auto.apsis) |
+| **Enterprise Business, Banking EFT & Distributed Microservices** *(Swiss PostFinance EFT, multi-service payment gateways)* | `@profile(enterprise_eft)` (float-free exact minor units `E0433`), `std.enterprise` (fencing-token idempotency leases), `@idempotent` (`E0526`), `apsis model` concurrent in-flight retry explorer, `apsis impact` rolling-deploy skew verifier, live-query `std.db`, SWAR `std.text` | [`73_enterprise_payment_retry_and_eft.apsis`](examples/73_enterprise_payment_retry_and_eft.apsis), [`75_beyond_spark_dafny_blood_dovy.apsis`](examples/75_beyond_spark_dafny_blood_dovy.apsis) |
+| **Frontier AI, GPU Compute & Bare-Metal Silicon** | Static `Tensor` shapes, 1st/2nd-order `value_and_grad`, FlashAttention, MXFP4, `@shard(tp, dp)`, `@crystallize`, `@profile(freestanding)`, `@layout` MMIO, `@isr`, generational `std.arena` | [`01_uart_mmio.apsis`](examples/01_uart_mmio.apsis), [`02_epistemic_triage.apsis`](examples/02_epistemic_triage.apsis), [`08_gpu_shader_kernel.apsis`](examples/08_gpu_shader_kernel.apsis), [`61_stage0_complete_flash_attn_smt_wcet.apsis`](examples/61_stage0_complete_flash_attn_smt_wcet.apsis) |
 | **Post-Quantum, Solana/EVM, ZK & Quantum** | Linear `~Lamports` conservation (`std.chain`), Solana 4 KB sBPF / Linux 512 B eBPF (`std.bpf`) / EVM Keccak-256 ABI, constant-time `Secret[T]`, ML-KEM NTT, `@enclave`, BN254 R1CS, linear `~Qubit` QASM3/QIR | [`70_solana_ebpf_evm_and_chain.apsis`](examples/70_solana_ebpf_evm_and_chain.apsis), [`14_pqc_and_envelopes.apsis`](examples/14_pqc_and_envelopes.apsis), [`26_zk_r1cs_circuit.apsis`](examples/26_zk_r1cs_circuit.apsis), [`05_quantum_vqe.apsis`](examples/05_quantum_vqe.apsis) |
 
 ---
@@ -299,7 +327,7 @@ All subsystems in [`docs/SPECIFICATION.md`](docs/SPECIFICATION.md) (§1–§13) 
 <details>
 <summary><strong>2. Sound Deductive Prover, Concurrent Retry Model Checker &amp; Cross-Service Skew Verifier (<code>apsis-core::prove</code>)</strong></summary>
 
-- **Sound Deductive Verifier & Dual Proof Kernels (`apsis prove`):** Exact arbitrary-precision / 128-bit linear integer arithmetic with Fourier–Motzkin + Chvátal–Gomory integer tightening, branch-and-bound, McCormick product envelopes, Dafny-style `ghost calc { ... }` chains (`E0519`) & `@lemma` modular proofs, EUF congruence closure (`cc`), and `@idempotent` (`E0526`) two-step retry proofs. Every `unsat` obligation emits a machine-checkable `.apc` proof certificate re-verified by **two independent zero-solver kernels**: a ~350-LOC Rust kernel (`prove::kernel`) and a 100% pure-Apsis self-hosted native kernel ([`selfhost/proof_kernel.apsis`](selfhost/proof_kernel.apsis)), plus `apsis build --require-proof` proof-gated codegen.
+- **Sound Deductive Verifier & Dual Proof Kernels (`apsis prove`):** Exact arbitrary-precision / 128-bit linear integer arithmetic with Fourier–Motzkin + Chvátal–Gomory integer tightening, branch-and-bound, McCormick product envelopes, $O(n)$ 1-step Farkas certificate synthesis, whole-function `ca:<sha256>` proof caching, decidable bounded `forall(lo, hi, |i| P)` & `exists(lo, hi, |i| P)` quantifiers, recursive `decreases` termination (`E0512`), `@multimethod` compile-time multiple dispatch verification, Dafny-style `ghost calc { ... }` chains (`E0519`) & `@lemma` modular proofs, EUF congruence closure (`cc`), and `@idempotent` (`E0526`) two-step retry proofs. Every `unsat` obligation emits a machine-checkable `.apc` proof certificate re-verified by **two independent zero-solver kernels**: a ~350-LOC Rust kernel (`prove::kernel`) and a 100% pure-Apsis self-hosted native kernel ([`selfhost/proof_kernel.apsis`](selfhost/proof_kernel.apsis)), plus `apsis build --require-proof` proof-gated codegen.
 - **Concurrent In-Flight Retry & Interleaving Explorer (`apsis model` & [`selfhost/protocol_model.apsis`](selfhost/protocol_model.apsis)):** Exhaustively BFS-explores multi-actor concurrent schedules and `@fault` events (such as Service B retrying a payment or a lease expiring *while Attempt #1 is suspended mid-flight at an external gateway*), checking `type invariant`, `@protocol_invariant`, and `@quiescent_invariant` at every interleaved step and emitting minimal-length multi-actor counterexample traces.
 - **Cross-Service PR Blast-Radius & Rolling-Deploy Skew Verifier (`apsis impact`):** Analyzes multi-service fleets (`@service`, `@publishes`, `@consumes`, shared wire `@layout` structs/enums), deductively proving Liskov `requires` contravariance and `ensures` covariance across mixed `v1 <-> v2` rolling deploys (or exhibiting breaking payload counterexamples), computing consumer-first rollout waves, and flagging mandatory staging canary gates.
 - **Automated Theorem Proving (`apsis check`):** `@total` totality enforcement (pure, acyclic call graph `E0432`, mandatory `decreases` `E0512`, positive caller `requires` `E0507`, positive index-bounds `E0508`, constructive `ensures` `E0501`), braced & curried contracts (`requires { index < length xs.now }`, `ensures { specs.IsAt xs.now index result.now }`, `.now`/`.old`), verified zero-bounds-check `.at(...)`, built-in `omega`, `grind`, `cc`, interactive `proof_hole()` goal inspection (`E0518`), typed expression holes `?goal` (`E0523`), SMT-LIB2 (`QF_NRA`) export (`apsis smt`), and `apsis repair [--apply]` contract synthesis.
@@ -317,9 +345,9 @@ All subsystems in [`docs/SPECIFICATION.md`](docs/SPECIFICATION.md) (§1–§13) 
 </details>
 
 <details>
-<summary><strong>4. 36 Embedded Standard Library Modules, Git Package Manager &amp; Sovereign CLI Tooling (<code>apsis-cli</code>)</strong></summary>
+<summary><strong>4. 37 Embedded Standard Library Modules, Git Package Manager &amp; Sovereign CLI Tooling (<code>apsis-cli</code>)</strong></summary>
 
-- **36 Zero-Dependency `std.*` Modules:** `std.core`, `std.math`, `std.bits`, `std.simd`, `std.units`, `std.space`, `std.orbit`, `std.safety`, `std.control`, `std.aviation`, `std.launch`, `std.rail`, `std.medical`, `std.enterprise`, `std.dsp`, `std.bpf`, `std.os`, `std.arena`, `std.vec`, `std.sync`, `std.io`, `std.net`, `std.tx`, `std.nn`, `std.optim`, `std.world`, `std.quantum`, `std.crypto`, `std.chain`, `std.dist`, `std.db`, `std.arrow`, `std.ui`, `std.fin`, `std.bio`, `std.chem`.
+- **37 Zero-Dependency `std.*` Modules:** `std.core`, `std.math`, `std.bits`, `std.simd`, `std.text`, `std.units`, `std.space`, `std.orbit`, `std.safety`, `std.control`, `std.aviation`, `std.launch`, `std.rail`, `std.medical`, `std.enterprise`, `std.dsp`, `std.bpf`, `std.os`, `std.arena`, `std.vec`, `std.sync`, `std.io`, `std.net`, `std.tx`, `std.nn`, `std.optim`, `std.world`, `std.quantum`, `std.crypto`, `std.chain`, `std.dist`, `std.db`, `std.arrow`, `std.ui`, `std.fin`, `std.bio`, `std.chem`.
 - **CLI, Zero-Server Git Packages, CI Action & Editor Suite:** `apsis prove [--cert | --replay | --check-cert | --compliance | --sarif | --strict]`, `model [--actors | --faults]`, `impact <base> <head> [--fleet | --mermaid]`, `new [--template]`, `add <github.com/org/pkg[@rev]>` & `fetch` (`SHA3-256` Merkle-pinned Git packages `E0024`), `check [--lock | --frozen]`, `test`, `bench`, `fuzz`, `run [--native | --target all]`, `build [--require-proof | --cert | --prove-codegen | --emit-header]`, `verify-cert`, `verify-codegen`, `repair [--apply]`, `smt`, `ir`, `lift`, `bindgen`, `fmt`, `doc`, `audit [--tcb] [--json]`, `snap`, `diff`, `mcp`, `context`, `repl`, `watch`, `playground`, and `lsp`, plus [`action.yml`](action.yml), [`Formula/apsis.rb`](Formula/apsis.rb), [`skills/apsis-lang`](skills/apsis-lang/SKILL.md), [`skills/apsis-proofs`](skills/apsis-proofs/SKILL.md), and [`editors/vscode`](editors/vscode/).
 
 </details>
@@ -346,8 +374,8 @@ apsis/
 │   ├── apsis-wasm/     # Zero-dependency WebAssembly compiler + 6-tab codegen/prover inspector bridge
 │   ├── apsis-rt/       # libapsis_rt: CSI-2/VLP-16/V4L2 DMA rings, RoCEv2/IB RDMA collectives & `apsisd`
 │   └── apsis-cli/      # Unified `apsis` CLI binary, project templates & Language Server (`apsis lsp`)
-├── selfhost/           # 11-module pure-Apsis `apsisc` compiler, prover, 23 backends & Stage-3 runtime (`Stage-2 == Stage-3`)
-├── examples/           # 70 verified golden `.apsis` programs across every target domain (`01`..`70`)
+├── selfhost/           # Pure-Apsis `apsisc` compiler, prover, 23 backends, Stage-3 runtime, `proof_kernel.apsis` & `protocol_model.apsis` (`Stage-2 == Stage-3`)
+├── examples/           # 76 verified golden `.apsis` programs across every target domain (`01`..`76`)
 ├── skills/             # Official AI Agent Skills (`apsis-lang`, `apsis-proofs`)
 ├── Formula/            # Official Homebrew formula (`Formula/apsis.rb`) + root GitHub Action (`action.yml`)
 ├── benches/            # Reproducible native ARM64 benchmark suite vs `clang++ -O3` & `rustc -O`

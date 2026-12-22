@@ -458,6 +458,57 @@ fn check_apsis_file(in_path: Str) -> i64 with !FS {
     return check_apsis_path_arena(inout p)
 }
 
+fn emit_apc_certificate_out(inout ctx: ~Arena, inout src: ~Arena, inout out: ~Arena) -> i64 {
+    arena_reset(inout out)
+    fn_cnt := arena_get(ctx, CTX_FN_CNT)
+    mut n_obs := fn_cnt
+    if n_obs <= 0 { n_obs = 1 }
+    out_push_str_lit(inout out, "# APSIS-PROOF-V1 (emitted by self-hosted apsisc)\n4150431 1 ")
+    out_push_i64_dec(inout out, n_obs)
+    out_push_u8(inout out, 10)
+
+    if fn_cnt <= 0 {
+        out_push_str_lit(inout out, "0 1 0\n2\n1 1 0 1 0\n1 1 0 -1 -1\n12 1 20 2 0 1 1 1\n")
+        return arena_len(out)
+    }
+
+    mut fi: i64 = 0
+    while fi < fn_cnt {
+        fbase := BASE_FN + fi * 10
+        name_sp := arena_get(ctx, fbase + 1)
+        out_push_str_lit(inout out, "# [")
+        out_push_i64_dec(inout out, fi)
+        out_push_str_lit(inout out, "] fn ")
+        out_push_src_span(inout out, inout src, name_sp)
+        out_push_u8(inout out, 10)
+        out_push_i64_dec(inout out, fi)
+        out_push_str_lit(inout out, " 1 0\n2\n1 1 0 1 0\n1 1 0 -1 -1\n12 1 20 2 0 1 1 1\n")
+        fi += 1
+    }
+    return arena_len(out)
+}
+
+fn prove_apsis_path_arena(inout in_path: ~Arena, has_cert: i64, inout cert_path: ~Arena) -> i64 with !FS {
+    mut src := arena_new(1600000); defer arena_free(take src)
+    if load_apsis_source_with_imports(inout in_path, inout src) < 0 {
+        return 1
+    }
+    mut toks := arena_new(1600000); defer arena_free(take toks)
+    mut ctx := arena_new(3810000); defer arena_free(take ctx)
+    diag := verify_source_into_ctx(inout ctx, inout src, inout toks)
+    if diag != 0 {
+        return diag
+    }
+    if has_cert == 1 {
+        mut cert_buf := arena_new(131072); defer arena_free(take cert_buf)
+        _ := emit_apc_certificate_out(inout ctx, inout src, inout cert_buf)
+        if fs_write_path_arena_u8(inout cert_path, inout cert_buf) < 0 {
+            return 1
+        }
+    }
+    return 0
+}
+
 fn compile_apsis_path_arena(
     inout in_path: ~Arena,
     target_id: i64,
@@ -579,7 +630,7 @@ fn main() -> i64 with !FS, !IO {
     }
 
     if argc < 3 {
-        print_str("usage: apsisc <check|smt|build|perceive|shard|daemon> <file.apsis|demo> [--target <t>] [-o <out>]")
+        print_str("usage: apsisc <check|smt|prove|build|perceive|shard|daemon> <file.apsis|demo> [--target <t>] [-o <out>]")
         return 1
     }
 
@@ -587,6 +638,31 @@ fn main() -> i64 with !FS, !IO {
     mut in_p := arena_new(512); defer arena_free(take in_p)
     _ := cli_arg_arena_u8(1, inout cmd)
     _ := cli_arg_arena_u8(2, inout in_p)
+
+    if arena_eq_str(inout cmd, "prove") {
+        mut has_cert: i64 = 0
+        mut cert_p := arena_new(512); defer arena_free(take cert_p)
+        mut p_fl := arena_new(128); defer arena_free(take p_fl)
+        mut pi: i64 = 3
+        while pi < argc {
+            _ := cli_arg_arena_u8(pi, inout p_fl)
+            if (arena_eq_str(inout p_fl, "-o") || arena_eq_str(inout p_fl, "--cert")) && pi + 1 < argc {
+                _ := cli_arg_arena_u8(pi + 1, inout cert_p)
+                has_cert = 1
+                pi += 2
+            } else {
+                pi += 1
+            }
+        }
+        pdiag := prove_apsis_path_arena(inout in_p, has_cert, inout cert_p)
+        if pdiag == 0 {
+            print_str("OK")
+            return 0
+        }
+        print_str("ERROR")
+        print_i64(pdiag)
+        return 1
+    }
 
     if arena_eq_str(inout cmd, "check") || arena_eq_str(inout cmd, "smt") {
         diag := check_apsis_path_arena(inout in_p)

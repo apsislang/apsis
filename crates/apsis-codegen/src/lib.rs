@@ -4898,6 +4898,154 @@ fn thrust_curve(x: i64) -> i64 {
             );
         }
 
+        // 7. Pure-Apsis `apsisc_stage2` checks, proves (emitting `.apc` certificate verified by
+        //    `apsis_core::prove::kernel`), and natively compiles bounded `forall`/`exists`,
+        //    recursive `decreases`, zero-vtable `@multimethod`, and `@profile(enterprise_eft)`!
+        assert_eq!(
+            check_with_stage2(
+                "eft_no_float_e0433",
+                "@profile(enterprise_eft)\nfn bad_eft(x: f64) -> f64 { return x * 1.05 }\n"
+            ),
+            433
+        );
+        assert_eq!(
+            check_with_stage2(
+                "circular_lemma_e0512",
+                "@lemma\nfn bogus(n: i64) -> i64 ensures 0 == 1 { return bogus(n) }\n"
+            ),
+            512
+        );
+        assert_eq!(
+            check_with_stage2(
+                "bad_rec_decreases_e0512",
+                "@verified\nfn stuck(n: i64) -> i64 requires n >= 0 decreases n { if n == 0 { return 0 }\n return stuck(n) }\n"
+            ),
+            512
+        );
+        assert_eq!(
+            check_with_stage2(
+                "missing_multimethod_e0215",
+                "type A = { v: i64 }\ntype B = { v: i64 }\n@multimethod\nfn hit(x: A, y: A) -> i64 { return x.v + y.v }\nfn bad(a: A, b: B) -> i64 { return hit(a, b) }\n"
+            ),
+            215
+        );
+        assert_eq!(
+            check_with_stage2(
+                "bad_forall_e0501",
+                "@verified\nfn wrong_max(a: [4]i64) -> i64 ensures |r| forall(0, 4, |k| a[k] <= r) { return a[0] }\n"
+            ),
+            501
+        );
+
+        let beyond_src = r#"type Circle = { r: i64 }
+type Box2D = { w: i64, h: i64 }
+
+@multimethod
+@verified
+fn pair_span(a: Circle, b: Circle) -> i64
+    requires a.r >= 0 && b.r >= 0
+    ensures |res| res >= 0
+{
+    return a.r + b.r
+}
+
+@multimethod
+@verified
+fn pair_span(a: Circle, b: Box2D) -> i64
+    requires a.r >= 0 && b.w >= 0 && b.h >= 0
+    ensures |res| res >= 0
+{
+    return a.r + b.w + b.h
+}
+
+@verified
+fn rec_down(n: i64) -> i64
+    requires n >= 0
+    decreases n
+{
+    if n <= 0 {
+        return 0
+    }
+    return 1 + rec_down(n - 1)
+}
+
+@verified
+fn sorted4_max(a: [4]i64) -> i64
+    requires forall(0, 3, |i| a[i] <= a[i + 1])
+    ensures |r| forall(0, 4, |k| a[k] <= r) && exists(0, 4, |k| a[k] == r)
+{
+    return a[3]
+}
+
+@profile(enterprise_eft)
+fn eft_net_cents(gross: i64, fee: i64) -> i64
+    requires gross >= fee && fee >= 0
+    ensures |net| net >= 0
+{
+    return gross - fee
+}
+
+fn main() -> i64 {
+    c := Circle { r: 5 }
+    bx := Box2D { w: 7, h: 8 }
+    s1 := pair_span(c, c)
+    s2 := pair_span(c, bx)
+    cnt := rec_down(4)
+    arr := [2, 5, 9, 12]
+    mx := sorted4_max(arr)
+    q_ok := forall(0, 4, |i| arr[i] >= 2) && exists(0, 4, |i| arr[i] == 9)
+    net := eft_net_cents(100, 94)
+    if q_ok && mx == 12 {
+        return s1 + s2 + cnt + net + 2
+    }
+    return 0
+}
+"#;
+        let beyond_p = work_dir.join("beyond_selfhost.apsis");
+        let beyond_apc = work_dir.join("beyond_selfhost.apc");
+        std::fs::write(&beyond_p, beyond_src).unwrap();
+        let prove_out = std::process::Command::new(&stage2_bin)
+            .arg("prove")
+            .arg(&beyond_p)
+            .arg("-o")
+            .arg(&beyond_apc)
+            .output()
+            .expect("stage2 prove beyond");
+        assert!(
+            prove_out.status.success() && String::from_utf8_lossy(&prove_out.stdout).trim() == "OK",
+            "apsisc_stage2 prove failed: {}",
+            String::from_utf8_lossy(&prove_out.stdout)
+        );
+        let apc_text = std::fs::read_to_string(&beyond_apc).expect("read stage2 .apc");
+        let k_res = apsis_core::prove::kernel::check_certificate(&apc_text)
+            .expect("Rust proof kernel verifies apsisc_stage2 .apc certificate");
+        assert_eq!(k_res.proved_checked, 6);
+
+        let beyond_elf = build_with_stage2(&beyond_p, "linux-x86_64");
+        let beyond_exec = x86_64_emu::run_linux_x86_64_elf(&beyond_elf, 1_000_000)
+            .expect("execute stage2-compiled multimethod/forall/decreases ELF");
+        assert_eq!(beyond_exec.exit_code, 42);
+
+        // 8. Pure-Apsis 5-domain concurrent retry model checker (`selfhost/protocol_model.apsis`)!
+        let pm_src =
+            std::fs::read_to_string(workspace_root().join("selfhost/protocol_model.apsis"))
+                .expect("read protocol_model.apsis");
+        let (pm_ast, _) = apsis_core::check_source(&pm_src).expect("check protocol_model.apsis");
+        let pm_ir = lower_module(&pm_ast);
+        let pm_elf = emit_target_binary(&pm_ir, Target::LinuxX86_64).expect("emit protocol_model");
+        let pm_run = x86_64_emu::run_linux_x86_64_elf(&pm_elf, 15_000_000)
+            .expect("execute protocol_model.apsis");
+        assert_eq!(
+            pm_run.exit_code, 0,
+            "protocol_model.apsis failed: {}",
+            pm_run.stdout
+        );
+        assert!(
+            pm_run.stdout.contains("5-domain retry model checker"),
+            "unexpected protocol_model stdout: {}",
+            pm_run.stdout
+        );
+
         let _ = std::fs::remove_dir_all(&work_dir);
     }
 

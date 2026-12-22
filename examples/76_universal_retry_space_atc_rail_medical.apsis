@@ -1,0 +1,467 @@
+// Example 76: Universal Cross-Domain Retry, Anti-Replay & Mid-Flight Fencing Verification
+//
+// Retries, duplicate packet deliveries, RF retransmissions, cell-handover replays, and
+// button bounces are NOT unique to enterprise payment gateways — they are life- and
+// mission-critical hazards across spaceflight, aviation/ATC, high-speed rail, and medical devices:
+//
+//   1. Spaceflight & Deep-Space RF (`@profile(ecss_cat_b)` — CCSDS 232.1-B-2 COP-1 FARM-1):
+//      Deep-Space Network (DSN) uplinks retransmit Type-AD thruster-burn or stage-separation
+//      pyro commands across light-minute RTT when telemetry CLCW acknowledgements lag.
+//      FARM-1 `V(R)` sequence + lockout fencing guarantees exact-once thruster Δv execution.
+//   2. Commercial Aviation & Air Traffic Control (`@profile(do278a_al1)` — CPDLC / AFDX):
+//      A delayed Satcom/VDL-Mode-2 retry of an older `CLIMB FL370` uplink arriving while a
+//      newer tactical `DESCEND FL310` or TCAS II RA override is active must NEVER overwrite
+//      the active flight-level clearance.
+//   3. High-Speed Rail & Automated Metro (`@profile(en50128_sil4)` — ERTMS/ETCS Euroradio):
+//      During a GSM-R / FRMCS Radio Block Centre (RBC) handover, a delayed retransmission of
+//      an earlier Movement Authority (`MA`) arriving after an emergency stop revocation must
+//      NEVER unlatch emergency braking or re-extend track authority.
+//   4. Medical Devices (`@profile(iec62304_c)` — Wireless / PCA Infusion Pump):
+//      Nurse-station Wi-Fi packet retries or patient-button bounces arriving concurrently or
+//      inside the pharmacological lockout window must deliver `0 uL` (zero double-dosing).
+//
+// Every function in this file is BOTH:
+//   - Deductively proved over all 2^64 inputs (`apsis prove --strict`, `.apc` kernel-certified), AND
+//   - Exhaustively model-checked across all 4 concurrent multi-actor retry + `@fault`/`@replay`
+//     state spaces (`apsis model examples/76_universal_retry_space_atc_rail_medical.apsis`).
+
+import std.safety
+import std.launch
+import std.aviation
+import std.rail
+import std.medical
+
+// =========================================================================================
+// 1. SPACEFLIGHT: CCSDS COP-1 FARM-1 Deep-Space Telecommand Retry & Lockout Protocol
+// =========================================================================================
+
+@protocol_state
+type CcsdsFarm1State = {
+    vr: i64,          // Receiver Frame Expected Sequence Number V(R)
+    in_flight: i64,   // 0 = idle, 1 = command latched on bus
+    bus_epoch: i64,   // Monotonic spacecraft command-bus fencing epoch
+    lockout: bool,    // FARM-1 lockout state on sequence gap
+    burns_fired: i64, // Orbit-insertion burns executed for command V(R)=1 (MUST stay <= 1)
+    total_dv_mm_s: i64,
+}
+invariant {
+    self.vr >= 1
+        && self.vr <= 255
+        && self.burns_fired >= 0
+        && self.burns_fired <= 1
+        && self.bus_epoch >= 0
+        && self.bus_epoch <= 100000
+        && self.total_dv_mm_s >= 0
+        && self.total_dv_mm_s <= 25000
+}
+
+@protocol_init
+@profile(ecss_cat_b)
+@verified
+fn init_ccsds_farm1() -> CcsdsFarm1State {
+    return CcsdsFarm1State {
+        vr: 1,
+        in_flight: 0,
+        bus_epoch: 0,
+        lockout: false,
+        burns_fired: 0,
+        total_dv_mm_s: 0,
+    }
+}
+
+// Phase 1: Ground station uplink (or DSN retransmission) delivers Type-AD frame `seq = 1`.
+@step(phase: 1)
+@profile(ecss_cat_b)
+@verified
+fn ccsds_uplink_latch(inout s: CcsdsFarm1State, _dsn_antenna: i64) -> i64 {
+    if !ccsds_farm1_accept(1, s.vr, s.lockout, s.in_flight != 0) {
+        return -1
+    }
+    if s.bus_epoch >= 100000 {
+        return -1
+    }
+    next_ep := s.bus_epoch + 1
+    s.in_flight = 1
+    s.bus_epoch = next_ep
+    return next_ep
+}
+
+// Async Fault: Radiation SEU / bus watchdog resets `in_flight` before thruster valve opens,
+// allowing a concurrent DSN uplink retry to re-latch at `bus_epoch + 1`.
+@fault
+@profile(ecss_cat_b)
+@verified
+fn fault_space_bus_timeout(inout s: CcsdsFarm1State) {
+    if s.in_flight == 1 {
+        s.in_flight = 0
+    }
+}
+
+// Phase 2: Thruster valve execution, fenced by `bus_epoch` + `V(R)` advance (`vr: 1 -> 2`).
+@step(phase: 2)
+@profile(ecss_cat_b)
+@verified
+fn ccsds_execute_burn(inout s: CcsdsFarm1State, _dsn_antenna: i64, tok: i64) -> i64 {
+    if s.in_flight != 1 || (!monotonic_epoch_accept(tok, s.bus_epoch)) || tok != s.bus_epoch {
+        return -1
+    }
+    if s.vr != 1 || s.burns_fired >= 1 || s.total_dv_mm_s > 20000 {
+        return -1
+    }
+    s.burns_fired = 1
+    s.total_dv_mm_s += 5000
+    s.vr = 2
+    s.in_flight = 0
+    return 1
+}
+
+@protocol_invariant
+@profile(ecss_cat_b)
+@verified
+fn inv_space_single_burn(s: CcsdsFarm1State) -> bool {
+    return s.burns_fired >= 0
+        && s.burns_fired <= 1
+        && s.total_dv_mm_s == s.burns_fired * 5000
+}
+
+// =========================================================================================
+// 2. AVIATION & ATC: DO-278A CPDLC Clearance Retry vs Tactical Override Protocol
+// =========================================================================================
+
+@protocol_state
+type CpdlcClearanceState = {
+    last_msg_id: i64,       // Highest applied CPDLC uplink message sequence ID
+    pending_epoch: i64,     // FMS staging token epoch
+    staged_fl: i64,         // Flight level staged in FMS (hundreds of feet)
+    active_fl: i64,         // Active autopilot flight-level target (`350` = FL350)
+    tactical_descent: bool, // True once tactical ATC / TCAS descend-to-FL310 override engages
+}
+invariant {
+    self.last_msg_id >= 0
+        && self.last_msg_id <= 1000000
+        && self.pending_epoch >= 0
+        && self.pending_epoch <= 100000
+        && self.staged_fl >= 100
+        && self.staged_fl <= 450
+        && self.active_fl >= 100
+        && self.active_fl <= 450
+}
+
+@protocol_init
+@profile(do278a_al1)
+@verified
+fn init_cpdlc_state() -> CpdlcClearanceState {
+    return CpdlcClearanceState {
+        last_msg_id: 10,
+        pending_epoch: 0,
+        staged_fl: 350,
+        active_fl: 350,
+        tactical_descent: false,
+    }
+}
+
+// Phase 1: VDL-Mode-2 / Satcom delivers (or retries) CPDLC uplink `msg_id = 11` (`CLIMB FL370`).
+@step(phase: 1)
+@profile(do278a_al1)
+@verified
+fn cpdlc_stage_uplink(inout s: CpdlcClearanceState, _link_id: i64) -> i64 {
+    if !cpdlc_uplink_fenced_accept(11, s.last_msg_id, s.tactical_descent) {
+        return -1
+    }
+    if s.pending_epoch >= 100000 {
+        return -1
+    }
+    ep := s.pending_epoch + 1
+    s.pending_epoch = ep
+    s.staged_fl = 370
+    return ep
+}
+
+// Async Fault / Event: Urgent tactical ATC / TCAS intervention (`msg_id = 12`, `DESCEND FL310`)
+// arrives WHILE the earlier `CLIMB FL370` uplink (or its Satcom retry) is staged mid-flight!
+@fault
+@profile(do278a_al1)
+@verified
+fn fault_tactical_descend_override(inout s: CpdlcClearanceState) {
+    s.tactical_descent = true
+    s.last_msg_id = 12
+    s.active_fl = 310
+}
+
+// Phase 2: Pilot WILCO / FMS commit — fenced by `cpdlc_uplink_fenced_accept` + `pending_epoch`
+// so a delayed `CLIMB FL370` retry can NEVER overwrite a newer `DESCEND FL310` override!
+@step(phase: 2)
+@profile(do278a_al1)
+@verified
+fn cpdlc_wilco_activate(inout s: CpdlcClearanceState, _link_id: i64, tok: i64) -> i64 {
+    if tok <= 0 || tok != s.pending_epoch {
+        return -1
+    }
+    if !cpdlc_uplink_fenced_accept(11, s.last_msg_id, s.tactical_descent) {
+        return -1
+    }
+    s.last_msg_id = 11
+    s.active_fl = s.staged_fl
+    return 1
+}
+
+@protocol_invariant
+@profile(do278a_al1)
+@verified
+fn inv_cpdlc_never_climbs_over_tactical_descent(s: CpdlcClearanceState) -> bool {
+    return (!s.tactical_descent) || (s.active_fl == 310 && s.last_msg_id >= 12)
+}
+
+// =========================================================================================
+// 3. HIGH-SPEED RAIL: EN 50128 SIL-4 ERTMS/ETCS Movement Authority Retry vs Emergency Stop
+// =========================================================================================
+
+@protocol_state
+type EtcsMaState = {
+    ma_cm: i64,          // Current Movement Authority in centimeters
+    last_rbc_ts: i64,    // Monotonic RBC telegram timestamp
+    rx_epoch: i64,       // Onboard Euroradio decoder epoch
+    ebrake_latched: bool,
+}
+invariant {
+    self.ma_cm >= 0
+        && self.ma_cm <= 10000000
+        && self.last_rbc_ts >= 0
+        && self.last_rbc_ts <= 1000000000
+        && self.rx_epoch >= 0
+        && self.rx_epoch <= 100000
+}
+
+@protocol_init
+@profile(en50128_sil4)
+@verified
+fn init_etcs_ma() -> EtcsMaState {
+    return EtcsMaState {
+        ma_cm: 100000,
+        last_rbc_ts: 100,
+        rx_epoch: 0,
+        ebrake_latched: false,
+    }
+}
+
+// Phase 1: GSM-R / FRMCS radio channel receives RBC Movement Authority extension (`ts = 110`, `250000 cm`).
+@step(phase: 1)
+@profile(en50128_sil4)
+@verified
+fn etcs_receive_ma_telegram(inout s: EtcsMaState, _radio_modem: i64) -> i64 {
+    if s.ebrake_latched || 110 <= s.last_rbc_ts || s.rx_epoch >= 100000 {
+        return -1
+    }
+    ep := s.rx_epoch + 1
+    s.rx_epoch = ep
+    return ep
+}
+
+// Async Fault / Safety Event: Trackside interlocking revokes authority (`UNCONDITIONAL EMERGENCY STOP`,
+// `ts = 120`) while a stale handover retry (`ts = 110`) is still buffered in the second GSM-R modem!
+@fault
+@profile(en50128_sil4)
+@verified
+fn fault_rbc_emergency_stop(inout s: EtcsMaState) {
+    s.ebrake_latched = true
+    s.last_rbc_ts = 120
+    s.ma_cm = 0
+}
+
+// Phase 2: Vital EVC commits decoded MA telegram through `etcs_ma_fenced_limit_cm`.
+@step(phase: 2)
+@profile(en50128_sil4)
+@verified
+fn etcs_commit_ma_telegram(inout s: EtcsMaState, _radio_modem: i64, tok: i64) -> i64 {
+    if tok <= 0 || tok != s.rx_epoch {
+        return -1
+    }
+    fenced_ma := etcs_ma_fenced_limit_cm(s.ma_cm, 250000, 110, s.last_rbc_ts, s.ebrake_latched)
+    s.ma_cm = fenced_ma
+    if !s.ebrake_latched && 110 > s.last_rbc_ts {
+        s.last_rbc_ts = 110
+    }
+    return fenced_ma
+}
+
+@protocol_invariant
+@profile(en50128_sil4)
+@verified
+fn inv_etcs_ebrake_never_reextended(s: EtcsMaState) -> bool {
+    return (!s.ebrake_latched) || s.ma_cm == 0
+}
+
+// =========================================================================================
+// 4. MEDICAL DEVICES: IEC 62304 Class C Wireless Bolus Retry & Refractory Lockout
+// =========================================================================================
+
+@protocol_state
+type InfusionBolusState = {
+    last_cmd_seq: i64,
+    pump_epoch: i64,
+    elapsed_s: i64,
+    boluses_given: i64,
+    delivered_ul: i64,
+}
+invariant {
+    self.last_cmd_seq >= 0
+        && self.last_cmd_seq <= 10000000
+        && self.pump_epoch >= 0
+        && self.pump_epoch <= 100000
+        && self.elapsed_s >= 0
+        && self.elapsed_s <= 86400
+        && self.boluses_given >= 0
+        && self.boluses_given <= 1
+        && self.delivered_ul >= 0
+        && self.delivered_ul <= 500
+}
+
+@protocol_init
+@profile(iec62304_c)
+@verified
+fn init_infusion_bolus() -> InfusionBolusState {
+    return InfusionBolusState {
+        last_cmd_seq: 41,
+        pump_epoch: 0,
+        elapsed_s: 900, // 15 min since prior dose (>= 600s lockout)
+        boluses_given: 0,
+        delivered_ul: 0,
+    }
+}
+
+// Phase 1: Nurse telemetry console or PCA handset transmits bolus request `cmd_seq = 42` (`500 uL`).
+@step(phase: 1)
+@profile(iec62304_c)
+@verified
+fn medical_bolus_stage(inout s: InfusionBolusState, _source_actor: i64) -> i64 {
+    allowed := bolus_retry_safe_ul(500, 42, s.last_cmd_seq, s.elapsed_s, 600, 500)
+    if allowed <= 0 || s.pump_epoch >= 100000 {
+        return -1
+    }
+    ep := s.pump_epoch + 1
+    s.pump_epoch = ep
+    return ep
+}
+
+// Replay Event: Duplicate Wi-Fi packet replay arrives mid-infusion or post-infusion.
+@replay
+@profile(iec62304_c)
+@verified
+fn replay_duplicate_wifi_bolus_packet(inout s: InfusionBolusState) {
+    dup_ul := bolus_retry_safe_ul(500, 42, s.last_cmd_seq, s.elapsed_s, 600, 500)
+    if s.last_cmd_seq >= 42 {
+        assert(dup_ul == 0)
+    }
+}
+
+// Phase 2: Stepper-motor syringe actuation, updating `last_cmd_seq = 42` and resetting `elapsed_s = 0`.
+@step(phase: 2)
+@profile(iec62304_c)
+@verified
+fn medical_bolus_actuate(inout s: InfusionBolusState, _source_actor: i64, tok: i64) -> i64 {
+    if tok <= 0 || tok != s.pump_epoch || s.boluses_given >= 1 {
+        return -1
+    }
+    dose := bolus_retry_safe_ul(500, 42, s.last_cmd_seq, s.elapsed_s, 600, 500)
+    if dose <= 0 || dose > 500 {
+        return -1
+    }
+    s.delivered_ul = dose
+    s.boluses_given = 1
+    s.last_cmd_seq = 42
+    s.elapsed_s = 0
+    return dose
+}
+
+@protocol_invariant
+@profile(iec62304_c)
+@verified
+fn inv_medical_never_double_dosed(s: InfusionBolusState) -> bool {
+    return s.boluses_given <= 1 && s.delivered_ul <= 500 && s.delivered_ul == s.boluses_given * 500
+}
+
+// =========================================================================================
+// 5. Pure Functional `@idempotent` Transition (`fn(State, ...) -> State`) Across 2^64 Inputs
+// =========================================================================================
+
+type CanActuatorFrame = {
+    target_pos_um: i64,
+    applied_seq: i64,
+}
+
+@idempotent
+@verified
+fn apply_can_actuator_retry_safe(
+    frame: CanActuatorFrame,
+    cmd_seq: i64 in 1..=1000000,
+    pos_um: i64 in -500000..=500000,
+) -> CanActuatorFrame
+    requires frame.applied_seq >= 0 && frame.applied_seq <= 1000000
+    ensures |out| (
+        (cmd_seq > frame.applied_seq && out.target_pos_um == pos_um && out.applied_seq == cmd_seq)
+        || (cmd_seq <= frame.applied_seq && out.target_pos_um == frame.target_pos_um && out.applied_seq == frame.applied_seq)
+    )
+{
+    next_pos := idempotent_cmd_apply(frame.target_pos_um, pos_um, cmd_seq, frame.applied_seq)
+    next_seq := if cmd_seq > frame.applied_seq { cmd_seq } else { frame.applied_seq }
+    return CanActuatorFrame {
+        target_pos_um: next_pos,
+        applied_seq: next_seq,
+    }
+}
+
+fn main() -> i64 {
+    // 1. Spaceflight CCSDS burn + DSN retry
+    mut sp := init_ccsds_farm1()
+    st1 := ccsds_uplink_latch(inout sp, 1)
+    st2 := ccsds_uplink_latch(inout sp, 2) // concurrent DSN retry rejected (`-1`)
+    _ := ccsds_execute_burn(inout sp, 1, st1)
+    st3 := ccsds_uplink_latch(inout sp, 2) // post-burn DSN retry rejected (`V(R) == 2`)
+
+    // 2. Aviation CPDLC clearance + tactical override mid-flight
+    mut av := init_cpdlc_state()
+    ct1 := cpdlc_stage_uplink(inout av, 1)
+    fault_tactical_descend_override(inout av)
+    c_act := cpdlc_wilco_activate(inout av, 1, ct1) // stale climb fenced out!
+
+    // 3. SIL-4 Rail ETCS MA + emergency stop revocation
+    mut rl := init_etcs_ma()
+    rt1 := etcs_receive_ma_telegram(inout rl, 1)
+    fault_rbc_emergency_stop(inout rl)
+    r_ma := etcs_commit_ma_telegram(inout rl, 1, rt1) // stays `0 cm`!
+
+    // 4. Medical wireless bolus + duplicate retry
+    mut md := init_infusion_bolus()
+    mt1 := medical_bolus_stage(inout md, 1)
+    _ := medical_bolus_actuate(inout md, 1, mt1)
+    mt2 := medical_bolus_stage(inout md, 2) // duplicate retry during lockout -> `-1`!
+
+    // 5. Pure functional CAN-FD actuator retry
+    f0 := CanActuatorFrame { target_pos_um: 100, applied_seq: 7 }
+    f1 := apply_can_actuator_retry_safe(f0, 8, 2500)
+    f2 := apply_can_actuator_retry_safe(f1, 8, 2500)
+
+    win_ok := replay_window_accept(105, 100, 64)
+    bud_ok := retry_deadline_allows(2, 1, 5)
+
+    if st2 == -1
+        && st3 == -1
+        && sp.total_dv_mm_s == 5000
+        && c_act == -1
+        && av.active_fl == 310
+        && r_ma == 0
+        && mt2 == -1
+        && md.delivered_ul == 500
+        && f2.target_pos_um == 2500
+        && win_ok
+        && bud_ok
+    {
+        return 42
+    }
+    return 0
+}
+
+@test
+fn test_universal_cross_domain_retry_resilience() -> bool {
+    return main() == 42
+}

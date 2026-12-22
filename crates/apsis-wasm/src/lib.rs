@@ -287,17 +287,126 @@ fn render_smt_inspector(
     let mut out = String::new();
     let _ = writeln!(
         &mut out,
-        "; === Apsis Formal Verification Engine (`omega` + `grind` + `cc` + `calc` + SPARK AoRTE) ==="
+        "; === Apsis Sound Deductive Prover (`apsis prove` + `.apc` Proof Kernel + SPARK AoRTE) ==="
     );
     let _ = writeln!(
         &mut out,
-        "; Verified: {} types | {} functions | {} contracts | {} SI units | {} 3D coordinate spaces\n",
-        summary.types,
-        summary.functions,
-        summary.contracts_verified,
-        summary.units,
-        summary.spaces
+        "; Tier-1 Verified: {} types | {} functions | {} contracts | {} SI units | {} 3D spaces",
+        summary.types, summary.functions, summary.contracts_verified, summary.units, summary.spaces
     );
+    let opts = apsis_core::prove::ProveOptions {
+        threads: 1,
+        ..apsis_core::prove::ProveOptions::default()
+    };
+    let rep = apsis_core::prove::prove_module(ast, &opts);
+    let (total_obs, proved_obs, cex_obs, unk_obs, just_obs) = rep.totals();
+    let cert_status = if rep.all_proved() {
+        let cert_text = rep.certificate("playground.apsis");
+        match apsis_core::prove::kernel::check_certificate(&cert_text) {
+            Ok(kr) => format!(
+                "CERTIFIED ({}/{} obligations kernel-checked)",
+                kr.proved_checked, kr.total
+            ),
+            Err(e) => format!("cert-warn: {e}"),
+        }
+    } else {
+        format!("{cex_obs} refuted / {unk_obs} unknown")
+    };
+    let _ = writeln!(
+        &mut out,
+        "; Deductive Proof: {}/{total_obs} obligations proved ({just_obs} justified) | `.apc` Kernel: {}\n",
+        proved_obs, cert_status
+    );
+    for fr in &rep.fns {
+        if fr.obligations.is_empty() {
+            continue;
+        }
+        let icon = if fr.fully_proved() { "✓" } else { "✗" };
+        let fn_proved = fr
+            .obligations
+            .iter()
+            .filter(|o| {
+                matches!(
+                    o.status,
+                    apsis_core::prove::Status::Proved | apsis_core::prove::Status::Justified(_)
+                )
+            })
+            .count();
+        let _ = writeln!(
+            &mut out,
+            ";   {icon} fn {:<28} ({}/{} proved) [{}]",
+            fr.name,
+            fn_proved,
+            fr.obligations.len(),
+            &fr.ca_hash[..19.min(fr.ca_hash.len())]
+        );
+        for c in &fr.obligations {
+            if let apsis_core::prove::Status::Counterexample { model, .. } = &c.status {
+                let model_str = if model.is_empty() {
+                    "(any input)".to_string()
+                } else {
+                    model
+                        .iter()
+                        .map(|(k, v)| format!("{k} = {v}"))
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                };
+                let _ = writeln!(
+                    &mut out,
+                    ";       ! [{}] line {}: {} (counterexample: {})",
+                    c.kind.code(),
+                    c.span.line,
+                    c.desc,
+                    model_str
+                );
+            }
+        }
+    }
+    let has_protocol_attrs = ast.items.iter().any(|it| match it {
+        Item::TypeDecl { attrs, .. } => attrs.iter().any(|a| a.name == "protocol_state"),
+        Item::FnDecl(f) => f.attrs.iter().any(|a| {
+            matches!(
+                a.name.as_str(),
+                "step" | "fault" | "replay" | "protocol_invariant"
+            )
+        }),
+        _ => false,
+    });
+    if has_protocol_attrs {
+        let mopts = apsis_core::prove::model::ModelOptions {
+            actors: 3,
+            max_faults: 2,
+            max_states: 8_000,
+            max_depth: 24,
+            state_filter: None,
+        };
+        let mreps = apsis_core::prove::model::check_protocol_models(ast, &mopts);
+        if !mreps.is_empty() {
+            let _ = writeln!(
+                &mut out,
+                "\n; === Concurrent Retry & Interleaving Model Checker (`apsis model`, 3 actors, 2 faults) ==="
+            );
+            for mr in &mreps {
+                if mr.passed() {
+                    let _ = writeln!(
+                        &mut out,
+                        ";   ✓ Protocol `{}`: 0 violations across {} reachable states ({} transitions) [{}]",
+                        mr.state_type, mr.explored_states, mr.explored_transitions, mr.state_space_hash
+                    );
+                } else if let Some(v) = &mr.violation {
+                    let _ = writeln!(
+                        &mut out,
+                        ";   ✗ Protocol `{}` VIOLATION at line {}: `{}` ({} step trace)",
+                        mr.state_type,
+                        v.span.line,
+                        v.property,
+                        v.trace.len().saturating_sub(1)
+                    );
+                }
+            }
+        }
+    }
+    out.push('\n');
     let mut count = 0usize;
     for item in &ast.items {
         if let Item::FnDecl(f) = item {

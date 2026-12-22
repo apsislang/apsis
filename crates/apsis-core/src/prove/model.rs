@@ -85,12 +85,14 @@ impl MVal {
 pub struct ModelOptions {
     /// Number of concurrent callers / retry attempts (`>= 2` tests concurrent in-flight retries).
     pub actors: usize,
-    /// Maximum number of asynchronous `@fault` transitions (e.g. lease expiry / pause) per run.
+    /// Maximum number of asynchronous `@fault` / `@replay` transitions (e.g. link timeout, handover, packet replay) per run.
     pub max_faults: usize,
     /// Maximum distinct reachable states to explore.
     pub max_states: usize,
     /// Maximum schedule depth.
     pub max_depth: usize,
+    /// Optional filter restricting verification to a single `@protocol_state` struct name.
+    pub state_filter: Option<String>,
 }
 
 impl Default for ModelOptions {
@@ -100,6 +102,7 @@ impl Default for ModelOptions {
             max_faults: 2,
             max_states: 25_000,
             max_depth: 32,
+            state_filter: None,
         }
     }
 }
@@ -921,13 +924,24 @@ fn attr_int(a: &Attribute, key: &str) -> Option<i64> {
     None
 }
 
-/// Exhaustively explores all concurrent actor/retry interleavings of `module`.
+/// Exhaustively explores the primary (or filtered) protocol state machine in `module`.
 pub fn check_protocol_model(module: &Module, opts: &ModelOptions) -> ModelReport {
+    let mut reps = check_protocol_models(module, opts);
+    if let Some(failed_idx) = reps.iter().position(|r| !r.passed()) {
+        return reps.swap_remove(failed_idx);
+    }
+    reps.into_iter().next().unwrap_or_default()
+}
+
+/// Exhaustively explores all `@protocol_state` concurrent retry / fault state machines in `module`
+/// (supporting multi-domain files covering spaceflight CCSDS, aviation CPDLC, SIL-4 rail ETCS,
+/// medical bolus lockouts, and enterprise EFT in a single module).
+pub fn check_protocol_models(module: &Module, opts: &ModelOptions) -> Vec<ModelReport> {
     let mut fns: HashMap<String, &FnDecl> = HashMap::new();
     let mut structs: HashMap<String, Vec<FieldDecl>> = HashMap::new();
     let mut type_invs: HashMap<String, (Vec<Expr>, Span)> = HashMap::new();
     let mut enums: HashMap<String, Vec<String>> = HashMap::new();
-    let mut explicit_state_ty: Option<String> = None;
+    let mut explicit_state_tys: Vec<String> = Vec::new();
 
     for item in &module.items {
         match item {
@@ -946,8 +960,10 @@ pub fn check_protocol_model(module: &Module, opts: &ModelOptions) -> ModelReport
                 if !invariants.is_empty() {
                     type_invs.insert(name.clone(), (invariants.clone(), *span));
                 }
-                if attrs.iter().any(|a| a.name == "protocol_state") {
-                    explicit_state_ty = Some(name.clone());
+                if attrs.iter().any(|a| a.name == "protocol_state")
+                    && !explicit_state_tys.contains(name)
+                {
+                    explicit_state_tys.push(name.clone());
                 }
             }
             Item::EnumDecl { name, variants, .. } => {
@@ -984,71 +1000,110 @@ pub fn check_protocol_model(module: &Module, opts: &ModelOptions) -> ModelReport
         enums: &enums,
     };
 
-    // Discover phased workflow steps (`@step(phase: k)`), fault/async steps (`@fault` or
-    // unphased `@step`), initializer (`@protocol_init`), and invariants.
+    // Discover candidate state types if `@protocol_state` was not explicitly written.
+    let mut state_tys = explicit_state_tys;
+    if state_tys.is_empty() {
+        for item in &module.items {
+            let Item::FnDecl(f) = item else { continue };
+            let candidate = if f
+                .attrs
+                .iter()
+                .any(|a| matches!(a.name.as_str(), "step" | "fault" | "replay"))
+            {
+                f.params.first().map(|p| p.ty.name.clone())
+            } else if f.attrs.iter().any(|a| a.name == "protocol_init") {
+                f.ret_ty.as_ref().map(|t| t.name.clone())
+            } else {
+                None
+            };
+            if let Some(st) = candidate {
+                if structs.contains_key(&st) && !state_tys.contains(&st) {
+                    state_tys.push(st);
+                }
+            }
+        }
+    }
+    if state_tys.is_empty() {
+        if let Some(st) = module.items.iter().find_map(|it| match it {
+            Item::FnDecl(f) => f
+                .params
+                .first()
+                .filter(|p| p.mode == ParamMode::Inout && structs.contains_key(&p.ty.name))
+                .map(|p| p.ty.name.clone()),
+            _ => None,
+        }) {
+            state_tys.push(st);
+        }
+    }
+    if let Some(ref flt) = opts.state_filter {
+        state_tys.retain(|s| s == flt);
+    }
+    if state_tys.is_empty() {
+        return Vec::new();
+    }
+
+    let mut reports = Vec::with_capacity(state_tys.len());
+    for state_ty in state_tys {
+        if !structs.contains_key(&state_ty) {
+            continue;
+        }
+        reports.push(explore_single_state_ty(
+            module, &eval, &structs, &type_invs, &state_ty, opts,
+        ));
+    }
+    reports
+}
+
+fn explore_single_state_ty<'a>(
+    module: &'a Module,
+    eval: &EvalEnv<'a>,
+    structs: &HashMap<String, Vec<FieldDecl>>,
+    type_invs: &HashMap<String, (Vec<Expr>, Span)>,
+    state_ty: &str,
+    opts: &ModelOptions,
+) -> ModelReport {
+    let _ = structs;
+    // Partition phased steps (`@step(phase: k)`), fault/replay steps (`@fault`, `@replay`, or
+    // unphased `@step`), initializer (`@protocol_init`), and invariants matching `state_ty`.
     let mut phased_steps: Vec<(i64, &FnDecl)> = Vec::new();
     let mut fault_steps: Vec<&FnDecl> = Vec::new();
     let mut init_fn: Option<&FnDecl> = None;
     let mut always_invs: Vec<&FnDecl> = Vec::new();
     let mut quiescent_invs: Vec<&FnDecl> = Vec::new();
 
+    let takes_state =
+        |f: &FnDecl| -> bool { f.params.first().is_some_and(|p| p.ty.name == state_ty) };
+
     for item in &module.items {
         let Item::FnDecl(f) = item else { continue };
-        if f.attrs.iter().any(|a| a.name == "protocol_init") {
+        if f.attrs.iter().any(|a| a.name == "protocol_init")
+            && f.ret_ty.as_ref().is_some_and(|t| t.name == state_ty)
+        {
             init_fn = Some(f);
         }
-        if f.attrs.iter().any(|a| a.name == "protocol_invariant") {
+        if f.attrs.iter().any(|a| a.name == "protocol_invariant") && takes_state(f) {
             always_invs.push(f);
         }
-        if f.attrs.iter().any(|a| a.name == "quiescent_invariant") {
+        if f.attrs.iter().any(|a| a.name == "quiescent_invariant") && takes_state(f) {
             quiescent_invs.push(f);
+        }
+        if !takes_state(f) {
+            continue;
         }
         if let Some(sa) = f.attrs.iter().find(|a| a.name == "step") {
             match attr_int(sa, "phase") {
                 Some(ph) => phased_steps.push((ph, f)),
                 None => fault_steps.push(f),
             }
-        } else if f.attrs.iter().any(|a| a.name == "fault") {
+        } else if f
+            .attrs
+            .iter()
+            .any(|a| a.name == "fault" || a.name == "replay")
+        {
             fault_steps.push(f);
         }
     }
     phased_steps.sort_by_key(|(p, _)| *p);
-
-    // Fallback: if no `@step` annotations exist, infer steps from functions whose first
-    // parameter is `inout state: StructType`.
-    let state_ty = explicit_state_ty
-        .or_else(|| {
-            phased_steps
-                .first()
-                .and_then(|(_, f)| f.params.first())
-                .map(|p| p.ty.name.clone())
-        })
-        .or_else(|| {
-            fault_steps
-                .first()
-                .and_then(|f| f.params.first())
-                .map(|p| p.ty.name.clone())
-        })
-        .or_else(|| {
-            init_fn
-                .and_then(|f| f.ret_ty.as_ref())
-                .map(|t| t.name.clone())
-        })
-        .or_else(|| {
-            module.items.iter().find_map(|it| match it {
-                Item::FnDecl(f) => f
-                    .params
-                    .first()
-                    .filter(|p| p.mode == ParamMode::Inout && structs.contains_key(&p.ty.name))
-                    .map(|p| p.ty.name.clone()),
-                _ => None,
-            })
-        })
-        .unwrap_or_default();
-
-    if state_ty.is_empty() || !structs.contains_key(&state_ty) {
-        return ModelReport::default();
-    }
 
     if phased_steps.is_empty() && fault_steps.is_empty() {
         for item in &module.items {
@@ -1066,8 +1121,8 @@ pub fn check_protocol_model(module: &Module, opts: &ModelOptions) -> ModelReport
     let init_shared = match init_fn {
         Some(f) => eval
             .call_fn(f, Vec::new(), &mut [], 64)
-            .unwrap_or_else(|_| default_struct(&eval, &state_ty)),
-        None => default_struct(&eval, &state_ty),
+            .unwrap_or_else(|_| default_struct(eval, state_ty)),
+        None => default_struct(eval, state_ty),
     };
 
     let n_actors = if phased_steps.is_empty() {
@@ -1082,7 +1137,7 @@ pub fn check_protocol_model(module: &Module, opts: &ModelOptions) -> ModelReport
     };
 
     let mut inv_names: Vec<String> = Vec::new();
-    if type_invs.contains_key(&state_ty) {
+    if type_invs.contains_key(state_ty) {
         inv_names.push(format!("{state_ty}::type_invariant"));
     }
     for f in &always_invs {
@@ -1093,7 +1148,7 @@ pub fn check_protocol_model(module: &Module, opts: &ModelOptions) -> ModelReport
     }
 
     let mut rep = ModelReport {
-        state_type: state_ty.clone(),
+        state_type: state_ty.to_string(),
         actors: n_actors,
         max_faults: opts.max_faults,
         phases: phased_steps
@@ -1144,7 +1199,7 @@ pub fn check_protocol_model(module: &Module, opts: &ModelOptions) -> ModelReport
 
     let check_state_invs =
         |st: &SysState, quiescent: bool| -> Option<(String, &'static str, Span)> {
-            if let Some((exprs, sp)) = type_invs.get(&state_ty) {
+            if let Some((exprs, sp)) = type_invs.get(state_ty) {
                 if let MVal::Struct(_, fields) = &st.shared {
                     let mut env = fields.clone();
                     env.insert("self".into(), st.shared.clone());
@@ -1227,7 +1282,7 @@ pub fn check_protocol_model(module: &Module, opts: &ModelOptions) -> ModelReport
             }
             let (phase_no, step_fn) = phased_steps[slot.pc];
             let actor_id = (actor_idx + 1) as i64;
-            let call_args = build_step_args(&eval, step_fn, &cur.shared, actor_id, slot.token);
+            let call_args = build_step_args(eval, step_fn, &cur.shared, actor_id, slot.token);
             let mut inout_out = vec![None; call_args.len()];
             rep.explored_transitions += 1;
             let other_inflight = any_midflight.iter().any(|&o| o != actor_idx);
@@ -1294,7 +1349,7 @@ pub fn check_protocol_model(module: &Module, opts: &ModelOptions) -> ModelReport
         // 2. Interleave asynchronous environment / fault transitions (`@fault`, e.g. lease expiry).
         if cur.faults_used < opts.max_faults {
             for fault_fn in &fault_steps {
-                let call_args = build_step_args(&eval, fault_fn, &cur.shared, 0, 0);
+                let call_args = build_step_args(eval, fault_fn, &cur.shared, 0, 0);
                 let mut inout_out = vec![None; call_args.len()];
                 rep.explored_transitions += 1;
                 match eval.call_fn(fault_fn, call_args, &mut inout_out, 64) {

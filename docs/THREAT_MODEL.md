@@ -1,6 +1,6 @@
 # Apsis Security & Verification Threat Model
 
-This document defines **what the Apsis toolchain mechanically proves**, **what constitutes the Trusted Computing Base (TCB)**, and **how explicit trust boundaries are audited** via `apsis audit --tcb`, `apsis check --frozen`, and `apsis verify-codegen`.
+This document defines **what the Apsis toolchain mechanically proves**, **what constitutes the Trusted Computing Base (TCB)**, and **how explicit trust boundaries are audited** via `apsis prove --strict --cert`, `apsis model`, `apsis impact`, `apsis audit --tcb`, `apsis check --frozen`, and `apsis verify-codegen`.
 
 ---
 
@@ -22,7 +22,11 @@ When `apsis check --frozen` and `apsis verify-codegen` succeed with zero diagnos
 5. **Physical & Backend Machine-Stack Envelopes (`E0410`–`E0416`):**
    - `@envelope(wcet: ...)` verifies static cycle budgets (`E0416`); `@envelope(max_heap: 0_B)` enforces zero dynamic allocation (`E0413`).
    - `@envelope(max_stack: N_B)` is verified all the way down to **emitted `ARM64`, `x86_64`, `RISC-V64`, `Solana sBPF` (4,096 B/frame limit), and `Linux Kernel eBPF` (512 B total limit) prologue `frame_bytes` summed across the worst-case transitive call graph** (`apsis_codegen::compute_target_stack_usage`, `E0414`), while deterministic on-chain/kernel targets (`solana-sbpf`, `ebpf`, `evm`, `zkvm-rv64`, `wasm-contract`) statically forbid floating-point non-determinism (`E0433`).
-6. **Multi-ISA & Multi-Input Translation Validation (`apsis verify-codegen`) & Supply-Chain Integrity (`E0024`):**
+6. **Sound Dual-Kernel Deductive Verification (`apsis prove`), Universal Concurrent Retries (`apsis model`) & Fleet Skew (`apsis impact`):**
+   - `apsis prove` symbolically executes exact machine-width Hoare triples, bounded `forall`/`exists` quantifiers, recursive `decreases` variants (`E0512`), `@idempotent` state transitions (`E0526`), and `@depends` information-flow contracts (`E0510`). No obligation counts as *proved* until its Farkas/Chvátal-Gomory/McCormick `.apc` certificate passes an **independent ~350-LOC proof kernel** (`prove::kernel` in Rust and `selfhost/proof_kernel.apsis` on native ARM64).
+   - `apsis model` exhaustively explores multi-actor concurrent in-flight retries, RF retransmissions, handover replays, and mid-flight faults (`@step`, `@fault`, `@replay`) across spaceflight CCSDS COP-1 FARM-1, aviation/ATC CPDLC, SIL-4 rail ERTMS/ETCS, IEC 62304 medical pumps, and enterprise EFT payments.
+   - `apsis impact` deductively verifies Liskov Behavioral Subtyping (`requires` contravariance & `ensures` covariance) and wire compatibility across rolling microservice deployments.
+7. **Multi-ISA & Multi-Input Translation Validation (`apsis verify-codegen`) & Supply-Chain Integrity (`E0024`):**
    - Verifies byte-for-byte O3 build determinism (`emit_1 == emit_2`) and executes `main`, all pure `@test` entrypoints, and 16 deterministic boundary/SplitMix64 `@fuzz` input vectors across `ApsisVM`, `LinuxX86_64` ELF64, `WindowsX86_64` PE32+, `FreestandingArm64`, `FreestandingRiscv64`, `SolanaSbpf`, `LinuxEbpf`, `Evm`, and `ZkvmRiscv64`, sealing all binaries under a `SHA3-256` digest.
    - External Git dependencies added via `apsis add` are pinned by both Git commit `rev` and a `SHA3-256` Merkle digest across all package `.apsis` sources (`E0024`).
 
@@ -36,7 +40,7 @@ Like any verified systems toolchain, Apsis relies on an explicit, auditable Trus
 | :--- | :--- | :--- |
 | **Stage-0 Rust Seed (`crates/*`) & Stage-2/3 Pure-Apsis `apsisc` (`selfhost/*`)** | Trusted Seed + Self-Hosted Fixed Point (`0` external crates) | Zero third-party crates.io dependencies (`Cargo.lock` contains only workspace crates); the 11-module pure-Apsis `selfhost/` compiler, Tier-1 unifier, `omega`/`cc`/`grind` prover, 23 target emitters, and `runtime.apsis` Stage-3 engine compile themselves to a byte-identical `SHA-256(apsisc_stage2) == SHA-256(apsisc_stage3)` Mach-O ARM64 fixed point in CI. |
 | **Surface AST -> `ApsisIR` Lowering** | Trusted Frontend | Mitigated by end-to-end `@test` / `@fuzz` execution parity across `ApsisVM` and 4 independent native CPU ISAs in `apsis verify-codegen`. |
-| **Tier-1 / Tier-2 Prover (`apsis-core::smt`)** | Trusted Proof Kernel | Small, deterministic `omega` + `grind` + `cc` + interval abstract interpreter; optional `apsis smt` exports standard SMT-LIB2 obligations for independent checking by Z3 or CVC5. |
+| **Deductive Proof Kernel (`prove::kernel` & `selfhost/proof_kernel.apsis`)** | **~350-LOC Dual-Kernel TCB** | The CDCL(LIA)/branch-and-bound/McCormick solver (`prove::solver`) is **outside the TCB**: every `UNSAT` proof emits an `.apc` integer certificate verified independently by both the ~350-LOC Rust `prove::kernel` and the pure-Apsis native ARM64 `selfhost/proof_kernel.apsis`. Optional `apsis smt` also exports standard SMT-LIB2 for Z3/CVC5 cross-checking. |
 | **Foreign C Declarations (`@import_c`)** | Unverified Axiom Boundary | External C functions imported via `@import_c` are trusted to satisfy their declared Apsis signatures and effects. Enumerated by `apsis audit --tcb`. |
 | **Stage-3 Runtime (`crates/apsis-rt`)** | Tested, Not Proven | The CSI-2 depacketizer, VLP-16 assembler, DMA rings, RC queue pairs, collective executor, RCU cells, and `apsisd` are ordinary Rust covered by unit and integration tests (spec CRC/ECC vectors, 20%-loss go-back-N recovery, bit-identical all-reduce, concurrent RCU stress, drift false-alarm and detection tests). They are not checked by the Apsis prover. Sensor confidence measures *wire integrity* (CRC/ECC/truncation), not scene correctness. `@perceive` results still have to pass `.verify(...)`. |
 | **Hardware & OS Environment** | Assumed Faithful | Proofs assume CPU instructions implement architectural `ARMv8-A`, `x86-64`, or `RV64IMFD` semantics, no hostile kernel/`/proc/self/mem` debugger mutates process memory, and physical stack pointers start with at least `@envelope(max_stack)` free bytes. |

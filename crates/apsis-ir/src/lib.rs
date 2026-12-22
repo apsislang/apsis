@@ -807,4 +807,83 @@ mod tests {
         let (res, _) = vm.call_fn("main", vec![]).expect("vm ok");
         assert_eq!(res, Val::Int(42));
     }
+
+    #[test]
+    fn executes_generational_pool_swar_ndjson_embedded_db_multimethods_and_quantifiers() {
+        let src = r#"
+            import std.arena.{gen_pack, gen_pool_init, gen_pool_write, gen_pool_read, gen_pool_free}
+            import std.db.{db_table_insert, db_table_get_latest, db_live_sum_above}
+            import std.text.{ndjson_scan_arena_words, ASCII_NEWLINE}
+
+            type Vec2 = { x: i64, y: i64 }
+            type Box1 = { w: i64 }
+
+            @multimethod
+            fn area_mix(a: Vec2, b: Box1) -> i64 { return (a.x + a.y) * b.w }
+
+            @multimethod
+            fn area_mix(a: Box1, b: Vec2) -> i64 { return a.w + b.x * b.y }
+
+            fn main() -> i64 {
+                // 1. Generational memory pool (Blood/Vale-grade ABA prevention, zero GC)
+                mut pool := arena_new(16)
+                gen_pool_init(inout pool, 4)
+                h1 := gen_pack(2, 1)
+                _w1 := gen_pool_write(inout pool, h1, 77)
+                v_live := gen_pool_read(inout pool, h1, -1)
+                next_g := gen_pool_free(inout pool, h1)
+                v_stale := gen_pool_read(inout pool, h1, -1)
+                h2 := gen_pack(2, next_g)
+                _w2 := gen_pool_write(inout pool, h2, 99)
+                v_reborn := gen_pool_read(inout pool, h2, -1)
+                v_still_stale := gen_pool_read(inout pool, h1, -1)
+                arena_free(take pool)
+                if v_live != 77 || v_stale != -1 || v_reborn != 99 || v_still_stale != -1 {
+                    return 101
+                }
+
+                // 2. Embedded MVCC table & live query (Dovy-DB-surpassing zero-GC)
+                mut tbl := arena_new(32)
+                _r1 := db_table_insert(inout tbl, 1, 250, 1)
+                _r2 := db_table_insert(inout tbl, 2, 600, 2)
+                _r3 := db_table_insert(inout tbl, 1, 900, 3)
+                snap2_k1 := db_table_get_latest(inout tbl, 1, 2, 0)
+                snap3_k1 := db_table_get_latest(inout tbl, 1, 3, 0)
+                live_sum := db_live_sum_above(inout tbl, 500, 3)
+                arena_free(take tbl)
+                if snap2_k1 != 250 || snap3_k1 != 900 || live_sum != 1500 {
+                    return 102
+                }
+
+                // 3. 64-bit SWAR NDJSON scanner (3 newlines packed across two 8-byte words)
+                mut txt := arena_new(8)
+                w_two_nl := 10 + (65 * 256) + (10 * 65536)
+                w_one_nl := 66 + (10 * 256)
+                arena_push(inout txt, w_two_nl)
+                arena_push(inout txt, w_one_nl)
+                nl_cnt := ndjson_scan_arena_words(inout txt, ASCII_NEWLINE)
+                arena_free(take txt)
+                if nl_cnt != 3 {
+                    return 103
+                }
+
+                // 4. Runtime `forall` / `exists` & compile-time `@multimethod`
+                arr := [2, 4, 6, 8]
+                all_even := forall(0, 4, |i| (arr[i] & 1) == 0)
+                has_six  := exists(0, 4, |i| arr[i] == 6)
+                if !all_even || !has_six {
+                    return 104
+                }
+                v := Vec2 { x: 3, y: 4 }
+                bx := Box1 { w: 5 }
+                return area_mix(v, bx) + area_mix(bx, v)
+            }
+        "#;
+        let (ast, _) = check_source(src).expect("check ok");
+        let ir = lower_module(&ast);
+        let mut vm = Vm::new(&ir, Timeline::new_live());
+        let (res, _) = vm.call_fn("main", vec![]).expect("vm ok");
+        // (3+4)*5 + (5 + 3*4) = 35 + 17 = 52
+        assert_eq!(res, Val::Int(52));
+    }
 }

@@ -100,6 +100,39 @@ fn a64_eor(rd: i64, rn: i64, rm: i64) -> i64 {
     return <<0b11001010000:11, rm:5, 0:6, rn:5, rd:5>>
 }
 
+fn a64_bic(rd: i64, rn: i64, rm: i64) -> i64 {
+    return <<0b10001010001:11, rm:5, 0:6, rn:5, rd:5>>
+}
+
+// Encodes ARMv8-A 64-bit `DecodeBitMasks` `(N:1 | immr:6 | imms:6)` for contiguous `1`-bit masks, or `-1` if not representable.
+fn a64_encode_logical_imm64(val: i64) -> i64 {
+    if val == 0 || val == -1 {
+        return -1
+    }
+    // Check power-of-two-minus-one low masks `(1 << k) - 1` for `k in 1..=62` (`N=1, immr=0, imms=k-1`)
+    mut k: i64 = 1
+    while k <= 62 {
+        mask := (1 << k) - 1
+        if val == mask {
+            return (1 << 12) | (k - 1)
+        }
+        k += 1
+    }
+    return -1
+}
+
+fn a64_and_imm(rd: i64, rn: i64, n_immr_imms: i64) -> i64 {
+    return <<0b100100100:9, n_immr_imms:13, rn:5, rd:5>>
+}
+
+fn a64_orr_imm(rd: i64, rn: i64, n_immr_imms: i64) -> i64 {
+    return <<0b101100100:9, n_immr_imms:13, rn:5, rd:5>>
+}
+
+fn a64_eor_imm(rd: i64, rn: i64, n_immr_imms: i64) -> i64 {
+    return <<0b110100100:9, n_immr_imms:13, rn:5, rd:5>>
+}
+
 fn a64_lslv(rd: i64, rn: i64, rm: i64) -> i64 {
     return <<0b10011010110:11, rm:5, 0b001000:6, rn:5, rd:5>>
 }
