@@ -1,6 +1,7 @@
 mod lsp;
 mod mcp;
 mod playground;
+mod prove_cmd;
 mod repl;
 mod runtime;
 
@@ -111,6 +112,10 @@ fn print_usage() {
          \x20 apsis replay --verify <trace.apsislog>                    Verify SHA-256 hash chain integrity of a flight log standalone\n\
          \x20 apsis build <file.apsis> [-o <out>] [--target <target>] [--cert] [--prove-codegen] [--emit-header] Emit Zero-LLVM binary (`macos-arm64`, `ios-arm64`, `android-arm64`, `linux-arm64`, `linux-x86_64`, `windows-x86_64`, `linux-riscv64`, `freestanding-arm64`, `freestanding-riscv64`, `wasm32`, `wasip1`, `wasm-contract`, `solana-sbpf`, `ebpf`, `evm`, `zkvm-rv64`, `ptx`, `metal`, `spirv`, `wgsl`, `qasm3`, `qir`, `r1cs`) + optional `.apsiscert` & C/Swift/JNI/EVM-ABI\n\
          \x20 apsis verify-codegen <file.apsis>                         Prove O3 byte-determinism, stack bounds & multi-input @test/@fuzz ISA equivalence\n\
+         \x20 apsis prove <file.apsis> [--cert out.apc] [--compliance] [--strict] Sound deductive verification with kernel-checked proof certificates\n\
+         \x20 apsis model <file.apsis> [--actors N] [--faults F] [--json] Exhaustively explore concurrent in-flight retries & interleaving schedules\n\
+         \x20 apsis impact <base> <head> [--fleet <dir>] [--mermaid]     Cross-service PR blast-radius, Liskov subtyping & rolling-deploy skew verifier\n\
+         \x20 apsis build <file.apsis> --require-proof                 Refuse to emit a binary unless every check is proved\n\
          \x20 apsis verify-cert <binary> <file.apsiscert>               Verify SHA3-256 Proof-Carrying Binary certificate offline\n\
          \x20 apsis audit [file | dir]... [--tcb] [--json]              Run static security, constant-time, enclave, envelope & TCB boundary audit\n\
          \x20 apsis bindgen <header.h> [-o <out.apsis>]                 Import C11 header declarations without Clang (`@import_c`)\n\
@@ -148,6 +153,9 @@ fn main() -> ExitCode {
 
     match args[0].as_str() {
         "check" => cmd_check(&args[1..]),
+        "prove" => prove_cmd::cmd_prove(&args[1..]),
+        "model" => prove_cmd::cmd_model(&args[1..]),
+        "impact" => prove_cmd::cmd_impact(&args[1..]),
         "test" => cmd_test(&args[1..]),
         "bench" => cmd_bench(&args[1..]),
         "fuzz" => cmd_fuzz(&args[1..]),
@@ -761,7 +769,13 @@ fn resolve_manifest_entry_path() -> Option<String> {
 }
 
 fn cmd_run(args: &[String]) -> ExitCode {
+    // `apsis run file.apsis -- arg1 arg2` forwards program arguments (`cli_argc`/`cli_arg_*`).
+    let (args, prog_args): (&[String], Vec<String>) = match args.iter().position(|a| a == "--") {
+        Some(k) => (&args[..k], args[k + 1..].to_vec()),
+        None => (args, Vec::new()),
+    };
     let mut record_path: Option<String> = None;
+    let mut max_steps: Option<u64> = None;
     let mut target_name: Option<String> = None;
     let mut run_native = false;
     let mut json_mode = false;
@@ -786,6 +800,11 @@ fn cmd_run(args: &[String]) -> ExitCode {
             "--stdin" | "-" => {}
             "--native" => run_native = true,
             "--json" => json_mode = true,
+            "--max-steps" => {
+                max_steps = args.get(i + 1).and_then(|v| v.parse().ok());
+                i += 2;
+                continue;
+            }
             other if !other.starts_with('-') && pos_path.is_none() => {
                 pos_path = Some(other.to_string());
             }
@@ -938,7 +957,9 @@ fn cmd_run(args: &[String]) -> ExitCode {
             let _ = fs::set_permissions(&tmp_path, fs::Permissions::from_mode(0o755));
         }
         let t_exec = Instant::now();
-        let output = std::process::Command::new(&tmp_path).output();
+        let output = std::process::Command::new(&tmp_path)
+            .args(&prog_args)
+            .output();
         let _ = fs::remove_file(&tmp_path);
         match output {
             Ok(out) => {
@@ -1174,6 +1195,14 @@ fn cmd_run(args: &[String]) -> ExitCode {
     }
 
     let mut vm = Vm::new(&ir, Timeline::new_live());
+    if let Some(n) = max_steps {
+        vm.step_limit = n;
+    }
+    if !prog_args.is_empty() {
+        let mut cli = vec![path_owned.clone()];
+        cli.extend(prog_args.iter().cloned());
+        vm.set_cli_args(cli);
+    }
     match vm.call_fn("main", Vec::new()) {
         Ok((val, _)) => {
             let ms = t0.elapsed().as_secs_f64() * 1000.0;
@@ -1306,12 +1335,17 @@ fn cmd_build(args: &[String]) -> ExitCode {
     let mut emit_cert = false;
     let mut prove_codegen = false;
     let mut emit_header = false;
+    let mut require_proof = false;
     let mut i = start_idx;
     while i < args.len() {
         match args[i].as_str() {
             "-o" => {
                 out_path = args.get(i + 1).map(PathBuf::from);
                 i += 2;
+            }
+            "--require-proof" => {
+                require_proof = true;
+                i += 1;
             }
             "--cert" => {
                 emit_cert = true;
@@ -1364,6 +1398,37 @@ fn cmd_build(args: &[String]) -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
+
+    if require_proof {
+        // Proof-gated build: emit check-free machine code only if `apsis prove` shows
+        // every function free of run-time errors and meeting its contracts.
+        let module = match apsis_core::check_file_for_proof(Path::new(path)) {
+            Ok((_, m)) => m,
+            Err(diags) => {
+                for d in diags {
+                    eprint!("{}", d.render(path, &src));
+                }
+                return ExitCode::FAILURE;
+            }
+        };
+        let mut opts = apsis_core::prove::ProveOptions {
+            cache_dir: Some(PathBuf::from(".apsis-proof")),
+            ..Default::default()
+        };
+        let focus = apsis_core::prove::local_fn_names(&src);
+        if !focus.is_empty() {
+            opts.focus = Some(focus);
+        }
+        let rep = apsis_core::prove::prove_module(&module, &opts);
+        let (total, proved, ..) = rep.totals();
+        if !rep.all_proved() {
+            eprintln!(
+                "error: --require-proof: {proved}/{total} checks proved; run `apsis prove {path}` for counterexamples"
+            );
+            return ExitCode::FAILURE;
+        }
+        println!("  \x1b[32m✓\x1b[0m proof gate: {total}/{total} checks proved (kernel-checked); emitting check-free code");
+    }
 
     let t0 = Instant::now();
     let (_, ast, summary) = match check_file(Path::new(path)) {

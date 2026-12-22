@@ -133,8 +133,11 @@ fn tools_schema_json() -> &'static str {
         r#"{"name":"apsis_run","description":"Verify, compile (O3 ApsisIR), and execute main() in Apsis source code or a file path. Pass target='all' to prove bit-exact execution across all 9 VMs (ApsisVM, x86_64, Win64, ARM64, RV64, Solana sBPF, Linux eBPF, Ethereum EVM, zkVM-RV64).","inputSchema":{"type":"object","properties":{"source":{"type":"string","description":"Inline .apsis source code with fn main()"},"path":{"type":"string","description":"Path to a .apsis file on disk"},"target":{"type":"string","description":"Execution target: 'vm' (default) or 'all' (9-target cross-ISA/sBPF/eBPF/EVM verification)"}}}},"#,
         r#"{"name":"apsis_test","description":"Verify and execute all @test functions in Apsis source code or a file/directory path, returning structured JSON test results.","inputSchema":{"type":"object","properties":{"source":{"type":"string","description":"Inline .apsis source containing @test functions"},"path":{"type":"string","description":"Path to a .apsis file"}}}}, "#,
         r#"{"name":"apsis_repair","description":"Self-heal failing .apsis code: auto-inserts missing `import std.<mod>` declarations (E0215), missing `inout`/`take` call-site modifiers (E0305/E0303), and `clamp_i64`/`clamp_f64` postcondition bounds (E0501/@synthesize), then re-verifies.","inputSchema":{"type":"object","properties":{"source":{"type":"string","description":"Inline .apsis source to repair"},"path":{"type":"string","description":"Path to a .apsis file to repair"},"apply":{"type":"boolean","description":"Write verified patch back to `path` on disk"}}}}, "#,
-        r#"{"name":"apsis_search_std","description":"Fuzzy-search all 31 embedded Apsis `std.*` modules (functions, types, linear tokens, constants, SI units, contracts) by keyword so you never guess stdlib names.","inputSchema":{"type":"object","properties":{"query":{"type":"string","description":"Keyword or symbol name (e.g. 'lamports', 'xdp', 'clamp', 'sha', 'qubit', 'pose')"},"limit":{"type":"integer","description":"Max results to return (default 20)"}},"required":["query"]}},"#,
-        r#"{"name":"apsis_context","description":"Return a token-dense Apsis language, syntax, MVS/linearity, formal contract, 23-target, and 31-stdlib cheat-sheet tailored for coding agents.","inputSchema":{"type":"object","properties":{"include_std":{"type":"boolean","description":"Include all 31 std.* module summaries (default true)"}}}}"#
+        r#"{"name":"apsis_search_std","description":"Fuzzy-search all 36 embedded Apsis `std.*` modules (functions, types, linear tokens, constants, SI units, enterprise/EFT/aviation/ATC/rail/medical/launch safety contracts) by keyword so you never guess stdlib names.","inputSchema":{"type":"object","properties":{"query":{"type":"string","description":"Keyword or symbol name (e.g. 'lamports', 'iban', 'fencing', 'tcas', 'etcs', 'radiation', 'ariane')"},"limit":{"type":"integer","description":"Max results to return (default 20)"}},"required":["query"]}},"#,
+        r#"{"name":"apsis_prove","description":"Run the sound deductive verifier (`apsis prove`) with kernel-checked `.apc` proof certificates, exact machine-width overflow/AoRTE checks, `@idempotent` retry verification, `@lemma`/`calc` chains, content-addressed `ca:...` hashes, and safety certification compliance.","inputSchema":{"type":"object","properties":{"source":{"type":"string","description":"Inline .apsis source code to prove"},"path":{"type":"string","description":"Path to a .apsis file on disk"},"strict":{"type":"boolean","description":"Require every function to be 100% proved (default false)"}}}},"#,
+        r#"{"name":"apsis_model","description":"Exhaustively model-check concurrent in-flight retries, multi-phase actor interleavings, and `@fault` events (e.g. Service B retrying a payment or lease expiring while Attempt #1 is still running), returning shortest counterexample schedule traces.","inputSchema":{"type":"object","properties":{"source":{"type":"string","description":"Inline .apsis protocol source code"},"path":{"type":"string","description":"Path to a .apsis file"},"actors":{"type":"integer","description":"Concurrent callers / retry attempts (default 2)"},"faults":{"type":"integer","description":"Max async @fault events (default 2)"}}}},"#,
+        r#"{"name":"apsis_impact","description":"Analyze cross-service PR blast radius, Liskov `requires`/`ensures` contract subtyping, wire/enum rolling-deploy version skew (`v1 <-> v2`), and safe rollout waves across multi-service directories or files.","inputSchema":{"type":"object","properties":{"base":{"type":"string","description":"Base file or directory path (v1)"},"head":{"type":"string","description":"Head file or directory path (v2)"},"fleet":{"type":"string","description":"Optional directory of untouched sibling services"}} ,"required":["base","head"]}},"#,
+        r#"{"name":"apsis_context","description":"Return a token-dense Apsis language, syntax, MVS/linearity, formal contract, 23-target, and 36-stdlib cheat-sheet tailored for coding agents.","inputSchema":{"type":"object","properties":{"include_std":{"type":"boolean","description":"Include all std.* module summaries (default true)"}}}}"#
     )
 }
 
@@ -264,6 +267,152 @@ fn dispatch_tool(name: &str, args_json: &str) -> (bool, String) {
                     items.join(",")
                 ),
             )
+        }
+        "apsis_prove" => {
+            let strict = extract_json_bool(args_json, "strict").unwrap_or(false);
+            let (label, raw_src, mod_res) = if let Some(src) = source_opt {
+                let r = apsis_core::check_source_for_proof(&src);
+                ("<mcp>".to_string(), src, r)
+            } else if let Some(p) = path_opt {
+                match apsis_core::check_file_for_proof(Path::new(&p)) {
+                    Ok((s, m)) => (p, s, Ok(m)),
+                    Err(d) => {
+                        let s = fs::read_to_string(&p).unwrap_or_default();
+                        (p, s, Err(d))
+                    }
+                }
+            } else {
+                return (
+                    true,
+                    "{\"ok\":false,\"error\":\"provide `source` or `path`\"}".to_string(),
+                );
+            };
+            match mod_res {
+                Ok(m) => {
+                    let mut opts = apsis_core::prove::ProveOptions::default();
+                    let focus = apsis_core::prove::local_fn_names(&raw_src);
+                    if !focus.is_empty() {
+                        opts.focus = Some(focus);
+                    }
+                    let rep = apsis_core::prove::prove_module(&m, &opts);
+                    let ok = if strict {
+                        rep.all_proved()
+                    } else {
+                        rep.verified_ok()
+                            && !rep.fns.iter().any(|f| {
+                                !f.flow.violations.is_empty()
+                                    || f.obligations.iter().any(|o| {
+                                        matches!(
+                                            o.status,
+                                            apsis_core::prove::Status::Counterexample { .. }
+                                        )
+                                    })
+                            })
+                    };
+                    (!ok, rep.to_json(&label))
+                }
+                Err(diags) => (
+                    true,
+                    format!(
+                        "{{\"ok\":false,\"error\":\"{}\"}}",
+                        json_esc(
+                            diags
+                                .first()
+                                .map(|d| d.message.as_str())
+                                .unwrap_or("type error"),
+                        )
+                    ),
+                ),
+            }
+        }
+        "apsis_model" => {
+            let actors = extract_json_usize(args_json, "actors").unwrap_or(2);
+            let faults = extract_json_usize(args_json, "faults").unwrap_or(2);
+            let (label, mod_res) = if let Some(src) = source_opt {
+                (
+                    "<mcp>".to_string(),
+                    apsis_core::check_source_for_proof(&src),
+                )
+            } else if let Some(p) = path_opt {
+                (
+                    p.clone(),
+                    apsis_core::check_file_for_proof(Path::new(&p)).map(|(_, m)| m),
+                )
+            } else {
+                return (
+                    true,
+                    "{\"ok\":false,\"error\":\"provide `source` or `path`\"}".to_string(),
+                );
+            };
+            match mod_res {
+                Ok(m) => {
+                    let opts = apsis_core::prove::model::ModelOptions {
+                        actors,
+                        max_faults: faults,
+                        ..Default::default()
+                    };
+                    let rep = apsis_core::prove::model::check_protocol_model(&m, &opts);
+                    (!rep.passed(), rep.to_json(&label))
+                }
+                Err(diags) => (
+                    true,
+                    format!(
+                        "{{\"ok\":false,\"error\":\"{}\"}}",
+                        json_esc(
+                            diags
+                                .first()
+                                .map(|d| d.message.as_str())
+                                .unwrap_or("type error"),
+                        )
+                    ),
+                ),
+            }
+        }
+        "apsis_impact" => {
+            let Some(base_p) = extract_json_str(args_json, "base") else {
+                return (
+                    true,
+                    "{\"ok\":false,\"error\":\"`base` and `head` paths required\"}".to_string(),
+                );
+            };
+            let Some(head_p) = extract_json_str(args_json, "head") else {
+                return (
+                    true,
+                    "{\"ok\":false,\"error\":\"`base` and `head` paths required\"}".to_string(),
+                );
+            };
+            let mut base_u = match crate::prove_cmd::load_service_units(Path::new(&base_p)) {
+                Ok(u) => u,
+                Err(e) => {
+                    return (
+                        true,
+                        format!("{{\"ok\":false,\"error\":\"{}\"}}", json_esc(&e)),
+                    )
+                }
+            };
+            let mut head_u = match crate::prove_cmd::load_service_units(Path::new(&head_p)) {
+                Ok(u) => u,
+                Err(e) => {
+                    return (
+                        true,
+                        format!("{{\"ok\":false,\"error\":\"{}\"}}", json_esc(&e)),
+                    )
+                }
+            };
+            if let Some(fl) = extract_json_str(args_json, "fleet") {
+                if let Ok(extra) = crate::prove_cmd::load_service_units(Path::new(&fl)) {
+                    for u in extra {
+                        if !base_u.iter().any(|x| x.name == u.name) {
+                            base_u.push(u.clone());
+                        }
+                        if !head_u.iter().any(|x| x.name == u.name) {
+                            head_u.push(u);
+                        }
+                    }
+                }
+            }
+            let rep = apsis_core::prove::impact::analyze_fleet_impact(&base_u, &head_u);
+            (!rep.safe_for_independent_rollout(), rep.to_json())
         }
         "apsis_context" => {
             let include_std = extract_json_bool(args_json, "include_std").unwrap_or(true);
@@ -840,6 +989,25 @@ mod tests {
         assert!(
             search_resp.contains("std.chain") && search_resp.contains("lamports_mint"),
             "unexpected search_resp: {search_resp}"
+        );
+
+        // Sound deductive `apsis_prove` + concurrent retry `apsis_model` over MCP
+        let prove_resp = handle_mcp_request(
+            r#"{"jsonrpc":"2.0","id":7,"method":"tools/call","params":{"name":"apsis_prove","arguments":{"source":"fn clamp10(x: i64) -> i64 ensures |r| (r >= 0 && r <= 10) { if x < 0 { return 0 } if x > 10 { return 10 } return x }","strict":true}}}"#,
+        )
+        .expect("prove response");
+        assert!(
+            prove_resp.contains("\\\"all_proved\\\":true") && prove_resp.contains("ca:"),
+            "unexpected prove_resp: {prove_resp}"
+        );
+
+        let model_resp = handle_mcp_request(
+            r#"{"jsonrpc":"2.0","id":8,"method":"tools/call","params":{"name":"apsis_model","arguments":{"source":"@protocol_state\ntype S = { status: i64, charges: i64 }\n@step(phase: 1)\nfn p1(inout s: S, _a: i64) -> i64 { if s.status != 0 { return -1 } s.status = 1; return 1 }\n@step(phase: 2)\nfn p2(inout s: S, _a: i64, t: i64) -> i64 { if t <= 0 || s.status != 1 { return -1 } s.charges += 1; s.status = 2; return 1 }\n@protocol_invariant\nfn inv(s: S) -> bool { return s.charges <= 1 }","actors":2}}}"#,
+        )
+        .expect("model response");
+        assert!(
+            model_resp.contains("\\\"passed\\\":true"),
+            "unexpected model_resp: {model_resp}"
         );
     }
 }

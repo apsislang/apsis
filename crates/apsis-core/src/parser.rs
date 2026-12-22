@@ -3835,6 +3835,9 @@ fn is_void_stmt_only_call(expr: &Expr) -> bool {
                     segments[0].as_str(),
                     "proof_hole"
                         | "assert"
+                        | "assume"
+                        | "loop_invariant"
+                        | "loop_variant"
                         | "ghost_assert"
                         | "static_assert"
                         | "println"

@@ -12,7 +12,7 @@ use crate::ast::{Item, Module};
 use crate::diag::{Diagnostic, Span};
 use crate::parse_source;
 
-/// Canonical registry of all 28 embedded `std.*` modules: `(path, category, description)`.
+/// Canonical registry of all 36 embedded `std.*` modules: `(path, category, description)`.
 pub const STD_MODULES: &[(&str, &str, &str)] = &[
     ("std.core", "Core & Numerics", "Freestanding integer utilities: min, max, abs, sign, clamp, div_ceil, power-of-2 math."),
     ("std.math", "Core & Numerics", "Pure scalar math primitives: abs, clamp, lerp, square, cube, polynomial helpers."),
@@ -23,6 +23,10 @@ pub const STD_MODULES: &[(&str, &str, &str)] = &[
     ("std.orbit", "Aerospace & Safety", "Orbital mechanics (vis-viva, Hohmann transfer, B-dot detumbling, eclipse power) & CCSDS/CRC-16."),
     ("std.safety", "Aerospace & Safety", "Radiation-hardened TMR voting, Hamming(7,4) ECC, Modbus CRC-16, and watchdog timers."),
     ("std.control", "Aerospace & Safety", "Real-time control loops: PID controller, slew-rate limiter, deadband, and hysteresis."),
+    ("std.aviation", "Aerospace & Safety", "DO-178C DAL-A avionics (Boeing AIMS / Airbus FBW / ARINC 653) and DO-278A AL-1 Air Traffic Control (FAA ERAM / Eurocontrol / TCAS)."),
+    ("std.launch", "Aerospace & Safety", "ESA/NASA/ULA rocket & spacecraft GN&C (ECSS Cat-B / NASA Class-A, Ariane-5-proof conversions, Canadarm2) & ISO 26262 ASIL-D RSS."),
+    ("std.rail", "Aerospace & Safety", "CENELEC EN 50128 SIL-4 railway interlocking (TGV/SNCF/Siemens/Alstom) and ERTMS/ETCS & London Underground ATO braking curves."),
+    ("std.medical", "Aerospace & Safety", "IEC 62304 Class C life-critical medical devices: Therac-25-proof radiation beam interlocks, pacemaker timing, and bolus-capped infusion."),
     ("std.os", "Systems & Bare Metal", "OS kernel primitives: 4K page alignment, lock-free SPSC ring-buffer math, EDF RTOS scheduler."),
     ("std.arena", "Systems & Bare Metal", "Deterministic region sizing, 8-byte alignment, capacity checks, and utilization metrics."),
     ("std.vec", "Systems & Bare Metal", "Zero-GC growable linear ~Arena buffer helpers: sum, max, min, dot, find, reverse, fill."),
@@ -45,6 +49,7 @@ pub const STD_MODULES: &[(&str, &str, &str)] = &[
     ("std.chem", "Security & Domains", "Cheminformatics: CHNO molecular weight, Lipinski Rule of 5, ideal gas law, and pH/pOH."),
     ("std.ui", "Security & Domains", "Zero-GC native GUI layout, bounding-box hit-testing, RGBA8888 packing, and GPU SDF helpers."),
     ("std.chain", "Security & Domains", "Solana sBPF, EVM & zkVM smart-contract primitives: linear ~Lamports conservation, rent-exemption math, basis-point fees, constant-product AMM quotes, and signer/owner gates."),
+    ("std.enterprise", "Enterprise & Banking", "Enterprise business & PostFinance-grade EFT: banker's half-even rounding, double-entry conservation, linear ~IdempotencyLease + fencing tokens, IBAN mod-97, tenant RBAC, and circuit breakers."),
 ];
 
 /// Returns built-in Apsis source text for embedded `std.*` modules.
@@ -1675,6 +1680,456 @@ pub fn builtin_std_module(path: &[String]) -> Option<&'static str> {
                     return 1
                 }
                 return 0
+            }
+            "#,
+        ),
+        "std.enterprise" => Some(
+            r#"
+            // Enterprise Business Applications & High-Reliability Electronic Funds Transfer (PostFinance / ISO 20022)
+            const CB_CLOSED: i64 = 0
+            const CB_OPEN: i64 = 1
+            const CB_HALF_OPEN: i64 = 2
+
+            const PAY_IDLE: i64 = 0
+            const PAY_IN_FLIGHT: i64 = 1
+            const PAY_SETTLED: i64 = 2
+
+            linear type IdempotencyLease = {
+                req_id: i64,
+                fence_epoch: i64,
+            }
+
+            /// Mints a linear `~IdempotencyLease` carrying a monotonic `fence_epoch` so concurrent retries cannot double-settle.
+            @profile(enterprise_eft)
+            fn lease_mint(req_id: i64, fence_epoch: i64) -> ~IdempotencyLease {
+                return IdempotencyLease { req_id: req_id, fence_epoch: fence_epoch }
+            }
+
+            /// Consumes a linear `~IdempotencyLease` upon settlement or rollback, returning its `fence_epoch`.
+            @profile(enterprise_eft)
+            fn lease_release(take lease: ~IdempotencyLease) -> i64
+                ensures |e| e == lease.fence_epoch
+            {
+                epoch := lease.fence_epoch
+                consume_linear(take lease)
+                return epoch
+            }
+
+            /// GAAP / IEEE-754 decimal Banker's Half-to-Even basis-point rounding (`amount * bps / 10000`, breaking exact `5000` ties to even).
+            @profile(enterprise_eft)
+            fn round_half_even_bps(
+                amount_minor: i64 in 0..=100000000000,
+                bps: i64 in 0..=10000,
+            ) -> i64
+                ensures |r| (r >= 0 && r <= 100000000000)
+            {
+                prod := amount_minor * bps
+                q := prod / 10000
+                rem := prod % 10000
+                if rem > 5000 {
+                    return q + 1
+                }
+                if rem == 5000 && (q % 2) == 1 {
+                    return q + 1
+                }
+                return q
+            }
+
+            /// Verifies double-entry ledger conservation: non-negative legs with `debit_minor == credit_minor + fee_minor`.
+            @profile(enterprise_eft)
+            @total
+            fn double_entry_balanced(
+                debit_minor: i64 in 0..=1000000000000,
+                credit_minor: i64 in 0..=1000000000000,
+                fee_minor: i64 in 0..=1000000000000,
+            ) -> bool {
+                return debit_minor == credit_minor + fee_minor
+            }
+
+            /// Kleppmann monotonic fencing-token check: rejects zombie in-flight attempts whose `token_epoch < storage_epoch`.
+            @profile(enterprise_eft)
+            @total
+            fn fencing_token_valid(token_epoch: i64, storage_epoch: i64) -> bool {
+                return token_epoch > 0 && token_epoch >= storage_epoch
+            }
+
+            /// Advances an ISO 13616 / ISO 20022 IBAN mod-97 check-digit remainder by two decimal digits (`(rem * 100 + two_digits) % 97`).
+            @profile(enterprise_eft)
+            @total
+            fn iban_mod97_step(rem: i64 in 0..=96, two_digits: i64 in 0..=99) -> i64
+                ensures |r| (r >= 0 && r <= 96)
+            {
+                return (rem * 100 + two_digits) % 97
+            }
+
+            /// Enforces multi-tenant isolation (`actor_tenant == resource_tenant`) and role-permission match (`req_perm`).
+            @profile(enterprise_eft)
+            @depends(actor_tenant, resource_tenant, role_level, req_level)
+            fn tenant_access_allow(
+                actor_tenant: i64,
+                resource_tenant: i64,
+                role_level: i64,
+                req_level: i64,
+            ) -> bool {
+                return actor_tenant > 0 && actor_tenant == resource_tenant && role_level >= req_level
+            }
+
+            /// Deterministic enterprise circuit-breaker transition (`0 = CLOSED`, `1 = OPEN`, `2 = HALF_OPEN`).
+            @profile(enterprise_eft)
+            @total
+            fn circuit_breaker_next(
+                state: i64 in 0..=2,
+                failures: i64 in 0..=10000,
+                trip_threshold: i64 in 1..=10000,
+                probe_ok: bool,
+            ) -> i64
+                ensures |s| (s >= 0 && s <= 2)
+            {
+                if state == 0 {
+                    if failures >= trip_threshold {
+                        return 1
+                    }
+                    return 0
+                }
+                if state == 2 {
+                    if probe_ok {
+                        return 0
+                    }
+                    return 1
+                }
+                return 1
+            }
+            "#,
+        ),
+        "std.aviation" => Some(
+            r#"
+            // Commercial & Military Aviation (DO-178C DAL-A: Boeing AIMS / Airbus FBW / Fighter FCS)
+            // and Air Traffic Control (DO-278A AL-1: FAA ERAM / UK NATS / Eurocontrol / TCAS II)
+
+            /// Verifies ARINC 653 time-partition schedulability (`exec_us + jitter_us <= window_us`).
+            @profile(do178c_a)
+            @total
+            fn arinc653_window_ok(
+                exec_us: i64 in 0..=1000000,
+                jitter_us: i64 in 0..=100000,
+                window_us: i64 in 1..=1000000,
+            ) -> bool {
+                return (exec_us + jitter_us) <= window_us
+            }
+
+            /// Airbus/Boeing fly-by-wire Normal-Law pitch-attitude & alpha-floor angle-of-attack envelope clamp (millidegrees).
+            @profile(do178c_a)
+            fn fbw_pitch_envelope_clamp(
+                cmd_mdeg: i64,
+                aoa_mdeg: i64 in -30000..=45000,
+                alpha_prot_mdeg: i64 in 5000..=25000,
+                min_pitch_mdeg: i64 in -15000..=0,
+                max_pitch_mdeg: i64 in 0..=30000,
+            ) -> i64
+                ensures |p| (p >= min_pitch_mdeg && p <= max_pitch_mdeg)
+            {
+                if aoa_mdeg >= alpha_prot_mdeg {
+                    if cmd_mdeg > 0 {
+                        return 0
+                    }
+                }
+                if cmd_mdeg < min_pitch_mdeg {
+                    return min_pitch_mdeg
+                }
+                if cmd_mdeg > max_pitch_mdeg {
+                    return max_pitch_mdeg
+                }
+                return cmd_mdeg
+            }
+
+            /// Triplex flight-control computer mid-value voter: rejects any single hard-over/runaway sensor or servo channel.
+            @profile(do178c_a)
+            @total
+            fn fbw_triplex_mid_value(
+                ch_a: i64 in -100000..=100000,
+                ch_b: i64 in -100000..=100000,
+                ch_c: i64 in -100000..=100000,
+            ) -> i64
+                ensures |v| (v >= -100000 && v <= 100000)
+            {
+                if ch_a <= ch_b {
+                    if ch_b <= ch_c {
+                        return ch_b
+                    }
+                    if ch_a <= ch_c {
+                        return ch_c
+                    }
+                    return ch_a
+                }
+                if ch_a <= ch_c {
+                    return ch_a
+                }
+                if ch_b <= ch_c {
+                    return ch_c
+                }
+                return ch_b
+            }
+
+            /// FAA ERAM / NATS / Eurocontrol RVSM airspace separation check: vertical `>= min_vert_ft` OR horizontal `dx^2 + dy^2 >= min_horiz_m^2`.
+            @profile(do278a_al1)
+            @total
+            fn atc_rvsm_separation_ok(
+                dx_m: i64 in -1000000..=1000000,
+                dy_m: i64 in -1000000..=1000000,
+                dz_ft: i64 in -100000..=100000,
+                min_horiz_m: i64 in 1..=50000,
+                min_vert_ft: i64 in 1..=5000,
+            ) -> bool {
+                abs_dz := if dz_ft >= 0 { dz_ft } else { 0 - dz_ft }
+                if abs_dz >= min_vert_ft {
+                    return true
+                }
+                dist_sq := (dx_m * dx_m) + (dy_m * dy_m)
+                req_sq := min_horiz_m * min_horiz_m
+                return dist_sq >= req_sq
+            }
+
+            /// TCAS II coordinated vertical Resolution Advisory (`+1` = CLIMB, `-1` = DESCEND), breaking exact altitude ties by ICAO 24-bit ID.
+            @profile(do278a_al1)
+            fn tcas_coordinated_ra(
+                own_alt_ft: i64 in 0..=60000,
+                intruder_alt_ft: i64 in 0..=60000,
+                own_icao_id: i64,
+                intruder_icao_id: i64,
+            ) -> i64
+                ensures |ra| (
+                    ((own_alt_ft > intruder_alt_ft || (own_alt_ft == intruder_alt_ft && own_icao_id >= intruder_icao_id)) && ra == 1)
+                    || ((own_alt_ft < intruder_alt_ft || (own_alt_ft == intruder_alt_ft && own_icao_id < intruder_icao_id)) && ra == -1)
+                )
+            {
+                if own_alt_ft > intruder_alt_ft {
+                    return 1
+                }
+                if own_alt_ft < intruder_alt_ft {
+                    return -1
+                }
+                if own_icao_id >= intruder_icao_id {
+                    return 1
+                }
+                return -1
+            }
+            "#,
+        ),
+        "std.launch" => Some(
+            r#"
+            // Space Launchers, Probes, Orbital Robotics & ISO 26262 Autonomous Safety
+            // (ESA Ariane / Rosetta / Mars Express ECSS Cat-B, ISS / Canadarm2 / ULA NASA Class-A, Volvo/Zenseact RSS)
+
+            /// Ariane-5-Flight-501-proof saturated conversion of 64-bit horizontal bias into signed 16-bit actuator range `[-32768, 32767]`.
+            @profile(ecss_cat_b)
+            @total
+            fn ariane_safe_bias_i16(horiz_bias: i64) -> i64
+                ensures |r| (r >= -32768 && r <= 32767)
+            {
+                if horiz_bias < -32768 {
+                    return -32768
+                }
+                if horiz_bias > 32767 {
+                    return 32767
+                }
+                return horiz_bias
+            }
+
+            /// ULA Atlas/Delta & ISS GN&C thrust-vector-control gimbal slew-rate and mechanical stop limiter (millidegrees).
+            @profile(nasa_class_a)
+            fn gnc_tvc_gimbal_mdeg(
+                cmd_mdeg: i64,
+                prev_mdeg: i64 in -8000..=8000,
+                max_slew_mdeg: i64 in 0..=2000,
+                limit_mdeg: i64 in 0..=8000,
+            ) -> i64
+                ensures |g| (g >= (0 - limit_mdeg) && g <= limit_mdeg)
+            {
+                lo_slew := prev_mdeg - max_slew_mdeg
+                hi_slew := prev_mdeg + max_slew_mdeg
+                slewed := if cmd_mdeg < lo_slew {
+                    lo_slew
+                } else {
+                    if cmd_mdeg > hi_slew { hi_slew } else { cmd_mdeg }
+                }
+                neg_lim := 0 - limit_mdeg
+                if slewed < neg_lim {
+                    return neg_lim
+                }
+                if slewed > limit_mdeg {
+                    return limit_mdeg
+                }
+                return slewed
+            }
+
+            /// Canadarm2 space-robotics joint mechanical-stop and Jacobian manipulability singularity guard.
+            @profile(nasa_class_a)
+            @total
+            fn canadarm_joint_safe(
+                angle_mdeg: i64 in -180000..=180000,
+                limit_mdeg: i64 in 0..=175000,
+                manip_det_scaled: i64 in 0..=1000000,
+                min_singularity_det: i64 in 1..=100000,
+            ) -> bool {
+                abs_ang := if angle_mdeg >= 0 { angle_mdeg } else { 0 - angle_mdeg }
+                return abs_ang <= limit_mdeg && manip_det_scaled >= min_singularity_det
+            }
+
+            /// ISO 26262 ASIL-D Responsibility-Sensitive Safety (RSS) minimum longitudinal following distance (centimeters).
+            @profile(iso26262_d)
+            fn rss_longitudinal_safe_dist_cm(
+                ego_cm_s: i64 in 0..=6000,
+                lead_cm_s: i64 in 0..=6000,
+                rho_ms: i64 in 10..=1000,
+                brake_min_cm_s2: i64 in 100..=1000,
+                brake_max_cm_s2: i64 in 100..=1200,
+            ) -> i64
+                ensures |d| (d >= 0 && d <= 250000)
+            {
+                react_cm := (ego_cm_s * rho_ms) / 1000
+                ego_stop_cm := (ego_cm_s * ego_cm_s) / (2 * brake_min_cm_s2)
+                lead_stop_cm := (lead_cm_s * lead_cm_s) / (2 * brake_max_cm_s2)
+                raw := react_cm + ego_stop_cm - lead_stop_cm
+                if raw < 0 {
+                    return 0
+                }
+                return raw
+            }
+            "#,
+        ),
+        "std.rail" => Some(
+            r#"
+            // High-Speed Rail & Automated Metro Signaling (CENELEC EN 50128 SIL-4)
+            // (London Underground Victoria Line / Taipei Metro ATO, Siemens/Alstom TGV/SNCF ERTMS-ETCS Interlocking)
+
+            /// Vital ERTMS/ETCS & ATO kinematic braking-curve supervisor (`v^2 - v_target^2 <= 2 * a_safe * dist`).
+            @profile(en50128_sil4)
+            @total
+            fn etcs_braking_margin_ok(
+                speed_cm_s: i64 in 0..=15000,
+                target_cm_s: i64 in 0..=15000,
+                decel_cm_s2: i64 in 10..=500,
+                dist_cm: i64 in 0..=10000000,
+            ) -> bool {
+                if speed_cm_s <= target_cm_s {
+                    return true
+                }
+                ke_delta := (speed_cm_s * speed_cm_s) - (target_cm_s * target_cm_s)
+                brake_cap := 2 * decel_cm_s2 * dist_cm
+                return ke_delta <= brake_cap
+            }
+
+            /// Fail-safe ATO acceleration command: unconditionally triggers `-decel_cm_s2` emergency brake on overspeed or curve breach.
+            @profile(en50128_sil4)
+            fn ato_command_accel(
+                speed_cm_s: i64 in 0..=15000,
+                limit_cm_s: i64 in 0..=15000,
+                decel_cm_s2: i64 in 10..=500,
+                dist_cm: i64 in 0..=10000000,
+                traction_cm_s2: i64 in 0..=200,
+            ) -> i64
+                ensures |a| (a == (0 - decel_cm_s2) || a == traction_cm_s2)
+            {
+                if speed_cm_s >= limit_cm_s {
+                    return 0 - decel_cm_s2
+                }
+                if !etcs_braking_margin_ok(speed_cm_s, 0, decel_cm_s2, dist_cm) {
+                    return 0 - decel_cm_s2
+                }
+                return traction_cm_s2
+            }
+
+            /// Vital fail-safe railway interlocking route grant: requires clear track circuit, locked points, flank protection, and no conflict.
+            @profile(en50128_sil4)
+            @total
+            fn rail_interlock_route_grant(
+                track_occupied: bool,
+                point_locked: bool,
+                conflicting_route_active: bool,
+                flank_protected: bool,
+            ) -> bool {
+                return (!track_occupied) && point_locked && (!conflicting_route_active) && flank_protected
+            }
+            "#,
+        ),
+        "std.medical" => Some(
+            r#"
+            // Life-Supporting Medical Devices (IEC 62304 Class C)
+            // (Therac-25-proof radiation therapy beam interlocks, implantable cardiac pacemakers, and infusion pumps)
+
+            /// Therac-25-proof radiation therapy dose interlock (milligray): forces `0` mGy if vault door is open OR high-energy X-ray beam-spreader target is absent, and caps cumulative fraction dose.
+            @profile(iec62304_c)
+            fn radiation_beam_interlock_mgy(
+                requested_mgy: i64 in 0..=10000,
+                delivered_session_mgy: i64 in 0..=100000,
+                max_fraction_mgy: i64 in 0..=100000,
+                high_energy_xray_mode: bool,
+                spreader_target_in_place: bool,
+                door_closed: bool,
+            ) -> i64
+                ensures |d| (
+                    d >= 0
+                    && d <= max_fraction_mgy
+                    && ((door_closed && ((!high_energy_xray_mode) || spreader_target_in_place)) || d == 0)
+                )
+            {
+                if !door_closed {
+                    return 0
+                }
+                if high_energy_xray_mode && (!spreader_target_in_place) {
+                    return 0
+                }
+                if delivered_session_mgy >= max_fraction_mgy {
+                    return 0
+                }
+                rem := max_fraction_mgy - delivered_session_mgy
+                if requested_mgy > rem {
+                    return rem
+                }
+                return requested_mgy
+            }
+
+            /// Implantable VVI cardiac pacemaker demand-pacing timing gate: inhibits on post-refractory intrinsic beat and paces at escape interval.
+            @profile(iec62304_c)
+            @total
+            fn pacemaker_pace_due(
+                elapsed_ms: i64 in 0..=5000,
+                intrinsic_beat: bool,
+                vref_ms: i64 in 150..=500,
+                lower_rate_interval_ms: i64 in 500..=2000,
+            ) -> bool {
+                if elapsed_ms < vref_ms {
+                    return false
+                }
+                if intrinsic_beat {
+                    return false
+                }
+                return elapsed_ms >= lower_rate_interval_ms
+            }
+
+            /// Dual-capped infusion pump bolus limiter (microlitres): enforces both single-bolus maximum and rolling 1-hour dose ceiling.
+            @profile(iec62304_c)
+            fn infusion_safe_bolus_ul(
+                requested_ul: i64 in 0..=50000,
+                hourly_delivered_ul: i64 in 0..=500000,
+                hourly_cap_ul: i64 in 0..=500000,
+                single_bolus_max_ul: i64 in 0..=20000,
+            ) -> i64
+                ensures |b| (b >= 0 && b <= single_bolus_max_ul)
+            {
+                if hourly_delivered_ul >= hourly_cap_ul {
+                    return 0
+                }
+                rem_hr := hourly_cap_ul - hourly_delivered_ul
+                capped_single := if requested_ul > single_bolus_max_ul {
+                    single_bolus_max_ul
+                } else {
+                    requested_ul
+                }
+                if capped_single > rem_hr {
+                    return rem_hr
+                }
+                return capped_single
             }
             "#,
         ),

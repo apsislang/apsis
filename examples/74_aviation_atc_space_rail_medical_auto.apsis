@@ -1,0 +1,214 @@
+// Example 74: Mission- & Life-Critical Systems Suite — Aviation, ATC, Space, Rail, Medical & Automotive
+//
+// 100% deductively verified by `apsis prove --strict --compliance` with kernel-checked `.apc`
+// proof certificates across every industry sector where Ada/SPARK is deployed:
+//   1. Commercial & Military Aviation (`@profile(do178c_a)`): Boeing AIMS ARINC-653 partition
+//      schedulability, Airbus A320/A350 alpha-floor fly-by-wire pitch protection, and F-22 /
+//      Eurofighter triplex mid-value flight-control voter.
+//   2. Air Traffic Control (`@profile(do278a_al1)`): FAA ERAM / UK NATS / Eurocontrol RVSM
+//      separation assurance and TCAS II coordinated climb/descend Resolution Advisory anti-conflict
+//      theorem (`ra_a + ra_b == 0` for any distinct ICAO aircraft addresses!).
+//   3. Space & Launchers (`@profile(ecss_cat_b)` / `@profile(nasa_class_a)`): ESA Ariane-5-proof
+//      saturated 64->16-bit horizontal bias conversion, ULA Atlas/Delta & ISS TVC gimbal slew
+//      control, and Canadarm2 singularity guard.
+//   4. High-Speed Rail & Metro (`@profile(en50128_sil4)`): London Underground Victoria Line /
+//      Taipei Metro ATO emergency brake override and Siemens/Alstom TGV ERTMS-ETCS interlocking.
+//   5. Medical Devices (`@profile(iec62304_c)`): Therac-25-proof radiation therapy beam-spreader
+//      dose interlock, implantable VVI pacemaker timing, and bolus-capped infusion.
+//   6. Autonomous Automotive (`@profile(iso26262_d)`): Zenseact/Volvo RSS longitudinal safe
+//      following distance + Dafny-grade `@lemma`, `ghost calc`, and EUF congruence closure (`cc`).
+
+import std.aviation
+import std.launch
+import std.rail
+import std.medical
+
+// --- 1. Aviation (DO-178C DAL-A): Boeing AIMS / Airbus FBW / Fighter Triplex FCS ---
+@profile(do178c_a)
+@verified
+fn avionics_fbw_frame(
+    s1_mdeg: i64 in -50000..=50000,
+    s2_mdeg: i64 in -50000..=50000,
+    s3_mdeg: i64 in -50000..=50000,
+    aoa_mdeg: i64 in -10000..=30000,
+) -> i64
+    ensures |cmd| (cmd >= -10000 && cmd <= 20000)
+{
+    if !arinc653_window_ok(350, 40, 500) {
+        return 0
+    }
+    voted := fbw_triplex_mid_value(s1_mdeg, s2_mdeg, s3_mdeg)
+    return fbw_pitch_envelope_clamp(voted, aoa_mdeg, 14000, -10000, 20000)
+}
+
+// --- 2. Air Traffic Control (DO-278A AL-1): TCAS II Coordinated Anti-Conflict Proof ---
+// Proves that two aircraft with distinct 24-bit ICAO addresses NEVER receive conflicting
+// same-sense vertical Resolution Advisories (`own_ra + intruder_ra == 0`, i.e. +1 and -1)!
+@profile(do278a_al1)
+@verified
+fn atc_tcas_pair_sum(
+    alt_a_ft: i64 in 0..=50000,
+    alt_b_ft: i64 in 0..=50000,
+    icao_a: i64,
+    icao_b: i64,
+) -> i64
+    requires icao_a != icao_b
+    ensures |sum| sum == 0
+{
+    ra_a := tcas_coordinated_ra(alt_a_ft, alt_b_ft, icao_a, icao_b)
+    ra_b := tcas_coordinated_ra(alt_b_ft, alt_a_ft, icao_b, icao_a)
+    return ra_a + ra_b
+}
+
+@profile(do278a_al1)
+@verified
+fn atc_eram_conflict_alert(
+    dx_m: i64 in -50000..=50000,
+    dy_m: i64 in -50000..=50000,
+    dz_ft: i64 in -10000..=10000,
+) -> i64
+    ensures |alert| (alert == 0 || alert == 1)
+{
+    // ICAO RVSM en-route minima: 9260 m (5 NM) horizontal or 1000 ft vertical
+    if atc_rvsm_separation_ok(dx_m, dy_m, dz_ft, 9260, 1000) {
+        return 0
+    }
+    return 1
+}
+
+// --- 3. Space & Launchers (ECSS Cat-B & NASA Class-A): Ariane-5-Proof + ISS/Canadarm2 ---
+@profile(ecss_cat_b)
+@verified
+fn ariane_irs_alignment_i16(horiz_bias_raw: i64) -> i16 {
+    clamped := ariane_safe_bias_i16(horiz_bias_raw)
+    narrowed: i16 = clamped
+    return narrowed
+}
+
+@profile(nasa_class_a)
+@verified
+fn space_gnc_and_arm_step(
+    gimbal_cmd: i64,
+    gimbal_prev: i64 in -5000..=5000,
+    arm_angle: i64 in -180000..=180000,
+    arm_det: i64 in 0..=1000000,
+) -> i64
+    ensures |g| (g >= -5000 && g <= 5000)
+{
+    if !canadarm_joint_safe(arm_angle, 160000, arm_det, 500) {
+        return 0
+    }
+    return gnc_tvc_gimbal_mdeg(gimbal_cmd, gimbal_prev, 500, 5000)
+}
+
+// --- 4. High-Speed Rail & Automated Metro (EN 50128 SIL-4): ATO + Vital Interlocking ---
+@profile(en50128_sil4)
+@verified
+fn metro_ato_vital_step(
+    speed_cm_s: i64 in 0..=4000,
+    dist_to_red_cm: i64 in 0..=500000,
+    track_occupied: bool,
+    point_locked: bool,
+    conflicting_route: bool,
+) -> i64
+    ensures |accel| (accel == -120 || accel == 80)
+{
+    route_ok := rail_interlock_route_grant(track_occupied, point_locked, conflicting_route, true)
+    if !route_ok {
+        return -120
+    }
+    return ato_command_accel(speed_cm_s, 2200, 120, dist_to_red_cm, 80)
+}
+
+// --- 5. Medical Devices (IEC 62304 Class C): Therac-25 Interlock + Pacemaker + Infusion ---
+@profile(iec62304_c)
+@verified
+fn medical_radiation_and_pace_gate(
+    req_mgy: i64 in 0..=2000,
+    delivered_mgy: i64 in 0..=4000,
+    xray_25mev: bool,
+    spreader_present: bool,
+    cardiac_elapsed_ms: i64 in 0..=2000,
+) -> i64
+    ensures |dose| (dose >= 0 && dose <= 2000)
+{
+    _pace := pacemaker_pace_due(cardiac_elapsed_ms, false, 250, 1000)
+    _bolus := infusion_safe_bolus_ul(500, 2000, 10000, 1000)
+    d := radiation_beam_interlock_mgy(req_mgy, delivered_mgy, 2000, xray_25mev, spreader_present, true)
+    // Theorem: high-energy X-ray mode without beam spreader ALWAYS delivers 0 mGy!
+    if xray_25mev && (!spreader_present) {
+        assert(d == 0)
+    }
+    return d
+}
+
+// --- 6. Automotive ASIL-D + Dafny-Surpassing `@lemma`, `ghost calc` & Congruence (`cc`) ---
+@lemma
+ghost fn lemma_margin_chain(d_actual: i64, d_mid: i64, d_rss: i64) -> i64
+    requires d_actual >= d_mid + 30
+    requires d_mid >= d_rss + 20
+    ensures d_actual - d_rss >= 50
+{
+    ghost calc {
+        d_actual - d_rss
+        == (d_actual - d_mid) + (d_mid - d_rss);
+        >= 30 + 20;
+        == 50
+    }
+    return 0
+}
+
+fn sensor_fingerprint(raw: i64) -> i64 {
+    return (raw *% 1103515245) +% 12345
+}
+
+@profile(iso26262_d)
+@verified
+fn auto_rss_cruise_ok(
+    ego_cm_s: i64 in 0..=4000,
+    lead_cm_s: i64 in 0..=4000,
+    gap_cm: i64 in 0..=500000,
+    radar_tag_a: i64,
+    radar_tag_b: i64,
+) -> i64
+    requires radar_tag_a == radar_tag_b
+    ensures |res| (res == 0 || res == 1)
+{
+    // EUF congruence closure (`cc`): `radar_tag_a == radar_tag_b ==> f(a) == f(b)`
+    tag_skew := sensor_fingerprint(radar_tag_a) - sensor_fingerprint(radar_tag_b)
+    assert(tag_skew == 0)
+
+    min_gap := rss_longitudinal_safe_dist_cm(ego_cm_s, lead_cm_s, 200, 400, 600)
+    warn_gap := min_gap + 20
+    if gap_cm >= warn_gap + 30 {
+        ghost _p := lemma_margin_chain(gap_cm, warn_gap, min_gap)
+        assert(gap_cm - min_gap >= 50)
+        return 1
+    }
+    return 0
+}
+
+fn main() -> i64 {
+    // 1. Airbus/Boeing FBW: sensor 2 runaway (+49000), AoA=16 deg (>14 deg alpha_prot) -> nose-down 0
+    fbw := avionics_fbw_frame(5000, 49000, 5000, 16000)
+    // 2. TCAS II exact-altitude tie broken deterministically by ICAO ID -> sum == 0
+    tcas_ok := if atc_tcas_pair_sum(35000, 35000, 0xA00001, 0xA00002) == 0 { 1 } else { 0 }
+    atc_alert := atc_eram_conflict_alert(3000, 4000, 500) // 5000m < 9260m & 500ft < 1000ft -> 1
+    // 3. Ariane-5-proof: 999999 saturates cleanly to 32767 instead of trapping!
+    ariane: i64 = ariane_irs_alignment_i16(999999)
+    gnc := space_gnc_and_arm_step(4000, 1000, 45000, 8000) // slewed 1000 + 500 = 1500
+    // 4. Metro ATO: clear route & ample braking distance -> +80 cm/s^2 traction
+    ato := metro_ato_vital_step(1000, 50000, false, true, false)
+    // 5. Therac-25 interlock: 25 MeV X-ray WITHOUT spreader -> forced 0 mGy!
+    therac_blocked := medical_radiation_and_pace_gate(1800, 0, true, false, 800)
+    // 6. Autonomous RSS safe gap -> 1
+    rss_ok := auto_rss_cruise_ok(2500, 2500, 20000, 777, 777)
+
+    // 0 + 1 + 1 + 32767 + 1500 + 80 + 0 + 1 = 34350
+    return fbw + tcas_ok + atc_alert + ariane + gnc + ato + therac_blocked + rss_ok
+}
+
+@test
+fn test_mission_and_life_critical_suite() -> bool {
+    return main() == 34350
+}

@@ -286,6 +286,8 @@ pub struct Vm<'a> {
     tasks: Vec<Option<thread::JoinHandle<Result<Val, String>>>>,
     channels: SharedChannels,
     step_counter: u64,
+    /// Maximum number of executed IR instructions before the VM aborts (default 200M).
+    pub step_limit: u64,
 }
 
 impl<'a> Vm<'a> {
@@ -316,6 +318,7 @@ impl<'a> Vm<'a> {
             tasks: Vec::new(),
             channels,
             step_counter: 0,
+            step_limit: 200_000_000,
         }
     }
 
@@ -348,7 +351,7 @@ impl<'a> Vm<'a> {
 
             for &vid in &bb.insts {
                 self.step_counter += 1;
-                if self.step_counter > 200_000_000 {
+                if self.step_counter > self.step_limit {
                     return Err("VM execution step budget exceeded".to_string());
                 }
 

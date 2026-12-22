@@ -1,0 +1,145 @@
+// Example 72: Sound, Kernel-Certified Deductive Verification (`apsis prove`)
+//
+// Every function below is proved by `apsis prove` to be free of run-time errors
+// (overflow at exact machine width, division by zero, MIN / -1, out-of-bounds indexing,
+// subtype range violations) and to satisfy its contracts, loop invariants, loop variants,
+// type invariants and `@depends` information-flow contracts — for ALL inputs.
+//
+//   apsis prove examples/72_sound_prove_certified_infusion.apsis --cert pump.apc
+//   apsis prove --check-cert pump.apc                         # independent Rust kernel
+//   apsis run selfhost/proof_kernel.apsis -- pump.apc         # independent pure-Apsis kernel
+//   apsis build examples/72_sound_prove_certified_infusion.apsis --require-proof
+//
+// Domain: a drug-infusion pump dose controller, where failure is not an option.
+
+type Rate = i64 in 0..=5000          // micro-litres per minute
+type Percent = i64 in 0..=100
+
+type Reservoir = {
+    volume: i64,
+    capacity: i64,
+}
+invariant {
+    self.volume >= 0 && self.volume <= self.capacity && self.capacity <= 1000000
+}
+
+const MAX_RATE: i64 = 5000
+
+// Saturating conversion of a raw sensor reading into a legal rate.
+@verified
+fn clamp_rate(raw: i64) -> Rate
+    ensures |r| (r >= 0 && r <= MAX_RATE)
+{
+    if raw < 0 { return 0 }
+    if raw > MAX_RATE { return MAX_RATE }
+    return raw
+}
+
+// Scales a rate by a percentage without intermediate overflow (32-bit arithmetic).
+@verified
+fn scale_rate(rate: i32, pct: i32) -> i32
+    requires rate >= 0 && rate <= 5000 && pct >= 0 && pct <= 100
+    ensures |r| r >= 0 && r <= rate
+{
+    return rate * pct / 100
+}
+
+// Binary search midpoint that can never overflow (the classic `(lo + hi) / 2` bug).
+@verified
+fn midpoint(lo: i64, hi: i64) -> i64
+    requires lo >= 0 && lo <= hi
+    ensures |m| m >= lo && m <= hi
+{
+    return lo + (hi - lo) / 2
+}
+
+// Total volume delivered over `minutes` at a constant rate, with a proved loop
+// invariant (functional correctness) and a proved loop variant (termination).
+@verified
+fn delivered(rate: i64, minutes: i64) -> i64
+    requires rate >= 0 && rate <= 5000 && minutes >= 0 && minutes <= 1440
+    ensures |v| v == rate * minutes
+{
+    mut total := 0
+    mut t := 0
+    while t < minutes invariant t >= 0 && t <= minutes && total == rate * t decreases minutes - t {
+        total += rate
+        t += 1
+    }
+    return total
+}
+
+// Draws `amount` from the reservoir; the type invariant is preserved on `inout` exit.
+@verified
+fn draw(inout res: Reservoir, amount: i64)
+    requires amount >= 0 && amount <= res.volume
+    ensures res.volume == old(res.volume) - amount
+{
+    res.volume -= amount
+}
+
+// Peak reading over a fixed sensor window: bounds-safe indexing via a `for` invariant.
+@verified
+fn peak(window: [i64; 8]) -> Rate
+    ensures |p| (p >= 0 && p <= MAX_RATE)
+{
+    mut best: i64 = 0
+    for i in 0..8 {
+        loop_invariant(best >= 0 && best <= MAX_RATE)
+        r := clamp_rate(window[i])
+        if r > best { best = r }
+    }
+    return best
+}
+
+// Per-minute dose budget from a lookup table indexed by a proved-in-range priority.
+@verified
+fn budget(priority: i64) -> i64
+    requires priority >= 0 && priority < 4
+    ensures |b| b >= 100 && b <= 800
+{
+    table := [100, 200, 400, 800]
+    return table[priority]
+}
+
+// Information flow: the commanded rate may depend on the sensor and the limit only —
+// never on the patient identifier (non-interference, checked through control flow).
+@verified
+@depends(sensor, limit)
+fn command(sensor: i64, limit: i64, patient_id: i64) -> Rate
+    requires limit >= 0 && limit <= 5000
+    ensures |r| r <= limit
+{
+    _ := patient_id
+    r := clamp_rate(sensor)
+    if r > limit { return limit }
+    return r
+}
+
+// Average of two readings with exact truncating division semantics.
+@verified
+fn average(a: Rate, b: Rate) -> Rate
+    ensures |m| (m >= 0 && m <= MAX_RATE)
+{
+    return (a + b) / 2
+}
+
+fn main() -> i64 {
+    mut res := Reservoir { volume: 50000, capacity: 100000 }
+    d := delivered(clamp_rate(120), 10)          // 1200
+    draw(inout res, d)                            // 48800 left
+    m := midpoint(0, 10)                          // 5
+    s := scale_rate(4000, 25)                     // 1000
+    c := command(9999, 2500, 42)                  // 2500
+    b := budget(2)                                // 400
+    return d + m + s + c + b + res.volume / 1000  // 1200 + 5 + 1000 + 2500 + 400 + 48 = 5153
+}
+
+@test
+fn test_certified_infusion() -> bool {
+    w := [10, -5, 7000, 30, 40, 50, 60, 70]
+    return peak(w) == 5000
+        && average(100, 201) == 150
+        && delivered(10, 3) == 30
+        && main() == 5153
+}

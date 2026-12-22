@@ -1,0 +1,958 @@
+// Self-Hosted Independent Proof-Certificate Kernel (`selfhost/proof_kernel.apsis`)
+//
+// A second, fully independent implementation — in 100% pure Apsis — of the `.apc` proof
+// rules checked by `crates/apsis-core/src/prove/kernel.rs`. `apsis prove` emits a
+// certificate for every proved obligation; this program re-checks every one of them
+// without trusting the Rust solver, the Rust kernel, or any external SMT solver.
+//
+//   apsis prove my.apsis --cert my.apc
+//   apsis run selfhost/proof_kernel.apsis -- my.apc       # VM
+//   apsis build selfhost/proof_kernel.apsis -o apsis-kernel && ./apsis-kernel my.apc
+//
+// Proof rules (all over exact integers):
+//   * case split over a pending disjunction       (tag 10)
+//   * integer excluded middle  l >= 0 | -l-1 >= 0  (tag 11)
+//   * leaf: derive a contradiction using
+//       - non-negative linear combination (equalities may use any sign)   (tag 20)
+//       - Chvatal-Gomory tightening: divide by gcd, floor the constant    (tag 21)
+//       - product of two non-negative facts through declared x*y vars     (tag 22)
+//
+// Arithmetic is arbitrary-precision sign-magnitude with five 30-bit limbs (150 bits),
+// so every constant the Rust prover emits (including u64/i64 boundary values and their
+// products) is represented exactly. Any overflow rejects the certificate.
+
+const KMAGIC: i64 = 4150431
+const BN_B: i64 = 1073741824
+const BN_W: i64 = 6
+const SCR: i64 = 96
+const S0: i64 = 0
+const S1: i64 = 6
+const S2: i64 = 12
+const S3: i64 = 18
+const ADDR: i64 = 24
+const MULC: i64 = 30
+const MULR: i64 = 40
+const DIVR: i64 = 46
+const SENT: i64 = -9000000000000000000
+const BIGT: i64 = -2305843009213693952
+
+const C_NV: i64 = 0
+const C_NF: i64 = 1
+const C_NP: i64 = 2
+const C_ERR: i64 = 3
+const C_FW: i64 = 4
+const C_PB: i64 = 5
+const C_NTOK: i64 = 6
+
+// ---------------------------------------------------------------------------------------
+// Context / errors
+// ---------------------------------------------------------------------------------------
+
+fn kfail(inout ctx: ~Arena, code: i64) -> i64 {
+    if arena_get(ctx, C_ERR) == 0 {
+        arena_set(inout ctx, C_ERR, code)
+    }
+    return -1
+}
+
+fn ensure_len(inout a: ~Arena, n: i64) -> bool {
+    while arena_len(a) < n {
+        if arena_len(a) >= arena_cap(a) { return false }
+        arena_push(inout a, 0)
+    }
+    return true
+}
+
+// ---------------------------------------------------------------------------------------
+// Arbitrary-precision integers: [sign, l0, l1, l2, l3, l4], value = sign * sum(l_i * B^i)
+// ---------------------------------------------------------------------------------------
+
+fn bn_zero(inout a: ~Arena, o: i64) {
+    mut i: i64 = 0
+    while i < BN_W {
+        arena_set(inout a, o + i, 0)
+        i += 1
+    }
+}
+
+fn bn_copy(inout a: ~Arena, d: i64, s: i64) {
+    if d == s { return }
+    mut i: i64 = 0
+    while i < BN_W {
+        arena_set(inout a, d + i, arena_get(a, s + i))
+        i += 1
+    }
+}
+
+fn bn_xcopy(inout dst: ~Arena, d: i64, inout src: ~Arena, s: i64) {
+    mut i: i64 = 0
+    while i < BN_W {
+        arena_set(inout dst, d + i, arena_get(src, s + i))
+        i += 1
+    }
+}
+
+fn bn_set(inout a: ~Arena, o: i64, v: i64) {
+    mut m: i64 = v
+    mut s: i64 = 0
+    if v > 0 { s = 1 }
+    if v < 0 {
+        s = -1
+        m = 0 - v
+    }
+    arena_set(inout a, o, s)
+    arena_set(inout a, o + 1, m % BN_B)
+    m = m / BN_B
+    arena_set(inout a, o + 2, m % BN_B)
+    m = m / BN_B
+    arena_set(inout a, o + 3, m)
+    arena_set(inout a, o + 4, 0)
+    arena_set(inout a, o + 5, 0)
+}
+
+fn bn_sign(inout a: ~Arena, o: i64) -> i64 {
+    return arena_get(a, o)
+}
+
+fn bn_negate(inout a: ~Arena, o: i64) {
+    arena_set(inout a, o, 0 - arena_get(a, o))
+}
+
+fn bn_cmp_mag(inout a: ~Arena, x: i64, y: i64) -> i64 {
+    mut i: i64 = 5
+    while i >= 1 {
+        xi := arena_get(a, x + i)
+        yi := arena_get(a, y + i)
+        if xi > yi { return 1 }
+        if xi < yi { return -1 }
+        i -= 1
+    }
+    return 0
+}
+
+// d = x + y (d may alias x or y). Returns 0, or 1 on overflow.
+fn bn_add(inout a: ~Arena, d: i64, x: i64, y: i64) -> i64 {
+    sx := arena_get(a, x)
+    sy := arena_get(a, y)
+    if sy == 0 {
+        bn_copy(inout a, d, x)
+        return 0
+    }
+    if sx == 0 {
+        bn_copy(inout a, d, y)
+        return 0
+    }
+    if sx == sy {
+        mut carry: i64 = 0
+        mut i: i64 = 1
+        while i <= 5 {
+            t := arena_get(a, x + i) + arena_get(a, y + i) + carry
+            arena_set(inout a, ADDR + i, t % BN_B)
+            carry = t / BN_B
+            i += 1
+        }
+        if carry != 0 { return 1 }
+        arena_set(inout a, ADDR, sx)
+        bn_copy(inout a, d, ADDR)
+        return 0
+    }
+    c := bn_cmp_mag(inout a, x, y)
+    if c == 0 {
+        bn_zero(inout a, d)
+        return 0
+    }
+    mut big: i64 = x
+    mut small: i64 = y
+    mut s: i64 = sx
+    if c < 0 {
+        big = y
+        small = x
+        s = sy
+    }
+    mut borrow: i64 = 0
+    mut i: i64 = 1
+    while i <= 5 {
+        mut t: i64 = arena_get(a, big + i) - arena_get(a, small + i) - borrow
+        if t < 0 {
+            t += BN_B
+            borrow = 1
+        } else {
+            borrow = 0
+        }
+        arena_set(inout a, ADDR + i, t)
+        i += 1
+    }
+    arena_set(inout a, ADDR, s)
+    bn_copy(inout a, d, ADDR)
+    return 0
+}
+
+// d = x * y (d may alias). Returns 0, or 1 on overflow beyond 150 bits.
+fn bn_mul(inout a: ~Arena, d: i64, x: i64, y: i64) -> i64 {
+    sx := arena_get(a, x)
+    sy := arena_get(a, y)
+    if sx == 0 || sy == 0 {
+        bn_zero(inout a, d)
+        return 0
+    }
+    mut k: i64 = 0
+    while k < 10 {
+        arena_set(inout a, MULC + k, 0)
+        k += 1
+    }
+    mut i: i64 = 0
+    while i < 5 {
+        xi := arena_get(a, x + 1 + i)
+        if xi != 0 {
+            mut j: i64 = 0
+            while j < 5 {
+                yj := arena_get(a, y + 1 + j)
+                if yj != 0 {
+                    arena_set(inout a, MULC + i + j, arena_get(a, MULC + i + j) + xi * yj)
+                }
+                j += 1
+            }
+        }
+        i += 1
+    }
+    mut carry: i64 = 0
+    k = 0
+    while k < 10 {
+        t := arena_get(a, MULC + k) + carry
+        if k < 5 {
+            arena_set(inout a, MULR + 1 + k, t % BN_B)
+        } else {
+            if t % BN_B != 0 { return 1 }
+        }
+        carry = t / BN_B
+        k += 1
+    }
+    if carry != 0 { return 1 }
+    arena_set(inout a, MULR, sx * sy)
+    bn_copy(inout a, d, MULR)
+    return 0
+}
+
+// Magnitude if it fits in 60 bits, else -1.
+fn bn_small_mag(inout a: ~Arena, o: i64) -> i64 {
+    if arena_get(a, o + 3) != 0 || arena_get(a, o + 4) != 0 || arena_get(a, o + 5) != 0 {
+        return -1
+    }
+    return arena_get(a, o + 1) + arena_get(a, o + 2) * BN_B
+}
+
+fn bn_mod_small(inout a: ~Arena, o: i64, g: i64) -> i64 {
+    mut rem: i64 = 0
+    mut i: i64 = 5
+    while i >= 1 {
+        cur := rem * BN_B + arena_get(a, o + i)
+        rem = cur % g
+        i -= 1
+    }
+    return rem
+}
+
+// d = floor(x / g) for 2 <= g < 2^30.
+fn bn_divfloor_small(inout a: ~Arena, d: i64, x: i64, g: i64) {
+    s := arena_get(a, x)
+    mut rem: i64 = 0
+    mut i: i64 = 5
+    while i >= 1 {
+        cur := rem * BN_B + arena_get(a, x + i)
+        arena_set(inout a, DIVR + i, cur / g)
+        rem = cur % g
+        i -= 1
+    }
+    if s < 0 && rem != 0 {
+        mut carry: i64 = 1
+        mut j: i64 = 1
+        while j <= 5 && carry != 0 {
+            t := arena_get(a, DIVR + j) + carry
+            arena_set(inout a, DIVR + j, t % BN_B)
+            carry = t / BN_B
+            j += 1
+        }
+    }
+    mut nz: i64 = 0
+    mut k: i64 = 1
+    while k <= 5 {
+        if arena_get(a, DIVR + k) != 0 { nz = 1 }
+        k += 1
+    }
+    if nz == 0 {
+        arena_set(inout a, DIVR, 0)
+    } else {
+        arena_set(inout a, DIVR, s)
+    }
+    bn_copy(inout a, d, DIVR)
+}
+
+fn kgcd(x: i64, y: i64) -> i64 {
+    mut a: i64 = x
+    mut b: i64 = y
+    while b != 0 {
+        t := a % b
+        a = b
+        b = t
+    }
+    return a
+}
+
+// ---------------------------------------------------------------------------------------
+// Tokenizer: whitespace-separated signed decimal integers, `#` comments
+// ---------------------------------------------------------------------------------------
+
+fn is_digit(c: i64) -> bool {
+    return c >= 48 && c <= 57
+}
+
+fn tokenize(inout ctx: ~Arena, inout buf: ~Arena, n: i64, inout tk: ~Arena, inout ts: ~Arena) -> i64 {
+    // Small tokens (|v| < 2^60) are stored inline in `ts`; larger ones are stored as
+    // bignums in `tk` and referenced by an encoded index below BIGT.
+    mut i: i64 = 0
+    mut nt: i64 = 0
+    mut nbig: i64 = 0
+    while i < n {
+        ch := arena_get(buf, i)
+        if ch == 35 {
+            while i < n && arena_get(buf, i) != 10 { i += 1 }
+        } else if ch == 32 || ch == 10 || ch == 13 || ch == 9 {
+            i += 1
+        } else if ch == 45 || is_digit(ch) {
+            mut neg: bool = false
+            if ch == 45 {
+                neg = true
+                i += 1
+            }
+            if i >= n || !is_digit(arena_get(buf, i)) { return kfail(inout ctx, 2) }
+            // Fast path: up to 17 digits fit in an i64 without bignum arithmetic.
+            mut ndig: i64 = 0
+            while i + ndig < n && is_digit(arena_get(buf, i + ndig)) { ndig += 1 }
+            if ndig <= 17 {
+                mut v: i64 = 0
+                mut d: i64 = 0
+                while d < ndig {
+                    v = v * 10 + (arena_get(buf, i + d) - 48)
+                    d += 1
+                }
+                i += ndig
+                if arena_len(ts) >= arena_cap(ts) { return kfail(inout ctx, 3) }
+                if neg {
+                    arena_push(inout ts, 0 - v)
+                } else {
+                    arena_push(inout ts, v)
+                }
+                nt += 1
+                continue
+            }
+            bn_zero(inout tk, S3)
+            bn_set(inout tk, S0, 10)
+            while i < n && is_digit(arena_get(buf, i)) {
+                bn_set(inout tk, S1, arena_get(buf, i) - 48)
+                if bn_mul(inout tk, S2, S3, S0) != 0 { return kfail(inout ctx, 4) }
+                if bn_add(inout tk, S3, S2, S1) != 0 { return kfail(inout ctx, 4) }
+                i += 1
+            }
+            if neg { bn_negate(inout tk, S3) }
+            m := bn_small_mag(inout tk, S3)
+            if arena_len(ts) >= arena_cap(ts) { return kfail(inout ctx, 3) }
+            if m >= 0 {
+                if bn_sign(inout tk, S3) < 0 {
+                    arena_push(inout ts, 0 - m)
+                } else {
+                    arena_push(inout ts, m)
+                }
+            } else {
+                o := SCR + nbig * BN_W
+                if !ensure_len(inout tk, o + BN_W) { return kfail(inout ctx, 3) }
+                bn_copy(inout tk, o, S3)
+                arena_push(inout ts, BIGT - nbig)
+                nbig += 1
+            }
+            nt += 1
+        } else {
+            return kfail(inout ctx, 2)
+        }
+    }
+    arena_set(inout ctx, C_NTOK, nt)
+    return nt
+}
+
+// Loads token `i` as a bignum into `fs[dst]`.
+fn tok_bn(inout ts: ~Arena, inout tk: ~Arena, inout fs: ~Arena, dst: i64, i: i64) {
+    v := arena_get(ts, i)
+    if v > BIGT {
+        bn_set(inout fs, dst, v)
+    } else {
+        bn_xcopy(inout fs, dst, inout tk, SCR + (BIGT - v) * BN_W)
+    }
+}
+
+fn tsv(inout ts: ~Arena, i: i64) -> i64 {
+    if i < 0 || i >= arena_len(ts) { return SENT }
+    v := arena_get(ts, i)
+    if v <= BIGT { return SENT }
+    return v
+}
+
+// ---------------------------------------------------------------------------------------
+// Variables, formulas, facts
+// ---------------------------------------------------------------------------------------
+
+fn var_index(inout vr: ~Arena, v: i64) -> i64 {
+    mut i: i64 = 0
+    n := arena_len(vr)
+    while i < n {
+        if arena_get(vr, i) == v { return i }
+        i += 1
+    }
+    return -1
+}
+
+fn add_var(inout vr: ~Arena, v: i64) -> bool {
+    if v < 0 { return false }
+    if var_index(inout vr, v) >= 0 { return true }
+    if arena_len(vr) >= arena_cap(vr) { return false }
+    arena_push(inout vr, v)
+    return true
+}
+
+fn skip_lin(inout ts: ~Arena, pos: i64) -> i64 {
+    n := tsv(inout ts, pos)
+    if n < 0 || n > 1000000 { return -1 }
+    return pos + 2 + 2 * n
+}
+
+fn skip_formula(inout ts: ~Arena, pos: i64) -> i64 {
+    tag := tsv(inout ts, pos)
+    if tag == 1 || tag == 2 { return skip_lin(inout ts, pos + 1) }
+    if tag == 3 || tag == 4 {
+        n := tsv(inout ts, pos + 1)
+        if n < 0 { return -1 }
+        mut p: i64 = pos + 2
+        mut c: i64 = 0
+        while c < n {
+            p = skip_formula(inout ts, p)
+            if p < 0 { return -1 }
+            c += 1
+        }
+        return p
+    }
+    if tag == 5 || tag == 6 { return pos + 1 }
+    return -1
+}
+
+fn collect_formula_vars(inout ts: ~Arena, inout vr: ~Arena, pos: i64) -> i64 {
+    tag := tsv(inout ts, pos)
+    if tag == 1 || tag == 2 {
+        n := tsv(inout ts, pos + 1)
+        if n < 0 { return -1 }
+        mut p: i64 = pos + 2
+        mut c: i64 = 0
+        while c < n {
+            if !add_var(inout vr, tsv(inout ts, p)) { return -1 }
+            p += 2
+            c += 1
+        }
+        return p + 1
+    }
+    if tag == 3 || tag == 4 {
+        n := tsv(inout ts, pos + 1)
+        if n < 0 { return -1 }
+        mut p: i64 = pos + 2
+        mut c: i64 = 0
+        while c < n {
+            p = collect_formula_vars(inout ts, inout vr, p)
+            if p < 0 { return -1 }
+            c += 1
+        }
+        return p
+    }
+    if tag == 5 || tag == 6 { return pos + 1 }
+    return -1
+}
+
+fn fact_off(inout ctx: ~Arena, k: i64) -> i64 {
+    return SCR + k * arena_get(ctx, C_FW)
+}
+
+fn fact_new(inout ctx: ~Arena, inout fs: ~Arena, kind: i64) -> i64 {
+    k := arena_get(ctx, C_NF)
+    off := fact_off(inout ctx, k)
+    fw := arena_get(ctx, C_FW)
+    if !ensure_len(inout fs, off + fw) { return kfail(inout ctx, 5) }
+    mut i: i64 = 0
+    while i < fw {
+        arena_set(inout fs, off + i, 0)
+        i += 1
+    }
+    arena_set(inout fs, off, kind)
+    arena_set(inout ctx, C_NF, k + 1)
+    return k
+}
+
+fn coef_off(inout ctx: ~Arena, off: i64, j: i64) -> i64 {
+    return off + 1 + j * BN_W
+}
+
+fn const_off(inout ctx: ~Arena, off: i64) -> i64 {
+    return off + 1 + arena_get(ctx, C_NV) * BN_W
+}
+
+fn push_absurd(inout ctx: ~Arena, inout fs: ~Arena) -> i64 {
+    k := fact_new(inout ctx, inout fs, 1)
+    if k < 0 { return -1 }
+    off := fact_off(inout ctx, k)
+    bn_set(inout fs, const_off(inout ctx, off), -1)
+    return 0
+}
+
+// Adds `sign * lin` (lin encoded at token `pos`) into the fact at `off`.
+fn load_lin(inout ctx: ~Arena, inout ts: ~Arena, inout tk: ~Arena, inout fs: ~Arena, inout vr: ~Arena, pos: i64, off: i64, sign: i64) -> i64 {
+    n := tsv(inout ts, pos)
+    if n < 0 { return kfail(inout ctx, 6) }
+    mut p: i64 = pos + 1
+    mut c: i64 = 0
+    while c < n {
+        j := var_index(inout vr, tsv(inout ts, p))
+        if j < 0 { return kfail(inout ctx, 7) }
+        if p + 1 >= arena_len(ts) { return kfail(inout ctx, 6) }
+        tok_bn(inout ts, inout tk, inout fs, S0, p + 1)
+        if sign < 0 { bn_negate(inout fs, S0) }
+        co := coef_off(inout ctx, off, j)
+        if bn_add(inout fs, co, co, S0) != 0 { return kfail(inout ctx, 8) }
+        p += 2
+        c += 1
+    }
+    if p >= arena_len(ts) { return kfail(inout ctx, 6) }
+    tok_bn(inout ts, inout tk, inout fs, S0, p)
+    if sign < 0 { bn_negate(inout fs, S0) }
+    ko := const_off(inout ctx, off)
+    if bn_add(inout fs, ko, ko, S0) != 0 { return kfail(inout ctx, 8) }
+    return p + 1
+}
+
+fn pend_push(inout ctx: ~Arena, inout ax: ~Arena, pos: i64) -> i64 {
+    np := arena_get(ctx, C_NP)
+    o := arena_get(ctx, C_PB) + 2 * np
+    if !ensure_len(inout ax, o + 2) { return kfail(inout ctx, 9) }
+    arena_set(inout ax, o, pos)
+    arena_set(inout ax, o + 1, 0)
+    arena_set(inout ctx, C_NP, np + 1)
+    return 0
+}
+
+fn flatten(inout ctx: ~Arena, inout ts: ~Arena, inout tk: ~Arena, inout fs: ~Arena, inout ax: ~Arena, inout vr: ~Arena, pos: i64) -> i64 {
+    tag := tsv(inout ts, pos)
+    if tag == 1 || tag == 2 {
+        k := fact_new(inout ctx, inout fs, tag)
+        if k < 0 { return -1 }
+        return load_lin(inout ctx, inout ts, inout tk, inout fs, inout vr, pos + 1, fact_off(inout ctx, k), 1)
+    }
+    if tag == 3 {
+        n := tsv(inout ts, pos + 1)
+        mut p: i64 = pos + 2
+        mut c: i64 = 0
+        while c < n {
+            p = flatten(inout ctx, inout ts, inout tk, inout fs, inout ax, inout vr, p)
+            if p < 0 { return -1 }
+            c += 1
+        }
+        return p
+    }
+    if tag == 4 {
+        n := tsv(inout ts, pos + 1)
+        if n == 0 {
+            if push_absurd(inout ctx, inout fs) < 0 { return -1 }
+            return pos + 2
+        }
+        if n == 1 { return flatten(inout ctx, inout ts, inout tk, inout fs, inout ax, inout vr, pos + 2) }
+        if pend_push(inout ctx, inout ax, pos) < 0 { return -1 }
+        return skip_formula(inout ts, pos)
+    }
+    if tag == 5 { return pos + 1 }
+    if tag == 6 {
+        if push_absurd(inout ctx, inout fs) < 0 { return -1 }
+        return pos + 1
+    }
+    return kfail(inout ctx, 10)
+}
+
+// ---------------------------------------------------------------------------------------
+// Proof rules
+// ---------------------------------------------------------------------------------------
+
+// fs[dst] += S0 * fs[src]  (all coefficients and the constant)
+fn axpy(inout ctx: ~Arena, inout fs: ~Arena, dst: i64, src: i64) -> i64 {
+    nv := arena_get(ctx, C_NV)
+    mut j: i64 = 0
+    while j <= nv {
+        so := src + 1 + j * BN_W
+        if bn_sign(inout fs, so) != 0 {
+            if bn_mul(inout fs, S2, S0, so) != 0 { return 1 }
+            d := dst + 1 + j * BN_W
+            if bn_add(inout fs, d, d, S2) != 0 { return 1 }
+        }
+        j += 1
+    }
+    return 0
+}
+
+fn find_prod(inout ctx: ~Arena, inout ax: ~Arena, u: i64, v: i64) -> i64 {
+    npr := arena_get(ctx, C_PB) / 3
+    mut i: i64 = 0
+    while i < npr {
+        x := arena_get(ax, 3 * i + 1)
+        y := arena_get(ax, 3 * i + 2)
+        if x == u {
+            if y == v { return arena_get(ax, 3 * i) }
+        }
+        if x == v {
+            if y == u { return arena_get(ax, 3 * i) }
+        }
+        i += 1
+    }
+    return -1
+}
+
+fn is_absurd(inout ctx: ~Arena, inout fs: ~Arena, off: i64) -> bool {
+    nv := arena_get(ctx, C_NV)
+    mut j: i64 = 0
+    while j < nv {
+        if bn_sign(inout fs, off + 1 + j * BN_W) != 0 { return false }
+        j += 1
+    }
+    ks := bn_sign(inout fs, off + 1 + nv * BN_W)
+    if arena_get(fs, off) == 2 { return ks != 0 }
+    return ks < 0
+}
+
+fn rule_comb(inout ctx: ~Arena, inout ts: ~Arena, inout tk: ~Arena, inout fs: ~Arena, p: i64, cur_nf: i64) -> i64 {
+    m := tsv(inout ts, p + 1)
+    if m <= 0 { return kfail(inout ctx, 20) }
+    k := fact_new(inout ctx, inout fs, 2)
+    if k < 0 { return -1 }
+    off := fact_off(inout ctx, k)
+    mut q: i64 = p + 2
+    mut j: i64 = 0
+    while j < m {
+        fi := tsv(inout ts, q)
+        if fi < 0 || fi >= cur_nf { return kfail(inout ctx, 21) }
+        if q + 1 >= arena_len(ts) { return kfail(inout ctx, 21) }
+        tok_bn(inout ts, inout tk, inout fs, S0, q + 1)
+        cs := bn_sign(inout fs, S0)
+        if cs == 0 { return kfail(inout ctx, 22) }
+        fo := fact_off(inout ctx, fi)
+        fkind := arena_get(fs, fo)
+        if fkind == 1 {
+            if cs < 0 { return kfail(inout ctx, 22) }
+            arena_set(inout fs, off, 1)
+        }
+        if axpy(inout ctx, inout fs, off, fo) != 0 { return kfail(inout ctx, 23) }
+        q += 2
+        j += 1
+    }
+    return q
+}
+
+fn rule_tighten(inout ctx: ~Arena, inout ts: ~Arena, inout fs: ~Arena, p: i64, cur_nf: i64) -> i64 {
+    fi := tsv(inout ts, p + 1)
+    if fi < 0 || fi >= cur_nf { return kfail(inout ctx, 24) }
+    nv := arena_get(ctx, C_NV)
+    so := fact_off(inout ctx, fi)
+    kind := arena_get(fs, so)
+    mut g: i64 = 0
+    mut j: i64 = 0
+    while j < nv {
+        co := so + 1 + j * BN_W
+        if bn_sign(inout fs, co) != 0 {
+            mg := bn_small_mag(inout fs, co)
+            if mg < 0 || mg >= BN_B { return kfail(inout ctx, 25) }
+            g = kgcd(g, mg)
+        }
+        j += 1
+    }
+    if g <= 1 { return kfail(inout ctx, 26) }
+    k := fact_new(inout ctx, inout fs, kind)
+    if k < 0 { return -1 }
+    off := fact_off(inout ctx, k)
+    j = 0
+    while j < nv {
+        bn_divfloor_small(inout fs, off + 1 + j * BN_W, so + 1 + j * BN_W, g)
+        j += 1
+    }
+    sk := so + 1 + nv * BN_W
+    dk := off + 1 + nv * BN_W
+    if kind == 2 && bn_mod_small(inout fs, sk, g) != 0 {
+        // g does not divide the constant: the equality has no integer solution
+        j = 0
+        while j < nv {
+            bn_zero(inout fs, off + 1 + j * BN_W)
+            j += 1
+        }
+        arena_set(inout fs, off, 1)
+        bn_set(inout fs, dk, -1)
+    } else {
+        bn_divfloor_small(inout fs, dk, sk, g)
+    }
+    return p + 2
+}
+
+fn rule_mul(inout ctx: ~Arena, inout ts: ~Arena, inout fs: ~Arena, inout ax: ~Arena, p: i64, cur_nf: i64) -> i64 {
+    fi := tsv(inout ts, p + 1)
+    fj := tsv(inout ts, p + 2)
+    if fi < 0 || fi >= cur_nf || fj < 0 || fj >= cur_nf { return kfail(inout ctx, 27) }
+    nv := arena_get(ctx, C_NV)
+    k := fact_new(inout ctx, inout fs, 1)
+    if k < 0 { return -1 }
+    off := fact_off(inout ctx, k)
+    a := fact_off(inout ctx, fi)
+    b := fact_off(inout ctx, fj)
+    ak := a + 1 + nv * BN_W
+    bk := b + 1 + nv * BN_W
+    dk := off + 1 + nv * BN_W
+    if bn_mul(inout fs, S2, ak, bk) != 0 { return kfail(inout ctx, 28) }
+    if bn_add(inout fs, dk, dk, S2) != 0 { return kfail(inout ctx, 28) }
+    mut u: i64 = 0
+    while u < nv {
+        au := a + 1 + u * BN_W
+        bu := b + 1 + u * BN_W
+        du := off + 1 + u * BN_W
+        if bn_sign(inout fs, au) != 0 {
+            if bn_mul(inout fs, S2, au, bk) != 0 { return kfail(inout ctx, 28) }
+            if bn_add(inout fs, du, du, S2) != 0 { return kfail(inout ctx, 28) }
+        }
+        if bn_sign(inout fs, bu) != 0 {
+            if bn_mul(inout fs, S2, bu, ak) != 0 { return kfail(inout ctx, 28) }
+            if bn_add(inout fs, du, du, S2) != 0 { return kfail(inout ctx, 28) }
+        }
+        u += 1
+    }
+    u = 0
+    while u < nv {
+        au := a + 1 + u * BN_W
+        if bn_sign(inout fs, au) != 0 {
+            mut v: i64 = 0
+            while v < nv {
+                bv := b + 1 + v * BN_W
+                if bn_sign(inout fs, bv) != 0 {
+                    pi := find_prod(inout ctx, inout ax, u, v)
+                    if pi < 0 { return kfail(inout ctx, 29) }
+                    dp := off + 1 + pi * BN_W
+                    if bn_mul(inout fs, S2, au, bv) != 0 { return kfail(inout ctx, 28) }
+                    if bn_add(inout fs, dp, dp, S2) != 0 { return kfail(inout ctx, 28) }
+                }
+                v += 1
+            }
+        }
+        u += 1
+    }
+    return p + 3
+}
+
+fn check_leaf(inout ctx: ~Arena, inout ts: ~Arena, inout tk: ~Arena, inout fs: ~Arena, inout ax: ~Arena, pos: i64) -> i64 {
+    n := tsv(inout ts, pos + 1)
+    if n <= 0 { return kfail(inout ctx, 31) }
+    mut p: i64 = pos + 2
+    mut s: i64 = 0
+    while s < n {
+        tag := tsv(inout ts, p)
+        cur_nf := arena_get(ctx, C_NF)
+        if tag == 20 {
+            p = rule_comb(inout ctx, inout ts, inout tk, inout fs, p, cur_nf)
+        } else if tag == 21 {
+            p = rule_tighten(inout ctx, inout ts, inout fs, p, cur_nf)
+        } else if tag == 22 {
+            p = rule_mul(inout ctx, inout ts, inout fs, inout ax, p, cur_nf)
+        } else {
+            return kfail(inout ctx, 32)
+        }
+        if p < 0 { return -1 }
+        s += 1
+    }
+    last := arena_get(ctx, C_NF) - 1
+    if !is_absurd(inout ctx, inout fs, fact_off(inout ctx, last)) { return kfail(inout ctx, 30) }
+    return p
+}
+
+fn check_node(inout ctx: ~Arena, inout ts: ~Arena, inout tk: ~Arena, inout fs: ~Arena, inout ax: ~Arena, inout vr: ~Arena, pos: i64, depth: i64) -> i64 {
+    if depth > 4096 { return kfail(inout ctx, 40) }
+    tag := tsv(inout ts, pos)
+    save_nf := arena_get(ctx, C_NF)
+    save_np := arena_get(ctx, C_NP)
+    if tag == 10 {
+        idx := tsv(inout ts, pos + 1)
+        n := tsv(inout ts, pos + 2)
+        if idx < 0 || idx >= save_np { return kfail(inout ctx, 41) }
+        po := arena_get(ctx, C_PB) + 2 * idx
+        if arena_get(ax, po + 1) != 0 { return kfail(inout ctx, 42) }
+        opos := arena_get(ax, po)
+        if tsv(inout ts, opos + 1) != n { return kfail(inout ctx, 43) }
+        mut child: i64 = opos + 2
+        mut p: i64 = pos + 3
+        mut c: i64 = 0
+        while c < n {
+            arena_set(inout ax, po + 1, 1)
+            r := flatten(inout ctx, inout ts, inout tk, inout fs, inout ax, inout vr, child)
+            if r < 0 { return -1 }
+            p = check_node(inout ctx, inout ts, inout tk, inout fs, inout ax, inout vr, p, depth + 1)
+            if p < 0 { return -1 }
+            arena_set(inout ctx, C_NF, save_nf)
+            arena_set(inout ctx, C_NP, save_np)
+            arena_set(inout ax, po + 1, 0)
+            child = skip_formula(inout ts, child)
+            c += 1
+        }
+        return p
+    }
+    if tag == 11 {
+        lpos := pos + 1
+        nxt := skip_lin(inout ts, lpos)
+        if nxt < 0 { return kfail(inout ctx, 44) }
+        k1 := fact_new(inout ctx, inout fs, 1)
+        if k1 < 0 { return -1 }
+        if load_lin(inout ctx, inout ts, inout tk, inout fs, inout vr, lpos, fact_off(inout ctx, k1), 1) < 0 { return -1 }
+        mut p: i64 = check_node(inout ctx, inout ts, inout tk, inout fs, inout ax, inout vr, nxt, depth + 1)
+        if p < 0 { return -1 }
+        arena_set(inout ctx, C_NF, save_nf)
+        arena_set(inout ctx, C_NP, save_np)
+        k2 := fact_new(inout ctx, inout fs, 1)
+        if k2 < 0 { return -1 }
+        off2 := fact_off(inout ctx, k2)
+        if load_lin(inout ctx, inout ts, inout tk, inout fs, inout vr, lpos, off2, -1) < 0 { return -1 }
+        ko := const_off(inout ctx, off2)
+        bn_set(inout fs, S1, -1)
+        if bn_add(inout fs, ko, ko, S1) != 0 { return kfail(inout ctx, 8) }
+        p = check_node(inout ctx, inout ts, inout tk, inout fs, inout ax, inout vr, p, depth + 1)
+        if p < 0 { return -1 }
+        arena_set(inout ctx, C_NF, save_nf)
+        arena_set(inout ctx, C_NP, save_np)
+        return p
+    }
+    if tag == 12 {
+        r := check_leaf(inout ctx, inout ts, inout tk, inout fs, inout ax, pos)
+        arena_set(inout ctx, C_NF, save_nf)
+        return r
+    }
+    return kfail(inout ctx, 45)
+}
+
+// ---------------------------------------------------------------------------------------
+// Driver
+// ---------------------------------------------------------------------------------------
+
+fn check_obligation(inout ctx: ~Arena, inout ts: ~Arena, inout tk: ~Arena, inout fs: ~Arena, inout ax: ~Arena, inout vr: ~Arena, p0: i64) -> i64 {
+    status := tsv(inout ts, p0 + 1)
+    npr := tsv(inout ts, p0 + 2)
+    if npr < 0 || (status != 0 && status != 1) { return kfail(inout ctx, 50) }
+    arena_reset(inout vr)
+    mut q: i64 = p0 + 3
+    mut i: i64 = 0
+    while i < 3 * npr {
+        if !add_var(inout vr, tsv(inout ts, q + i)) { return kfail(inout ctx, 51) }
+        i += 1
+    }
+    q = q + 3 * npr
+    nf := tsv(inout ts, q)
+    if nf < 0 { return kfail(inout ctx, 52) }
+    q += 1
+    fstart := q
+    i = 0
+    while i < nf {
+        q = collect_formula_vars(inout ts, inout vr, q)
+        if q < 0 { return kfail(inout ctx, 53) }
+        i += 1
+    }
+    nv := arena_len(vr)
+    arena_set(inout ctx, C_NV, nv)
+    arena_set(inout ctx, C_FW, 1 + (nv + 1) * BN_W)
+    arena_set(inout ctx, C_NF, 0)
+    arena_set(inout ctx, C_NP, 0)
+    arena_set(inout ctx, C_PB, 3 * npr)
+    arena_reset(inout ax)
+    i = 0
+    while i < 3 * npr {
+        if arena_len(ax) >= arena_cap(ax) { return kfail(inout ctx, 54) }
+        arena_push(inout ax, var_index(inout vr, tsv(inout ts, p0 + 3 + i)))
+        i += 1
+    }
+    q = fstart
+    i = 0
+    while i < nf {
+        q = flatten(inout ctx, inout ts, inout tk, inout fs, inout ax, inout vr, q)
+        if q < 0 { return -1 }
+        i += 1
+    }
+    if status == 1 {
+        return check_node(inout ctx, inout ts, inout tk, inout fs, inout ax, inout vr, q, 0)
+    }
+    return q
+}
+
+fn main() -> i64 with !FS, !IO {
+    argc := cli_argc()
+    if argc < 2 {
+        print_str("usage: proof_kernel <certificate.apc>")
+        return 2
+    }
+    mut path := arena_new(4096); defer arena_free(take path)
+    _ := cli_arg_arena_u8(1, inout path)
+    mut buf := arena_new(2097152); defer arena_free(take buf)
+    n := fs_read_path_arena_u8(inout path, inout buf)
+    if n < 0 {
+        print_str("ERROR cannot read certificate")
+        return 2
+    }
+    mut ctx := arena_new(16); defer arena_free(take ctx)
+    _ := ensure_len(inout ctx, 16)
+    mut tk := arena_new(131072); defer arena_free(take tk)
+    _ := ensure_len(inout tk, SCR)
+    mut ts := arena_new(1048576); defer arena_free(take ts)
+    nt := tokenize(inout ctx, inout buf, n, inout tk, inout ts)
+    if nt < 3 {
+        print_str("ERROR malformed certificate")
+        print_i64(arena_get(ctx, C_ERR))
+        return 1
+    }
+    if tsv(inout ts, 0) != KMAGIC || tsv(inout ts, 1) != 1 {
+        print_str("ERROR not an Apsis proof certificate")
+        return 1
+    }
+    nob := tsv(inout ts, 2)
+    mut fs := arena_new(2097152); defer arena_free(take fs)
+    _ := ensure_len(inout fs, SCR)
+    mut ax := arena_new(131072); defer arena_free(take ax)
+    mut vr := arena_new(16384); defer arena_free(take vr)
+    mut proved: i64 = 0
+    mut open: i64 = 0
+    mut p: i64 = 3
+    mut ob: i64 = 0
+    while ob < nob {
+        id := tsv(inout ts, p)
+        status := tsv(inout ts, p + 1)
+        q := check_obligation(inout ctx, inout ts, inout tk, inout fs, inout ax, inout vr, p)
+        if q < 0 {
+            print_str("REJECTED obligation")
+            print_i64(id)
+            print_str("kernel error code")
+            print_i64(arena_get(ctx, C_ERR))
+            return 1
+        }
+        if status == 1 {
+            proved += 1
+        } else {
+            open += 1
+        }
+        p = q
+        ob += 1
+    }
+    if p != nt {
+        print_str("ERROR trailing data after last obligation")
+        return 1
+    }
+    print_str("OK proofs re-checked by the self-hosted Apsis kernel:")
+    print_i64(proved)
+    print_str("open (unproved) obligations:")
+    print_i64(open)
+    return 0
+}

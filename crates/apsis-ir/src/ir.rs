@@ -3587,7 +3587,14 @@ fn lower_stmts(b: &mut FnBuilder<'_>, stmts: &[Stmt]) {
                 if let Expr::Call { callee, .. } = expr.as_ref() {
                     if let Expr::Path { segments, .. } = callee.as_ref() {
                         if segments.len() == 1
-                            && matches!(segments[0].as_str(), "ghost_assert" | "assert")
+                            && matches!(
+                                segments[0].as_str(),
+                                "ghost_assert"
+                                    | "assert"
+                                    | "assume"
+                                    | "loop_invariant"
+                                    | "loop_variant"
+                            )
                         {
                             continue;
                         }

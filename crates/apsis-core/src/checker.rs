@@ -155,6 +155,9 @@ pub struct Checker {
     fns: BTreeMap<String, FnSigInfo>,
     call_graph: BTreeMap<String, BTreeSet<String>>,
     pub diagnostics: Vec<Diagnostic>,
+    /// When set, the fast heuristic contract checker is skipped (used by `apsis prove`,
+    /// whose sound deductive engine subsumes it).
+    pub skip_heuristic_smt: bool,
 }
 
 impl Default for Checker {
@@ -187,6 +190,7 @@ impl Checker {
             fns: BTreeMap::new(),
             call_graph: BTreeMap::new(),
             diagnostics: Vec::new(),
+            skip_heuristic_smt: false,
         }
     }
 
@@ -448,12 +452,20 @@ impl Checker {
             if let Item::FnDecl(f) = item {
                 contracts_verified += f.requires.len() + f.ensures.len();
                 self.check_fn(f);
-                smt::verify_fn_contracts_with_ctx(f, &refinement_ctx, &mut self.diagnostics);
+                if !self.skip_heuristic_smt {
+                    smt::verify_fn_contracts_with_ctx(f, &refinement_ctx, &mut self.diagnostics);
+                }
             } else if let Item::ImplDecl { methods, .. } = item {
                 for m in methods {
                     contracts_verified += m.requires.len() + m.ensures.len();
                     self.check_fn(m);
-                    smt::verify_fn_contracts_with_ctx(m, &refinement_ctx, &mut self.diagnostics);
+                    if !self.skip_heuristic_smt {
+                        smt::verify_fn_contracts_with_ctx(
+                            m,
+                            &refinement_ctx,
+                            &mut self.diagnostics,
+                        );
+                    }
                 }
             }
         }
@@ -527,13 +539,15 @@ impl Checker {
         let is_perceive = perceive_attr.is_some();
         let is_freestanding = profiles.contains("freestanding");
         let safety_profile = [
-            "do178c_a",      // Aerospace & Space (DO-178C DAL-A)
-            "ecss_cat_b",    // ESA Satellites & Spacecraft (ECSS-E-ST-40C Cat B)
-            "nasa_class_a",  // NASA Human-Rated / Flagship Missions (NPR 7150.2 Class A)
-            "iso26262_d",    // Automotive (ISO 26262 ASIL-D)
-            "iec62304_c",    // Medical Devices (IEC 62304 Class C)
-            "en50128_sil4",  // Rail & Trains (CENELEC EN 50128 SIL-4)
-            "iec61508_sil4", // Industrial / Factories / Labs (IEC 61508 SIL-4)
+            "do178c_a",       // Commercial & Military Aviation (DO-178C DAL-A)
+            "do278a_al1",     // Air Traffic Control CNS/ATM (DO-278A Assurance Level 1)
+            "ecss_cat_b",     // ESA Launchers & Deep-Space Probes (ECSS-E-ST-40C Cat B)
+            "nasa_class_a",   // NASA Human-Rated / Flagship GN&C (NPR 7150.2 Class A)
+            "iso26262_d",     // Autonomous & Automotive Safety (ISO 26262 ASIL-D)
+            "iec62304_c",     // Life-Supporting Medical Devices (IEC 62304 Class C)
+            "en50128_sil4",   // High-Speed Rail Signaling & ATO (CENELEC EN 50128 SIL-4)
+            "iec61508_sil4",  // Industrial Safety Systems (IEC 61508 SIL-4)
+            "enterprise_eft", // Banking & Electronic Funds Transfer (Zero-Float Deterministic EFT)
         ]
         .into_iter()
         .find(|p| profiles.contains(*p))
@@ -638,10 +652,15 @@ impl Checker {
         }
         if let Some(prof) = &safety_profile {
             for eff in &f.effects {
-                if matches!(
-                    eff.as_str(),
-                    "Infer" | "Entropy" | "Unsafe" | "Alloc" | "Net"
-                ) {
+                let forbidden = if prof == "enterprise_eft" {
+                    matches!(eff.as_str(), "Infer" | "Entropy" | "Unsafe" | "Alloc")
+                } else {
+                    matches!(
+                        eff.as_str(),
+                        "Infer" | "Entropy" | "Unsafe" | "Alloc" | "Net"
+                    )
+                };
+                if forbidden {
                     self.diagnostics.push(Diagnostic::error(
                         "E0421",
                         format!(
@@ -763,6 +782,37 @@ impl Checker {
             .as_ref()
             .map(|t| self.lower_type(t))
             .unwrap_or(Ty::UnitVoid);
+        if safety_profile.as_deref() == Some("enterprise_eft") {
+            let is_binary_float = |ty: &Ty| {
+                matches!(
+                    ty,
+                    Ty::Scalar { base, .. }
+                        if matches!(base.as_str(), "f16" | "bf16" | "f32" | "f64")
+                )
+            };
+            for (p, (_, pty)) in f.params.iter().zip(params.iter()) {
+                if is_binary_float(pty) {
+                    self.diagnostics.push(Diagnostic::error(
+                        "E0433",
+                        format!(
+                            "`@profile(enterprise_eft)` financial precision violation on `{}`: binary floating-point parameter `{}` is forbidden in EFT/ledger settlement (use exact minor-unit `i64` or `Fixed` decimal math)",
+                            f.name, p.name
+                        ),
+                        p.span,
+                    ));
+                }
+            }
+            if is_binary_float(&ret) {
+                self.diagnostics.push(Diagnostic::error(
+                    "E0433",
+                    format!(
+                        "`@profile(enterprise_eft)` financial precision violation on `{}`: binary floating-point return type is forbidden in EFT/ledger settlement (use exact minor-unit `i64` or `Fixed` decimal math)",
+                        f.name
+                    ),
+                    f.span,
+                ));
+            }
+        }
         for attr in &f.attrs {
             if attr.name == "shard" {
                 let mut tp_factor: Option<i64> = None;
@@ -5671,7 +5721,9 @@ impl Checker {
                 if callee_name == "old" && arg_tys.len() == 1 {
                     return arg_tys[0].1.clone();
                 }
-                if callee_name == "assert" && arg_tys.len() == 1 {
+                if matches!(callee_name.as_str(), "assert" | "assume" | "loop_invariant")
+                    && arg_tys.len() == 1
+                {
                     self.verify_assignable(
                         &Ty::Named {
                             name: "bool".to_string(),
@@ -5679,6 +5731,9 @@ impl Checker {
                         &arg_tys[0].1,
                         arg_tys[0].0,
                     );
+                    return Ty::UnitVoid;
+                }
+                if callee_name == "loop_variant" && arg_tys.len() == 1 {
                     return Ty::UnitVoid;
                 }
                 if callee_name == "tx_begin" {

@@ -11,6 +11,7 @@ pub mod loader;
 pub mod lockfile;
 pub mod mono;
 pub mod parser;
+pub mod prove;
 pub mod repair;
 pub mod semdiff;
 pub mod sha256;
@@ -49,6 +50,33 @@ pub fn check_file(path: &Path) -> Result<(String, Module, CheckSummary), Vec<Dia
     let mut checker = Checker::new();
     let summary = checker.check_module(&module)?;
     Ok((raw_src, module, summary))
+}
+
+/// Loads, resolves and type-checks a file for `apsis prove`: identical to
+/// [`check_file`] except that the heuristic contract checker is replaced by the sound
+/// deductive engine in [`prove`].
+pub fn check_file_for_proof(path: &Path) -> Result<(String, Module), Vec<Diagnostic>> {
+    let (raw_src, raw_module) = loader::load_and_resolve_file(path)?;
+    let mut module = mono::monomorphize_module(&raw_module);
+    checker::expand_static_constructs(&mut module)?;
+    checker::resolve_inferred_struct_inits(&mut module);
+    let mut checker = Checker::new();
+    checker.skip_heuristic_smt = true;
+    checker.check_module(&module)?;
+    Ok((raw_src, module))
+}
+
+/// Source-string variant of [`check_file_for_proof`].
+pub fn check_source_for_proof(source: &str) -> Result<Module, Vec<Diagnostic>> {
+    let mut visited = BTreeSet::new();
+    let raw_module = loader::resolve_source_with_imports(source, None, &mut visited)?;
+    let mut module = mono::monomorphize_module(&raw_module);
+    checker::expand_static_constructs(&mut module)?;
+    checker::resolve_inferred_struct_inits(&mut module);
+    let mut checker = Checker::new();
+    checker.skip_heuristic_smt = true;
+    checker.check_module(&module)?;
+    Ok(module)
 }
 
 #[cfg(test)]

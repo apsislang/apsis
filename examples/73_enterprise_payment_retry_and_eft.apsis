@@ -1,0 +1,217 @@
+// Example 73: Enterprise Business & Swiss PostFinance-Grade EFT with Concurrent In-Flight Retry Verification
+//
+// Proves BOTH sequential functional correctness (`apsis prove --strict --compliance`) AND
+// multi-actor concurrent in-flight retry safety (`apsis model --actors 3 --faults 2`):
+//   1. `@profile(enterprise_eft)`: forbids IEEE-754 binary floats (`E0433`), enforces deterministic
+//      fixed-scale minor-unit (centime/cent) math, zero heap, and acyclic WCET bounds.
+//   2. `@idempotent` (`E0526`): deductively proves `settle_idempotent(settle_idempotent(s, req), req)
+//      == settle_idempotent(s, req)` across all 2^64 inputs with a kernel-checked `.apc` certificate.
+//   3. Concurrent In-Flight Service Retry + Lease Expiry (`apsis model`):
+//      Models Service B and Service C retrying a payment WHILE Attempt #1 is suspended mid-flight
+//      at the external payment gateway — even across mid-flight `@fault` lease timeouts!
+//      Monotonic Kleppmann fencing tokens (`fencing_token_valid`) + settled-state guards guarantee
+//      0 double-charges and exact double-entry conservation across 100% of interleaved schedules.
+
+import std.enterprise
+
+@protocol_state
+type PaymentGatewayState = {
+    status: i64,          // 0 = IDLE, 1 = IN_FLIGHT, 2 = SETTLED
+    lease_owner: i64,     // actor currently holding the active lease (0 if none)
+    lease_epoch: i64,     // monotonically increasing fencing token epoch
+    charge_cents: i64,    // authorized payment amount in minor units (cents/centimes)
+    gateway_charges: i64, // number of external card/EFT charges executed (MUST stay <= 1)
+    settled_cents: i64,   // net amount posted to double-entry ledger
+    fee_cents: i64,       // fee leg posted to double-entry ledger
+}
+invariant {
+    self.gateway_charges >= 0
+        && self.gateway_charges <= 1
+        && self.lease_epoch >= 0
+        && self.lease_epoch <= 1000000
+        && self.charge_cents >= 0
+        && self.charge_cents <= 100000000
+        && self.settled_cents >= 0
+        && self.settled_cents <= 100000000
+        && self.fee_cents >= 0
+        && self.fee_cents <= 100000000
+}
+
+@protocol_init
+@profile(enterprise_eft)
+@verified
+fn init_payment_state() -> PaymentGatewayState {
+    return PaymentGatewayState {
+        status: 0,
+        lease_owner: 0,
+        lease_epoch: 0,
+        charge_cents: 10000,
+        gateway_charges: 0,
+        settled_cents: 0,
+        fee_cents: 0,
+    }
+}
+
+// Phase 1: Acquire an exclusive idempotency lease & monotonic fencing epoch.
+// If another attempt is ALREADY in-flight or settled, returns `-1` (idempotent fast-reject)
+// so a concurrent retry from another service cannot launch a duplicate gateway charge!
+@step(phase: 1)
+@profile(enterprise_eft)
+@verified
+fn payment_acquire_lease(inout s: PaymentGatewayState, actor_id: i64) -> i64 {
+    if s.status != 0 || s.lease_epoch >= 1000000 {
+        return -1
+    }
+    next_epoch := s.lease_epoch + 1
+    lease := lease_mint(actor_id, next_epoch)
+    s.status = 1
+    s.lease_owner = actor_id
+    s.lease_epoch = next_epoch
+    return lease_release(take lease)
+}
+
+// Asynchronous Fault: Lease expires while Attempt #1 is paused/delayed in-flight!
+// Reverts `IN_FLIGHT -> IDLE` so a retry CAN acquire `lease_epoch + 1`, testing whether
+// a delayed Attempt #1 waking up later with a stale fencing token could double-charge!
+@fault
+@profile(enterprise_eft)
+@verified
+fn fault_lease_timeout(inout s: PaymentGatewayState) {
+    if s.status == 1 {
+        s.status = 0
+        s.lease_owner = 0
+    }
+}
+
+// Phase 2: Execute external EFT / card gateway capture, guarded by monotonic fencing token.
+// Even if Attempt #1 wakes up after `fault_lease_timeout` and Attempt #2 acquired a newer
+// `lease_epoch`, `token == s.lease_epoch` fences out the zombie Attempt #1!
+@step(phase: 2)
+@profile(enterprise_eft)
+@verified
+fn payment_gateway_capture(inout s: PaymentGatewayState, _actor_id: i64, token: i64) -> i64 {
+    if token <= 0 {
+        return -1
+    }
+    if s.status != 1 || (!fencing_token_valid(token, s.lease_epoch)) || token != s.lease_epoch {
+        return -1
+    }
+    if s.gateway_charges >= 1 {
+        return -1
+    }
+    s.gateway_charges = 1
+    return token
+}
+
+// Phase 3: Commit balanced double-entry ledger legs (net + banker's-rounded 25 bps fee == gross).
+@step(phase: 3)
+@profile(enterprise_eft)
+@verified
+fn payment_commit_ledger(inout s: PaymentGatewayState, _actor_id: i64, token: i64) -> i64 {
+    if token <= 0 || s.status != 1 || token != s.lease_epoch || s.gateway_charges != 1 {
+        return -1
+    }
+    gross := s.charge_cents
+    fee := round_half_even_bps(gross, 25)
+    if fee > gross {
+        return -1
+    }
+    net := gross - fee
+    assert(double_entry_balanced(gross, net, fee))
+    s.settled_cents = net
+    s.fee_cents = fee
+    s.status = 2
+    return 1
+}
+
+// Always-invariant checked at EVERY interleaved concurrent step: never >1 charge, no torn ledger.
+@protocol_invariant
+@profile(enterprise_eft)
+@verified
+fn inv_never_double_charged(s: PaymentGatewayState) -> bool {
+    ledger_ok := if s.status == 2 {
+        s.gateway_charges == 1 && (s.settled_cents + s.fee_cents) == s.charge_cents
+    } else {
+        s.settled_cents == 0 && s.fee_cents == 0
+    }
+    return s.gateway_charges >= 0 && s.gateway_charges <= 1 && ledger_ok
+}
+
+// Deductively proved `@idempotent` (`E0526`) single-step settlement RPC across all 2^64 inputs.
+type LedgerAccount = {
+    balance_cents: i64,
+    last_req_id: i64,
+}
+
+@idempotent
+@profile(enterprise_eft)
+@verified
+fn settle_eft_idempotent(
+    inout acct: LedgerAccount,
+    req_id: i64,
+    credit_cents: i64,
+) -> i64
+    requires req_id > 0
+        && credit_cents >= 0
+        && credit_cents <= 10000000
+        && acct.balance_cents >= 0
+        && acct.balance_cents <= 1000000000
+    ensures |bal| (
+        bal >= old(acct.balance_cents)
+        && bal <= old(acct.balance_cents) + credit_cents
+        && acct.balance_cents == bal
+    )
+{
+    if acct.last_req_id == req_id {
+        return acct.balance_cents
+    }
+    acct.balance_cents += credit_cents
+    acct.last_req_id = req_id
+    return acct.balance_cents
+}
+
+// Swiss PostFinance / ISO 13616 IBAN mod-97 + multi-tenant RBAC + circuit breaker pipeline.
+@profile(enterprise_eft)
+@depends(tenant_a, tenant_b, role_lvl)
+@verified
+fn verify_enterprise_eft_gate(tenant_a: i64, tenant_b: i64, role_lvl: i64, audit_trace_id: i64) -> i64
+    ensures |ok| (ok == 0 || ok == 1)
+{
+    _ := audit_trace_id
+    if !tenant_access_allow(tenant_a, tenant_b, role_lvl, 2) {
+        return 0
+    }
+    // Validate remainder chain for synthetic IBAN digits `19 -> 82 -> 37`
+    r1 := iban_mod97_step(0, 19)
+    r2 := iban_mod97_step(r1, 82)
+    r3 := iban_mod97_step(r2, 37)
+    cb := circuit_breaker_next(0, 1, 5, true)
+    if r3 >= 0 && cb == 0 {
+        return 1
+    }
+    return 0
+}
+
+fn main() -> i64 {
+    mut s := init_payment_state()
+    t1 := payment_acquire_lease(inout s, 1)
+    // Simulate Service B retrying concurrently while Attempt #1 holds the lease:
+    t2 := payment_acquire_lease(inout s, 2)
+    c1 := payment_gateway_capture(inout s, 1, t1)
+    _ := payment_gateway_capture(inout s, 2, t2)
+    done := payment_commit_ledger(inout s, 1, c1)
+
+    mut acct := LedgerAccount { balance_cents: 50000, last_req_id: 0 }
+    b1 := settle_eft_idempotent(inout acct, 77, 2500)
+    b2 := settle_eft_idempotent(inout acct, 77, 2500) // duplicate retry -> exact same 52500!
+    gate := verify_enterprise_eft_gate(42, 42, 3, 99999)
+    if t2 == -1 && done == 1 && b1 == 52500 && b2 == 52500 && gate == 1 {
+        return s.settled_cents + s.fee_cents // 9975 + 25 = 10000
+    }
+    return 0
+}
+
+@test
+fn test_enterprise_payment_retry_and_eft() -> bool {
+    return main() == 10000
+}

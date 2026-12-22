@@ -857,7 +857,10 @@ pub fn render_agent_context(include_std: bool, project_module: Option<(&str, &Mo
     );
 
     if include_std {
-        out.push_str("\n## 5. Embedded Standard Library (`31 std.*` Modules)\n");
+        out.push_str(&format!(
+            "\n## 5. Embedded Standard Library (`{} std.*` Modules)\n",
+            crate::loader::STD_MODULES.len()
+        ));
         for &(mod_path, category, summary) in crate::loader::STD_MODULES {
             out.push_str(&format!(
                 "- `import {mod_path}` (*{category}*): {summary}\n"
