@@ -1,12 +1,9 @@
-//! Tamper-evident, content-addressed verification proof cache (`apsis.lock`).
+//! Content-addressed verification records (`apsis.lock`).
 //!
-//! Computes domain-separated `SHA3-256` digests over `(compiler_version, source_bytes,
-//! transitive_import_digests)` for each verified `.apsis` module and seals the sorted
-//! lockfile table with a cryptographic `SHA3-256` root seal (`seal = "..."`) so forged,
-//! hand-edited, or version-skewed proof caches are immediately rejected (`--frozen`).
+//! The SHA3-256 seal checks consistency, not authorship. Always check the actual
+//! program before relying on a record from a workspace.
 
 use std::collections::BTreeMap;
-use std::fs;
 use std::path::Path;
 
 pub const LOCKFILE_COMPILER_VERSION: &str = env!("CARGO_PKG_VERSION");
@@ -42,54 +39,47 @@ impl Lockfile {
     }
 
     pub fn parse(text: &str) -> Self {
-        let mut lock = Self {
-            compiler_version: String::new(),
-            seal: None,
-            entries: BTreeMap::new(),
-        };
-        for line in text.lines() {
-            let line = line.trim();
-            if line.is_empty() || line.starts_with('#') {
-                continue;
+        Self::parse_records(text).unwrap_or_default()
+    }
+
+    fn parse_records(text: &str) -> Option<Self> {
+        let mut lock = Self::new();
+        let mut lines = text
+            .lines()
+            .filter(|line| !line.is_empty() && !line.starts_with('#'));
+        lock.compiler_version = lines
+            .next()?
+            .strip_prefix("version = \"")?
+            .strip_suffix('"')?
+            .into();
+        lock.seal = Some(
+            lines
+                .next()?
+                .strip_prefix("seal = \"")?
+                .strip_suffix('"')?
+                .into(),
+        );
+        for line in lines {
+            let mut parts = line.split('\t');
+            let path = parts.next()?;
+            let digest = parts.next()?;
+            if path.is_empty()
+                || digest.len() != 64
+                || !digest.bytes().all(|b| b.is_ascii_hexdigit())
+            {
+                return None;
             }
-            if let Some(ver) = line.strip_prefix("version = ") {
-                lock.compiler_version = ver.trim_matches('"').to_string();
-                continue;
-            }
-            if let Some(s) = line.strip_prefix("seal = ") {
-                lock.seal = Some(s.trim_matches('"').to_string());
-                continue;
-            }
-            let parts: Vec<&str> = line.split('\t').collect();
-            if parts.len() == 5 {
-                let path = parts[0].to_string();
-                let content_hash = parts[1].to_string();
-                let Ok(types) = parts[2].parse() else {
-                    lock.seal = Some("INVALID".to_string());
-                    continue;
-                };
-                let Ok(functions) = parts[3].parse() else {
-                    lock.seal = Some("INVALID".to_string());
-                    continue;
-                };
-                let Ok(contracts) = parts[4].parse() else {
-                    lock.seal = Some("INVALID".to_string());
-                    continue;
-                };
-                lock.entries.insert(
-                    path,
-                    LockEntry {
-                        content_hash,
-                        types,
-                        functions,
-                        contracts,
-                    },
-                );
-            } else {
-                lock.seal = Some("INVALID".to_string());
+            let entry = LockEntry {
+                content_hash: digest.to_owned(),
+                types: parts.next()?.parse().ok()?,
+                functions: parts.next()?.parse().ok()?,
+                contracts: parts.next()?.parse().ok()?,
+            };
+            if parts.next().is_some() || lock.entries.insert(path.to_owned(), entry).is_some() {
+                return None;
             }
         }
-        lock
+        Some(lock)
     }
 
     /// Computes the expected `SHA3-256` root seal across `compiler_version` and all sorted entries.
@@ -104,8 +94,7 @@ impl Lockfile {
         crate::sha3::sha3_256_hex(payload.as_bytes())
     }
 
-    /// Returns `true` iff this lockfile matches the current compiler version and carries an
-    /// un-forged `SHA3-256` table seal.
+    /// Checks the compiler version and unkeyed table checksum only.
     pub fn is_authentic(&self) -> bool {
         if self.compiler_version != LOCKFILE_COMPILER_VERSION {
             return false;
@@ -138,7 +127,7 @@ impl Lockfile {
         }
         let h = hash_module_with_imports(Path::new(path), src);
         let entry = self.entries.get(path)?;
-        if entry.content_hash == h {
+        if !h.is_empty() && entry.content_hash == h {
             Some(entry)
         } else {
             None
@@ -177,62 +166,11 @@ pub fn hash_source(src: &str) -> String {
     crate::sha3::sha3_256_hex(&buf)
 }
 
-/// Computes a transitive `SHA3-256` Merkle digest covering `src` AND any local sibling/workspace
-/// `.apsis` modules imported via `import foo.bar`, so editing an imported dependency automatically
-/// invalidates dependents' cached proof entries.
+/// Use the same dependency resolution as the checker. Unresolved sources cannot hit.
 pub fn hash_module_with_imports(file_path: &Path, src: &str) -> String {
-    let mut visited = std::collections::BTreeSet::new();
-    if let Ok(canon) = fs::canonicalize(file_path) {
-        visited.insert(canon);
+    let mut digest = String::new();
+    if crate::loader::resolve_file_source(file_path, src, Some(&mut digest)).is_err() {
+        return String::new();
     }
-    hash_module_rec(file_path, src, &mut visited)
-}
-
-fn hash_module_rec(
-    file_path: &Path,
-    src: &str,
-    visited: &mut std::collections::BTreeSet<std::path::PathBuf>,
-) -> String {
-    let mut hasher_input = format!(
-        "apsis-mod-v2|ver={}|self={}\n",
-        LOCKFILE_COMPILER_VERSION,
-        hash_source(src)
-    );
-    let parent = file_path.parent().unwrap_or_else(|| Path::new("."));
-    for line in src.lines() {
-        let trimmed = line.trim();
-        let Some(rest) = trimmed.strip_prefix("import ") else {
-            continue;
-        };
-        let path_part = rest
-            .split_whitespace()
-            .next()
-            .unwrap_or("")
-            .split(".{")
-            .next()
-            .unwrap_or("");
-        if path_part.is_empty() || path_part.starts_with("std.") || path_part == "std" {
-            continue;
-        }
-        let rel = format!("{}.apsis", path_part.replace('.', "/"));
-        let mut candidate = parent.join(&rel);
-        if !candidate.is_file() {
-            let segs: Vec<String> = path_part.split('.').map(str::to_string).collect();
-            if let Ok(Some(dep_file)) =
-                crate::loader::resolve_dep_module_file(parent, &segs, crate::diag::Span::default())
-            {
-                candidate = dep_file;
-            }
-        }
-        if candidate.is_file() {
-            let key = fs::canonicalize(&candidate).unwrap_or_else(|_| candidate.clone());
-            if visited.insert(key) {
-                if let Ok(dep_src) = fs::read_to_string(&candidate) {
-                    let dep_hash = hash_module_rec(&candidate, &dep_src, visited);
-                    hasher_input.push_str(&format!("dep:{path_part}={dep_hash}\n"));
-                }
-            }
-        }
-    }
-    crate::sha3::sha3_256_hex(hasher_input.as_bytes())
+    digest
 }

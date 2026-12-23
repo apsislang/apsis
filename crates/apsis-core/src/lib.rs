@@ -34,22 +34,32 @@ pub fn parse_source(source: &str) -> Result<Module, Diagnostic> {
 pub fn check_source(source: &str) -> Result<(Module, CheckSummary), Vec<Diagnostic>> {
     let mut visited = BTreeSet::new();
     let raw_module = loader::resolve_source_with_imports(source, None, &mut visited)?;
-    let mut module = mono::monomorphize_module(&raw_module);
+    check_module(&raw_module)
+}
+
+pub fn check_file(path: &Path) -> Result<(String, Module, CheckSummary), Vec<Diagnostic>> {
+    let (raw_src, raw_module) = loader::load_and_resolve_file(path)?;
+    let (module, summary) = check_module(&raw_module)?;
+    Ok((raw_src, module, summary))
+}
+
+/// Check a file from an already-read snapshot, optionally hashing its resolved inputs.
+pub fn check_file_source(
+    path: &Path,
+    source: &str,
+    digest: Option<&mut String>,
+) -> Result<CheckSummary, Vec<Diagnostic>> {
+    let raw_module = loader::resolve_file_source(path, source, digest)?;
+    check_module(&raw_module).map(|(_, summary)| summary)
+}
+
+fn check_module(raw_module: &Module) -> Result<(Module, CheckSummary), Vec<Diagnostic>> {
+    let mut module = mono::monomorphize_module(raw_module);
     checker::expand_static_constructs(&mut module)?;
     checker::resolve_inferred_struct_inits(&mut module);
     let mut checker = Checker::new();
     let summary = checker.check_module(&module)?;
     Ok((module, summary))
-}
-
-pub fn check_file(path: &Path) -> Result<(String, Module, CheckSummary), Vec<Diagnostic>> {
-    let (raw_src, raw_module) = loader::load_and_resolve_file(path)?;
-    let mut module = mono::monomorphize_module(&raw_module);
-    checker::expand_static_constructs(&mut module)?;
-    checker::resolve_inferred_struct_inits(&mut module);
-    let mut checker = Checker::new();
-    let summary = checker.check_module(&module)?;
-    Ok((raw_src, module, summary))
 }
 
 /// Loads, resolves and type-checks a file for `apsis prove`: identical to

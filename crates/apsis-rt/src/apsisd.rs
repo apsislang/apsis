@@ -782,7 +782,9 @@ impl Daemon {
                 .get(i)
                 .ok_or_else(|| format!("missing argument {i}"))?
                 .parse::<f64>()
-                .map_err(|_| format!("argument {i} is not a number"))
+                .ok()
+                .filter(|x| x.is_finite())
+                .ok_or_else(|| format!("argument {i} must be a finite number"))
         };
         let res: Result<String, String> = match cmd.to_ascii_uppercase().as_str() {
             "PING" => Ok(format!("PONG apsisd {VERSION}")),
@@ -860,18 +862,35 @@ impl Daemon {
     }
 }
 
-fn serve_conn<S: Read + Write>(daemon: &Daemon, stream: S) -> io::Result<()> {
-    let Some(mut token) = daemon.reader() else {
-        let mut s = stream;
-        writeln!(s, "ERR reader slots exhausted")?;
-        return Ok(());
+const MAX_COMMAND: u64 = 8192;
+const CONTROL_TIMEOUT: Option<Duration> = Some(Duration::from_secs(30));
+
+fn start_conn<S: Read + Write + Send + 'static>(daemon: &Arc<Daemon>, mut stream: S) {
+    // Reserve a bounded reader slot before creating a worker.
+    let Some(token) = daemon.reader() else {
+        let _ = writeln!(stream, "ERR reader slots exhausted");
+        return;
     };
+    let d = Arc::clone(daemon);
+    if let Err(e) = std::thread::Builder::new().spawn(move || serve_conn(&d, token, stream)) {
+        eprintln!("apsisd: cannot start connection worker: {e}");
+    }
+}
+
+fn serve_conn<S: Read + Write>(
+    daemon: &Daemon,
+    mut token: ReaderToken,
+    stream: S,
+) -> io::Result<()> {
     let mut reader = BufReader::new(stream);
     let mut line = String::new();
     loop {
         line.clear();
-        if reader.read_line(&mut line)? == 0 {
+        if reader.by_ref().take(MAX_COMMAND + 1).read_line(&mut line)? == 0 {
             return Ok(());
+        }
+        if line.len() as u64 > MAX_COMMAND || !line.ends_with('\n') {
+            return writeln!(reader.get_mut(), "ERR expected newline within 8192 bytes");
         }
         let reply = daemon.handle_line(&mut token, line.trim());
         let w = reader.get_mut();
@@ -890,8 +909,9 @@ pub fn serve_tcp(daemon: Arc<Daemon>, listener: TcpListener) -> io::Result<()> {
         match listener.accept() {
             Ok((s, _)) => {
                 s.set_nonblocking(false)?;
-                let d = Arc::clone(&daemon);
-                std::thread::spawn(move || serve_conn(&d, s));
+                s.set_read_timeout(CONTROL_TIMEOUT)?;
+                s.set_write_timeout(CONTROL_TIMEOUT)?;
+                start_conn(&daemon, s);
             }
             Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
                 std::thread::sleep(Duration::from_millis(20))
@@ -905,16 +925,20 @@ pub fn serve_tcp(daemon: Arc<Daemon>, listener: TcpListener) -> io::Result<()> {
 /// Serves the line protocol on a Unix domain socket until `SHUTDOWN`.
 #[cfg(unix)]
 pub fn serve_unix(daemon: Arc<Daemon>, path: &Path) -> io::Result<()> {
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
     use std::os::unix::net::UnixListener;
-    let _ = std::fs::remove_file(path);
+    // Existing paths (including live or stale sockets) belong to the operator.
     let listener = UnixListener::bind(path)?;
+    let bound = std::fs::symlink_metadata(path)?;
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))?;
     listener.set_nonblocking(true)?;
     while !daemon.is_shutting_down() {
         match listener.accept() {
             Ok((s, _)) => {
                 s.set_nonblocking(false)?;
-                let d = Arc::clone(&daemon);
-                std::thread::spawn(move || serve_conn(&d, s));
+                s.set_read_timeout(CONTROL_TIMEOUT)?;
+                s.set_write_timeout(CONTROL_TIMEOUT)?;
+                start_conn(&daemon, s);
             }
             Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
                 std::thread::sleep(Duration::from_millis(20))
@@ -922,7 +946,11 @@ pub fn serve_unix(daemon: Arc<Daemon>, path: &Path) -> io::Result<()> {
             Err(e) => return Err(e),
         }
     }
-    let _ = std::fs::remove_file(path);
+    if let Ok(current) = std::fs::symlink_metadata(path) {
+        if (current.dev(), current.ino()) == (bound.dev(), bound.ino()) {
+            std::fs::remove_file(path)?;
+        }
+    }
     Ok(())
 }
 
@@ -943,13 +971,21 @@ pub fn serve_metrics(daemon: Arc<Daemon>, listener: TcpListener) -> io::Result<(
         };
         stream.set_nonblocking(false)?;
         stream.set_read_timeout(Some(Duration::from_secs(2)))?;
+        stream.set_write_timeout(Some(Duration::from_secs(2)))?;
         let mut first = String::new();
-        let mut r = BufReader::new(&mut stream);
-        let _ = r.read_line(&mut first);
-        // Drain headers.
+        let mut r = BufReader::new(&mut stream).take(16 * 1024);
+        if r.read_line(&mut first).is_err() || !first.starts_with("GET ") {
+            continue;
+        }
         let mut h = String::new();
-        while r.read_line(&mut h).map(|n| n > 2).unwrap_or(false) {
+        while r.read_line(&mut h).is_ok_and(|n| n > 0) {
+            if h == "\r\n" || h == "\n" {
+                break;
+            }
             h.clear();
+        }
+        if h != "\r\n" && h != "\n" {
+            continue;
         }
         let path = first.split_whitespace().nth(1).unwrap_or("/");
         let (status, ctype, body) = match path {
@@ -1068,7 +1104,7 @@ fn usage() -> &'static str {
     "apsisd — always-on @crystallize distillation daemon (lock-free RCU hot-swap + conformal drift telemetry)\n\
      \n\
      USAGE:\n\
-     \x20 apsisd serve [--load <file.apsis>]... [--socket <path>] [--tcp <addr>] [--metrics <addr>]\n\
+     \x20 apsisd serve [--load <file.apsis>]... [--socket <path>] [--tcp <loopback:port>] [--metrics <addr>]\n\
      \x20              [--alpha A] [--delta D] [--shadow-every N]\n\
      \x20 apsisd ctl [--socket <path> | --tcp <addr>] <COMMAND...>   e.g. `apsisd ctl STATS`\n\
      \x20 apsisd demo                                              Run the crystallize → drift → re-distill cycle\n\
@@ -1077,8 +1113,28 @@ fn usage() -> &'static str {
      \x20 TRACE f x y | VERIFY f x y | DEMOTE f | STATS | METRICS | SHUTDOWN"
 }
 
+#[cfg(unix)]
 fn default_socket() -> PathBuf {
-    std::env::temp_dir().join("apsisd.sock")
+    std::env::var_os("XDG_RUNTIME_DIR")
+        .map(PathBuf::from)
+        .filter(|p| p.is_absolute())
+        .unwrap_or_else(std::env::temp_dir)
+        .join("apsisd.sock")
+}
+
+fn bind_control(addr: &str) -> io::Result<TcpListener> {
+    use std::net::ToSocketAddrs;
+    let local: Vec<_> = addr
+        .to_socket_addrs()?
+        .filter(|a| a.ip().is_loopback())
+        .collect();
+    if local.is_empty() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "unauthenticated control requires a loopback address",
+        ));
+    }
+    TcpListener::bind(local.as_slice())
 }
 
 /// Entry point shared by the `apsisd` binary and `apsis daemon`.
@@ -1257,7 +1313,7 @@ fn serve_cli(args: &[String]) -> i32 {
         }
     }
     if let Some(addr) = tcp {
-        match TcpListener::bind(&addr) {
+        match bind_control(&addr) {
             Ok(l) => {
                 eprintln!("apsisd: line protocol on tcp://{addr}");
                 let d = Arc::clone(&daemon);
@@ -1295,6 +1351,40 @@ fn serve_cli(args: &[String]) -> i32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn control_rejects_nonlocal_binds_and_incomplete_commands() {
+        for addr in ["0.0.0.0:0", "[::]:0"] {
+            assert_eq!(
+                bind_control(addr).unwrap_err().kind(),
+                io::ErrorKind::InvalidInput
+            );
+        }
+        let daemon = Daemon::new(CrystalConfig::default(), Evaluator::new());
+        for line in [
+            "SHUTDOWN".to_string(),
+            format!("SHUTDOWN{}\n", " ".repeat(MAX_COMMAND as usize)),
+        ] {
+            let mut stream = io::Cursor::new(line.into_bytes());
+            serve_conn(&daemon, daemon.reader().unwrap(), &mut stream).unwrap();
+            assert!(!daemon.is_shutting_down());
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn control_preserves_existing_paths() {
+        let path = std::env::temp_dir().join(format!("apsisd-existing-{}", std::process::id()));
+        std::fs::File::create_new(&path)
+            .unwrap()
+            .write_all(b"keep")
+            .unwrap();
+        let d = Daemon::new(CrystalConfig::default(), Evaluator::new());
+        d.request_shutdown();
+        assert!(serve_unix(d, &path).is_err());
+        assert_eq!(std::fs::read(&path).unwrap(), b"keep");
+        std::fs::remove_file(path).unwrap();
+    }
 
     #[test]
     fn demo_promotes_shadows_detects_drift_and_redistills() {
@@ -1411,6 +1501,11 @@ mod tests {
                 Err(e) => panic!("connect: {e}"),
             }
         };
+        use std::os::unix::fs::PermissionsExt;
+        assert_eq!(
+            std::fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
         let mut w = stream.try_clone().unwrap();
         let mut r = BufReader::new(stream);
         let mut ask = |q: &str| {

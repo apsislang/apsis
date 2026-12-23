@@ -10,12 +10,16 @@ inputs:
     description: "Apsis release tag (e.g. `v0.4.0`) or `latest`."
     required: false
     default: "latest"
+  sha256:
+    description: "Optional pinned SHA-256 (lowercase hex) of this platform's archive."
+    required: false
+    default: ""
   check:
     description: "Optional path to verify with `apsis check` (e.g. `.` or `src`)."
     required: false
     default: ""
   frozen:
-    description: "Require an authentic `SHA3-256` sealed `apsis.lock` when `check` is set (`true` / `false`)."
+    description: "Require verification to match the `SHA3-256` checksummed `apsis.lock` when `check` is set (`true` / `false`)."
     required: false
     default: "false"
   test:
@@ -34,56 +38,40 @@ runs:
       shell: bash
       env:
         APSIS_VERSION: ${{ inputs.version }}
+        APSIS_SHA256: ${{ inputs.sha256 }}
       run: |
         set -euo pipefail
-        OS="$(uname -s)"
-        ARCH="$(uname -m)"
-        case "${OS}-${ARCH}" in
-          Darwin-arm64)        ARTIFACT="apsis-macos-arm64.tar.gz" ;;
-          Linux-x86_64)        ARTIFACT="apsis-linux-x86_64.tar.gz" ;;
-          Linux-aarch64|Linux-arm64) ARTIFACT="apsis-linux-arm64.tar.gz" ;;
-          *)
-            echo "::error::Unsupported runner platform: ${OS}-${ARCH}"
-            exit 1
-            ;;
-        esac
+        export APSIS_INSTALL_DIR
+        APSIS_INSTALL_DIR="$(mktemp -d "${RUNNER_TEMP:-/tmp}/apsis-bin.XXXXXXXX")"
+        sh "$GITHUB_ACTION_PATH/install.sh"
+        "$APSIS_INSTALL_DIR/apsis" --help > /dev/null
+        echo "$APSIS_INSTALL_DIR" >> "$GITHUB_PATH"
 
-        INSTALL_DIR="${RUNNER_TEMP:-/tmp}/apsis-bin"
-        mkdir -p "${INSTALL_DIR}"
-        if [ "${APSIS_VERSION}" = "latest" ]; then
-          BASE_URL="https://github.com/apsislang/apsis/releases/latest/download"
-        else
-          BASE_URL="https://github.com/apsislang/apsis/releases/download/${APSIS_VERSION}"
-        fi
-
-        curl -fsSL "${BASE_URL}/${ARTIFACT}" -o "${INSTALL_DIR}/${ARTIFACT}"
-        if curl -fsSL "${BASE_URL}/SHA256SUMS.txt" -o "${INSTALL_DIR}/SHA256SUMS.txt" 2>/dev/null; then
-          (cd "${INSTALL_DIR}" && grep " ${ARTIFACT}\$" SHA256SUMS.txt | shasum -a 256 -c -)
-        fi
-        tar -xzf "${INSTALL_DIR}/${ARTIFACT}" -C "${INSTALL_DIR}"
-        chmod +x "${INSTALL_DIR}/apsis"
-        if [ -f "${INSTALL_DIR}/apsisd" ]; then
-          chmod +x "${INSTALL_DIR}/apsisd"
-        fi
-        echo "${INSTALL_DIR}" >> "${GITHUB_PATH}"
-        "${INSTALL_DIR}/apsis" --help | head -n 1
-
-    - name: Run apsis check
-      if: ${{ inputs.check != '' }}
+    - name: Verify Apsis sources
       shell: bash
+      env:
+        CHECK_PATH: ${{ inputs.check }}
+        FROZEN: ${{ inputs.frozen }}
+        TEST_PATH: ${{ inputs.test }}
+        CODEGEN_PATH: ${{ inputs.verify-codegen }}
       run: |
-        if [ "${{ inputs.frozen }}" = "true" ]; then
-          apsis check "${{ inputs.check }}" --frozen
-        else
-          apsis check "${{ inputs.check }}"
+        set -euo pipefail
+        for path in "$CHECK_PATH" "$TEST_PATH" "$CODEGEN_PATH"; do
+          if [[ "$path" == -* ]]; then
+            echo "::error::Use ./ for relative paths starting with a dash"
+            exit 1
+          fi
+        done
+        if [[ -n "$CHECK_PATH" ]]; then
+          case "$FROZEN" in
+            true) apsis check "$CHECK_PATH" --frozen ;;
+            false) apsis check "$CHECK_PATH" ;;
+            *) echo "::error::frozen must be true or false"; exit 1 ;;
+          esac
         fi
-
-    - name: Run apsis test
-      if: ${{ inputs.test != '' }}
-      shell: bash
-      run: apsis test "${{ inputs.test }}"
-
-    - name: Run apsis verify-codegen
-      if: ${{ inputs.verify-codegen != '' }}
-      shell: bash
-      run: apsis verify-codegen "${{ inputs.verify-codegen }}"
+        if [[ -n "$TEST_PATH" ]]; then
+          apsis test "$TEST_PATH"
+        fi
+        if [[ -n "$CODEGEN_PATH" ]]; then
+          apsis verify-codegen "$CODEGEN_PATH"
+        fi

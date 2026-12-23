@@ -5,7 +5,7 @@
 //! directly over JSON-RPC 2.0 to coding agents (Claude Code, Antigravity, Cursor, Codex, Zed).
 
 use std::fs;
-use std::io::{self, BufRead, Write};
+use std::io::{self, Write};
 use std::path::Path;
 use std::time::Instant;
 
@@ -29,14 +29,24 @@ pub fn json_esc(s: &str) -> String {
     out
 }
 
-pub fn run_stdio_mcp() -> io::Result<()> {
+pub fn run_stdio_mcp(args: &[String]) -> io::Result<()> {
+    let repair_root = match args {
+        [] => None,
+        [flag] if flag == "--allow-repair" => Some(std::env::current_dir()?.canonicalize()?),
+        _ => {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "usage: apsis mcp [--allow-repair]",
+            ))
+        }
+    };
     let stdin = io::stdin();
     let stdout = io::stdout();
     let mut reader = stdin.lock();
     let mut writer = stdout.lock();
 
-    while let Some((payload, framed)) = read_mcp_message(&mut reader)? {
-        if let Some(resp) = handle_mcp_request(&payload) {
+    while let Some((payload, framed)) = crate::rpc::read_message(&mut reader, true)? {
+        if let Some(resp) = handle_request(&payload, repair_root.as_deref()) {
             if framed {
                 write!(writer, "Content-Length: {}\r\n\r\n{}", resp.len(), resp)?;
             } else {
@@ -48,40 +58,7 @@ pub fn run_stdio_mcp() -> io::Result<()> {
     Ok(())
 }
 
-fn read_mcp_message(reader: &mut impl BufRead) -> io::Result<Option<(String, bool)>> {
-    loop {
-        let mut line = String::new();
-        let n = reader.read_line(&mut line)?;
-        if n == 0 {
-            return Ok(None);
-        }
-        let trimmed = line.trim();
-        if trimmed.is_empty() {
-            continue;
-        }
-        if let Some(rest) = trimmed
-            .strip_prefix("Content-Length:")
-            .or_else(|| trimmed.strip_prefix("content-length:"))
-        {
-            let content_len: usize = rest.trim().parse().unwrap_or(0);
-            loop {
-                let mut hdr = String::new();
-                let hn = reader.read_line(&mut hdr)?;
-                if hn == 0 || hdr.trim().is_empty() {
-                    break;
-                }
-            }
-            let mut buf = vec![0u8; content_len];
-            reader.read_exact(&mut buf)?;
-            return Ok(Some((String::from_utf8_lossy(&buf).into_owned(), true)));
-        }
-        if trimmed.starts_with('{') {
-            return Ok(Some((trimmed.to_string(), false)));
-        }
-    }
-}
-
-pub fn handle_mcp_request(msg: &str) -> Option<String> {
+fn handle_request(msg: &str, repair_root: Option<&Path>) -> Option<String> {
     let method = extract_json_str(msg, "method").unwrap_or_default();
     let req_id = extract_json_raw_id(msg);
 
@@ -114,7 +91,7 @@ pub fn handle_mcp_request(msg: &str) -> Option<String> {
         "tools/call" => {
             let tool_name = extract_tool_call_name(msg).unwrap_or_default();
             let args_slice = extract_json_object_field(msg, "arguments").unwrap_or("{}");
-            let (is_err, text_payload) = dispatch_tool(&tool_name, args_slice);
+            let (is_err, text_payload) = dispatch_tool(&tool_name, args_slice, repair_root);
             Some(format!(
                 "{{\"jsonrpc\":\"2.0\",\"id\":{id},\"result\":{{\"content\":[{{\"type\":\"text\",\"text\":\"{}\"}}],\"isError\":{is_err}}}}}",
                 json_esc(&text_payload)
@@ -132,7 +109,7 @@ fn tools_schema_json() -> &'static str {
         r#"{"name":"apsis_check","description":"Statically verify Apsis (.apsis) source code or a file path in <5ms (MVS, linear ~T conservation, SI units, 3D Pose frames, @total + omega/grind/cc contracts, typed holes E0523, proof holes E0518) and return structured JSON diagnostics with actionable fix hints.","inputSchema":{"type":"object","properties":{"source":{"type":"string","description":"Inline .apsis source code to verify"},"path":{"type":"string","description":"Path to a .apsis file on disk (used if source is omitted)"}}}},"#,
         r#"{"name":"apsis_run","description":"Verify, compile (O3 ApsisIR), and execute main() in Apsis source code or a file path. Pass target='all' to prove bit-exact execution across all 9 VMs (ApsisVM, x86_64, Win64, ARM64, RV64, Solana sBPF, Linux eBPF, Ethereum EVM, zkVM-RV64).","inputSchema":{"type":"object","properties":{"source":{"type":"string","description":"Inline .apsis source code with fn main()"},"path":{"type":"string","description":"Path to a .apsis file on disk"},"target":{"type":"string","description":"Execution target: 'vm' (default) or 'all' (9-target cross-ISA/sBPF/eBPF/EVM verification)"}}}},"#,
         r#"{"name":"apsis_test","description":"Verify and execute all @test functions in Apsis source code or a file/directory path, returning structured JSON test results.","inputSchema":{"type":"object","properties":{"source":{"type":"string","description":"Inline .apsis source containing @test functions"},"path":{"type":"string","description":"Path to a .apsis file"}}}}, "#,
-        r#"{"name":"apsis_repair","description":"Self-heal failing .apsis code: auto-inserts missing `import std.<mod>` declarations (E0215), missing `inout`/`take` call-site modifiers (E0305/E0303), and `clamp_i64`/`clamp_f64` postcondition bounds (E0501/@synthesize), then re-verifies.","inputSchema":{"type":"object","properties":{"source":{"type":"string","description":"Inline .apsis source to repair"},"path":{"type":"string","description":"Path to a .apsis file to repair"},"apply":{"type":"boolean","description":"Write verified patch back to `path` on disk"}}}}, "#,
+        r#"{"name":"apsis_repair","description":"Self-heal failing .apsis code: auto-inserts missing `import std.<mod>` declarations (E0215), missing `inout`/`take` call-site modifiers (E0305/E0303), and `clamp_i64`/`clamp_f64` postcondition bounds (E0501/@synthesize), then re-verifies.","inputSchema":{"type":"object","properties":{"source":{"type":"string","description":"Inline .apsis source to repair"},"path":{"type":"string","description":"Path to a .apsis file to repair"},"apply":{"type":"boolean","description":"Requires apsis mcp --allow-repair. Provide only path, an existing .apsis file under the server working directory."}}}}, "#,
         r#"{"name":"apsis_search_std","description":"Fuzzy-search all 37 embedded Apsis `std.*` modules (functions, types, linear tokens, generational handles, SWAR NDJSON, embedded live-query DB, SI units, enterprise/EFT/aviation/ATC/rail/medical/launch safety contracts) by keyword so you never guess stdlib names.","inputSchema":{"type":"object","properties":{"query":{"type":"string","description":"Keyword or symbol name (e.g. 'swar', 'gen_pool', 'db_live', 'lamports', 'iban', 'fencing', 'tcas', 'etcs', 'radiation')"},"limit":{"type":"integer","description":"Max results to return (default 20)"}},"required":["query"]}},"#,
         r#"{"name":"apsis_prove","description":"Run the sound deductive verifier (`apsis prove`) with kernel-checked `.apc` proof certificates, exact machine-width overflow/AoRTE checks, `@idempotent` retry verification, `@lemma`/`calc` chains, content-addressed `ca:...` hashes, and safety certification compliance.","inputSchema":{"type":"object","properties":{"source":{"type":"string","description":"Inline .apsis source code to prove"},"path":{"type":"string","description":"Path to a .apsis file on disk"},"strict":{"type":"boolean","description":"Require every function to be 100% proved (default false)"}}}},"#,
         r#"{"name":"apsis_model","description":"Exhaustively model-check concurrent in-flight retries, multi-phase actor interleavings, and `@fault` events (e.g. Service B retrying a payment or lease expiring while Attempt #1 is still running), returning shortest counterexample schedule traces.","inputSchema":{"type":"object","properties":{"source":{"type":"string","description":"Inline .apsis protocol source code"},"path":{"type":"string","description":"Path to a .apsis file"},"actors":{"type":"integer","description":"Concurrent callers / retry attempts (default 2)"},"faults":{"type":"integer","description":"Max async @fault events (default 2)"}}}},"#,
@@ -141,7 +118,7 @@ fn tools_schema_json() -> &'static str {
     )
 }
 
-fn dispatch_tool(name: &str, args_json: &str) -> (bool, String) {
+fn dispatch_tool(name: &str, args_json: &str, repair_root: Option<&Path>) -> (bool, String) {
     let source_opt = extract_json_str(args_json, "source");
     let path_opt = extract_json_str(args_json, "path");
 
@@ -216,8 +193,38 @@ fn dispatch_tool(name: &str, args_json: &str) -> (bool, String) {
         }
         "apsis_repair" => {
             let apply = extract_json_bool(args_json, "apply").unwrap_or(false);
+            let path_opt = if apply {
+                let Some(root) = repair_root else {
+                    return (
+                        true,
+                        r#"{"ok":false,"error":"disk repairs require apsis mcp --allow-repair"}"#
+                            .into(),
+                    );
+                };
+                let Some(path) = path_opt.as_deref().filter(|_| source_opt.is_none()) else {
+                    return (
+                        true,
+                        r#"{"ok":false,"error":"apply requires path without inline source"}"#
+                            .into(),
+                    );
+                };
+                let path = Path::new(path);
+                let resolved = path.canonicalize().ok().filter(|p| {
+                    p.starts_with(root)
+                        && p.is_file()
+                        && !path.is_symlink()
+                        && p.extension().is_some_and(|ext| ext == "apsis")
+                });
+                let Some(target) = resolved.and_then(|p| p.into_os_string().into_string().ok())
+                else {
+                    return (true, r#"{"ok":false,"error":"expected a regular .apsis file in the repair workspace"}"#.into());
+                };
+                Some(target)
+            } else {
+                path_opt
+            };
             let (src, disk_path) = if let Some(s) = source_opt {
-                (s, path_opt)
+                (s, None)
             } else if let Some(p) = path_opt {
                 match fs::read_to_string(&p) {
                     Ok(s) => (s, Some(p)),
@@ -742,9 +749,24 @@ pub fn eval_repair_json(src: &str, path: Option<&str>, apply: bool) -> (bool, St
             let mut applied = false;
             if apply && res.verified && !res.patches.is_empty() {
                 if let Some(p) = path {
-                    if fs::write(p, &res.patched_source).is_ok() {
-                        applied = true;
+                    if fs::read_to_string(p).as_deref().ok() != Some(src) {
+                        return (
+                            false,
+                            r#"{"ok":false,"applied":false,"error":"file changed during repair"}"#
+                                .into(),
+                        );
                     }
+                    if let Err(e) = crate::replace_file(Path::new(p), res.patched_source.as_bytes())
+                    {
+                        return (
+                            false,
+                            format!(
+                                r#"{{"ok":false,"applied":false,"error":"{}"}}"#,
+                                json_esc(&e.to_string())
+                            ),
+                        );
+                    }
+                    applied = true;
                 }
             }
             let ps: Vec<String> = res
@@ -884,7 +906,7 @@ fn extract_json_str(json: &str, key: &str) -> Option<String> {
     None
 }
 
-fn extract_json_raw_id(json: &str) -> Option<String> {
+pub(crate) fn extract_json_raw_id(json: &str) -> Option<String> {
     let pos = json.find("\"id\"")?;
     let after = json[pos + 4..].trim_start().strip_prefix(':')?.trim_start();
     if after.starts_with('"') {
@@ -895,10 +917,10 @@ fn extract_json_raw_id(json: &str) -> Option<String> {
         .find([',', '}', ' ', '\n', '\r'])
         .unwrap_or(after.len());
     let raw = after[..end].trim();
-    if raw.is_empty() {
-        None
-    } else {
+    if raw == "null" || raw.parse::<i64>().is_ok_and(|id| id.to_string() == raw) {
         Some(raw.to_string())
+    } else {
+        None
     }
 }
 
@@ -932,6 +954,10 @@ fn extract_json_bool(json: &str, key: &str) -> Option<bool> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn handle_mcp_request(msg: &str) -> Option<String> {
+        handle_request(msg, None)
+    }
 
     #[test]
     fn mcp_server_handles_initialize_list_check_run_search_and_repair() {

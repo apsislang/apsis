@@ -2765,13 +2765,21 @@ pub fn load_and_resolve_file(entry_file: &Path) -> Result<(String, Module), Vec<
             Span::default(),
         )]
     })?;
-    let base_dir = entry_file.parent().unwrap_or_else(|| Path::new("."));
+    let module = resolve_file_source(entry_file, &root_src, None)?;
+    Ok((root_src, module))
+}
+
+pub(crate) fn resolve_file_source(
+    path: &Path,
+    source: &str,
+    digest: Option<&mut String>,
+) -> Result<Module, Vec<Diagnostic>> {
     let mut visited = BTreeSet::new();
-    if let Ok(canon) = entry_file.canonicalize() {
+    if let Ok(canon) = path.canonicalize() {
         visited.insert(canon);
     }
-    let module = resolve_source_with_imports(&root_src, Some(base_dir), &mut visited)?;
-    Ok((root_src, module))
+    let dir = path.parent().unwrap_or_else(|| Path::new("."));
+    resolve_module(source, Some(dir), &mut visited, digest)
 }
 
 pub fn resolve_source_with_imports(
@@ -2779,6 +2787,24 @@ pub fn resolve_source_with_imports(
     base_dir: Option<&Path>,
     visited: &mut BTreeSet<PathBuf>,
 ) -> Result<Module, Vec<Diagnostic>> {
+    resolve_module(source, base_dir, visited, None)
+}
+
+// Hash the exact inputs we resolve, including alternate import syntax and embedded files.
+// Ordinary checks can omit the digest and avoid all hashing work.
+fn resolve_module(
+    source: &str,
+    base_dir: Option<&Path>,
+    visited: &mut BTreeSet<PathBuf>,
+    digest: Option<&mut String>,
+) -> Result<Module, Vec<Diagnostic>> {
+    let mut inputs = digest.as_ref().map(|_| {
+        format!(
+            "apsis-mod-v2|ver={}|self={}\n",
+            crate::lockfile::LOCKFILE_COMPILER_VERSION,
+            crate::lockfile::hash_source(source)
+        )
+    });
     let mut root = parse_source(source).map_err(|e| vec![e])?;
     let mut merged_items: Vec<Item> = Vec::new();
     let mut seen_std = BTreeSet::new();
@@ -2849,7 +2875,16 @@ pub fn resolve_source_with_imports(
                         )]
                     })?;
                     let sub_dir = rel.parent().unwrap_or(dir);
-                    let sub_mod = resolve_source_with_imports(&sub_src, Some(sub_dir), visited)?;
+                    let mut sub_hash = String::new();
+                    let sub_mod = resolve_module(
+                        &sub_src,
+                        Some(sub_dir),
+                        visited,
+                        inputs.as_ref().map(|_| &mut sub_hash),
+                    )?;
+                    if let Some(buf) = &mut inputs {
+                        buf.push_str(&format!("dep:{}={sub_hash}\n", path.join(".")));
+                    }
                     let filtered = filter_imported_items(sub_mod.items, members);
                     enforce_import_capability_firewall(
                         path,
@@ -2865,16 +2900,23 @@ pub fn resolve_source_with_imports(
 
     merged_items.append(&mut root.items);
     root.items = deduplicate_decls(merged_items);
-    expand_embed_files(&mut root.items, base_dir)?;
+    expand_embed_files(&mut root.items, base_dir, inputs.as_mut())?;
+    if let (Some(dest), Some(buf)) = (digest, inputs) {
+        *dest = crate::sha3::sha3_256_hex(buf.as_bytes());
+    }
     Ok(root)
 }
 
-fn expand_embed_files(items: &mut [Item], base_dir: Option<&Path>) -> Result<(), Vec<Diagnostic>> {
-    fn visit_expr(
-        expr: &mut crate::ast::Expr,
-        base_dir: Option<&Path>,
-        diags: &mut Vec<Diagnostic>,
-    ) {
+fn expand_embed_files(
+    items: &mut [Item],
+    base_dir: Option<&Path>,
+    inputs: Option<&mut String>,
+) -> Result<(), Vec<Diagnostic>> {
+    struct Embeds<'a> {
+        errors: Vec<Diagnostic>,
+        inputs: Option<&'a mut String>,
+    }
+    fn visit_expr(expr: &mut crate::ast::Expr, base_dir: Option<&Path>, diags: &mut Embeds<'_>) {
         use crate::ast::Expr;
         match expr {
             Expr::EmbedFile { path, span } => {
@@ -2887,6 +2929,12 @@ fn expand_embed_files(items: &mut [Item], base_dir: Option<&Path>) -> Result<(),
                 };
                 match fs::read_to_string(&resolved) {
                     Ok(contents) => {
+                        if let Some(buf) = &mut diags.inputs {
+                            buf.push_str(&format!(
+                                "embed={}\n",
+                                crate::lockfile::hash_source(&contents)
+                            ));
+                        }
                         let s = *span;
                         *expr = Expr::StringLit {
                             prefix: None,
@@ -2895,7 +2943,7 @@ fn expand_embed_files(items: &mut [Item], base_dir: Option<&Path>) -> Result<(),
                         };
                     }
                     Err(e) => {
-                        diags.push(Diagnostic::error(
+                        diags.errors.push(Diagnostic::error(
                             "E0023",
                             format!(
                                 "`@embed_file(\"{path}\")` failed reading `{}`: {e}",
@@ -3006,7 +3054,7 @@ fn expand_embed_files(items: &mut [Item], base_dir: Option<&Path>) -> Result<(),
     fn visit_stmts(
         stmts: &mut [crate::ast::Stmt],
         base_dir: Option<&Path>,
-        diags: &mut Vec<Diagnostic>,
+        diags: &mut Embeds<'_>,
     ) {
         use crate::ast::Stmt;
         for s in stmts {
@@ -3081,7 +3129,10 @@ fn expand_embed_files(items: &mut [Item], base_dir: Option<&Path>) -> Result<(),
         }
     }
 
-    let mut diags = Vec::new();
+    let mut diags = Embeds {
+        errors: Vec::new(),
+        inputs,
+    };
     for item in items {
         match item {
             Item::ConstDecl { value, .. } => visit_expr(value, base_dir, &mut diags),
@@ -3094,10 +3145,10 @@ fn expand_embed_files(items: &mut [Item], base_dir: Option<&Path>) -> Result<(),
             _ => {}
         }
     }
-    if diags.is_empty() {
+    if diags.errors.is_empty() {
         Ok(())
     } else {
-        Err(diags)
+        Err(diags.errors)
     }
 }
 

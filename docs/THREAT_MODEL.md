@@ -51,15 +51,22 @@ Like any verified systems toolchain, Apsis relies on an explicit, auditable Trus
 
 - **Inspect Explicit Trust Boundaries (`apsis audit --tcb [--json]`):**
   Enumerates every `@total` function alongside every explicit TCB escape hatch or authority transition in a workspace: `@import_c` FFI declarations, `!Unsafe` / `!MMIO` functions, `.declassify()` sites, `.sanitize()` sites, `Claim` `.verify_or(...)` gates, and open `proof_hole()` sites.
-- **Defend Against Forged or Stale Caches (`apsis check --lock --frozen`):**
-  `apsis.lock` hashes each module with **domain-separated `SHA3-256`** across `(compiler_version, source_bytes, transitive_local_imports)` and signs the entire sorted table with a root `seal = "<sha3-256>"`. Running `apsis check --frozen` in CI rejects missing, stale, or hand-edited `apsis.lock` files immediately.
-- **Offline Binary Attestation (`apsis build --cert` / `apsis verify-cert`):**
-  Binds the emitted native binary’s `SHA3-256` digest to the source semantic Merkle root and verified contract count for air-gapped deployment verification.
+- **Check recorded inputs with `apsis check --frozen`**
+  The Rust CLI runs the source checker on each selected file for both `--lock` and `--frozen`. The loader hashes the compiler version, source, resolved imports and embedded contents as it reads them. The CLI compares those hashes and the current type, function and contract counts with `apsis.lock`. The JSON field `cache_hits` counts matching records. Every match still incurs checking time.
+
+  Use `--lock` to update records after a successful check. Use `--frozen` to require existing matching records without writing. Both options require file or directory inputs. Refresh older records with `--lock` after reviewing changes, particularly for modules using `use` or `@embed_file`. Directory scans skip nested directory symlinks. Records outside the selected files are not checked for drift.
+- **Verify binary consistency with `apsis verify-cert`**
+  The lockfile and binary certificate use unkeyed SHA3-256 checksums. They cannot identify who produced them. Verify provenance separately and review changes to tracked records. For deductive proofs, use `apsis prove --strict` and check the generated proof certificates.
+- **Local agent and editor access**
+  Both stdio servers accept up to 16 MiB per JSON message and 8 KiB of framing headers. Invalid framing ends the session. MCP file repairs require `--allow-repair` and a path within the server’s working directory. The CLI and servers can read files with the user’s privileges, including through imports and `@embed_file`. Use a separate, restricted account or sandbox for untrusted inputs. Keep credentials and unrelated files out of that environment.
+- **Release integrity**
+  The installer and composite Action require a matching SHA-256 record from the release. The archive and checksum list share a publisher. For independent verification, pin the installer or Action revision and supply a trusted archive digest through `APSIS_SHA256` or the Action’s `sha256` input.
 
 ---
 
 ## 4. Stage-3 Runtime Boundaries (`apsis perceive` / `apsis shard` / `apsisd`)
 
+- **Daemon access.** The control protocol has no application-level authentication. Anyone with access can change daemon state or shut it down. Use a Unix socket in a private directory on multi-user systems. The default is `$XDG_RUNTIME_DIR/apsisd.sock` when that directory is specified with an absolute path, otherwise `apsisd.sock` in the system temporary directory. The daemon sets mode `0600` and refuses to replace existing paths. After a crash, confirm the previous process has exited before clearing a stale socket. CLI `--tcp` accepts loopback addresses only. Restrict the separate `--metrics` listener to trusted networks. Control connections have 30-second read and write timeouts and require a newline within 8 KiB.
 - **What runs on real hardware today:** Linux V4L2 `MMAP` capture (any CSI-2 sensor exposed by a SoC receiver driver as `/dev/videoN`), Velodyne VLP-16 UDP datagrams, and RoCEv2-framed RDMA traffic between processes or hosts over UDP sockets (`UdpPort`). The CSI-2 packet layer is exercised through a byte-exact simulated transmitter (`sim:csi2`) or recorded byte streams (`csi2:<file>`), because macOS and most SoCs do not expose raw D-PHY packets to user space.
 - **What is software-emulated:** The RC transport engine is a software HCA. It produces bit-exact BTH/RETH/AETH/ImmDt headers and ICRC, but it does not program a ConnectX/EFA NIC through `libibverbs`. Software endpoints compute the RoCEv2 ICRC over a canonical IPv4/UDP header (ID 0, DF) because user-space sockets cannot see the header the kernel writes. `rocev2_ethernet_frame` emits a full frame whose ICRC stays valid after DSCP/TTL/checksum rewrites, ready for raw-socket or NIC TX-ring injection.
 - **Cost-model scope:** `apsis shard` estimates use a two-level (intra-/inter-node) α-β model. They ignore congestion, adaptive routing, and SHARP/in-network reduction, so treat them as a schedule-ranking heuristic, not a performance guarantee.

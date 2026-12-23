@@ -3623,6 +3623,14 @@ impl Checker {
                                 "add `import {std_mod}` at the top of the file (or run `apsis repair <file.apsis> --apply`)"
                             )),
                         );
+                    } else if !self.fns.contains_key(&segments[0])
+                        && !self.types.contains(&segments[0])
+                    {
+                        self.diagnostics.push(Diagnostic::error(
+                            "E0216",
+                            format!("unresolved value `{}`", segments[0]),
+                            *span,
+                        ));
                     }
                 } else if segments.len() == 2 {
                     if self.enums.contains_key(&segments[0]) {
@@ -4396,8 +4404,21 @@ impl Checker {
                 self.check_stmts(stmts, &mut inner, ctx);
                 Ty::UnitVoid
             }
-            Expr::Closure { body, .. } => {
+            Expr::Closure { params, body, span } => {
                 let mut child_scope = scope.clone();
+                for param in params {
+                    child_scope.insert(
+                        param.clone(),
+                        VarBinding {
+                            ty: Ty::Unknown,
+                            is_mutable: false,
+                            is_ghost: ctx.in_ghost,
+                            owned_linear: false,
+                            consumed_at: None,
+                            decl_span: *span,
+                        },
+                    );
+                }
                 for v in child_scope.values_mut() {
                     v.owned_linear = false;
                 }
@@ -4409,7 +4430,18 @@ impl Checker {
                 args,
                 span,
             } => {
-                let recv_ty = self.check_expr(receiver, scope, ctx);
+                // A namespace such as mmio or db is not a standalone value.
+                let recv_ty = match receiver.as_ref() {
+                    Expr::Path { segments, .. }
+                        if segments.len() == 1
+                            && !scope.contains_key(&segments[0])
+                            && !self.consts.contains_key(&segments[0])
+                            && matches!(segments[0].as_str(), "mmio" | "db") =>
+                    {
+                        Ty::Unknown
+                    }
+                    _ => self.check_expr(receiver, scope, ctx),
+                };
 
                 let mut arg_tys = Vec::new();
                 for a in args {

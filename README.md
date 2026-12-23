@@ -158,13 +158,15 @@ Apsis is engineered so Ada/SPARK is no longer the sole technology capable of dep
 ### 1. One-Line Install (macOS ARM64, Linux `x86_64`, Linux `arm64`) & VS Code Extension
 
 ```bash
-curl -fsSL https://apsislang.org/install.sh | sh
-# Or via Homebrew (Formula/apsis.rb) or GitHub Actions (`uses: apsislang/apsis@main`)
+curl -q -fsSL --proto "=https" https://apsislang.org/install.sh | sh
+# Or use the Homebrew formula or pin the GitHub Action to a reviewed commit.
 
 # Install the VS Code / Cursor / Windsurf / VSCodium / Antigravity extension (offline hover docs, completions and `apsis lsp`):
 curl -fsSL https://apsislang.org/assets/apsis-lang-0.4.0.vsix -o /tmp/apsis-lang-0.4.0.vsix
 code --install-extension /tmp/apsis-lang-0.4.0.vsix   # or `cursor` / `agy` / `windsurf` / `codium`
 ```
+
+The installer and GitHub Action require a matching release checksum. For a pinned install, set `APSIS_VERSION` and `APSIS_SHA256` when running a reviewed copy of `install.sh`. The Action accepts `version` and `sha256`. Use the lowercase SHA-256 of the archive for your platform from a trusted source independent of the download.
 
 ### 2. Scaffold a Domain Project & Pin Git Packages (`apsis new` / `apsis add`)
 
@@ -182,7 +184,7 @@ apsis run src/main.apsis --target solana-sbpf
 ### 3. Build, Prove, and Cross-Compile Across Silicon & Verifiable VMs
 
 ```bash
-# Verify all 76 golden examples in parallel with a SHA3-256 sealed proof cache (~3 ms)
+# Record verified inputs, then recheck them against the read-only lockfile.
 apsis check examples --lock && apsis check examples --frozen && apsis test examples
 
 # Sound deductive proof + dual-kernel (.apc) certificate verification (Rust kernel + pure-Apsis native ARM64 kernel)
@@ -225,6 +227,8 @@ apsis context --search lamports --json
 apsis run -e 'pub fn main() -> i64 { let x = 21; x * 2 }' --target all --json
 apsis repair path/to/file.apsis --apply --json
 ```
+
+MCP repairs return a preview by default. To allow verified edits, start `apsis mcp --allow-repair` in a trusted project root and pass `path` and `apply: true` without inline source. Only existing regular `.apsis` files under that root are eligible. Read access, including `@embed_file`, still uses the server process’s permissions. See the [trust model](docs/THREAT_MODEL.md) before processing external projects.
 
 ### 5. Stage-3 Silicon DMA & Cluster Runtime (`apsis perceive` / `apsis shard` / `apsis daemon`)
 

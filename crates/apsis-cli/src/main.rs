@@ -3,6 +3,7 @@ mod mcp;
 mod playground;
 mod prove_cmd;
 mod repl;
+mod rpc;
 mod runtime;
 
 use std::env;
@@ -20,7 +21,7 @@ use apsis_core::{
     check_file, docgen,
     fmt::format_source,
     lexer,
-    lockfile::Lockfile,
+    lockfile::{LockEntry, Lockfile},
     parse_source,
     repair::repair_source,
     semdiff, sha256,
@@ -28,19 +29,33 @@ use apsis_core::{
 use apsis_ir::{lower_module, Timeline, Val, Vm};
 
 fn collect_apsis_files(path: &Path, out: &mut Vec<PathBuf>) -> std::io::Result<()> {
-    if path.is_file() {
+    let metadata = fs::metadata(path)?;
+    if metadata.is_file() {
         out.push(path.to_path_buf());
-    } else if path.is_dir() {
+    } else if metadata.is_dir() {
         let mut entries: Vec<_> = fs::read_dir(path)?.collect::<Result<Vec<_>, _>>()?;
         entries.sort_by_key(|e| e.path());
         for entry in entries {
             let p = entry.path();
-            if p.is_dir() {
+            // Only descend into actual directories. Directory links may form cycles.
+            let kind = entry.file_type()?;
+            if kind.is_dir() {
                 collect_apsis_files(&p, out)?;
-            } else if p.extension().and_then(|s| s.to_str()) == Some("apsis") {
+            } else if p.extension().is_some_and(|s| s == "apsis") {
+                if !kind.is_file() && !fs::metadata(&p)?.is_file() {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::InvalidInput,
+                        format!("expected a regular source file at `{}`", p.display()),
+                    ));
+                }
                 out.push(p);
             }
         }
+    } else {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "expected a file or directory",
+        ));
     }
     Ok(())
 }
@@ -106,7 +121,7 @@ fn print_usage() {
          \x20 apsis fetch                                               Hydrate and verify all `git` dependencies in `apsis.toml`\n\
          \x20 apsis fmt [file | dir]... [--check]                       Format .apsis source files deterministically\n\
          \x20 apsis run [file.apsis] [--json] [-e <code> | --stdin] [--target <t|all>] [--record <trace.apsislog>] Compile & run `main`\n\
-         \x20 apsis mcp                                                 Start zero-dependency stdio MCP server (`apsis_check`, `apsis_run`, `apsis_test`, `apsis_repair`, `apsis_search_std`, `apsis_context`)\n\
+         \x20 apsis mcp [--allow-repair]                                Start zero-dependency stdio MCP server (`apsis_check`, `apsis_run`, `apsis_test`, `apsis_repair`, `apsis_search_std`, `apsis_context`)\n\
          \x20 apsis context [--compact] [--search <query>] [--mcp-config] Emit token-dense LLM/agent cheat-sheet, search 31 `std.*` modules, or print `.mcp.json`\n\
          \x20 apsis replay <trace.apsislog> <file.apsis>                Deterministically replay & verify hash-chained flight log\n\
          \x20 apsis replay --verify <trace.apsislog>                    Verify SHA-256 hash chain integrity of a flight log standalone\n\
@@ -182,7 +197,7 @@ fn main() -> ExitCode {
                 ExitCode::FAILURE
             }
         },
-        "mcp" => match mcp::run_stdio_mcp() {
+        "mcp" => match mcp::run_stdio_mcp(&args[1..]) {
             Ok(()) => ExitCode::SUCCESS,
             Err(e) => {
                 eprintln!("mcp error: {e}");
@@ -369,6 +384,46 @@ fn cmd_context(args: &[String]) -> ExitCode {
     ExitCode::SUCCESS
 }
 
+// Create the replacement beside its destination. Never truncate an existing
+// inode, and leave the original intact if the write fails.
+fn replace_file(path: &Path, contents: &[u8]) -> std::io::Result<()> {
+    use std::io::Write;
+    let tmp = path.with_extension(format!("apsis-{}.tmp", std::process::id()));
+    let mut options = fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let mut file = options.open(&tmp)?;
+    let result = (|| {
+        if let Ok(meta) = fs::symlink_metadata(path) {
+            if !meta.is_file() || meta.permissions().readonly() {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::PermissionDenied,
+                    "expected a writable regular file",
+                ));
+            }
+            let permissions = meta.permissions();
+            #[cfg(unix)]
+            let permissions = {
+                use std::os::unix::fs::PermissionsExt;
+                fs::Permissions::from_mode(permissions.mode() & 0o777)
+            };
+            file.set_permissions(permissions)?;
+        }
+        file.write_all(contents)?;
+        file.sync_all()?;
+        drop(file);
+        fs::rename(&tmp, path)
+    })();
+    if result.is_err() {
+        let _ = fs::remove_file(tmp);
+    }
+    result
+}
+
 fn cmd_check(args: &[String]) -> ExitCode {
     let mut use_lock = false;
     let mut frozen = false;
@@ -393,6 +448,21 @@ fn cmd_check(args: &[String]) -> ExitCode {
         i += 1;
     }
 
+    let fail = |msg: &str| {
+        if json_mode {
+            println!("{{\"ok\":false,\"error\":\"{}\"}}", mcp::json_esc(msg));
+        } else {
+            eprintln!("error: {msg}");
+        }
+        ExitCode::FAILURE
+    };
+    if use_lock
+        && args
+            .iter()
+            .any(|s| matches!(s.as_str(), "-e" | "--eval" | "--stdin" | "-"))
+    {
+        return fail("`--lock` and `--frozen` require file inputs");
+    }
     match extract_inline_or_stdin(args) {
         Ok(Some((label, src))) => {
             if json_mode {
@@ -456,52 +526,49 @@ fn cmd_check(args: &[String]) -> ExitCode {
     let mut files = Vec::new();
     for t in &paths {
         if let Err(e) = collect_apsis_files(t, &mut files) {
-            eprintln!("error: cannot read `{}`: {e}", t.display());
-            return ExitCode::FAILURE;
+            return fail(&format!("cannot read `{}`: {e}", t.display()));
         }
     }
     if files.is_empty() {
-        eprintln!("error: no `.apsis` files found");
-        return ExitCode::FAILURE;
+        return fail("no `.apsis` files found");
     }
 
     let lock_path = Path::new("apsis.lock");
-    if frozen && !lock_path.exists() {
-        eprintln!(
-            "error: `--frozen` requires an existing `apsis.lock` proof cache (`apsis check --lock`)"
-        );
-        return ExitCode::FAILURE;
-    }
-    let mut lock = if use_lock && lock_path.exists() {
-        match fs::read_to_string(lock_path) {
-            Ok(s) => {
-                let parsed = Lockfile::parse(&s);
-                if !parsed.is_authentic() {
-                    if frozen {
-                        eprintln!(
-                            "error: `apsis.lock` failed SHA3-256 seal or compiler-version authenticity check (forged or stale proof cache rejected under `--frozen`)"
-                        );
-                        return ExitCode::FAILURE;
-                    }
-                    eprintln!(
-                        "warning: `apsis.lock` seal/version stale or tampered; re-verifying all modules from scratch"
-                    );
-                    Lockfile::new()
+    let mut lock = Lockfile::new();
+    if use_lock {
+        match fs::symlink_metadata(lock_path) {
+            Ok(meta) if !meta.is_file() => return fail("`apsis.lock` must be a regular file"),
+            Ok(_) => {
+                let text = match fs::read_to_string(lock_path) {
+                    Ok(text) => text,
+                    Err(e) => return fail(&format!("cannot read `apsis.lock`: {e}")),
+                };
+                let parsed = Lockfile::parse(&text);
+                if parsed.is_authentic() {
+                    lock = parsed;
+                } else if frozen {
+                    return fail("`apsis.lock` failed SHA3-256 seal or compiler-version check");
                 } else {
-                    parsed
+                    eprintln!("warning: replacing invalid or stale `apsis.lock`");
                 }
             }
-            Err(e) => {
-                if frozen {
-                    eprintln!("error: cannot read `apsis.lock` under `--frozen`: {e}");
-                    return ExitCode::FAILURE;
-                }
-                Lockfile::new()
+            Err(e) if !frozen && e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return fail(&format!("cannot open `apsis.lock`: {e}")),
+        }
+        for path in &files {
+            let Some(name) = path.to_str() else {
+                return fail("lockfile paths must be UTF-8");
+            };
+            if name.contains(['\t', '\n', '\r'])
+                || name.trim() != name
+                || name.starts_with('#')
+                || name.starts_with("version = ")
+                || name.starts_with("seal = ")
+            {
+                return fail("file path cannot be represented in `apsis.lock`");
             }
         }
-    } else {
-        Lockfile::new()
-    };
+    }
 
     let t0 = Instant::now();
 
@@ -510,15 +577,9 @@ fn cmd_check(args: &[String]) -> ExitCode {
             disp: String,
             err: String,
         },
-        Cached {
-            disp: String,
-            types: usize,
-            functions: usize,
-            contracts: usize,
-        },
         Checked {
             disp: String,
-            src: String,
+            digest: String,
             types: usize,
             functions: usize,
             units: usize,
@@ -532,7 +593,6 @@ fn cmd_check(args: &[String]) -> ExitCode {
         },
     }
 
-    let lock_ref = &lock;
     let outcomes = parallel_map(&files, |file| {
         let disp = file.display().to_string();
         let src = match fs::read_to_string(file) {
@@ -545,21 +605,12 @@ fn cmd_check(args: &[String]) -> ExitCode {
             }
         };
 
-        if use_lock {
-            if let Some(hit) = lock_ref.check_hit(&disp, &src) {
-                return CheckFileOutcome::Cached {
-                    disp,
-                    types: hit.types,
-                    functions: hit.functions,
-                    contracts: hit.contracts,
-                };
-            }
-        }
-
-        match check_file(file) {
-            Ok((_, _, summary)) => CheckFileOutcome::Checked {
+        // A lock entry is a consistency check, never permission to skip verification.
+        let mut digest = String::new();
+        match apsis_core::check_file_source(file, &src, use_lock.then_some(&mut digest)) {
+            Ok(summary) => CheckFileOutcome::Checked {
                 disp,
-                src,
+                digest,
                 types: summary.types,
                 functions: summary.functions,
                 units: summary.units,
@@ -591,26 +642,9 @@ fn cmd_check(args: &[String]) -> ExitCode {
                 }
                 failed += 1;
             }
-            CheckFileOutcome::Cached {
-                disp,
-                types,
-                functions,
-                contracts,
-            } => {
-                cache_hits += 1;
-                total_fns += functions;
-                total_types += types;
-                total_contracts += contracts;
-                if !json_mode {
-                    println!(
-                        "  \x1b[36m⚡\x1b[0m {} (cached in apsis.lock: {} types, {} fns, {} contracts)",
-                        disp, types, functions, contracts
-                    );
-                }
-            }
             CheckFileOutcome::Checked {
                 disp,
-                src,
+                digest,
                 types,
                 functions,
                 units,
@@ -621,7 +655,17 @@ fn cmd_check(args: &[String]) -> ExitCode {
                 total_types += types;
                 total_contracts += contracts;
                 if use_lock {
-                    lock.record(&disp, &src, types, functions, contracts);
+                    let entry = LockEntry {
+                        content_hash: digest,
+                        types,
+                        functions,
+                        contracts,
+                    };
+                    if lock.entries.get(&disp) == Some(&entry) {
+                        cache_hits += 1;
+                    } else if !frozen {
+                        lock.entries.insert(disp.clone(), entry);
+                    }
                 }
                 if !json_mode {
                     println!(
@@ -645,25 +689,20 @@ fn cmd_check(args: &[String]) -> ExitCode {
         }
     }
 
-    if frozen && cache_hits != files.len() {
-        let msg = format!(
+    if failed == 0 && frozen && cache_hits != files.len() {
+        return fail(&format!(
             "`--frozen` lockfile drift: {} of {} file(s) were missing or modified relative to `apsis.lock`",
-            files.len().saturating_sub(cache_hits),
-            files.len()
-        );
-        if json_mode {
-            println!("{{\"ok\":false,\"error\":\"{}\"}}", mcp::json_esc(&msg));
-        } else {
-            eprintln!("error: {msg}");
+            files.len() - cache_hits, files.len()
+        ));
+    }
+    if failed == 0 && use_lock && !frozen {
+        if let Err(e) = replace_file(lock_path, lock.serialize().as_bytes()) {
+            return fail(&format!("cannot update `apsis.lock`: {e}"));
         }
-        return ExitCode::FAILURE;
     }
 
     let elapsed = t0.elapsed();
     if json_mode {
-        if failed == 0 && use_lock && !frozen {
-            let _ = fs::write(lock_path, lock.serialize());
-        }
         let ok = failed == 0;
         println!(
             "{{\"ok\":{ok},\"files\":{},\"failed_files\":{failed},\"types\":{total_types},\"functions\":{total_fns},\"contracts\":{total_contracts},\"cache_hits\":{cache_hits},\"diagnostics\":[{}],\"elapsed_ms\":{:.2}}}",
@@ -678,11 +717,8 @@ fn cmd_check(args: &[String]) -> ExitCode {
         };
     }
     if failed == 0 {
-        if use_lock && !frozen {
-            let _ = fs::write(lock_path, lock.serialize());
-        }
         let cache_note = if use_lock {
-            format!(" ({cache_hits} SHA3-256 lockfile hits)")
+            format!(" ({cache_hits} SHA3-256 lockfile matches)")
         } else {
             String::new()
         };
@@ -2421,7 +2457,10 @@ fn cmd_audit(args: &[String]) -> ExitCode {
     }
 
     for f in &files {
-        let display = f.display().to_string();
+        let mut display = f.display().to_string();
+        if json_mode {
+            display = mcp::json_esc(&display);
+        }
         match check_file(f) {
             Ok((_, ast, summary)) => {
                 let snap = apsis_core::semdiff::fingerprint_module(&ast);

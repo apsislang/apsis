@@ -674,7 +674,12 @@ mod tests {
                 return c.verify_or(|v| v < nonexistent_var, 0)
             }
         "#;
-        let (ast, _) = check_source(src).expect("check ok");
+        let diagnostics = check_source(src).expect_err("unknown capture must fail checking");
+        assert!(diagnostics
+            .iter()
+            .any(|d| d.kind == "E0216" && d.message.contains("nonexistent_var")));
+        // Keep exercising the backend independently with an unchecked AST.
+        let ast = apsis_core::parse_source(src).unwrap();
         let ir = lower_module(&ast);
         let err = emit_target_binary(&ir, Target::Wasm32).unwrap_err();
         assert!(

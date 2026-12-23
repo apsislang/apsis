@@ -3,9 +3,10 @@
 //! Delivers sub-millisecond live diagnostics (`SI units`, `Pose` frames, `Claim[T]` gates,
 //! `@envelope(wcet)`, and contract counterexamples) plus `hover` summaries to any LSP editor.
 
+use crate::mcp::{extract_json_raw_id, json_esc as escape_json};
 use apsis_core::{ast::*, check_source, fmt::format_source, parse_source};
 use std::collections::BTreeMap;
-use std::io::{self, BufRead, Write};
+use std::io::{self, Write};
 
 pub fn run_stdio_lsp() -> io::Result<()> {
     let stdin = io::stdin();
@@ -14,7 +15,7 @@ pub fn run_stdio_lsp() -> io::Result<()> {
     let mut writer = stdout.lock();
     let mut docs: BTreeMap<String, String> = BTreeMap::new();
 
-    while let Some(payload) = read_lsp_frame(&mut reader)? {
+    while let Some((payload, _)) = crate::rpc::read_message(&mut reader, false)? {
         if let Some(should_exit) = handle_lsp_message(&payload, &mut docs, &mut writer)? {
             if should_exit {
                 break;
@@ -364,51 +365,9 @@ pub fn build_diagnostics_notification(uri: &str, text: &str) -> String {
     )
 }
 
-fn read_lsp_frame(reader: &mut impl BufRead) -> io::Result<Option<String>> {
-    let mut content_len: Option<usize> = None;
-    let mut header_line = String::new();
-
-    loop {
-        header_line.clear();
-        let n = reader.read_line(&mut header_line)?;
-        if n == 0 {
-            return Ok(None);
-        }
-        let trimmed = header_line.trim();
-        if trimmed.is_empty() {
-            break;
-        }
-        if let Some(rest) = trimmed.strip_prefix("Content-Length:") {
-            content_len = rest.trim().parse::<usize>().ok();
-        }
-    }
-
-    let Some(len) = content_len else {
-        return Ok(None);
-    };
-    let mut buf = vec![0u8; len];
-    reader.read_exact(&mut buf)?;
-    Ok(String::from_utf8(buf).ok())
-}
-
 fn write_lsp_frame(out: &mut impl Write, body: &str) -> io::Result<()> {
     write!(out, "Content-Length: {}\r\n\r\n{}", body.len(), body)?;
     out.flush()
-}
-
-fn escape_json(s: &str) -> String {
-    let mut out = String::with_capacity(s.len() + 8);
-    for ch in s.chars() {
-        match ch {
-            '"' => out.push_str("\\\""),
-            '\\' => out.push_str("\\\\"),
-            '\n' => out.push_str("\\n"),
-            '\r' => out.push_str("\\r"),
-            '\t' => out.push_str("\\t"),
-            c => out.push(c),
-        }
-    }
-    out
 }
 
 fn extract_json_str(json: &str, key: &str) -> Option<String> {
@@ -446,13 +405,6 @@ fn parse_unescaped_json_string(s: &str) -> Option<String> {
         }
     }
     None
-}
-
-fn extract_json_raw_id(json: &str) -> Option<String> {
-    let idx = json.find("\"id\"")?;
-    let rest = json[idx + 4..].trim_start().strip_prefix(':')?.trim_start();
-    let end = rest.find([',', '}', ' ', '\r', '\n']).unwrap_or(rest.len());
-    Some(rest[..end].to_string())
 }
 
 fn extract_json_usize(json: &str, key: &str) -> Option<usize> {

@@ -253,8 +253,11 @@ mod tests {
         let d = RcuDomain::new(16);
         let cell = Arc::new(RcuCell::new(&d, vec![0u64; 64]));
         let stop = Arc::new(AtomicBool::new(false));
+        // Ensure the publisher cannot finish before the readers get scheduled.
+        let ready = Arc::new(std::sync::Barrier::new(5));
         let mut readers = Vec::new();
         for _ in 0..4 {
+            let ready = Arc::clone(&ready);
             let mut tok = d.register().unwrap();
             let cell = Arc::clone(&cell);
             let stop = Arc::clone(&stop);
@@ -262,6 +265,9 @@ mod tests {
                 let mut reads = 0u64;
                 while !stop.load(Ordering::Relaxed) {
                     let g = tok.read(&cell);
+                    if reads == 0 {
+                        ready.wait();
+                    }
                     let first = g[0];
                     assert!(g.iter().all(|&x| x == first), "torn snapshot");
                     reads += 1;
@@ -269,13 +275,14 @@ mod tests {
                 reads
             }));
         }
+        ready.wait();
         for gen in 1..=2_000u64 {
             cell.replace(vec![gen; 64]);
         }
         cell.replace_sync(vec![u64::MAX; 64]);
         stop.store(true, Ordering::Relaxed);
         let total: u64 = readers.into_iter().map(|h| h.join().unwrap()).sum();
-        assert!(total > 0);
+        assert!(total >= 4);
         assert_eq!(cell.reclaim(), 0);
         assert_eq!(cell.swaps(), 2_001);
     }
