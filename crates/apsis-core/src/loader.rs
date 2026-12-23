@@ -12,7 +12,7 @@ use crate::ast::{Item, Module};
 use crate::diag::{Diagnostic, Span};
 use crate::parse_source;
 
-/// Canonical registry of all 37 embedded `std.*` modules: `(path, category, description)`.
+/// Canonical registry of all embedded `std.*` modules: `(path, category, description)`.
 pub const STD_MODULES: &[(&str, &str, &str)] = &[
     ("std.core", "Core & Numerics", "Freestanding integer utilities: min, max, abs, sign, clamp, div_ceil, power-of-2 math."),
     ("std.math", "Core & Numerics", "Pure scalar math primitives: abs, clamp, lerp, square, cube, polynomial helpers."),
@@ -25,18 +25,26 @@ pub const STD_MODULES: &[(&str, &str, &str)] = &[
     ("std.control", "Aerospace & Safety", "Real-time control loops: PID controller, slew-rate limiter, deadband, and hysteresis."),
     ("std.aviation", "Aerospace & Safety", "DO-178C DAL-A avionics (Boeing AIMS / Airbus FBW / ARINC 653) and DO-278A AL-1 Air Traffic Control (FAA ERAM / Eurocontrol / TCAS)."),
     ("std.launch", "Aerospace & Safety", "ESA/NASA/ULA rocket & spacecraft GN&C (ECSS Cat-B / NASA Class-A, Ariane-5-proof conversions, Canadarm2) & ISO 26262 ASIL-D RSS."),
+    ("std.recovery", "Aerospace & Safety", "SpaceX-inspired reusable booster simulation with inspection cycles and depot turnaround."),
+    ("std.ev", "Aerospace & Safety", "Tesla-inspired EV simulation with battery headroom and regenerative braking energy budgets."),
+    ("std.robotics", "Aerospace & Safety", "Robot joint travel and slew limits, differential-drive wheel mixing."),
     ("std.rail", "Aerospace & Safety", "CENELEC EN 50128 SIL-4 railway interlocking (TGV/SNCF/Siemens/Alstom) and ERTMS/ETCS & London Underground ATO braking curves."),
     ("std.medical", "Aerospace & Safety", "IEC 62304 Class C life-critical medical devices: Therac-25-proof radiation beam interlocks, pacemaker timing, and bolus-capped infusion."),
     ("std.os", "Systems & Bare Metal", "OS kernel primitives: 4K page alignment, lock-free SPSC ring-buffer math, EDF RTOS scheduler."),
     ("std.arena", "Systems & Bare Metal", "Deterministic region sizing, 8-byte alignment, capacity checks, and Blood/Vale-surpassing generational slot handles."),
     ("std.vec", "Systems & Bare Metal", "Zero-GC growable linear ~Arena buffer helpers: sum, max, min, dot, find, reverse, fill."),
     ("std.sync", "Systems & Bare Metal", "Freestanding synchronization: seqlock consistency, exponential backoff, and barrier checks."),
+    ("std.bytes", "Systems & Bare Metal", "Big- and little-endian 16-bit wire decoding and byte extraction."),
+    ("std.time", "Systems & Bare Metal", "Monotonic ticks, saturating deadlines and sample freshness."),
     ("std.io", "Systems & Bare Metal", "Wire-format framing: ZigZag encoding, LEB128 varint lengths, and RFC 1071 16-bit checksums."),
     ("std.net", "Systems & Bare Metal", "Networking primitives: IPv4 CIDR subnetting, TCP flag masks, and hton16/hton32 byte-order."),
     ("std.dsp", "Systems & Bare Metal", "Real-time digital signal processing: EMA, 3-tap FIR, biquad IIR, RMS, and zero-crossing."),
     ("std.bpf", "Systems & Bare Metal", "Linux kernel eBPF & XDP packet filtering: XDP action verdicts, @layout flow headers, token-bucket rate limiters, and RFC 1071 checksum folding."),
     ("std.tx", "Data & Distributed", "JADE-inspired deterministic transaction helpers paired with linear ~Tx handles."),
     ("std.db", "Data & Distributed", "Embedded zero-GC MVCC tables, live reactive query views, 64-bit hash mixer, B-tree fanout, WAL & Bloom probes."),
+    ("std.ascii", "Data & Distributed", "ASCII byte classification, decimal digits and case conversion."),
+    ("std.hex", "Data & Distributed", "Hexadecimal encoding and decoding of individual digits and byte pairs."),
+    ("std.utf8", "Data & Distributed", "Streaming UTF-8 validation across input chunks and Unicode scalar widths."),
     ("std.text", "Data & Distributed", "64-bit SWAR parallel byte-lane scanning (Mycroft zero-byte mask, newline/quote/delimiter counts) & zero-copy NDJSON field parsing."),
     ("std.arrow", "Data & Distributed", "Columnar memory layout: 64-byte SIMD alignment, validity bitmaps, and slice lengths."),
     ("std.dist", "Data & Distributed", "Distributed consensus & replication: Raft quorum/term checks and CRDT merge primitives."),
@@ -1218,6 +1226,9 @@ pub fn builtin_std_module(path: &[String]) -> Option<&'static str> {
             }
             "#,
         ),
+        "std.ascii" => Some(include_str!("stdlib/ascii.apsis")),
+        "std.hex" => Some(include_str!("stdlib/hex.apsis")),
+        "std.utf8" => Some(include_str!("stdlib/utf8.apsis")),
         "std.text" => Some(
             r#"
             // 64-bit SWAR (SIMD Within A Register) parallel 8-byte lane scanner & zero-copy NDJSON primitives
@@ -1567,6 +1578,8 @@ pub fn builtin_std_module(path: &[String]) -> Option<&'static str> {
             }
             "#,
         ),
+        "std.bytes" => Some(include_str!("stdlib/bytes.apsis")),
+        "std.time" => Some(include_str!("stdlib/time.apsis")),
         "std.io" => Some(
             r#"
             /// ZigZag-encodes a signed integer into a non-negative integer (`0->0, -1->1, 1->2, -2->3, ...`) for compact varint framing.
@@ -2290,6 +2303,9 @@ pub fn builtin_std_module(path: &[String]) -> Option<&'static str> {
             }
             "#,
         ),
+        "std.recovery" => Some(include_str!("stdlib/recovery.apsis")),
+        "std.ev" => Some(include_str!("stdlib/ev.apsis")),
+        "std.robotics" => Some(include_str!("stdlib/robotics.apsis")),
         "std.rail" => Some(
             r#"
             // High-Speed Rail & Automated Metro Signaling (CENELEC EN 50128 SIL-4)

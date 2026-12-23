@@ -708,7 +708,7 @@ pub fn closest_symbol<'a>(
     best.map(|(_, s)| s)
 }
 
-/// Fuzzy-searches all 31 embedded `std.*` modules by substring or edit distance,
+/// Fuzzy-searches all embedded `std.*` modules by substring or edit distance,
 /// returning `(module_path, symbol_name, signature, doc_or_summary)` tuples for agents & MCP.
 pub fn search_std_symbols(query: &str, limit: usize) -> Vec<(String, String, String, String)> {
     let q = query.trim().to_ascii_lowercase();

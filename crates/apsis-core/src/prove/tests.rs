@@ -22,6 +22,18 @@ fn fn_report<'a>(r: &'a ProofReport, name: &str) -> &'a FnReport {
         .unwrap_or_else(|| panic!("no fn {name}"))
 }
 
+#[test]
+fn now_parameter_survives_temporal_contract_normalization() {
+    let report = prove_src(
+        r#"
+        fn clock(now: i64) -> i64 ensures |r| r == now.now { return now }
+        fn wrong(now: i64) -> i64 ensures |r| r > now { return now }
+        "#,
+    );
+    assert!(fn_report(&report, "clock").fully_proved());
+    assert!(!fn_report(&report, "wrong").fully_proved());
+}
+
 const GOOD: &str = r#"
 type Percent = i64 in 0..=100
 

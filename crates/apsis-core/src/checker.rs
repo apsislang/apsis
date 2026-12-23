@@ -9847,7 +9847,9 @@ fn normalize_contracts_in_stmts(stmts: &mut [Stmt]) {
 fn normalize_contract_expr(expr: &mut Expr) {
     match expr {
         Expr::Path { segments, span } => {
-            segments.retain(|s| s != "now");
+            // Only a suffix is temporal. The root can itself be named `now`.
+            let mut root = true;
+            segments.retain(|s| std::mem::take(&mut root) || s != "now");
             if segments.len() >= 2 && segments[1] == "old" {
                 let mut target_segs = vec![segments[0].clone()];
                 target_segs.extend_from_slice(&segments[2..]);

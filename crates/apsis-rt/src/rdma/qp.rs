@@ -874,6 +874,9 @@ mod tests {
         b.post_recv(qb, dst, 0, 0, 99).unwrap();
         a.post_write(qa, src, 0, 5000, dst.va + 1000, dst.rkey, Some(0xBEEF), 7)
             .unwrap();
+        // Count the original segments before progress() can fire the retry timer.
+        // A slow runner may take longer than the 2 ms timeout to process ACKs.
+        assert_eq!(a.stats().tx_packets, 20); // ceil(5000 / 256), PSNs wrap past 2^24
         let mut sender_done = None;
         let mut recv_done = None;
         pump(&mut a, &mut b, |a, b| {
@@ -894,7 +897,7 @@ mod tests {
         assert_eq!(r.opcode, CqOpcode::RecvRdmaWithImm);
         assert_eq!((r.wr_id, r.imm, r.byte_len), (99, Some(0xBEEF), 5000));
         assert_eq!(&b.mr(dst.id)[1000..6000], a.mr(src.id));
-        assert_eq!(a.stats().tx_packets, 20); // ceil(5000 / 256) packets, PSNs wrap past 2^24
+        assert_eq!(a.stats().tx_packets, 20 + a.stats().retransmits);
     }
 
     #[test]

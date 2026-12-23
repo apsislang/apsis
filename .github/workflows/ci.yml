@@ -30,7 +30,10 @@ jobs:
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable
         with:
-          components: clippy
+          components: clippy, rustfmt
+
+      - name: Check Rust formatting
+        run: cargo fmt --all -- --check
 
       - name: Strict Clippy lints
         run: cargo clippy --all-targets -- -D warnings
@@ -38,11 +41,19 @@ jobs:
       - name: Run full compiler & codegen test suite
         run: cargo test
 
-      - name: Verify all golden examples
-        run: cargo run -p apsis-cli -- check examples
+      - name: Verify golden examples, library sources and the self-hosted compiler
+        run: cargo run -p apsis-cli -- check examples crates/apsis-core/src/stdlib selfhost/compiler.apsis
 
       - name: Run @test suite across examples
         run: cargo run -p apsis-cli -- test examples
+
+      - name: Prove library sources and contract examples and replay certificates
+        run: |
+          for source in crates/apsis-core/src/stdlib/*.apsis examples/7[2-8]_*.apsis; do
+            cert="$RUNNER_TEMP/$(basename "$source").apc"
+            target/debug/apsis prove "$source" --strict --no-cache --cert "$cert"
+            target/debug/apsis prove "$source" --no-cache --replay "$cert"
+          done
 
       - name: Check VS Code language features against the compiler
         run: |

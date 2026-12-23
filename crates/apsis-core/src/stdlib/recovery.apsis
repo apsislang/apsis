@@ -1,0 +1,29 @@
+// Reusable booster fleet simulation. The caller supplies the maintenance plan.
+
+/// Count cycles left before a scheduled inspection. Overdue records return zero.
+@verified
+fn booster_cycles_left(flown: i64 in 0..=2147483647, inspect_at: i64 in 0..=2147483647) -> i64
+    ensures |n| n >= 0 && n <= inspect_at
+    ensures |n| n <= 2147483647 && ((flown >= inspect_at && n == 0) || n + flown == inspect_at)
+{
+    if flown >= inspect_at { return 0 }
+    return inspect_at - flown
+}
+
+/// Flag a recovered stage for review on incomplete records, damage or a due inspection.
+@verified
+fn booster_review_due(records_complete: bool, damage_logged: bool, cycles_left: i64 in 0..=2147483647) -> bool
+    ensures |due| due == (!records_complete || damage_logged || cycles_left == 0)
+{
+    return !records_complete || damage_logged || cycles_left == 0
+}
+
+/// Estimate depot turnaround in minutes. Parallel inspections precede integration.
+@verified
+fn booster_turnaround_min(engine: i64 in 0..=2147483647, structure: i64 in 0..=2147483647, integration: i64 in 0..=2147483647) -> i64
+    ensures |t| t >= engine + integration && t >= structure + integration
+    ensures |t| t == engine + integration || t == structure + integration
+{
+    if engine > structure { return engine + integration }
+    return structure + integration
+}

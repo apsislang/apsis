@@ -1,0 +1,36 @@
+/// Decode one ASCII hex digit in either case. Return -1 for invalid input.
+@verified
+fn hex_value(b: i64 in 0..=255) -> i64
+    ensures |d| d >= -1 && d <= 15
+    ensures |d| (d == -1) == ((b < 48 || b > 57) && (b < 65 || b > 70) && (b < 97 || b > 102))
+    ensures |d| d == -1 || (d <= 9 && b == d + 48) || (d >= 10 && (b == d + 55 || b == d + 87))
+{
+    if b >= 48 && b <= 57 { return b - 48 }
+    if b >= 65 && b <= 70 { return b - 55 }
+    if b >= 97 && b <= 102 { return b - 87 }
+    return -1
+}
+
+/// Encode a nibble as an ASCII hex digit. Set upper for A through F.
+@verified
+fn hex_digit(n: i64 in 0..=15, upper: bool) -> i64
+    ensures |b| b >= 48 && b <= 102
+    ensures |b| b == (if n < 10 { n + 48 } else { if upper { n + 55 } else { n + 87 } })
+{
+    if n < 10 { return n + 48 }
+    if upper { return n + 55 }
+    return n + 87
+}
+
+/// Decode a pair of ASCII hex digits, most significant first. Return -1 if either is invalid.
+@verified
+fn hex_byte(first: i64 in 0..=255, second: i64 in 0..=255) -> i64
+    ensures |b| b >= -1 && b <= 255
+    ensures |b| (b == -1) == (hex_value(first) < 0 || hex_value(second) < 0)
+    ensures |b| b == -1 || b == hex_value(first) * 16 + hex_value(second)
+{
+    hi := hex_value(first)
+    lo := hex_value(second)
+    if hi < 0 || lo < 0 { return -1 }
+    return hi * 16 + lo
+}

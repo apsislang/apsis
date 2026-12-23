@@ -11,7 +11,7 @@
 apsis mcp
 apsis context --mcp-config   # Prints ready-to-paste .mcp.json
 
-# Token-dense syntax, contract, 25-target & 31-stdlib cheat-sheet + fuzzy stdlib search
+# Token-dense syntax, contract, 25-target & 45-stdlib cheat-sheet + fuzzy stdlib search
 apsis context
 apsis context --search lamports --json
 

@@ -215,6 +215,21 @@ mod tests {
     }
 
     #[test]
+    fn counterexample_sampling_respects_integer_refinements() {
+        let source = r#"
+            fn low(word: i64 in 0..=65535) -> i64
+                ensures |b| b >= 0 && b <= 255
+                ensures |b| b == word % 256
+            {
+                return word % 256
+            }
+        "#;
+        check_source(source).unwrap();
+        let errors = check_source(&source.replace("<= 255", "< 255")).unwrap_err();
+        assert!(errors.iter().any(|e| e.kind == "E0501"));
+    }
+
+    #[test]
     fn enforces_wcet_envelopes_and_finds_contract_counterexamples() {
         let valid_contract = r#"
             unit m

@@ -1,0 +1,30 @@
+// All times are nonnegative ticks from the same monotonic clock and epoch.
+
+/// Return ticks until the deadline, or zero at and after expiry.
+@verified
+fn ticks_remaining(now: i64 in 0..=9223372036854775807, deadline: i64 in 0..=9223372036854775807) -> i64
+    ensures |r| r >= 0 && r <= deadline
+    ensures |r| (now >= deadline && r == 0) || r == deadline - now
+{
+    if now >= deadline { return 0 }
+    return deadline - now
+}
+
+/// Accept samples up to and including max_age ticks old. Reject future timestamps.
+@verified
+fn sample_fresh(now: i64 in 0..=9223372036854775807, stamp: i64 in 0..=9223372036854775807, max_age: i64 in 0..=9223372036854775807) -> bool
+    ensures |fresh| fresh == (stamp <= now && now - stamp <= max_age)
+{
+    if stamp > now { return false }
+    return now - stamp <= max_age
+}
+
+/// Add a duration to a clock reading, saturating at the largest signed tick.
+@verified
+fn deadline_after(now: i64 in 0..=9223372036854775807, duration: i64 in 0..=9223372036854775807) -> i64
+    ensures |r| r >= now
+    ensures |r| (duration > 9223372036854775807 - now && r == 9223372036854775807) || r - now == duration
+{
+    if duration > 9223372036854775807 - now { return 9223372036854775807 }
+    return now + duration
+}

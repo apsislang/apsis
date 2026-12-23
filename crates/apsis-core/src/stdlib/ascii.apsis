@@ -1,0 +1,45 @@
+/// Recognize ASCII space, tab, line feed, vertical tab, form feed and carriage return.
+@verified
+fn ascii_is_space(b: i64 in 0..=255) -> bool
+    ensures |yes| yes == (b == 32 || (b >= 9 && b <= 13))
+{
+    return b == 32 || (b >= 9 && b <= 13)
+}
+
+/// Recognize English letters in either case.
+@verified
+fn ascii_is_alpha(b: i64 in 0..=255) -> bool
+    ensures |yes| yes == ((b >= 65 && b <= 90) || (b >= 97 && b <= 122))
+{
+    return (b >= 65 && b <= 90) || (b >= 97 && b <= 122)
+}
+
+/// Convert an ASCII decimal digit to its value. Return -1 for any other byte.
+@verified
+fn ascii_digit(b: i64 in 0..=255) -> i64
+    ensures |d| d >= -1 && d <= 9
+    ensures |d| (d == -1 && (b < 48 || b > 57)) || (d >= 0 && d + 48 == b)
+{
+    if b < 48 || b > 57 { return -1 }
+    return b - 48
+}
+
+/// Lowercase A through Z, preserving every other byte including non-ASCII bytes.
+@verified
+fn ascii_lower(b: i64 in 0..=255) -> i64
+    ensures |out| out >= 0 && out <= 255
+    ensures |out| out == (if b >= 65 && b <= 90 { b + 32 } else { b })
+{
+    if b >= 65 && b <= 90 { return b + 32 }
+    return b
+}
+
+/// Uppercase a through z, preserving every other byte including non-ASCII bytes.
+@verified
+fn ascii_upper(b: i64 in 0..=255) -> i64
+    ensures |out| out >= 0 && out <= 255
+    ensures |out| out == (if b >= 97 && b <= 122 { b - 32 } else { b })
+{
+    if b >= 97 && b <= 122 { return b - 32 }
+    return b
+}

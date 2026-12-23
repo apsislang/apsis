@@ -1,0 +1,35 @@
+/// Decode two wire bytes in big-endian order.
+@verified
+fn read_be16(first: i64 in 0..=255, second: i64 in 0..=255) -> i64
+    ensures |word| word >= 0 && word <= 65535
+    ensures |word| word == first * 256 + second
+{
+    return first * 256 + second
+}
+
+/// Decode two wire bytes in little-endian order.
+@verified
+fn read_le16(first: i64 in 0..=255, second: i64 in 0..=255) -> i64
+    ensures |word| word >= 0 && word <= 65535
+    ensures |word| word == second * 256 + first
+{
+    return second * 256 + first
+}
+
+/// Extract the most significant byte of an unsigned 16-bit word.
+@verified
+fn high_byte16(word: i64 in 0..=65535) -> i64
+    ensures |b| b >= 0 && b <= 255
+    ensures |b| b == (word >> 8)
+{
+    return word >> 8
+}
+
+/// Extract the least significant byte of an unsigned 16-bit word.
+@verified
+fn low_byte16(word: i64 in 0..=65535) -> i64
+    ensures |b| b >= 0 && b <= 255
+    ensures |b| b == word % 256
+{
+    return word % 256
+}

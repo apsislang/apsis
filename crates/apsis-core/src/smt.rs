@@ -380,10 +380,17 @@ fn sample_domain(ty: &TypeExpr) -> Option<Vec<f64>> {
     if let Some(bounds) = &ty.refinement {
         let lo = eval_const_f64(&bounds.0)?;
         let hi = eval_const_f64(&bounds.1)?;
-        let mut pts = vec![lo, hi, (lo + hi) * 0.5];
+        // Counterexamples must belong to the parameter domain. For example,
+        // the midpoint of 0..=65535 is not a possible i64 input.
+        let integral = !ty.name.starts_with('f');
+        let mut pts = vec![lo, hi];
         for step in 1..16 {
             let t = (step as f64) / 16.0;
-            pts.push(lo + (hi - lo) * t);
+            let x = lo + (hi - lo) * t;
+            let sample = if integral { x.round() } else { x };
+            if sample > lo && sample < hi && pts.last() != Some(&sample) {
+                pts.push(sample);
+            }
         }
         return Some(pts);
     }

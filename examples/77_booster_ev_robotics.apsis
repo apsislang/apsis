@@ -1,0 +1,99 @@
+// Independent simulations inspired by SpaceX booster reuse and Tesla EVs.
+// All values below are illustrative. These are offline models without hardware interfaces.
+
+import std.bytes
+import std.time
+import std.recovery
+import std.ev
+import std.robotics
+
+// A maintenance record stores the cycle count as two big-endian bytes.
+@verified
+fn depot_delay_min(hi: i64 in 0..=255, lo: i64 in 0..=255, complete: bool, damage: bool) -> i64
+    ensures |delay| delay == 0 || delay == 150
+    ensures |delay| (delay == 150) == (!complete || damage || hi * 256 + lo >= 300)
+{
+    flown := read_be16(hi, lo)
+    left := booster_cycles_left(flown, 300)
+    if booster_review_due(complete, damage, left) {
+        return booster_turnaround_min(90, 120, 30)
+    }
+    return 0
+}
+
+// The sum of recovered and dissipated joules must equal the original energy.
+@verified
+fn braking_balance(request: i64 in 0..=1000000, stored: i64 in 0..=10000000, budget: i64 in 0..=1000000) -> i64
+    ensures |total| total == request
+{
+    free := pack_headroom_j(stored, 10000000)
+    recovered := regen_energy_j(request, budget, free)
+    return recovered + unrecovered_energy_j(request, recovered)
+}
+
+// Hold the simulated arm still when the command timestamp is stale or in the future.
+@verified
+fn arm_tick(position: i64 in -90000..=90000, goal: i64 in -180000..=180000, now: i64 in 0..=1000000, stamp: i64 in 0..=1000000) -> i64
+    ensures |p| p >= -90000 && p <= 90000 && p >= position - 500 && p <= position + 500
+    ensures |p| (stamp <= now && now - stamp <= 10) || p == position
+    ensures |p| (stamp > now || now - stamp > 10) || ((p >= goal || p == 90000 || p == position + 500) && (p <= goal || p == -90000 || p == position - 500))
+{
+    if !sample_fresh(now, stamp, 10) { return position }
+    return joint_step_mdeg(position, goal, -90000, 90000, 500)
+}
+
+@test
+fn test_wire_bytes() {
+    assert(read_be16(18, 52) == 4660)
+    assert(read_le16(52, 18) == 4660)
+    assert(read_be16(high_byte16(65535), low_byte16(65535)) == 65535)
+    assert(high_byte16(256) == 1)
+    assert(low_byte16(256) == 0)
+}
+
+@test
+fn test_monotonic_clock() {
+    assert(ticks_remaining(12, deadline_after(10, 5)) == 3)
+    assert(ticks_remaining(15, 15) == 0)
+    assert(ticks_remaining(16, 15) == 0)
+    assert(deadline_after(9223372036854775806, 2) == 9223372036854775807)
+    assert(sample_fresh(0, 0, 0))
+    assert(!sample_fresh(0, 1, 10))
+}
+
+@test
+fn test_booster_records() {
+    assert(depot_delay_min(1, 43, true, false) == 0)
+    assert(depot_delay_min(1, 44, true, false) == 150)
+    assert(depot_delay_min(1, 45, true, false) == 150)
+    assert(depot_delay_min(0, 1, false, false) == 150)
+    assert(depot_delay_min(0, 1, true, true) == 150)
+    assert(booster_turnaround_min(100, 50, 25) == 125)
+}
+
+@test
+fn test_regen_limits() {
+    assert(regen_energy_j(10, 20, 30) == 10)
+    assert(regen_energy_j(30, 10, 20) == 10)
+    assert(regen_energy_j(30, 20, 10) == 10)
+    assert(regen_energy_j(30, 20, pack_headroom_j(101, 100)) == 0)
+    assert(unrecovered_energy_j(30, 10) == 20)
+    assert(braking_balance(3000, 10000000, 1000) == 3000)
+}
+
+@test
+fn test_robot_limits() {
+    assert(arm_tick(89900, 120000, 100, 90) == 90000)
+    assert(arm_tick(-89900, -120000, 100, 90) == -90000)
+    assert(arm_tick(0, -3000, 100, 90) == -500)
+    assert(arm_tick(0, 3000, 100, 89) == 0)
+    assert(arm_tick(0, 3000, 100, 101) == 0)
+    assert(joint_step_mdeg(50, 80, 0, 100, 0) == 50)
+    assert(wheel_permille(800, 300, true) == 500)
+    assert(wheel_permille(800, 300, false) == 1000)
+    assert(wheel_permille(-800, 300, true) == -1000)
+}
+
+fn main() -> i64 {
+    return depot_delay_min(1, 44, true, false) + braking_balance(3000, 9999000, 2000) + arm_tick(0, 1200, 100, 90)
+}

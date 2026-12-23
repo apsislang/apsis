@@ -1,0 +1,32 @@
+/// Take one joint step in millidegrees within the travel and per-tick limits.
+@verified
+fn joint_step_mdeg(
+    position: i64 in -360000..=360000,
+    goal: i64 in -360000..=360000,
+    lower: i64 in -360000..=360000,
+    upper: i64 in -360000..=360000,
+    step: i64 in 0..=720000,
+) -> i64
+    requires lower <= position && position <= upper
+    ensures |next| next >= lower && next <= upper && next >= position - step && next <= position + step
+    ensures |next| (next >= goal || next == upper || next == position + step) && (next <= goal || next == lower || next == position - step)
+{
+    target := if goal < lower { lower } else { if goal > upper { upper } else { goal } }
+    if target < position - step { return position - step }
+    if target > position + step { return position + step }
+    return target
+}
+
+/// Mix forward and turn commands for one differential-drive wheel, in parts per thousand.
+/// A positive turn slows the left wheel. Each wheel saturates independently.
+@verified
+fn wheel_permille(forward: i64 in -1000..=1000, turn: i64 in -1000..=1000, left: bool) -> i64
+    ensures |speed| speed >= -1000 && speed <= 1000
+    ensures |speed| !left || ((speed >= forward - turn || speed == 1000) && (speed <= forward - turn || speed == -1000))
+    ensures |speed| left || ((speed >= forward + turn || speed == 1000) && (speed <= forward + turn || speed == -1000))
+{
+    mixed := if left { forward - turn } else { forward + turn }
+    if mixed < -1000 { return -1000 }
+    if mixed > 1000 { return 1000 }
+    return mixed
+}

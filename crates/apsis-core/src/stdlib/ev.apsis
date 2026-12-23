@@ -1,0 +1,32 @@
+// Idealized energy accounting for one simulated braking interval, in joules.
+
+/// Return the remaining capacity of a battery. Treat an overfull pack as full.
+@verified
+fn pack_headroom_j(stored: i64 in 0..=1000000000000, capacity: i64 in 0..=1000000000000) -> i64
+    ensures |j| j >= 0 && j <= capacity
+    ensures |j| j <= 1000000000000 && ((stored >= capacity && j == 0) || j + stored == capacity)
+{
+    if stored >= capacity { return 0 }
+    return capacity - stored
+}
+
+/// Bound recovered energy by the braking request, charge budget and free capacity.
+@verified
+fn regen_energy_j(request: i64 in 0..=1000000000000, charge_budget: i64 in 0..=1000000000000, headroom: i64 in 0..=1000000000000) -> i64
+    ensures |j| j >= 0 && j <= request && j <= charge_budget && j <= headroom
+    ensures |j| j <= 1000000000000
+    ensures |j| j == request || j == charge_budget || j == headroom
+{
+    if request <= charge_budget && request <= headroom { return request }
+    if charge_budget <= headroom { return charge_budget }
+    return headroom
+}
+
+/// Return the energy still to dissipate after regeneration.
+@verified
+fn unrecovered_energy_j(request: i64 in 0..=1000000000000, recovered: i64 in 0..=1000000000000) -> i64
+    requires recovered <= request
+    ensures |j| j >= 0 && j + recovered == request
+{
+    return request - recovered
+}

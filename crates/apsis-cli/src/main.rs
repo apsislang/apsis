@@ -122,7 +122,7 @@ fn print_usage() {
          \x20 apsis fmt [file | dir]... [--check]                       Format .apsis source files deterministically\n\
          \x20 apsis run [file.apsis] [--json] [-e <code> | --stdin] [--target <t|all>] [--record <trace.apsislog>] Compile & run `main`\n\
          \x20 apsis mcp [--allow-repair]                                Start zero-dependency stdio MCP server (`apsis_check`, `apsis_run`, `apsis_test`, `apsis_repair`, `apsis_search_std`, `apsis_context`)\n\
-         \x20 apsis context [--compact] [--search <query>] [--mcp-config] Emit token-dense LLM/agent cheat-sheet, search 31 `std.*` modules, or print `.mcp.json`\n\
+         \x20 apsis context [--compact] [--search <query>] [--mcp-config] Emit token-dense LLM/agent cheat-sheet, search embedded `std.*` modules, or print `.mcp.json`\n\
          \x20 apsis replay <trace.apsislog> <file.apsis>                Deterministically replay & verify hash-chained flight log\n\
          \x20 apsis replay --verify <trace.apsislog>                    Verify SHA-256 hash chain integrity of a flight log standalone\n\
          \x20 apsis build <file.apsis> [-o <out>] [--target <target>] [--cert] [--prove-codegen] [--emit-header] Emit Zero-LLVM binary (`macos-arm64`, `ios-arm64`, `android-arm64`, `linux-arm64`, `linux-x86_64`, `windows-x86_64`, `windows-arm64`, `freestanding-x86_64`, `linux-riscv64`, `freestanding-arm64`, `freestanding-riscv64`, `wasm32`, `wasip1`, `wasm-contract`, `solana-sbpf`, `ebpf`, `evm`, `zkvm-rv64`, `ptx`, `metal`, `spirv`, `wgsl`, `qasm3`, `qir`, `r1cs`) + optional `.apsiscert` & C/Swift/JNI/EVM-ABI\n\
@@ -1643,7 +1643,34 @@ fn synthesize_multi_input_tv_harness(
         })
     };
 
-    let test_fns: Vec<String> = ir
+    // Keep calls from tests (including indirect calls) bound to the program's
+    // entry point. Replacing it outright would recursively invoke the harness.
+    let mut tv_mod = ir.clone();
+    if ir.find_fn("main").is_some() {
+        let mut entry = "__tv_original_main".to_string();
+        while ir.find_fn(&entry).is_some() {
+            entry.push('_');
+        }
+        let rename = |name: &mut String| {
+            if name == "main" {
+                name.clone_from(&entry);
+            }
+        };
+        for f in &mut tv_mod.functions {
+            rename(&mut f.name);
+            for call in &mut f.calls {
+                rename(&mut call.callee);
+            }
+            for verify in &mut f.verifies {
+                rename(&mut verify.pred_fn);
+            }
+            for arm in f.handlers.iter_mut().flat_map(|h| &mut h.arms) {
+                rename(&mut arm.handler_fn);
+            }
+        }
+    }
+
+    let test_fns: Vec<String> = tv_mod
         .functions
         .iter()
         .filter(|f| {
@@ -1655,7 +1682,7 @@ fn synthesize_multi_input_tv_harness(
         .map(|f| f.name.clone())
         .collect();
 
-    let fuzz_fns: Vec<(String, Vec<IrType>)> = ir
+    let fuzz_fns: Vec<(String, Vec<IrType>)> = tv_mod
         .functions
         .iter()
         .filter(|f| {
@@ -1679,9 +1706,6 @@ fn synthesize_multi_input_tv_harness(
     if test_fns.is_empty() && fuzz_fns.is_empty() {
         return None;
     }
-
-    let mut tv_mod = ir.clone();
-    tv_mod.functions.retain(|f| f.name != "main");
 
     let mut ops = Vec::new();
     let mut insts = Vec::new();
@@ -3211,7 +3235,7 @@ fn cmd_init(args: &[String]) -> ExitCode {
              - Run `@test` suite (JSON): `apsis test --json`\n\
              - Test inline snippet without temp files: `apsis run -e 'fn main() -> i64 {{ 42 }}' --json`\n\
              - Self-heal missing `std.*` imports, `inout`/`take` call modes & `ensures` bounds: `apsis repair src/main.apsis --apply`\n\
-             - Search all 31 embedded `std.*` modules: `apsis context --search <keyword>`\n\
+             - Search all embedded `std.*` modules: `apsis context --search <keyword>`\n\
              - Full syntax & 25-target cheat-sheet: `apsis context`\n\n\
              ## Key Apsis Rules\n\
              - Generics use `[T]` (`Option[i64]`, `Result[i64, i64]`, `Slice[i64]`, `Fixed[32, 16]`).\n\
@@ -4251,6 +4275,25 @@ fn cmd_repair(args: &[String]) -> ExitCode {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn translation_harness_preserves_calls_to_the_program_entry() {
+        let (ast, _) = apsis_core::check_source(
+            r#"
+            fn __tv_original_main() -> i64 { return 7 }
+            fn main() -> i64 { return __tv_original_main() + 1 }
+            @test fn check_entry() -> bool { return main() == 8 }
+            "#,
+        )
+        .unwrap();
+        let ir = lower_module(&ast);
+        let (harness, tests, _) = synthesize_multi_input_tv_harness(&ir).unwrap();
+        assert_eq!(tests, 1);
+        let test = harness.find_fn("check_entry").unwrap();
+        assert!(test.calls.iter().all(|call| call.callee != "main"));
+        let mut vm = Vm::new(&harness, Timeline::new_live());
+        assert!(vm.call_fn("check_entry", vec![]).unwrap().0.as_bool());
+    }
 
     #[test]
     fn proof_carrying_binary_certificate_verifies_and_detects_tampering() {

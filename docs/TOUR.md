@@ -117,10 +117,19 @@ fn sorted4_max(a: Array[i64, 4]) -> i64
 
 ---
 
-## 7. Standard Library Modules (37 Modules)
+## 7. Standard Library Modules (45 Modules)
 
 Importable with `import std.<module>` (with optional Austral capability firewalls `allow !Pure`):
-`std.units`, `std.space`, `std.math`, `std.bits`, `std.core`, `std.vec`, `std.text` (6.5 GB/s 64-bit SWAR scanners), `std.arena` (proved generational handles), `std.simd`, `std.nn`, `std.optim`, `std.quantum`, `std.crypto`, `std.io`, `std.sync`, `std.os`, `std.net`, `std.db` (zero-GC MVCC & O(1) live queries), `std.arrow`, `std.dsp`, `std.world`, `std.control`, `std.ui`, `std.chem`, `std.fin`, `std.bio`, `std.dist`, `std.orbit`, `std.safety`, `std.bpf`, `std.chain`, `std.c`, `std.enterprise`, `std.aviation`, `std.launch`, `std.rail`, `std.medical`.
+`std.units`, `std.space`, `std.math`, `std.bits`, `std.core`, `std.vec`, `std.ascii`, `std.hex`, `std.utf8`, `std.text` (6.5 GB/s 64-bit SWAR scanners), `std.arena` (proved generational handles), `std.simd`, `std.nn`, `std.optim`, `std.quantum`, `std.crypto`, `std.bytes`, `std.time`, `std.io`, `std.sync`, `std.os`, `std.net`, `std.db` (zero-GC MVCC & O(1) live queries), `std.arrow`, `std.dsp`, `std.world`, `std.control`, `std.ui`, `std.chem`, `std.fin`, `std.bio`, `std.dist`, `std.orbit`, `std.safety`, `std.bpf`, `std.chain`, `std.tx`, `std.enterprise`, `std.aviation`, `std.launch`, `std.recovery`, `std.ev`, `std.robotics`, `std.rail`, `std.medical`.
+
+[Example 77](../examples/77_booster_ev_robotics.apsis) combines byte decoding and monotonic timestamps with reusable booster maintenance, EV energy budgets and a simulated robot arm. Run its boundary tests and check the contracts with the proof kernel.
+
+```sh
+apsis test examples/77_booster_ev_robotics.apsis
+apsis prove examples/77_booster_ev_robotics.apsis --strict
+```
+
+[Example 78](../examples/78_hex_utf8_stream.apsis) decodes mixed-case hex digits with `hex_byte`. Start `utf8_step` at zero and carry its result across chunks. A positive state means the character needs more bytes. A negative state signals invalid input. Call `utf8_complete` at the end to catch a truncated character.
 
 ---
 
