@@ -1,7 +1,7 @@
 // Stage-2 Self-Hosted WebAssembly (`wasm32`/`wasip1`/`wasm-contract`), BPF (`solana-sbpf`/`ebpf`),
 // and Ethereum Virtual Machine (`evm`) Backends (`selfhost/codegen_wasm_chain.apsis`)
 //
-// Targets 10..15 (6 of 23):
+// Targets 10..15 (6 of 25):
 //  10: `wasm32`        — Direct binary `.wasm` module (`\0asm\x01\0\0\0`)
 //  11: `wasip1`        — WASI Preview 1 `.wasm` with `fd_write` / `proc_exit` + `_start`
 //  12: `wasm-contract` — Deterministic float-free `.wasm` + `SHA3-256` `contractmetav0` Custom Section

@@ -157,3 +157,35 @@ fn audit_handles_quoted_filenames_and_directory_links() {
     assert!(result.contains(r#"a\"b.apsis"#));
     assert!(result.contains("\"files\": 1"));
 }
+
+#[test]
+fn standalone_cpu_builds_and_runs_use_the_selected_target() {
+    let ws = Workspace::new("standalone-cpu");
+    let src = "fn main() -> i64 { return 42 }";
+    ws.write("main.apsis", src);
+    for (name, file) in [
+        ("windows-arm64", "main.exe"),
+        ("freestanding-x86_64", "main.bin"),
+    ] {
+        ws.run(
+            &["build", "main.apsis", "--target", name, "--prove-codegen"],
+            true,
+        );
+        assert!(ws.0.join(file).is_file());
+        let run = ws.run(&["run", "main.apsis", "--target", name], true);
+        assert!(run.contains(name) && run.contains("42"), "{run}");
+        let json = ws.run(&["run", "-e", src, "--target", name, "--json"], true);
+        assert!(
+            json.contains(name) && json.contains("\"result\":\"42\""),
+            "{json}"
+        );
+        let io = "fn main() -> i64 with !IO { print_i64(7)\n return 42 }";
+        let err = ws.run(&["run", "-e", io, "--target", name, "--json"], false);
+        assert!(err.contains("print_i64"), "{err}");
+    }
+    #[cfg(all(target_os = "windows", target_arch = "aarch64"))]
+    assert_eq!(
+        Command::new(ws.0.join("main.exe")).status().unwrap().code(),
+        Some(42)
+    );
+}

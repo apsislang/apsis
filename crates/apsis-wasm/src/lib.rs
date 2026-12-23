@@ -114,6 +114,8 @@ fn render_native_inspector(ir: &IrModule, has_main: bool) -> String {
 
     let arm_elf = emit_target_binary(ir, Target::LinuxArm64);
     let arm_raw = emit_target_binary(ir, Target::FreestandingArm64);
+    let arm_pe = emit_target_binary(ir, Target::WindowsArm64);
+    let x86_raw = emit_target_binary(ir, Target::FreestandingX86_64);
     let x86_elf = emit_target_binary(ir, Target::LinuxX86_64);
     let rv_raw = emit_target_binary(ir, Target::FreestandingRiscv64);
     let wasm_bin = emit_target_binary(ir, Target::Wasm32);
@@ -133,6 +135,19 @@ fn render_native_inspector(ir: &IrModule, has_main: bool) -> String {
             b.len(),
             &hex_digest(b)[..24]
         );
+    }
+    for (label, artifact) in [
+        ("Windows ARM64 PE32+", &arm_pe),
+        ("Bare-Metal x86_64", &x86_raw),
+    ] {
+        if let Ok(b) = artifact {
+            let _ = writeln!(
+                &mut out,
+                "; {label:<21}: {:>5} bytes | sha256: {}...",
+                b.len(),
+                &hex_digest(b)[..24]
+            );
+        }
     }
     if let Ok(b) = &rv_raw {
         let _ = writeln!(
@@ -161,6 +176,16 @@ fn render_native_inspector(ir: &IrModule, has_main: bool) -> String {
         if let Ok(elf) = &x86_elf {
             if let Ok(res) = x86_64_emu::run_linux_x86_64_elf(elf, 200_000) {
                 emu_notes.push(format!("x86_64={}", res.exit_code));
+            }
+        }
+        if let Ok(pe) = &arm_pe {
+            if let Ok(v) = arm64_emu::execute_windows_arm64_pe(pe, 200_000) {
+                emu_notes.push(format!("windows-arm64={v}"));
+            }
+        }
+        if let Ok(raw) = &x86_raw {
+            if let Ok(v) = x86_64_emu::execute_freestanding_x86_64(raw, 200_000) {
+                emu_notes.push(format!("freestanding-x86_64={v}"));
             }
         }
         if let Ok(raw) = &rv_raw {
@@ -629,6 +654,10 @@ mod tests {
         assert!(
             out.contains("Linux ARM64 ELF64"),
             "missing native tab: {out}"
+        );
+        assert!(
+            out.contains("windows-arm64=42") && out.contains("freestanding-x86_64=42"),
+            "got {out}"
         );
         assert!(out.contains("WebGPU WGSL 1.0"), "missing gpu tab: {out}");
         assert!(

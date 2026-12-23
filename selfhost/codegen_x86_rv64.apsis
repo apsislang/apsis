@@ -1,12 +1,14 @@
 // Stage-2 Self-Hosted AMD64 (`x86_64` + SSE2) & RISC-V 64 (`RV64IMFD`) Backends & Linkers
 // (`selfhost/codegen_x86_rv64.apsis`)
 //
-// Targets 5..9 (5 of 23):
+// Targets 5..9 and 23..24 (7 of 25):
 //   5: `linux-x86_64`         — Static AMD64 ELF64 (`EM_X86_64 = 62`, `_start` + Linux syscalls)
 //   6: `windows-x86_64`       — Native Windows x64 PE32+ `.exe` (`MZ` + `PE\0\0` + `0x8664` + `0x020B`)
 //   7: `linux-riscv64`        — Static 64-bit RISC-V `RV64IMFD` ELF64 (`EM_RISCV = 243`, `e_flags = 0x4`)
 //   8: `freestanding-riscv64` — Bare-metal `RV64IMFD` firmware (`jal ra, main; ebreak 0x00100073`)
 //   9: `zkvm-rv64`            — Deterministic float-free `RV64IM` zkVM ELF64 (`e_flags = 0x0`, `E0433`)
+//  23: `windows-arm64`        — ARM64 PE32+ using the shared Windows image writer
+//  24: `freestanding-x86_64`  — Long-mode payload with an aligned stack and HLT loop
 
 import codegen_arm64
 
@@ -118,7 +120,7 @@ fn x64_emit_print_i64_helper(inout code: ~Arena) {
     out_push_u8(inout code, 0xC3) // ret
 }
 
-fn compile_ir_to_x86_64(inout ctx: ~Arena, inout src: ~Arena, is_pe: i64, inout code: ~Arena) -> i64 {
+fn compile_ir_to_x86_64(inout ctx: ~Arena, inout src: ~Arena, target_id: i64, inout code: ~Arena) -> i64 {
     arena_reset(inout code)
     mut rodata := arena_new(32768); defer arena_free(take rodata)
     mut fn_hashes := arena_new(1024); defer arena_free(take fn_hashes)
@@ -129,21 +131,20 @@ fn compile_ir_to_x86_64(inout ctx: ~Arena, inout src: ~Arena, is_pe: i64, inout 
     mut ro_targets := arena_new(8192); defer arena_free(take ro_targets)
 
     // Entry stub at offset 0
-    if is_pe == 1 {
-        // Windows x64 entry: `sub rsp, 40; call main; add rsp, 40; ret`
+    if target_id == TARGET_WINDOWS_X86_64 {
         out_push_u8(inout code, 0x48); out_push_u8(inout code, 0x83); out_push_u8(inout code, 0xEC); out_push_u8(inout code, 40)
-        out_push_u8(inout code, 0xE8)
-        arena_push(inout call_disp_offs, arena_len(code))
-        arena_push(inout call_targets, H_MAIN)
-        out_push_u32_le(inout code, 0)
+    }
+    out_push_u8(inout code, 0xE8) // call main
+    arena_push(inout call_disp_offs, arena_len(code))
+    arena_push(inout call_targets, H_MAIN)
+    out_push_u32_le(inout code, 0)
+    if target_id == TARGET_WINDOWS_X86_64 {
         out_push_u8(inout code, 0x48); out_push_u8(inout code, 0x83); out_push_u8(inout code, 0xC4); out_push_u8(inout code, 40)
         out_push_u8(inout code, 0xC3)
+    } else if target_id == TARGET_FREESTANDING_X86_64 {
+        out_push_u8(inout code, 0xF4) // hlt
+        out_push_u8(inout code, 0xEB); out_push_u8(inout code, 0xFD) // jmp back to hlt
     } else {
-        // Linux x86_64 `_start`: `call main; mov rdi, rax; mov eax, 60; syscall`
-        out_push_u8(inout code, 0xE8)
-        arena_push(inout call_disp_offs, arena_len(code))
-        arena_push(inout call_targets, H_MAIN)
-        out_push_u32_le(inout code, 0)
         out_push_u8(inout code, 0x48); out_push_u8(inout code, 0x89); out_push_u8(inout code, 0xC7)
         out_push_u8(inout code, 0xB8); out_push_u32_le(inout code, 60)
         out_push_u8(inout code, 0x0F); out_push_u8(inout code, 0x05)
@@ -161,7 +162,7 @@ fn compile_ir_to_x86_64(inout ctx: ~Arena, inout src: ~Arena, is_pe: i64, inout 
         }
         so += 1
     }
-    if has_print_i64 == 1 && is_pe == 0 {
+    if has_print_i64 == 1 && target_id == TARGET_LINUX_X86_64 {
         arena_push(inout fn_hashes, H_PRINT_I64_HELPER)
         arena_push(inout fn_offs, arena_len(code))
         x64_emit_print_i64_helper(inout code)
@@ -470,14 +471,14 @@ fn compile_ir_to_x86_64(inout ctx: ~Arena, inout src: ~Arena, is_pe: i64, inout 
                         out_push_u8(inout code, 0x48); out_push_u8(inout code, 0x39); out_push_u8(inout code, 0xD0) // cmp rax, rdx
                         out_push_u8(inout code, 0x48); out_push_u8(inout code, 0x0F); out_push_u8(inout code, 0x4F); out_push_u8(inout code, 0xC2) // cmovg rax, rdx
                         x64_emit_store_rbp(inout code, 0, v_disp)
-                    } else if ch == H_PRINT_I64 && acnt == 1 && is_pe == 0 {
+                    } else if ch == H_PRINT_I64 && acnt == 1 && target_id == TARGET_LINUX_X86_64 {
                         a0 := ir_extra_get(inout ctx, oa + 1)
                         x64_emit_load_rbp(inout code, 7, -((1 + num_slots + (a0 - op_start)) * 8))
                         out_push_u8(inout code, 0xE8)
                         arena_push(inout call_disp_offs, arena_len(code))
                         arena_push(inout call_targets, H_PRINT_I64_HELPER)
                         out_push_u32_le(inout code, 0)
-                    } else if ch == H_PRINT_STR && acnt == 1 && is_pe == 0 {
+                    } else if ch == H_PRINT_STR && acnt == 1 && target_id == TARGET_LINUX_X86_64 {
                         a0 := ir_extra_get(inout ctx, oa + 1)
                         x64_emit_load_rbp(inout code, 6, -((1 + num_slots + (a0 - op_start)) * 8)) // rsi = str
                         x64_emit_mov_imm64(inout code, 2, 0) // rdx = len = 0
@@ -592,7 +593,7 @@ fn compile_ir_to_x86_64(inout ctx: ~Arena, inout src: ~Arena, is_pe: i64, inout 
 
 fn emit_linux_x86_64_elf_out(inout ctx: ~Arena, inout src: ~Arena, inout out: ~Arena) -> i64 {
     mut text := arena_new(262144); defer arena_free(take text)
-    tlen := compile_ir_to_x86_64(inout ctx, inout src, 0, inout text)
+    tlen := compile_ir_to_x86_64(inout ctx, inout src, TARGET_LINUX_X86_64, inout text)
     if tlen < 0 || arena_get(ctx, CTX_DIAG_CODE) != 0 { return -1 }
 
     total_sz := 120 + tlen
@@ -635,9 +636,61 @@ fn emit_linux_x86_64_elf_out(inout ctx: ~Arena, inout src: ~Arena, inout out: ~A
 
 fn emit_windows_x86_64_pe_out(inout ctx: ~Arena, inout src: ~Arena, inout out: ~Arena) -> i64 {
     mut text := arena_new(262144); defer arena_free(take text)
-    tlen := compile_ir_to_x86_64(inout ctx, inout src, 1, inout text)
+    tlen := compile_ir_to_x86_64(inout ctx, inout src, TARGET_WINDOWS_X86_64, inout text)
     if tlen < 0 || arena_get(ctx, CTX_DIAG_CODE) != 0 { return -1 }
 
+    return emit_pe32_image(inout text, 0x8664, inout out)
+}
+
+// Neither standalone entrypoint has an OS I/O runtime.
+fn standalone_entry_ok(inout ctx: ~Arena) -> i64 {
+    fi := find_ir_fn(inout ctx, H_MAIN)
+    if fi < 0 { return 0 }
+    if (arena_get(ctx, BASE_IR_FN + fi * 8 + 3) >> 16) != 0 { return 0 }
+    mut op: i64 = 0
+    while op < arena_get(ctx, CTX_IR_OP_CNT) {
+        if ir_op_code(inout ctx, op) == OP_CALL {
+            ch := ir_extra_get(inout ctx, ir_op_a(inout ctx, op))
+            if ch == H_PRINT_I64 || ch == H_PRINT_STR || ch == H_CLI_ARGC || ch == H_CLI_ARG_ARENA_U8
+                || ch == H_FS_EXISTS || ch == H_FS_WRITE_STR || ch == H_FS_READ_BYTE || ch == H_FS_READ_LEN
+                || ch == H_FS_READ_ARENA_U8 || ch == H_FS_WRITE_ARENA_U32 || ch == H_FS_WRITE_ARENA_U8
+                || ch == H_FS_READ_PATH_ARENA_U8 || ch == H_FS_WRITE_PATH_ARENA_U8 {
+                return 0
+            }
+        }
+        op += 1
+    }
+    return 1
+}
+
+fn emit_windows_arm64_pe_out(inout ctx: ~Arena, inout src: ~Arena, inout out: ~Arena) -> i64 {
+    mut words := arena_new(65536); defer arena_free(take words)
+    mut rodata := arena_new(16384); defer arena_free(take rodata)
+    mut patches := arena_new(16); defer arena_free(take patches)
+    main_w := compile_ir_to_arm64(inout ctx, inout src, 0, inout words, inout rodata, inout patches)
+    if main_w < 0 || arena_get(ctx, CTX_DIAG_CODE) != 0 { return -1 }
+
+    mut text := arena_new(294912); defer arena_free(take text)
+    out_push_u32_le(inout text, 0xD100C3FF) // sub sp, sp, #48
+    out_push_u32_le(inout text, 0xA9007BFD) // stp x29, x30, [sp]
+    out_push_u32_le(inout text, 0x910003FD) // mov x29, sp
+    out_push_u32_le(inout text, 0x6D0127E8) // stp d8, d9, [sp, #16]
+    out_push_u32_le(inout text, 0x6D022FEA) // stp d10, d11, [sp, #32]
+    out_push_u32_le(inout text, a64_bl(6 + main_w))
+    out_push_u32_le(inout text, 0x6D4127E8) // ldp d8, d9, [sp, #16]
+    out_push_u32_le(inout text, 0x6D422FEA) // ldp d10, d11, [sp, #32]
+    out_push_u32_le(inout text, 0xA9407BFD) // ldp x29, x30, [sp]
+    out_push_u32_le(inout text, 0x9100C3FF) // add sp, sp, #48
+    out_push_u32_le(inout text, 0xD65F03C0) // ret
+    mut wi: i64 = 0
+    while wi < arena_len(words) { out_push_u32_le(inout text, arena_get(words, wi)); wi += 1 }
+    mut ri: i64 = 0
+    while ri < arena_len(rodata) { out_push_u8(inout text, arena_get(rodata, ri)); ri += 1 }
+    return emit_pe32_image(inout text, 0xAA64, inout out)
+}
+
+fn emit_pe32_image(inout text: ~Arena, machine: i64, inout out: ~Arena) -> i64 {
+    tlen := arena_len(text)
     file_align: i64 = 0x200
     sect_align: i64 = 0x1000
     mut raw_code_sz := ((tlen + file_align - 1) / file_align) * file_align
@@ -656,7 +709,7 @@ fn emit_windows_x86_64_pe_out(inout ctx: ~Arena, inout src: ~Arena, inout out: ~
     // 2. PE\0\0 + COFF File Header at 0x80 (24 bytes)
     arena_set(inout out, 0x80, 80) // 'P'
     arena_set(inout out, 0x81, 69) // 'E'
-    out_patch_u32_le(inout out, 0x84, 0x00018664) // Machine=0x8664, NumberOfSections=1
+    out_patch_u32_le(inout out, 0x84, 0x10000 | machine) // NumberOfSections=1
     out_patch_u32_le(inout out, 0x94, 0x002200F0) // SizeOfOptionalHeader=240 (0xF0), Characteristics=0x0022
 
     // 3. PE32+ Optional Header at 0x98 (240 bytes)
@@ -674,8 +727,14 @@ fn emit_windows_x86_64_pe_out(inout ctx: ~Arena, inout src: ~Arena, inout out: ~
     out_patch_u32_le(inout out, opt + 56, image_sz)
     out_patch_u32_le(inout out, opt + 60, file_align) // SizeOfHeaders = 0x200
     arena_set(inout out, opt + 68, 3)                 // Subsystem = WINDOWS_CUI (3)
+    if machine == 0xAA64 {
+        arena_set(inout out, opt + 70, 0x60) // DYNAMIC_BASE, HIGH_ENTROPY_VA
+        arena_set(inout out, opt + 71, 1)    // NX_COMPAT
+    }
     out_patch_u32_le(inout out, opt + 72, 0x00100000) // SizeOfStackReserve = 1 MB
-    out_patch_u32_le(inout out, opt + 80, 0x1000)     // SizeOfStackCommit
+    mut commit: i64 = 0x1000
+    if machine == 0xAA64 { commit = 0x00100000 } // ARM64 frames can skip the guard page
+    out_patch_u32_le(inout out, opt + 80, commit)     // SizeOfStackCommit
     out_patch_u32_le(inout out, opt + 88, 0x00100000) // SizeOfHeapReserve
     out_patch_u32_le(inout out, opt + 96, 0x1000)     // SizeOfHeapCommit
     out_patch_u32_le(inout out, opt + 108, 16)        // NumberOfRvaAndSizes = 16

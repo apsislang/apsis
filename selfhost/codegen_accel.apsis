@@ -1,7 +1,7 @@
 // Stage-2 Self-Hosted GPU (`ptx`, `metal`, `spirv`, `wgsl`), Quantum (`qasm3`, `qir`),
 // and Zero-Knowledge (`r1cs`) Backends (`selfhost/codegen_accel.apsis`)
 //
-// Targets 16..22 (7 of 23 — completing all 23 sovereign Apsis targets!):
+// Targets 16..22 (7 of 25):
 //  16: `ptx`   — NVIDIA PTX 8.0 (`sm_90`, 64-bit `.entry` kernels & `.func` helpers)
 //  17: `metal` — Apple Metal Shading Language (`kernel void` + `[[buffer(i)]]` + `inline` helpers)
 //  18: `spirv` — Binary Vulkan 1.3 SPIR-V 1.6 (`0x07230203`, `GLCompute` / `Linkage`)

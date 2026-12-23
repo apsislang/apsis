@@ -1,7 +1,7 @@
 // Stage-2 Self-Hosted ARMv8-A + FP64 Native Backend & Mach-O / ELF64 / Bare-Metal Linkers
 // (`selfhost/codegen_arm64.apsis`)
 //
-// Targets 0..4 (5 of 23):
+// Targets 0..4 (5 of 25):
 //   0: `macos-arm64`        — Apple Silicon 64-bit Mach-O + dyld `_write` + pure-Apsis SHA-256 `LC_CODE_SIGNATURE`
 //   1: `ios-arm64`          — Apple iOS 64-bit ARM64 Mach-O (`PLATFORM_IOS = 2`) + SHA-256 `LC_CODE_SIGNATURE`
 //   2: `android-arm64`      — Static 64-bit Android ARM64 ELF64 (`EM_AARCH64 = 183`)
@@ -33,6 +33,8 @@ const TARGET_WEBGPU_WGSL: i64 = 19
 const TARGET_OPENQASM3: i64 = 20
 const TARGET_QIR: i64 = 21
 const TARGET_ZK_R1CS: i64 = 22
+const TARGET_WINDOWS_ARM64: i64 = 23
+const TARGET_FREESTANDING_X86_64: i64 = 24
 
 const H_STR_LEN: i64 = 1350385812301090132
 const H_STR_BYTE_AT: i64 = 574694469774114349

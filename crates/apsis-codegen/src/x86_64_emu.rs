@@ -32,6 +32,7 @@ struct Cpu {
     open_fds: BTreeMap<u64, std::fs::File>,
     next_fd: u64,
     exited: Option<i64>,
+    bare_metal: bool,
 }
 
 impl Cpu {
@@ -54,6 +55,7 @@ impl Cpu {
             open_fds: BTreeMap::new(),
             next_fd: 3,
             exited: None,
+            bare_metal: false,
         }
     }
 
@@ -321,6 +323,7 @@ impl Cpu {
                 self.regs[4] = self.regs[5];
                 self.regs[5] = self.pop64()?;
             }
+            0xF4 if self.bare_metal => self.exited = Some(self.regs[0] as i64), // hlt
             0xC3 => {
                 // ret
                 let ret = self.pop64()?;
@@ -611,7 +614,7 @@ impl Cpu {
             0x0F => {
                 let op2 = self.fetch_u8()?;
                 match op2 {
-                    0x05 => {
+                    0x05 if !self.bare_metal => {
                         // Linux x86_64 syscall (rax=nr, rdi=a0, rsi=a1, rdx=a2)
                         match self.regs[0] {
                             0 => {
@@ -844,33 +847,15 @@ pub fn run_linux_x86_64_elf(elf: &[u8], max_steps: usize) -> Result<X86RunResult
 
 /// Loads and executes a `windows-x86_64` PE32+ `.exe` emitted by Apsis.
 pub fn run_windows_x86_64_pe(pe: &[u8], max_steps: usize) -> Result<X86RunResult, String> {
-    if pe.len() < 0x200 || &pe[0..2] != b"MZ" {
-        return Err("invalid PE32+ DOS header".into());
-    }
-    let pe_off = u32::from_le_bytes(pe[0x3C..0x40].try_into().unwrap()) as usize;
-    if pe_off + 24 + 240 + 40 > pe.len() || &pe[pe_off..pe_off + 4] != b"PE\0\0" {
-        return Err("invalid PE signature".into());
-    }
-    let machine = u16::from_le_bytes([pe[pe_off + 4], pe[pe_off + 5]]);
-    if machine != 0x8664 {
-        return Err(format!("expected AMD64 (0x8664), got 0x{machine:04X}"));
-    }
-    let opt = pe_off + 24;
-    let magic = u16::from_le_bytes([pe[opt], pe[opt + 1]]);
-    if magic != 0x020B {
-        return Err(format!("expected PE32+ magic (0x020B), got 0x{magic:04X}"));
-    }
-    let entry_rva = u32::from_le_bytes(pe[opt + 16..opt + 20].try_into().unwrap()) as u64;
-    let image_base = u64::from_le_bytes(pe[opt + 24..opt + 32].try_into().unwrap());
-    let sect = opt + 240;
-    let virt_addr = u32::from_le_bytes(pe[sect + 12..sect + 16].try_into().unwrap()) as u64;
-    let raw_size = u32::from_le_bytes(pe[sect + 16..sect + 20].try_into().unwrap()) as usize;
-    let raw_ptr = u32::from_le_bytes(pe[sect + 20..sect + 24].try_into().unwrap()) as usize;
-    if raw_ptr + raw_size > pe.len() {
-        return Err("PE32+ .text section out of bounds".into());
-    }
-    let code = pe[raw_ptr..raw_ptr + raw_size].to_vec();
-    let mut cpu = Cpu::new(image_base + virt_addr, code, image_base + entry_rva);
+    let (code, base, entry) = crate::pe::load(pe, crate::pe::AMD64)?;
+    let mut cpu = Cpu::new(base, code.to_vec(), base + entry as u64);
     cpu.push64(RET_SENTINEL)?;
     cpu.run(max_steps)
+}
+
+/// Start in long mode with an aligned stack. HLT leaves the result in RAX.
+pub fn execute_freestanding_x86_64(image: &[u8], max_steps: usize) -> Result<i64, String> {
+    let mut cpu = Cpu::new(0, image.to_vec(), 0);
+    cpu.bare_metal = true;
+    cpu.run(max_steps).map(|r| r.exit_code)
 }

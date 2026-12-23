@@ -5,7 +5,7 @@ description: Write, format, test, and cross-compile programs in the Apsis system
 
 # Apsis Language Authoring Skill (`apsis-lang`)
 
-Apsis (`.apsis`) is a zero-GC, zero-LLVM systems, smart-contract, and intelligence language combining Mutable Value Semantics (no `'a` lifetimes), substructural linear types (`~T`, including `std.chain` `~Lamports`), compile-time SI units & 3D coordinate frames, algebraic capability effects (`with !IO`), and 23 direct compilation targets (including `solana-sbpf`, `ebpf`, `evm`, `zkvm-rv64`, and `wasm-contract`).
+Apsis (`.apsis`) is a zero-GC, zero-LLVM systems, smart-contract, and intelligence language combining Mutable Value Semantics (no `'a` lifetimes), substructural linear types (`~T`, including `std.chain` `~Lamports`), compile-time SI units & 3D coordinate frames, algebraic capability effects (`with !IO`), and 25 direct compilation targets (including `solana-sbpf`, `ebpf`, `evm`, `zkvm-rv64`, and `wasm-contract`).
 
 ## 1. Core Syntax & Ownership (`let`, `inout`, `take`)
 

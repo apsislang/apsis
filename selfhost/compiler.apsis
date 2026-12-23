@@ -1,5 +1,5 @@
 // Stage-2 Self-Hosted `apsisc` Full Compiler, Tier-1 Unifier, `omega`/`cc`/`grind` Prover,
-// Multi-File Module Loader, and 23-Target Zero-LLVM Code Generator (`selfhost/compiler.apsis`)
+// Multi-File Module Loader, and 25-Target Zero-LLVM Code Generator (`selfhost/compiler.apsis`)
 //
 // Pipeline (100% Pure `.apsis` — zero external C/Rust/LLVM/linker dependencies):
 //   1. Comment- & string-aware topological multi-file `.apsis` `import` resolver (`!FS`)
@@ -9,7 +9,7 @@
 //   5. `selfhost/smt.apsis`                — Weighted-DBM `omega` + `cc` + `grind` + `ghost calc` AoRTE prover
 //   6. `selfhost/ir.apsis`                 — 16-byte `ApsisIR` lowerer + FIPS 180-4 SHA-256 + FIPS 202 Keccak/SHA-3
 //   7. `selfhost/codegen_arm64.apsis`      — Targets 0..4 (`macos-arm64`, `ios-arm64`, `android-arm64`, `linux-arm64`, `freestanding-arm64`)
-//   8. `selfhost/codegen_x86_rv64.apsis`   — Targets 5..9 (`linux-x86_64`, `windows-x86_64`, `linux-riscv64`, `freestanding-riscv64`, `zkvm-rv64`)
+//   8. `selfhost/codegen_x86_rv64.apsis`   — Targets 5..9, 23..24 (`windows-arm64`, `freestanding-x86_64`, `linux-x86_64`, `windows-x86_64`, `linux-riscv64`, `freestanding-riscv64`, `zkvm-rv64`)
 //   9. `selfhost/codegen_wasm_chain.apsis` — Targets 10..15 (`wasm32`, `wasip1`, `wasm-contract`, `solana-sbpf`, `ebpf`, `evm`)
 //  10. `selfhost/codegen_accel.apsis`      — Targets 16..22 (`ptx`, `metal`, `spirv`, `wgsl`, `qasm3`, `qir`, `r1cs`)
 //  11. `selfhost/runtime.apsis`            — Stage-3 CSI-2/VLP-16 DMA rings, RoCEv2/IB RDMA collectives & `apsisd` RCU/conformal drift
@@ -57,6 +57,12 @@ fn parse_target_name_arena(inout arg: ~Arena) -> i64 {
     }
     if arena_eq_str(inout arg, "linux-x86_64") || arena_eq_str(inout arg, "x86_64-unknown-linux") || arena_eq_str(inout arg, "elf-x86_64") {
         return TARGET_LINUX_X86_64
+    }
+    if arena_eq_str(inout arg, "windows-arm64") || arena_eq_str(inout arg, "aarch64-pc-windows") || arena_eq_str(inout arg, "aarch64-pc-windows-msvc") || arena_eq_str(inout arg, "win-arm64") {
+        return TARGET_WINDOWS_ARM64
+    }
+    if arena_eq_str(inout arg, "freestanding-x86_64") || arena_eq_str(inout arg, "x86_64-none") || arena_eq_str(inout arg, "x86_64-unknown-none") {
+        return TARGET_FREESTANDING_X86_64
     }
     if arena_eq_str(inout arg, "windows-x86_64") || arena_eq_str(inout arg, "x86_64-pc-windows") || arena_eq_str(inout arg, "win64") || arena_eq_str(inout arg, "pe") {
         return TARGET_WINDOWS_X86_64
@@ -340,7 +346,7 @@ fn update_ir_cycle_flag(inout ctx: ~Arena) {
     }
 }
 
-// --- Full Verification & 23-Target Compilation Pipeline ---
+// --- Full Verification & 25-Target Compilation Pipeline ---
 
 fn verify_source_into_ctx(inout ctx: ~Arena, inout src: ~Arena, inout toks: ~Arena) -> i64 {
     tok_cnt := lex_tokens(inout src, inout toks)
@@ -387,6 +393,13 @@ fn emit_target_artifact(inout ctx: ~Arena, inout src: ~Arena, target_id: i64, in
     }
     if target_id == TARGET_LINUX_X86_64 {
         return emit_linux_x86_64_elf_out(inout ctx, inout src, inout out)
+    }
+    if target_id == TARGET_WINDOWS_ARM64 || target_id == TARGET_FREESTANDING_X86_64 {
+        if standalone_entry_ok(inout ctx) == 0 { return -1 }
+        if target_id == TARGET_WINDOWS_ARM64 {
+            return emit_windows_arm64_pe_out(inout ctx, inout src, inout out)
+        }
+        return compile_ir_to_x86_64(inout ctx, inout src, target_id, inout out)
     }
     if target_id == TARGET_WINDOWS_X86_64 {
         return emit_windows_x86_64_pe_out(inout ctx, inout src, inout out)

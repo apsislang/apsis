@@ -9,7 +9,6 @@ use std::io::{self, Write};
 use std::path::Path;
 use std::time::Instant;
 
-use apsis_codegen::{emit_target_binary, Target};
 use apsis_core::{check_file, check_source, docgen, parse_source, repair::repair_source};
 use apsis_ir::{lower_module, Timeline, Val, Vm};
 
@@ -107,14 +106,14 @@ fn handle_request(msg: &str, repair_root: Option<&Path>) -> Option<String> {
 fn tools_schema_json() -> &'static str {
     concat!(
         r#"{"name":"apsis_check","description":"Statically verify Apsis (.apsis) source code or a file path in <5ms (MVS, linear ~T conservation, SI units, 3D Pose frames, @total + omega/grind/cc contracts, typed holes E0523, proof holes E0518) and return structured JSON diagnostics with actionable fix hints.","inputSchema":{"type":"object","properties":{"source":{"type":"string","description":"Inline .apsis source code to verify"},"path":{"type":"string","description":"Path to a .apsis file on disk (used if source is omitted)"}}}},"#,
-        r#"{"name":"apsis_run","description":"Verify, compile (O3 ApsisIR), and execute main() in Apsis source code or a file path. Pass target='all' to prove bit-exact execution across all 9 VMs (ApsisVM, x86_64, Win64, ARM64, RV64, Solana sBPF, Linux eBPF, Ethereum EVM, zkVM-RV64).","inputSchema":{"type":"object","properties":{"source":{"type":"string","description":"Inline .apsis source code with fn main()"},"path":{"type":"string","description":"Path to a .apsis file on disk"},"target":{"type":"string","description":"Execution target: 'vm' (default) or 'all' (9-target cross-ISA/sBPF/eBPF/EVM verification)"}}}},"#,
+        r#"{"name":"apsis_run","description":"Verify, compile (O3 ApsisIR), and execute main() in Apsis source code or a file path. Pass target='all' to prove bit-exact execution across up to 11 targets (ApsisVM, Linux x86_64, Windows x86_64/ARM64, bare-metal x86_64/ARM64/RV64, Solana sBPF, Linux eBPF, Ethereum EVM, zkVM-RV64).","inputSchema":{"type":"object","properties":{"source":{"type":"string","description":"Inline .apsis source code with fn main()"},"path":{"type":"string","description":"Path to a .apsis file on disk"},"target":{"type":"string","description":"Execution target: 'vm' (default), 'windows-arm64', 'freestanding-x86_64' or 'all' (11-target cross-ISA/sBPF/eBPF/EVM verification)"}}}},"#,
         r#"{"name":"apsis_test","description":"Verify and execute all @test functions in Apsis source code or a file/directory path, returning structured JSON test results.","inputSchema":{"type":"object","properties":{"source":{"type":"string","description":"Inline .apsis source containing @test functions"},"path":{"type":"string","description":"Path to a .apsis file"}}}}, "#,
         r#"{"name":"apsis_repair","description":"Self-heal failing .apsis code: auto-inserts missing `import std.<mod>` declarations (E0215), missing `inout`/`take` call-site modifiers (E0305/E0303), and `clamp_i64`/`clamp_f64` postcondition bounds (E0501/@synthesize), then re-verifies.","inputSchema":{"type":"object","properties":{"source":{"type":"string","description":"Inline .apsis source to repair"},"path":{"type":"string","description":"Path to a .apsis file to repair"},"apply":{"type":"boolean","description":"Requires apsis mcp --allow-repair. Provide only path, an existing .apsis file under the server working directory."}}}}, "#,
         r#"{"name":"apsis_search_std","description":"Fuzzy-search all 37 embedded Apsis `std.*` modules (functions, types, linear tokens, generational handles, SWAR NDJSON, embedded live-query DB, SI units, enterprise/EFT/aviation/ATC/rail/medical/launch safety contracts) by keyword so you never guess stdlib names.","inputSchema":{"type":"object","properties":{"query":{"type":"string","description":"Keyword or symbol name (e.g. 'swar', 'gen_pool', 'db_live', 'lamports', 'iban', 'fencing', 'tcas', 'etcs', 'radiation')"},"limit":{"type":"integer","description":"Max results to return (default 20)"}},"required":["query"]}},"#,
         r#"{"name":"apsis_prove","description":"Run the sound deductive verifier (`apsis prove`) with kernel-checked `.apc` proof certificates, exact machine-width overflow/AoRTE checks, `@idempotent` retry verification, `@lemma`/`calc` chains, content-addressed `ca:...` hashes, and safety certification compliance.","inputSchema":{"type":"object","properties":{"source":{"type":"string","description":"Inline .apsis source code to prove"},"path":{"type":"string","description":"Path to a .apsis file on disk"},"strict":{"type":"boolean","description":"Require every function to be 100% proved (default false)"}}}},"#,
         r#"{"name":"apsis_model","description":"Exhaustively model-check concurrent in-flight retries, multi-phase actor interleavings, and `@fault` events (e.g. Service B retrying a payment or lease expiring while Attempt #1 is still running), returning shortest counterexample schedule traces.","inputSchema":{"type":"object","properties":{"source":{"type":"string","description":"Inline .apsis protocol source code"},"path":{"type":"string","description":"Path to a .apsis file"},"actors":{"type":"integer","description":"Concurrent callers / retry attempts (default 2)"},"faults":{"type":"integer","description":"Max async @fault events (default 2)"}}}},"#,
         r#"{"name":"apsis_impact","description":"Analyze cross-service PR blast radius, Liskov `requires`/`ensures` contract subtyping, wire/enum rolling-deploy version skew (`v1 <-> v2`), and safe rollout waves across multi-service directories or files.","inputSchema":{"type":"object","properties":{"base":{"type":"string","description":"Base file or directory path (v1)"},"head":{"type":"string","description":"Head file or directory path (v2)"},"fleet":{"type":"string","description":"Optional directory of untouched sibling services"}} ,"required":["base","head"]}},"#,
-        r#"{"name":"apsis_context","description":"Return a token-dense Apsis language, syntax, MVS/linearity, formal contract, 23-target, and 37-stdlib cheat-sheet tailored for coding agents.","inputSchema":{"type":"object","properties":{"include_std":{"type":"boolean","description":"Include all std.* module summaries (default true)"}}}}"#
+        r#"{"name":"apsis_context","description":"Return a token-dense Apsis language, syntax, MVS/linearity, formal contract, 25-target, and 37-stdlib cheat-sheet tailored for coding agents.","inputSchema":{"type":"object","properties":{"include_std":{"type":"boolean","description":"Include all std.* module summaries (default true)"}}}}"#
     )
 }
 
@@ -537,6 +536,17 @@ pub fn eval_run_source_json(
         }
     };
     let ir = lower_module(&ast);
+    if let Some(t) = super::StandaloneTarget::parse(target) {
+        return match t.run(&ir, 2_000_000) {
+            Ok(code) => (true, format!(
+                "{{\"ok\":true,\"file\":\"{}\",\"target\":\"{}\",\"result\":\"{code}\",\"stdout\":\"\",\"contracts\":{},\"elapsed_ms\":{:.2}}}",
+                json_esc(label), t.name, summary.contracts_verified, t0.elapsed().as_secs_f64() * 1000.0
+            )),
+            Err(e) => (false, format!(
+                "{{\"ok\":false,\"target\":\"{}\",\"error\":\"{}\"}}", t.name, json_esc(&e)
+            )),
+        };
+    }
     let mut vm = Vm::new(&ir, Timeline::new_live());
     let (val, _) = match vm.call_fn("main", Vec::new()) {
         Ok(v) => v,
@@ -566,65 +576,7 @@ pub fn eval_run_source_json(
             );
         };
         let mut target_entries = vec![format!("{{\"target\":\"vm\",\"result\":{vm_code}}}")];
-        let mut checks: Vec<(&str, Result<i64, String>)> = vec![
-            (
-                "linux-x86_64",
-                emit_target_binary(&ir, Target::LinuxX86_64).and_then(|b| {
-                    apsis_codegen::x86_64_emu::run_linux_x86_64_elf(&b, 2_000_000)
-                        .map(|r| r.exit_code)
-                }),
-            ),
-            (
-                "windows-x86_64",
-                emit_target_binary(&ir, Target::WindowsX86_64).and_then(|b| {
-                    apsis_codegen::x86_64_emu::run_windows_x86_64_pe(&b, 2_000_000)
-                        .map(|r| r.exit_code)
-                }),
-            ),
-            (
-                "freestanding-arm64",
-                emit_target_binary(&ir, Target::FreestandingArm64).and_then(|b| {
-                    apsis_codegen::arm64_emu::execute_freestanding_arm64(&b, 2_000_000)
-                }),
-            ),
-            (
-                "freestanding-riscv64",
-                emit_target_binary(&ir, Target::FreestandingRiscv64).and_then(|b| {
-                    let mut cpu = apsis_codegen::rv64_emu::Rv64Emu::new(&b, 256 * 1024);
-                    cpu.run(2_000_000)
-                }),
-            ),
-        ];
-        if apsis_codegen::bpf::validate_no_floats(&ir, "on-chain").is_ok() {
-            checks.push((
-                "solana-sbpf",
-                emit_target_binary(&ir, Target::SolanaSbpf).and_then(|b| {
-                    apsis_codegen::bpf::execute_solana_sbpf_elf(&b, &[], 1_400_000)
-                        .map(|r| r.return_code)
-                }),
-            ));
-            if let Ok(eb) = emit_target_binary(&ir, Target::LinuxEbpf) {
-                checks.push((
-                    "linux-ebpf",
-                    apsis_codegen::bpf::execute_linux_ebpf_obj(&eb, &[], 1_000_000)
-                        .map(|r| r.return_code),
-                ));
-            }
-            checks.push((
-                "evm",
-                emit_target_binary(&ir, Target::Evm).and_then(|b| {
-                    apsis_codegen::evm::execute_evm_bytecode(&b, &[], 10_000_000)
-                        .map(|r| r.return_code)
-                }),
-            ));
-            checks.push((
-                "zkvm-rv64",
-                emit_target_binary(&ir, Target::ZkvmRiscv64).and_then(|b| {
-                    let mut cpu = apsis_codegen::rv64_emu::Rv64Emu::from_elf(&b, 256 * 1024)?;
-                    cpu.run(2_000_000)
-                }),
-            ));
-        }
+        let checks = super::run_differential_targets(&ir);
         for (tname, res) in checks {
             match res {
                 Ok(c) if c == vm_code => {
@@ -971,7 +923,7 @@ mod tests {
             .expect("list response");
         assert!(list.contains("apsis_check") && list.contains("apsis_search_std"));
 
-        // Run Rust-style agent code with implicit tail return over MCP `apsis_run` across all 9 targets!
+        // Run Rust-style agent code with implicit tail return over MCP `apsis_run` across all 11 targets!
         let run_resp = handle_mcp_request(
             r#"{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"apsis_run","arguments":{"source":"pub fn double(x: i64) -> i64 { x * 2 }\npub fn main() -> i64 { let a = 21; double(a) }","target":"all"}}}"#,
         )
@@ -979,6 +931,8 @@ mod tests {
         assert!(
             run_resp.contains("\\\"ok\\\":true")
                 && run_resp.contains("\\\"result\\\":\\\"42\\\"")
+                && run_resp.contains("windows-arm64")
+                && run_resp.contains("freestanding-x86_64")
                 && run_resp.contains("solana-sbpf")
                 && run_resp.contains("evm"),
             "unexpected run_resp: {run_resp}"

@@ -7,6 +7,7 @@ pub mod elf;
 pub mod evm;
 pub mod gpu;
 pub mod macho;
+mod pe;
 pub mod qasm;
 pub mod qir;
 pub mod r1cs;
@@ -28,8 +29,10 @@ pub enum Target {
     LinuxArm64,
     LinuxX86_64,
     WindowsX86_64,
+    WindowsArm64,
     LinuxRiscv64,
     FreestandingArm64,
+    FreestandingX86_64,
     FreestandingRiscv64,
     Wasm32,
     WasiP1,
@@ -55,6 +58,12 @@ impl Target {
             "android-arm64" | "aarch64-linux-android" | "android" => Some(Self::AndroidArm64),
             "linux-arm64" | "aarch64-unknown-linux" | "elf-arm64" => Some(Self::LinuxArm64),
             "linux-x86_64" | "x86_64-unknown-linux" | "elf-x86_64" => Some(Self::LinuxX86_64),
+            "windows-arm64" | "aarch64-pc-windows" | "aarch64-pc-windows-msvc" | "win-arm64" => {
+                Some(Self::WindowsArm64)
+            }
+            "freestanding-x86_64" | "x86_64-none" | "x86_64-unknown-none" => {
+                Some(Self::FreestandingX86_64)
+            }
             "windows-x86_64" | "x86_64-pc-windows" | "win64" | "pe" => Some(Self::WindowsX86_64),
             "linux-riscv64" | "riscv64-unknown-linux" | "elf-riscv64" => Some(Self::LinuxRiscv64),
             "freestanding-arm64" | "aarch64-none" => Some(Self::FreestandingArm64),
@@ -80,6 +89,8 @@ impl Target {
     pub fn host_default() -> Self {
         if cfg!(all(target_os = "macos", target_arch = "aarch64")) {
             Self::MacosArm64
+        } else if cfg!(all(target_os = "windows", target_arch = "aarch64")) {
+            Self::WindowsArm64
         } else if cfg!(all(target_os = "linux", target_arch = "aarch64")) {
             Self::LinuxArm64
         } else if cfg!(all(target_os = "linux", target_arch = "x86_64")) {
@@ -97,8 +108,8 @@ impl Target {
             | Self::LinuxArm64
             | Self::LinuxX86_64
             | Self::LinuxRiscv64 => "",
-            Self::WindowsX86_64 => "exe",
-            Self::FreestandingArm64 | Self::FreestandingRiscv64 => "bin",
+            Self::WindowsX86_64 | Self::WindowsArm64 => "exe",
+            Self::FreestandingArm64 | Self::FreestandingX86_64 | Self::FreestandingRiscv64 => "bin",
             Self::Wasm32 | Self::WasiP1 => "wasm",
             Self::NvidiaPtx => "ptx",
             Self::AppleMetal => "metal",
@@ -188,6 +199,7 @@ fn compute_fn_own_stack_bytes(f: &apsis_ir::IrFunction, target: Target) -> Resul
         | Target::IosArm64
         | Target::AndroidArm64
         | Target::LinuxArm64
+        | Target::WindowsArm64
         | Target::FreestandingArm64 => {
             let has_calls = f.ops.iter().any(|op| match op.opcode {
                 OpCode::Call => {
@@ -251,7 +263,7 @@ fn compute_fn_own_stack_bytes(f: &apsis_ir::IrFunction, target: Target) -> Resul
             let qwords = 2 + saved + (f.num_locals as usize) + spills + arr_elems + arena_qwords;
             Ok(qwords.div_ceil(2) * 16)
         }
-        Target::LinuxX86_64 | Target::WindowsX86_64 => {
+        Target::LinuxX86_64 | Target::WindowsX86_64 | Target::FreestandingX86_64 => {
             let plan = regalloc::allocate_registers(f, &[3, 12, 13, 14, 15]);
             let saved = plan.used_regs.len();
             let spills = count_spills(&plan);
@@ -359,6 +371,49 @@ pub fn compute_target_stack_usage(
     Ok(out)
 }
 
+// These entrypoints have no host runtime. Never encode Linux syscalls in their images.
+fn validate_standalone_entry(module: &IrModule, target: Target) -> Result<(), String> {
+    use apsis_ir::OpCode;
+    let main = module
+        .functions
+        .iter()
+        .find(|f| f.name == "main")
+        .ok_or("module has no `main` entrypoint")?;
+    if !main.params.is_empty() {
+        return Err(format!("{target:?} requires a parameterless `main`"));
+    }
+    for f in &module.functions {
+        for &id in f.blocks.iter().flat_map(|bb| &bb.insts) {
+            let op = f.ops[id as usize];
+            if matches!(op.opcode, OpCode::Call | OpCode::EffectCall) {
+                let name = f.calls[op.a as usize].callee.as_str();
+                if matches!(
+                    name,
+                    "print_i64"
+                        | "print_str"
+                        | "cli_argc"
+                        | "cli_arg_arena_u8"
+                        | "fs_exists"
+                        | "fs_write_str"
+                        | "fs_read_byte"
+                        | "fs_read_len"
+                        | "fs_read_arena_u8"
+                        | "fs_write_arena_u32"
+                        | "fs_write_arena_u8"
+                        | "fs_read_path_arena_u8"
+                        | "fs_write_path_arena_u8"
+                ) {
+                    return Err(format!(
+                        "{target:?} does not support host I/O (`{name}` in `{}`)",
+                        f.name
+                    ));
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
 pub fn emit_target_binary(module: &IrModule, target: Target) -> Result<Vec<u8>, String> {
     if let Some(e) = module.lowering_errors.first() {
         return Err(e.clone());
@@ -383,6 +438,17 @@ pub fn emit_target_binary(module: &IrModule, target: Target) -> Result<Vec<u8>, 
             let m = concurrency::lower_structured_concurrency(module)?;
             compute_target_stack_usage(&m, target)?;
             x86_64::emit_linux_x86_64_elf(&m)
+        }
+        Target::WindowsArm64 | Target::FreestandingX86_64 => {
+            let mut m = concurrency::lower_structured_concurrency(module)?;
+            compute_target_stack_usage(&m, target)?;
+            apsis_ir::prune_unreachable_functions(&mut m, &["main"]);
+            validate_standalone_entry(&m, target)?;
+            if target == Target::WindowsArm64 {
+                arm64::emit_windows_arm64_pe(&m)
+            } else {
+                x86_64::emit_freestanding_x86_64(&m)
+            }
         }
         Target::WindowsX86_64 => {
             let m = concurrency::lower_structured_concurrency(module)?;
@@ -450,6 +516,72 @@ mod tests {
     use super::*;
     use apsis_core::check_source;
     use apsis_ir::lower_module;
+
+    #[test]
+    fn windows_arm64_and_freestanding_x86_64_execute_standalone_code() {
+        let (ast, _) = check_source(
+            r#"
+            fn accumulate(n: i64) -> i64 {
+                mut i := 0
+                mut acc := 0.0
+                while i < n {
+                    acc += i64_to_f64(i) * 2.0
+                    i += 1
+                }
+                return f64_to_i64(acc)
+            }
+            fn main() -> i64 { return accumulate(7) }
+        "#,
+        )
+        .unwrap();
+        let ir = lower_module(&ast);
+        let win = Target::WindowsArm64;
+        let raw = Target::FreestandingX86_64;
+        for name in ["windows-arm64", "aarch64-pc-windows-msvc", "win-arm64"] {
+            assert_eq!(Target::parse(name), Some(win));
+        }
+        for name in ["freestanding-x86_64", "x86_64-none", "x86_64-unknown-none"] {
+            assert_eq!(Target::parse(name), Some(raw));
+        }
+        assert_eq!(win.default_extension(), "exe");
+        assert_eq!(raw.default_extension(), "bin");
+        let pe = emit_target_binary(&ir, win).unwrap();
+        let image = emit_target_binary(&ir, raw).unwrap();
+        assert_eq!(pe, emit_target_binary(&ir, win).unwrap());
+        assert_eq!(image, emit_target_binary(&ir, raw).unwrap());
+        assert_eq!(&pe[0x84..0x86], &0xaa64u16.to_le_bytes());
+        assert_eq!(&pe[0x98 + 68..0x98 + 70], &3u16.to_le_bytes());
+        assert!(x86_64_emu::run_windows_x86_64_pe(&pe, 10000).is_err());
+        assert_eq!(arm64_emu::execute_windows_arm64_pe(&pe, 10000).unwrap(), 42);
+        assert_eq!(image[0], 0xe8);
+        assert_eq!(&image[5..8], &[0xf4, 0xeb, 0xfd]);
+        assert_eq!(
+            x86_64_emu::execute_freestanding_x86_64(&image, 10000).unwrap(),
+            42
+        );
+        for target in [win, raw] {
+            assert!(compute_target_stack_usage(&ir, target).unwrap()["main"].0 > 0);
+        }
+    }
+
+    #[test]
+    fn standalone_targets_reject_host_io_and_missing_entry() {
+        for (src, expected) in [
+            (
+                "fn main() -> i64 with !IO { print_i64(1)\n return 0 }",
+                "print_i64",
+            ),
+            ("fn helper() -> i64 { return 42 }", "main"),
+            ("fn main(n: i64) -> i64 { return n }", "parameterless"),
+        ] {
+            let (ast, _) = check_source(src).unwrap();
+            let ir = lower_module(&ast);
+            for target in [Target::WindowsArm64, Target::FreestandingX86_64] {
+                let err = emit_target_binary(&ir, target).unwrap_err();
+                assert!(err.contains(expected), "{err}");
+            }
+        }
+    }
 
     fn compile_and_emulate_rv64(src: &str) -> Result<i64, String> {
         let (ast, _) = check_source(src).map_err(|e| format!("{e:?}"))?;
@@ -4264,7 +4396,7 @@ mod tests {
 
     #[test]
     #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
-    fn proves_stage2_stage3_selfhost_fixed_point_all_23_targets_and_prover() {
+    fn proves_stage2_stage3_selfhost_fixed_point_all_25_targets_and_prover() {
         use std::os::unix::fs::PermissionsExt;
 
         let compiler_path = workspace_root().join("selfhost/compiler.apsis");
@@ -4346,7 +4478,7 @@ mod tests {
             "Stage-2 vs Stage-3 pure-Apsis self-hosted SHA-256 fixed-point mismatch!"
         );
 
-        // 4. Drive all 23 compilation targets directly through pure-Apsis `apsisc_stage2` and execute/verify!
+        // 4. Drive all 25 compilation targets directly through pure-Apsis `apsisc_stage2` and execute/verify!
         let cpu_src = work_dir.join("cpu_rec.apsis");
         std::fs::write(
             &cpu_src,
@@ -4478,6 +4610,17 @@ fn bell() -> f64 with !QPU {
         assert_eq!(
             arm64_emu::execute_freestanding_arm64(&free_arm, 2_000_000)
                 .expect("emulate stage2 freestanding-arm64"),
+            42
+        );
+
+        let win_arm = build_with_stage2(&cpu_src, "windows-arm64");
+        assert_eq!(
+            arm64_emu::execute_windows_arm64_pe(&win_arm, 2_000_000).unwrap(),
+            42
+        );
+        let free_x86 = build_with_stage2(&cpu_src, "freestanding-x86_64");
+        assert_eq!(
+            x86_64_emu::execute_freestanding_x86_64(&free_x86, 2_000_000).unwrap(),
             42
         );
 

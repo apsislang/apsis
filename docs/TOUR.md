@@ -1,6 +1,6 @@
 # Tour of Apsis
 
-**Apsis** is a zero-dependency, memory-safe, formally verified systems programming language that compiles directly to **23 native CPU, Solana sBPF, Linux Kernel eBPF, Ethereum EVM, PolkaVM/zkVM, GPU, WebAssembly, Quantum, and Zero-Knowledge targets** — with no LLVM, no C toolchain, and zero external crate dependencies, backed by dual independent `.apc` proof-certificate kernels.
+**Apsis** is a zero-dependency, memory-safe, formally verified systems programming language that compiles directly to **25 native CPU, Solana sBPF, Linux Kernel eBPF, Ethereum EVM, PolkaVM/zkVM, GPU, WebAssembly, Quantum, and Zero-Knowledge targets** — with no LLVM, no C toolchain, and zero external crate dependencies, backed by dual independent `.apc` proof-certificate kernels.
 
 ---
 
@@ -13,8 +13,12 @@ apsis check examples/44_named_args_defaults_bitnot.apsis
 # Execute natively on your host CPU (Mach-O ARM64 / ELF x86_64 / PE x86_64)
 apsis run examples/45_native_println_strings.apsis --native
 
-# Differential bit-exact verification across all 5 ISAs (VM + x86_64 ELF + PE + ARM64 + RISC-V)
+# Compare the VM with Linux x86_64, Windows x86_64/ARM64 and all three bare-metal targets
 apsis run examples/47_selfhost_stage2_and_simd.apsis --target all
+
+# Build a Windows ARM64 executable and a bare-metal x86_64 payload
+apsis build examples/47_selfhost_stage2_and_simd.apsis --target windows-arm64 -o simd.exe
+apsis build examples/47_selfhost_stage2_and_simd.apsis --target freestanding-x86_64 -o simd.bin
 
 # Run @test functions
 apsis test examples

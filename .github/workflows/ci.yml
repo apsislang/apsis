@@ -50,5 +50,5 @@ jobs:
           APSIS_BIN="$PWD/target/debug/apsis" node --test editors/vscode/test/*.test.js
           python3 editors/vscode/build_vsix.py "$RUNNER_TEMP/apsis-lang.vsix"
 
-      - name: Differential 5-ISA execution (VM, x86_64 ELF64, Windows PE32+, ARM64, RV64IMFD)
+      - name: Compare VM, Linux x86_64, Windows x86_64/ARM64 and bare-metal x86_64/ARM64/RV64
         run: cargo run -p apsis-cli -- run examples/43_tuple_returns_char_octal_and_dse.apsis --target all

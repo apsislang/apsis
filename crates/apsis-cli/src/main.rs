@@ -125,7 +125,7 @@ fn print_usage() {
          \x20 apsis context [--compact] [--search <query>] [--mcp-config] Emit token-dense LLM/agent cheat-sheet, search 31 `std.*` modules, or print `.mcp.json`\n\
          \x20 apsis replay <trace.apsislog> <file.apsis>                Deterministically replay & verify hash-chained flight log\n\
          \x20 apsis replay --verify <trace.apsislog>                    Verify SHA-256 hash chain integrity of a flight log standalone\n\
-         \x20 apsis build <file.apsis> [-o <out>] [--target <target>] [--cert] [--prove-codegen] [--emit-header] Emit Zero-LLVM binary (`macos-arm64`, `ios-arm64`, `android-arm64`, `linux-arm64`, `linux-x86_64`, `windows-x86_64`, `linux-riscv64`, `freestanding-arm64`, `freestanding-riscv64`, `wasm32`, `wasip1`, `wasm-contract`, `solana-sbpf`, `ebpf`, `evm`, `zkvm-rv64`, `ptx`, `metal`, `spirv`, `wgsl`, `qasm3`, `qir`, `r1cs`) + optional `.apsiscert` & C/Swift/JNI/EVM-ABI\n\
+         \x20 apsis build <file.apsis> [-o <out>] [--target <target>] [--cert] [--prove-codegen] [--emit-header] Emit Zero-LLVM binary (`macos-arm64`, `ios-arm64`, `android-arm64`, `linux-arm64`, `linux-x86_64`, `windows-x86_64`, `windows-arm64`, `freestanding-x86_64`, `linux-riscv64`, `freestanding-arm64`, `freestanding-riscv64`, `wasm32`, `wasip1`, `wasm-contract`, `solana-sbpf`, `ebpf`, `evm`, `zkvm-rv64`, `ptx`, `metal`, `spirv`, `wgsl`, `qasm3`, `qir`, `r1cs`) + optional `.apsiscert` & C/Swift/JNI/EVM-ABI\n\
          \x20 apsis verify-codegen <file.apsis>                         Prove O3 byte-determinism, stack bounds & multi-input @test/@fuzz ISA equivalence\n\
          \x20 apsis prove <file.apsis> [--cert out.apc] [--compliance] [--strict] Sound deductive verification with kernel-checked proof certificates\n\
          \x20 apsis model <file.apsis> [--actors N] [--faults F] [--json] Exhaustively explore concurrent in-flight retries & interleaving schedules\n\
@@ -804,6 +804,103 @@ fn resolve_manifest_entry_path() -> Option<String> {
     Some(manifest.entry.to_string_lossy().into_owned())
 }
 
+struct StandaloneTarget {
+    name: &'static str,
+    target: Target,
+    execute: fn(&[u8], usize) -> Result<i64, String>,
+}
+
+const STANDALONE_TARGETS: [StandaloneTarget; 2] = [
+    StandaloneTarget {
+        name: "windows-arm64",
+        target: Target::WindowsArm64,
+        execute: apsis_codegen::arm64_emu::execute_windows_arm64_pe,
+    },
+    StandaloneTarget {
+        name: "freestanding-x86_64",
+        target: Target::FreestandingX86_64,
+        execute: apsis_codegen::x86_64_emu::execute_freestanding_x86_64,
+    },
+];
+
+impl StandaloneTarget {
+    fn parse(name: &str) -> Option<Self> {
+        let target = Target::parse(name)?;
+        STANDALONE_TARGETS.into_iter().find(|t| t.target == target)
+    }
+
+    fn run(&self, ir: &apsis_ir::IrModule, steps: usize) -> Result<i64, String> {
+        let bin = emit_target_binary(ir, self.target)?;
+        (self.execute)(&bin, steps)
+    }
+}
+
+fn run_differential_targets(ir: &apsis_ir::IrModule) -> Vec<(&'static str, Result<i64, String>)> {
+    let mut native_targets: Vec<(&str, Result<i64, String>)> = vec![
+        (
+            "linux-x86_64",
+            emit_target_binary(ir, Target::LinuxX86_64).and_then(|bin| {
+                apsis_codegen::x86_64_emu::run_linux_x86_64_elf(&bin, 2_000_000)
+                    .map(|r| r.exit_code)
+            }),
+        ),
+        (
+            "windows-x86_64",
+            emit_target_binary(ir, Target::WindowsX86_64).and_then(|bin| {
+                apsis_codegen::x86_64_emu::run_windows_x86_64_pe(&bin, 2_000_000)
+                    .map(|r| r.exit_code)
+            }),
+        ),
+        (
+            "freestanding-arm64",
+            emit_target_binary(ir, Target::FreestandingArm64).and_then(|bin| {
+                apsis_codegen::arm64_emu::execute_freestanding_arm64(&bin, 2_000_000)
+            }),
+        ),
+        (
+            "freestanding-riscv64",
+            emit_target_binary(ir, Target::FreestandingRiscv64).and_then(|bin| {
+                let mut cpu = apsis_codegen::rv64_emu::Rv64Emu::new(&bin, 256 * 1024);
+                cpu.run(2_000_000)
+            }),
+        ),
+    ];
+    for target in STANDALONE_TARGETS {
+        native_targets.push((target.name, target.run(ir, 2_000_000)));
+    }
+    if apsis_codegen::bpf::validate_no_floats(ir, "on-chain").is_ok() {
+        native_targets.push((
+            "solana-sbpf",
+            emit_target_binary(ir, Target::SolanaSbpf).and_then(|bin| {
+                apsis_codegen::bpf::execute_solana_sbpf_elf(&bin, &[], 1_400_000)
+                    .map(|r| r.return_code)
+            }),
+        ));
+        if let Ok(ebpf_bin) = emit_target_binary(ir, Target::LinuxEbpf) {
+            native_targets.push((
+                "linux-ebpf",
+                apsis_codegen::bpf::execute_linux_ebpf_obj(&ebpf_bin, &[], 1_000_000)
+                    .map(|r| r.return_code),
+            ));
+        }
+        native_targets.push((
+            "evm",
+            emit_target_binary(ir, Target::Evm).and_then(|bin| {
+                apsis_codegen::evm::execute_evm_bytecode(&bin, &[], 10_000_000)
+                    .map(|r| r.return_code)
+            }),
+        ));
+        native_targets.push((
+            "zkvm-rv64",
+            emit_target_binary(ir, Target::ZkvmRiscv64).and_then(|bin| {
+                let mut cpu = apsis_codegen::rv64_emu::Rv64Emu::from_elf(&bin, 256 * 1024)?;
+                cpu.run(2_000_000)
+            }),
+        ));
+    }
+    native_targets
+}
+
 fn cmd_run(args: &[String]) -> ExitCode {
     // `apsis run file.apsis -- arg1 arg2` forwards program arguments (`cli_argc`/`cli_arg_*`).
     let (args, prog_args): (&[String], Vec<String>) = match args.iter().position(|a| a == "--") {
@@ -880,6 +977,18 @@ fn cmd_run(args: &[String]) -> ExitCode {
                 };
             }
             let ir = lower_module(&ast);
+            if let Some(target) = StandaloneTarget::parse(tgt) {
+                return match target.run(&ir, 2_000_000) {
+                    Ok(code) => {
+                        println!("[{}] main() -> {code}", target.name);
+                        ExitCode::SUCCESS
+                    }
+                    Err(e) => {
+                        eprintln!("emulation error: {e}");
+                        ExitCode::FAILURE
+                    }
+                };
+            }
             let mut vm = Vm::new(&ir, Timeline::new_live());
             return match vm.call_fn("main", Vec::new()) {
                 Ok((val, _)) => {
@@ -964,6 +1073,8 @@ fn cmd_run(args: &[String]) -> ExitCode {
             (Target::LinuxX86_64, "linux-x86_64 (native ELF64)")
         } else if cfg!(all(target_os = "windows", target_arch = "x86_64")) {
             (Target::WindowsX86_64, "windows-x86_64 (native PE32+)")
+        } else if cfg!(all(target_os = "windows", target_arch = "aarch64")) {
+            (Target::WindowsArm64, "windows-arm64 (native PE32+)")
         } else {
             eprintln!("error: `--native` is not supported on this host OS/architecture");
             return ExitCode::FAILURE;
@@ -980,6 +1091,8 @@ fn cmd_run(args: &[String]) -> ExitCode {
             std::process::id(),
             t0.elapsed().as_nanos()
         ));
+        #[cfg(windows)]
+        let tmp_path = tmp_path.with_extension("exe");
         if let Err(e) = fs::write(&tmp_path, &bin) {
             eprintln!(
                 "error: cannot write native binary `{}`: {e}",
@@ -1038,65 +1151,7 @@ fn cmd_run(args: &[String]) -> ExitCode {
             };
             results.push(("vm", vm_code, t_vm.elapsed().as_secs_f64() * 1000.0));
 
-            let mut native_targets: Vec<(&str, Result<i64, String>)> = vec![
-                (
-                    "linux-x86_64",
-                    emit_target_binary(&ir, Target::LinuxX86_64).and_then(|bin| {
-                        apsis_codegen::x86_64_emu::run_linux_x86_64_elf(&bin, 2_000_000)
-                            .map(|r| r.exit_code)
-                    }),
-                ),
-                (
-                    "windows-x86_64",
-                    emit_target_binary(&ir, Target::WindowsX86_64).and_then(|bin| {
-                        apsis_codegen::x86_64_emu::run_windows_x86_64_pe(&bin, 2_000_000)
-                            .map(|r| r.exit_code)
-                    }),
-                ),
-                (
-                    "freestanding-arm64",
-                    emit_target_binary(&ir, Target::FreestandingArm64).and_then(|bin| {
-                        apsis_codegen::arm64_emu::execute_freestanding_arm64(&bin, 2_000_000)
-                    }),
-                ),
-                (
-                    "freestanding-riscv64",
-                    emit_target_binary(&ir, Target::FreestandingRiscv64).and_then(|bin| {
-                        let mut cpu = apsis_codegen::rv64_emu::Rv64Emu::new(&bin, 256 * 1024);
-                        cpu.run(2_000_000)
-                    }),
-                ),
-            ];
-            if apsis_codegen::bpf::validate_no_floats(&ir, "on-chain").is_ok() {
-                native_targets.push((
-                    "solana-sbpf",
-                    emit_target_binary(&ir, Target::SolanaSbpf).and_then(|bin| {
-                        apsis_codegen::bpf::execute_solana_sbpf_elf(&bin, &[], 1_400_000)
-                            .map(|r| r.return_code)
-                    }),
-                ));
-                if let Ok(ebpf_bin) = emit_target_binary(&ir, Target::LinuxEbpf) {
-                    native_targets.push((
-                        "linux-ebpf",
-                        apsis_codegen::bpf::execute_linux_ebpf_obj(&ebpf_bin, &[], 1_000_000)
-                            .map(|r| r.return_code),
-                    ));
-                }
-                native_targets.push((
-                    "evm",
-                    emit_target_binary(&ir, Target::Evm).and_then(|bin| {
-                        apsis_codegen::evm::execute_evm_bytecode(&bin, &[], 10_000_000)
-                            .map(|r| r.return_code)
-                    }),
-                ));
-                native_targets.push((
-                    "zkvm-rv64",
-                    emit_target_binary(&ir, Target::ZkvmRiscv64).and_then(|bin| {
-                        let mut cpu = apsis_codegen::rv64_emu::Rv64Emu::from_elf(&bin, 256 * 1024)?;
-                        cpu.run(2_000_000)
-                    }),
-                ));
-            }
+            let native_targets = run_differential_targets(&ir);
             let mut mismatch = false;
             for (label, res) in native_targets {
                 let ts = Instant::now();
@@ -1209,9 +1264,14 @@ fn cmd_run(args: &[String]) -> ExitCode {
                         Ok((code, out, "zkvm-rv64 (PolkaVM / SP1 RV64IM emu)"))
                     })
                 }
-                other => Err(format!(
-                    "unsupported `--target {other}` for `apsis run` (expected vm, all, linux-x86_64, windows-x86_64, freestanding-arm64, freestanding-riscv64, linux-riscv64, solana-sbpf, ebpf, evm, or zkvm-rv64)"
-                )),
+                other => match StandaloneTarget::parse(other) {
+                    Some(target) => target
+                        .run(&ir, 2_000_000)
+                        .map(|code| (code, String::new(), target.name)),
+                    None => Err(format!(
+                        "unsupported `--target {other}` for `apsis run` (expected vm, all, linux-x86_64, windows-x86_64, windows-arm64, freestanding-x86_64, freestanding-arm64, freestanding-riscv64, linux-riscv64, solana-sbpf, ebpf, evm, or zkvm-rv64)"
+                    )),
+                },
             };
             return match emu_res {
                 Ok((code, out, label)) => {
@@ -1402,7 +1462,7 @@ fn cmd_build(args: &[String]) -> ExitCode {
                 };
                 let Some(parsed) = Target::parse(tname) else {
                     eprintln!(
-                        "error: unknown target `{tname}` (supported: `macos-arm64`, `ios-arm64`, `android-arm64`, `linux-arm64`, `linux-x86_64`, `windows-x86_64`, `linux-riscv64`, `freestanding-arm64`, `freestanding-riscv64`, `wasm32`, `wasip1`, `ptx`, `metal`, `spirv`, `wgsl`, `qasm3`, `qir`, `r1cs`)"
+                        "error: unknown target `{tname}` (supported: `macos-arm64`, `ios-arm64`, `android-arm64`, `linux-arm64`, `linux-x86_64`, `windows-x86_64`, `windows-arm64`, `freestanding-x86_64`, `linux-riscv64`, `freestanding-arm64`, `freestanding-riscv64`, `wasm32`, `wasip1`, `wasm-contract`, `solana-sbpf`, `ebpf`, `evm`, `zkvm-rv64`, `ptx`, `metal`, `spirv`, `wgsl`, `qasm3`, `qir`, `r1cs`)"
                     );
                     return ExitCode::FAILURE;
                 };
@@ -1804,7 +1864,7 @@ fn synthesize_multi_input_tv_harness(
 
 /// Proves O3 byte-for-byte determinism (`emit_1 == emit_2`), backend call-graph stack bounds,
 /// and multi-input machine-code semantic preservation (`main` + `@test` + 16-vector `@fuzz` sweeps)
-/// across `ApsisIR` VM, `x86_64` ELF64/PE32+, `ARM64` bare-metal, and `RV64IMFD`.
+/// across `ApsisIR` VM, `x86_64` ELF64/PE32+/bare-metal, `ARM64` PE32+/bare-metal, and `RV64IMFD`.
 fn run_translation_validation(
     ir: &apsis_ir::IrModule,
     primary_target: Target,
@@ -1883,6 +1943,25 @@ fn run_translation_validation(
             apsis_core::sha3::sha3_256_hex(&arm_bin),
             apsis_core::sha3::sha3_256_hex(&rv_bin),
         );
+
+        for target in STANDALONE_TARGETS {
+            let image = emit_target_binary(m, target.target)?;
+            if image != emit_target_binary(m, target.target)? {
+                return Err(format!("non-deterministic {} emission", target.name));
+            }
+            let result = (target.execute)(&image, 5_000_000)?;
+            if result != vm_ret {
+                return Err(format!(
+                    "{} mismatch in `{label}`: vm={vm_ret}, target={result}",
+                    target.name
+                ));
+            }
+            sub_seal.push_str(&format!(
+                "|{}={}",
+                target.name,
+                apsis_core::sha3::sha3_256_hex(&image)
+            ));
+        }
 
         if apsis_codegen::bpf::validate_no_floats(m, "on-chain").is_ok() {
             let sbpf_bin = emit_target_binary(m, Target::SolanaSbpf)?;
@@ -2020,7 +2099,7 @@ fn cmd_verify_codegen(args: &[String]) -> ExitCode {
                 ""
             };
             println!(
-                "\x1b[1;32m✓ Proven End-to-End Codegen Equivalence, Stack Bounds & O3 Byte-Determinism\x1b[0m (`{path}`, {} fns, {} contracts, {} @test, {} @fuzz vectors, peak stack {} B) in {:.2} ms\n  targets:  {host:?}, LinuxX86_64, WindowsX86_64, FreestandingArm64, FreestandingRiscv64{extra_targets}\n  sha3-256: {seal}",
+                "\x1b[1;32m✓ Proven End-to-End Codegen Equivalence, Stack Bounds & O3 Byte-Determinism\x1b[0m (`{path}`, {} fns, {} contracts, {} @test, {} @fuzz vectors, peak stack {} B) in {:.2} ms\n  targets:  {host:?}, LinuxX86_64, WindowsX86_64, WindowsArm64, FreestandingX86_64, FreestandingArm64, FreestandingRiscv64{extra_targets}\n  sha3-256: {seal}",
                 summary.functions, summary.contracts_verified, n_tests, n_fuzz, peak_stack, ms
             );
             ExitCode::SUCCESS
@@ -3133,7 +3212,7 @@ fn cmd_init(args: &[String]) -> ExitCode {
              - Test inline snippet without temp files: `apsis run -e 'fn main() -> i64 {{ 42 }}' --json`\n\
              - Self-heal missing `std.*` imports, `inout`/`take` call modes & `ensures` bounds: `apsis repair src/main.apsis --apply`\n\
              - Search all 31 embedded `std.*` modules: `apsis context --search <keyword>`\n\
-             - Full syntax & 23-target cheat-sheet: `apsis context`\n\n\
+             - Full syntax & 25-target cheat-sheet: `apsis context`\n\n\
              ## Key Apsis Rules\n\
              - Generics use `[T]` (`Option[i64]`, `Result[i64, i64]`, `Slice[i64]`, `Fixed[32, 16]`).\n\
              - Mutable Value Semantics: pass `inout x` to mutate in place (`mut x := ...`) and `take r` to move linear `~T` resources (`~Lamports`, `~Tx`, `~Arena`, `~Qubit`).\n\

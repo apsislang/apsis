@@ -823,7 +823,7 @@ impl Parser {
 
     /// Parses struct destructuring (`{ x, y } := expr`, `mut { x, y } := expr`, `let { x, y } = expr`)
     /// and desugars it into a temporary binding plus field extractions so MVS, SMT,
-    /// SROA, IR, and all 23 codegen backends support it uniformly.
+    /// SROA, IR, and all 25 codegen backends support it uniformly.
     fn try_parse_struct_destructure(&mut self) -> Result<Option<Vec<Stmt>>, Diagnostic> {
         let start = self.peek().span;
         let mut look = 0usize;

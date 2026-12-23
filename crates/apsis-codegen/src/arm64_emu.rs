@@ -79,6 +79,16 @@ fn sext(val: u32, bits: u32) -> i64 {
 /// Executes a freestanding ARM64 image starting at PC = 0 until `WFI` (`0xD503_207F`),
 /// returning the 64-bit signed integer in `x0`.
 pub fn execute_freestanding_arm64(image: &[u8], max_steps: usize) -> Result<i64, String> {
+    execute(image, 0, false, max_steps)
+}
+
+/// Run the PE entry stub through its return to the Windows loader.
+pub fn execute_windows_arm64_pe(pe: &[u8], max_steps: usize) -> Result<i64, String> {
+    let (text, _, entry) = crate::pe::load(pe, crate::pe::ARM64)?;
+    execute(text, entry, true, max_steps)
+}
+
+fn execute(image: &[u8], entry: usize, windows: bool, max_steps: usize) -> Result<i64, String> {
     const MEM_SIZE: usize = 512 * 1024; // 512 KiB flat SRAM
     if image.len() > MEM_SIZE / 2 {
         return Err(format!("ARM64 image too large ({} bytes)", image.len()));
@@ -90,7 +100,11 @@ pub fn execute_freestanding_arm64(image: &[u8], max_steps: usize) -> Result<i64,
     let mut sp: u64 = (MEM_SIZE - 16) as u64;
     let mut d = [0f64; 32];
     let mut flags = Nzcv::default();
-    let mut pc: u64 = 0;
+    let mut pc = entry as u64;
+    if windows {
+        x[30] = u64::MAX;
+        d[8..12].copy_from_slice(&[8.0, 9.0, 10.0, 11.0]);
+    }
 
     let read_x_zr = |regs: &[u64; 31], r: usize| -> u64 {
         if r == 31 {
@@ -131,7 +145,7 @@ pub fn execute_freestanding_arm64(image: &[u8], max_steps: usize) -> Result<i64,
         let mut next_pc = pc.wrapping_add(4);
 
         // WFI -> clean bare-metal halt with return result in x0
-        if w == 0xD503_207F {
+        if !windows && w == 0xD503_207F {
             return Ok(x[0] as i64);
         }
         // NOP
@@ -141,6 +155,15 @@ pub fn execute_freestanding_arm64(image: &[u8], max_steps: usize) -> Result<i64,
         }
         // RET (x30)
         if w == 0xD65F_03C0 {
+            if windows && x[30] == u64::MAX {
+                if sp != (MEM_SIZE - 16) as u64 || d[8..12] != [8.0, 9.0, 10.0, 11.0] {
+                    return Err(
+                        "Windows ARM64 entry did not restore the caller's stack or FP registers"
+                            .into(),
+                    );
+                }
+                return Ok(x[0] as i64);
+            }
             next_pc = x[30];
             pc = next_pc;
             continue;
@@ -291,12 +314,20 @@ pub fn execute_freestanding_arm64(image: &[u8], max_steps: usize) -> Result<i64,
             }
         }
         // STP / LDP 64-bit signed offset
-        else if (w & 0xFFC0_0000) == 0xA900_0000 || (w & 0xFFC0_0000) == 0xA940_0000 {
+        else if matches!(w & 0xFF80_0000, 0xA900_0000 | 0x6D00_0000) {
             let is_load = ((w >> 22) & 1) == 1;
             let rt2 = ((w >> 10) & 0x1F) as usize;
             let imm7 = sext((w >> 15) & 0x7F, 7) * 8;
             let base = (read_x_sp(&x, sp, rn) as i64).wrapping_add(imm7) as u64;
-            if is_load {
+            if w & 0x0400_0000 != 0 {
+                if is_load {
+                    d[rd] = f64::from_bits(read_u64(&mem, base)?);
+                    d[rt2] = f64::from_bits(read_u64(&mem, base + 8)?);
+                } else {
+                    write_u64(&mut mem, base, d[rd].to_bits())?;
+                    write_u64(&mut mem, base + 8, d[rt2].to_bits())?;
+                }
+            } else if is_load {
                 let v1 = read_u64(&mem, base)?;
                 let v2 = read_u64(&mem, base + 8)?;
                 if rd < 31 {

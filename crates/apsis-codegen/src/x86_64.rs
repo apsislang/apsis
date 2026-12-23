@@ -1,5 +1,4 @@
-//! Native `x86_64` (AMD64 System V) machine code encoder & static `ELF64` (`linux-x86_64`) linker.
-//! Zero LLVM, zero `ld` — directly emits x86_64 machine code and a static ELF64 executable.
+//! Native x86_64 encoder with Linux ELF64, Windows PE32+ and flat long-mode images.
 //!
 //! Supported: i64 and IEEE-754 f64 (SSE2) arithmetic, NaN-correct float comparisons, calls,
 //! branches/loops, stack arrays, `verify_or` epistemic gates, `print_str` / `print_i64`
@@ -29,147 +28,53 @@ struct BranchPatch {
 const PRINT_I64: &str = "__apsis_print_i64";
 
 pub fn emit_windows_x86_64_pe(module: &IrModule) -> Result<Vec<u8>, String> {
-    if let Some(e) = module.lowering_errors.first() {
-        return Err(e.clone());
-    }
-    // Prune unreachable/inlined helpers before emitting PE32+ executable
-    let mut pruned = module.clone();
-    let _ = apsis_ir::prune_unreachable_functions(&mut pruned, &["main"]);
-    let module = &pruned;
-    let mut text = Vec::new();
-    let mut fn_offsets: BTreeMap<String, usize> = BTreeMap::new();
-    let mut patches: Vec<Rel32Patch> = Vec::new();
-    let mut rodata: Vec<u8> = Vec::new();
-
-    // Windows x64 entry stub: sub rsp, 40 ; call main ; add rsp, 40 ; ret
-    text.extend_from_slice(&[0x48, 0x83, 0xEC, 0x28]); // sub rsp, 40 (32B shadow + 16B align)
-    text.push(0xE8);
-    let d = text.len();
-    text.extend_from_slice(&0i32.to_le_bytes());
-    patches.push(Rel32Patch {
-        disp32_off: d,
-        next_rip: text.len(),
-        target: PatchTarget::Func("main".into()),
-    });
-    text.extend_from_slice(&[0x48, 0x83, 0xC4, 0x28]); // add rsp, 40
-    text.push(0xC3); // ret (returns EAX exit code)
-
-    if module
-        .functions
-        .iter()
-        .any(|f| f.calls.iter().any(|c| c.callee == "print_i64"))
-    {
-        fn_offsets.insert(PRINT_I64.to_string(), text.len());
-        emit_print_i64_helper(&mut text);
-    }
-
-    for f in &module.functions {
-        fn_offsets.insert(f.name.clone(), text.len());
-        compile_fn_x86_64(f, &mut text, &mut patches, &mut rodata)?;
-    }
-    if !fn_offsets.contains_key("main") {
-        return Err("module has no `main` function for Windows PE entrypoint".to_string());
-    }
-
-    let rodata_base = text.len();
-    text.extend_from_slice(&rodata);
-    for p in patches {
-        let target = match &p.target {
-            PatchTarget::Func(name) => *fn_offsets
-                .get(name)
-                .ok_or_else(|| format!("undefined x86_64 symbol `{name}`"))?,
-            PatchTarget::Rodata(off) => rodata_base + off,
-        };
-        let rel = (target as i64) - (p.next_rip as i64);
-        text[p.disp32_off..p.disp32_off + 4].copy_from_slice(&(rel as i32).to_le_bytes());
-    }
-
-    let file_align: u32 = 0x200;
-    let sect_align: u32 = 0x1000;
-    let raw_code_size = ((text.len() as u32).div_ceil(file_align)).max(1) * file_align;
-    let virt_code_size = text.len() as u32;
-    let image_size = sect_align + ((virt_code_size.div_ceil(sect_align)).max(1) * sect_align);
-
-    let mut pe = vec![0u8; (file_align + raw_code_size) as usize];
-    // 1. DOS Header ("MZ" + e_lfanew = 0x80)
-    pe[0] = b'M';
-    pe[1] = b'Z';
-    pe[0x3C..0x40].copy_from_slice(&0x80u32.to_le_bytes());
-
-    // 2. PE Signature + COFF File Header at 0x80
-    let mut off = 0x80usize;
-    pe[off..off + 4].copy_from_slice(b"PE\0\0");
-    off += 4;
-    pe[off..off + 2].copy_from_slice(&0x8664u16.to_le_bytes()); // IMAGE_FILE_MACHINE_AMD64
-    pe[off + 2..off + 4].copy_from_slice(&1u16.to_le_bytes()); // NumberOfSections = 1
-    pe[off + 16..off + 18].copy_from_slice(&240u16.to_le_bytes()); // SizeOfOptionalHeader (PE32+)
-    pe[off + 18..off + 20].copy_from_slice(&0x0022u16.to_le_bytes()); // EXECUTABLE_IMAGE | LARGE_ADDRESS_AWARE
-    off += 20;
-
-    // 3. PE32+ Optional Header (240 bytes)
-    pe[off..off + 2].copy_from_slice(&0x020Bu16.to_le_bytes()); // Magic = PE32+
-    pe[off + 4..off + 8].copy_from_slice(&raw_code_size.to_le_bytes()); // SizeOfCode
-    pe[off + 16..off + 20].copy_from_slice(&sect_align.to_le_bytes()); // AddressOfEntryPoint = 0x1000
-    pe[off + 20..off + 24].copy_from_slice(&sect_align.to_le_bytes()); // BaseOfCode = 0x1000
-    pe[off + 24..off + 32].copy_from_slice(&0x0000_0001_4000_0000u64.to_le_bytes()); // ImageBase
-    pe[off + 32..off + 36].copy_from_slice(&sect_align.to_le_bytes()); // SectionAlignment
-    pe[off + 36..off + 40].copy_from_slice(&file_align.to_le_bytes()); // FileAlignment
-    pe[off + 40..off + 42].copy_from_slice(&6u16.to_le_bytes()); // MajorOperatingSystemVersion
-    pe[off + 48..off + 50].copy_from_slice(&6u16.to_le_bytes()); // MajorSubsystemVersion
-    pe[off + 56..off + 60].copy_from_slice(&image_size.to_le_bytes()); // SizeOfImage
-    pe[off + 60..off + 64].copy_from_slice(&file_align.to_le_bytes()); // SizeOfHeaders
-    pe[off + 68..off + 70].copy_from_slice(&3u16.to_le_bytes()); // Subsystem = IMAGE_SUBSYSTEM_WINDOWS_CUI
-    pe[off + 72..off + 80].copy_from_slice(&0x10_0000u64.to_le_bytes()); // SizeOfStackReserve (1 MB)
-    pe[off + 80..off + 88].copy_from_slice(&0x1000u64.to_le_bytes()); // SizeOfStackCommit
-    pe[off + 88..off + 96].copy_from_slice(&0x10_0000u64.to_le_bytes()); // SizeOfHeapReserve
-    pe[off + 96..off + 104].copy_from_slice(&0x1000u64.to_le_bytes()); // SizeOfHeapCommit
-    pe[off + 108..off + 112].copy_from_slice(&16u32.to_le_bytes()); // NumberOfRvaAndSizes = 16
-    off += 240;
-
-    // 4. `.text` Section Header (40 bytes)
-    pe[off..off + 8].copy_from_slice(b".text\0\0\0");
-    pe[off + 8..off + 12].copy_from_slice(&virt_code_size.to_le_bytes()); // VirtualSize
-    pe[off + 12..off + 16].copy_from_slice(&sect_align.to_le_bytes()); // VirtualAddress = 0x1000
-    pe[off + 16..off + 20].copy_from_slice(&raw_code_size.to_le_bytes()); // SizeOfRawData
-    pe[off + 20..off + 24].copy_from_slice(&file_align.to_le_bytes()); // PointerToRawData = 0x200
-    pe[off + 36..off + 40].copy_from_slice(&0x6000_0020u32.to_le_bytes()); // CODE | EXECUTE | READ
-
-    // 5. Copy `.text` machine code at file offset 0x200
-    pe[file_align as usize..file_align as usize + text.len()].copy_from_slice(&text);
-    Ok(pe)
+    let text = compile_text(module, crate::Target::WindowsX86_64)?;
+    Ok(crate::pe::emit(&text, crate::pe::AMD64))
 }
 
-pub fn emit_linux_x86_64_elf(module: &IrModule) -> Result<Vec<u8>, String> {
+pub(crate) fn emit_freestanding_x86_64(module: &IrModule) -> Result<Vec<u8>, String> {
+    compile_text(module, crate::Target::FreestandingX86_64)
+}
+
+fn compile_text(module: &IrModule, target: crate::Target) -> Result<Vec<u8>, String> {
+    use crate::Target;
     if let Some(e) = module.lowering_errors.first() {
         return Err(e.clone());
     }
-    // Prune unreachable/inlined helpers before emitting PE32+ executable
-    let mut pruned = module.clone();
-    let _ = apsis_ir::prune_unreachable_functions(&mut pruned, &["main"]);
-    let module = &pruned;
+    // Bare-metal input was already pruned for standalone entry validation.
+    let mut pruned;
+    let module = if target == Target::FreestandingX86_64 {
+        module
+    } else {
+        pruned = module.clone();
+        apsis_ir::prune_unreachable_functions(&mut pruned, &["main"]);
+        &pruned
+    };
     let mut text = Vec::new();
-    let mut fn_offsets: BTreeMap<String, usize> = BTreeMap::new();
-    let mut patches: Vec<Rel32Patch> = Vec::new();
-    let mut rodata: Vec<u8> = Vec::new();
+    let mut fn_offsets = BTreeMap::new();
+    let mut patches = Vec::new();
+    let mut rodata = Vec::new();
 
-    // `_start`: call main ; mov rdi, rax ; mov eax, 60 (SYS_exit) ; syscall
-    text.push(0xE8);
-    let d = text.len();
-    text.extend_from_slice(&0i32.to_le_bytes());
-    patches.push(Rel32Patch {
-        disp32_off: d,
-        next_rip: text.len(),
-        target: PatchTarget::Func("main".into()),
-    });
-    text.extend_from_slice(&[0x48, 0x89, 0xC7]);
-    text.push(0xB8);
-    text.extend_from_slice(&60u32.to_le_bytes());
-    text.extend_from_slice(&[0x0F, 0x05]);
+    if target == Target::WindowsX86_64 {
+        text.extend_from_slice(&[0x48, 0x83, 0xEC, 0x28]); // shadow space + stack alignment
+    }
+    call_rel32(&mut text, &mut patches, PatchTarget::Func("main".into()));
+    match target {
+        Target::WindowsX86_64 => text.extend_from_slice(&[0x48, 0x83, 0xC4, 0x28, 0xC3]), // add rsp, 40; ret
+        Target::FreestandingX86_64 => text.extend_from_slice(&[0xF4, 0xEB, 0xFD]), // hlt; jmp back to hlt
+        Target::LinuxX86_64 => {
+            text.extend_from_slice(&[0x48, 0x89, 0xC7, 0xB8]); // mov rdi, rax; mov eax, SYS_exit
+            text.extend_from_slice(&60u32.to_le_bytes());
+            text.extend_from_slice(&[0x0F, 0x05]);
+        }
+        _ => unreachable!(),
+    }
 
-    if module
-        .functions
-        .iter()
-        .any(|f| f.calls.iter().any(|c| c.callee == "print_i64"))
+    if target != Target::FreestandingX86_64
+        && module
+            .functions
+            .iter()
+            .any(|f| f.calls.iter().any(|c| c.callee == "print_i64"))
     {
         fn_offsets.insert(PRINT_I64.to_string(), text.len());
         emit_print_i64_helper(&mut text);
@@ -185,7 +90,6 @@ pub fn emit_linux_x86_64_elf(module: &IrModule) -> Result<Vec<u8>, String> {
 
     let rodata_base = text.len();
     text.extend_from_slice(&rodata);
-
     for p in patches {
         let target = match &p.target {
             PatchTarget::Func(name) => *fn_offsets
@@ -197,6 +101,11 @@ pub fn emit_linux_x86_64_elf(module: &IrModule) -> Result<Vec<u8>, String> {
         text[p.disp32_off..p.disp32_off + 4].copy_from_slice(&(rel as i32).to_le_bytes());
     }
 
+    Ok(text)
+}
+
+pub fn emit_linux_x86_64_elf(module: &IrModule) -> Result<Vec<u8>, String> {
+    let text = compile_text(module, crate::Target::LinuxX86_64)?;
     let base_vaddr: u64 = 0x0040_0000;
     let ehdr_size: u64 = 64;
     let phdr_size: u64 = 56;

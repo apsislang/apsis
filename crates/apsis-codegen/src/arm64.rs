@@ -162,27 +162,33 @@ pub fn compile_module_arm64(module: &IrModule, abi: Arm64Abi) -> Result<Compiled
     } else {
         module
     };
+    compile_text(module, abi, true)
+}
+
+fn compile_text(module: &IrModule, abi: Arm64Abi, host_io: bool) -> Result<CompiledArm64, String> {
     let mut words: Vec<u32> = Vec::new();
     let mut fn_word_offsets: BTreeMap<String, usize> = BTreeMap::new();
     let mut call_patches: Vec<CallPatch> = Vec::new();
     let mut str_patches: Vec<StrAdrPatch> = Vec::new();
     let mut rodata: Vec<u8> = Vec::new();
 
-    let needs_print_i64 = module
-        .functions
-        .iter()
-        .any(|f| f.calls.iter().any(|c| c.callee == "print_i64"));
+    let needs_print_i64 = host_io
+        && module
+            .functions
+            .iter()
+            .any(|f| f.calls.iter().any(|c| c.callee == "print_i64"));
 
     if needs_print_i64 {
         fn_word_offsets.insert("__apsis_print_i64".to_string(), words.len());
         emit_print_i64_helper(&mut words, abi);
     }
 
-    let needs_cli = module.functions.iter().any(|f| {
-        f.calls
-            .iter()
-            .any(|c| matches!(c.callee.as_str(), "cli_argc" | "cli_arg_arena_u8"))
-    });
+    let needs_cli = host_io
+        && module.functions.iter().any(|f| {
+            f.calls
+                .iter()
+                .any(|c| matches!(c.callee.as_str(), "cli_argc" | "cli_arg_arena_u8"))
+        });
     let cli_rodata_off: Option<usize> = if needs_cli && matches!(abi, Arm64Abi::Linux) {
         while !rodata.len().is_multiple_of(8) {
             rodata.push(0);
@@ -252,6 +258,37 @@ pub fn compile_module_arm64(module: &IrModule, abi: Arm64Abi) -> Result<Compiled
         .collect();
 
     Ok(CompiledArm64 { code, fn_offsets })
+}
+
+// The caller has checked that no system calls or CLI arguments are needed.
+// The integer calling convention for internal calls is shared with Linux.
+pub(crate) fn emit_windows_arm64_pe(module: &IrModule) -> Result<Vec<u8>, String> {
+    let compiled = compile_text(module, Arm64Abi::Linux, false)?;
+    let main = compiled.fn_offsets.get("main").ok_or("missing `main`")? / 4;
+    if main + 6 >= 1 << 25 {
+        return Err("Windows ARM64 entry branch out of range".into());
+    }
+    // Preserve the Windows caller's frame, return address and the nonvolatile
+    // FP registers used as scratch by the Apsis encoder. BL is at word 5.
+    let entry = [
+        0xD100_C3FF, // sub sp, sp, #48
+        0xA900_7BFD, // stp x29, x30, [sp]
+        0x9100_03FD, // mov x29, sp
+        0x6D01_27E8, // stp d8, d9, [sp, #16]
+        0x6D02_2FEA, // stp d10, d11, [sp, #32]
+        0x9400_0000 | (6 + main as u32),
+        0x6D41_27E8, // ldp d8, d9, [sp, #16]
+        0x6D42_2FEA, // ldp d10, d11, [sp, #32]
+        0xA940_7BFD, // ldp x29, x30, [sp]
+        0x9100_C3FF, // add sp, sp, #48
+        0xD65F_03C0, // ret
+    ];
+    let mut text = Vec::with_capacity(entry.len() * 4 + compiled.code.len());
+    for word in entry {
+        text.extend_from_slice(&word.to_le_bytes());
+    }
+    text.extend_from_slice(&compiled.code);
+    Ok(crate::pe::emit(&text, crate::pe::ARM64))
 }
 
 pub fn emit_freestanding_arm64(module: &IrModule) -> Result<Vec<u8>, String> {

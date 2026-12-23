@@ -815,7 +815,7 @@ pub fn render_agent_context(include_std: bool, project_module: Option<(&str, &Mo
          - Inline one-liner check/run (no temp file): `apsis run -e 'fn main() -> i64 { 21 * 2 }' --json`\n\
          - Machine-readable diagnostics + fix hints: `apsis check <file.apsis> --json`\n\
          - Auto-repair missing `std.*` imports, `inout`/`take` call modes & `ensures` clamps: `apsis repair <file.apsis> --apply`\n\
-         - Run `@test` + 9-target cross-VM equivalence (`VM`/`x86_64`/`PE32+`/`ARM64`/`RV64`/`solana-sbpf`/`ebpf`/`evm`/`zkvm-rv64`): `apsis test <path> --json && apsis verify-codegen <file.apsis> --json`\n\
+         - Run `@test` + 11-target cross-VM equivalence (`VM`/`linux-x86_64`/`windows-x86_64`/`windows-arm64`/`freestanding-x86_64`/`freestanding-arm64`/`freestanding-riscv64`/`solana-sbpf`/`ebpf`/`evm`/`zkvm-rv64`): `apsis test <path> --json && apsis verify-codegen <file.apsis> --json`\n\
          - Start stdio MCP server for Claude Code / Antigravity / Cursor / Codex: `apsis mcp`\n\n\
          ## 2. Core Syntax & Polyglot Agent Tolerance\n\
          - Canonical bindings: `x := 42`, `mut acc: i64 = 0`, `(a, b) := pair`, `[h, ..] := arr`, `{ x, y } := pt`.\n\
@@ -850,8 +850,8 @@ pub fn render_agent_context(include_std: bool, project_module: Option<(&str, &Mo
              return acc\n\
          }\n\
          ```\n\n\
-         ## 4. 23 Zero-LLVM Compilation Targets (`apsis build <file> --target <t> -o <out>`)\n\
-         - Native/Mobile/Bare-Metal CPU: `macos-arm64`, `ios-arm64`, `linux-arm64`, `android-arm64`, `freestanding-arm64`, `linux-x86_64`, `windows-x86_64`, `linux-riscv64`, `freestanding-riscv64`\n\
+         ## 4. 25 Zero-LLVM Compilation Targets (`apsis build <file> --target <t> -o <out>`)\n\
+         - Native/Mobile/Bare-Metal CPU: `macos-arm64`, `ios-arm64`, `linux-arm64`, `android-arm64`, `freestanding-arm64`, `linux-x86_64`, `windows-x86_64`, `windows-arm64`, `freestanding-x86_64`, `linux-riscv64`, `freestanding-riscv64`\n\
          - Verifiable On-Chain & Kernel VMs (float-free `E0433` — use `i64` / `Fixed[32, 16]`): `solana-sbpf` (`.so`, 4 KB frame), `ebpf` (`.o`, 512 B stack), `evm` (`.bin` + `--emit-header` Keccak-256 `.abi.json`), `zkvm-rv64` (PolkaVM/SP1/RISC0), `wasm-contract` (Soroban/CosmWasm)\n\
          - Web/WASI, GPU, Quantum & ZK: `wasm32`, `wasip1`, `ptx`, `metal`, `spirv`, `wgsl`, `qasm3`, `qir`, `r1cs`\n",
     );
