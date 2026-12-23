@@ -8,7 +8,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use crate::ast::{Item, Module};
+use crate::ast::{Expr, Item, Module, Stmt};
 use crate::diag::{Diagnostic, Span};
 use crate::parse_source;
 
@@ -27,24 +27,24 @@ pub const STD_MODULES: &[(&str, &str, &str)] = &[
     ("std.launch", "Aerospace & Safety", "ESA/NASA/ULA rocket & spacecraft GN&C (ECSS Cat-B / NASA Class-A, Ariane-5-proof conversions, Canadarm2) & ISO 26262 ASIL-D RSS."),
     ("std.recovery", "Aerospace & Safety", "SpaceX-inspired reusable booster simulation with inspection cycles and depot turnaround."),
     ("std.ev", "Aerospace & Safety", "Tesla-inspired EV simulation with battery headroom and regenerative braking energy budgets."),
-    ("std.robotics", "Aerospace & Safety", "Robot joint travel and slew limits, differential-drive wheel mixing."),
+    ("std.robotics", "Aerospace & Safety", "Robot joint travel and slew limits, differential-drive wheel mixing and circular headings."),
     ("std.rail", "Aerospace & Safety", "CENELEC EN 50128 SIL-4 railway interlocking (TGV/SNCF/Siemens/Alstom) and ERTMS/ETCS & London Underground ATO braking curves."),
     ("std.medical", "Aerospace & Safety", "IEC 62304 Class C life-critical medical devices: Therac-25-proof radiation beam interlocks, pacemaker timing, and bolus-capped infusion."),
     ("std.os", "Systems & Bare Metal", "OS kernel primitives: 4K page alignment, lock-free SPSC ring-buffer math, EDF RTOS scheduler."),
     ("std.arena", "Systems & Bare Metal", "Deterministic region sizing, 8-byte alignment, capacity checks, and Blood/Vale-surpassing generational slot handles."),
-    ("std.vec", "Systems & Bare Metal", "Zero-GC growable linear ~Arena buffer helpers: sum, max, min, dot, find, reverse, fill."),
+    ("std.vec", "Systems & Bare Metal", "Linear ~Arena buffers with reductions, in-place sorting, binary search and insertion bounds."),
     ("std.sync", "Systems & Bare Metal", "Freestanding synchronization: seqlock consistency, exponential backoff, and barrier checks."),
-    ("std.bytes", "Systems & Bare Metal", "Big- and little-endian 16-bit wire decoding and byte extraction."),
-    ("std.time", "Systems & Bare Metal", "Monotonic ticks, saturating deadlines and sample freshness."),
+    ("std.bytes", "Systems & Bare Metal", "Big- and little-endian 16/24/32-bit wire decoding, sign extension and byte extraction."),
+    ("std.time", "Systems & Bare Metal", "Monotonic ticks, saturating deadlines, sample freshness and wrapping 32-bit clocks."),
     ("std.io", "Systems & Bare Metal", "Wire-format framing: ZigZag encoding, LEB128 varint lengths, and RFC 1071 16-bit checksums."),
     ("std.net", "Systems & Bare Metal", "Networking primitives: IPv4 CIDR subnetting, TCP flag masks, and hton16/hton32 byte-order."),
     ("std.dsp", "Systems & Bare Metal", "Real-time digital signal processing: EMA, 3-tap FIR, biquad IIR, RMS, and zero-crossing."),
     ("std.bpf", "Systems & Bare Metal", "Linux kernel eBPF & XDP packet filtering: XDP action verdicts, @layout flow headers, token-bucket rate limiters, and RFC 1071 checksum folding."),
     ("std.tx", "Data & Distributed", "JADE-inspired deterministic transaction helpers paired with linear ~Tx handles."),
     ("std.db", "Data & Distributed", "Embedded zero-GC MVCC tables, live reactive query views, 64-bit hash mixer, B-tree fanout, WAL & Bloom probes."),
-    ("std.ascii", "Data & Distributed", "ASCII byte classification, decimal digits and case conversion."),
-    ("std.hex", "Data & Distributed", "Hexadecimal encoding and decoding of individual digits and byte pairs."),
-    ("std.utf8", "Data & Distributed", "Streaming UTF-8 validation across input chunks and Unicode scalar widths."),
+    ("std.ascii", "Data & Distributed", "ASCII byte classification, identifier parsing, decimal digits and case conversion."),
+    ("std.hex", "Data & Distributed", "Hexadecimal encoding and decoding of digits and byte pairs, including leading zeros."),
+    ("std.utf8", "Data & Distributed", "Streaming UTF-8 validation, continuation counts, lead bytes and Unicode scalar widths."),
     ("std.text", "Data & Distributed", "64-bit SWAR parallel byte-lane scanning (Mycroft zero-byte mask, newline/quote/delimiter counts) & zero-copy NDJSON field parsing."),
     ("std.arrow", "Data & Distributed", "Columnar memory layout: 64-byte SIMD alignment, validity bitmaps, and slice lengths."),
     ("std.dist", "Data & Distributed", "Distributed consensus & replication: Raft quorum/term checks and CRDT merge primitives."),
@@ -1765,6 +1765,56 @@ pub fn builtin_std_module(path: &[String]) -> Option<&'static str> {
                 }
                 return -1
             }
+            /// Check for ascending order, allowing duplicates. Empty buffers are sorted.
+            fn vec_is_sorted(inout buf: ~Arena) -> bool {
+                n := arena_len(buf)
+                for i in 1..n {
+                    if arena_get(buf, i - 1) > arena_get(buf, i) { return false }
+                }
+                return true
+            }
+            /// Stable in-place insertion sort for small buffers. Linear on sorted input, quadratic worst case.
+            fn vec_sort(inout buf: ~Arena) {
+                n := arena_len(buf)
+                for i in 1..n {
+                    key := arena_get(buf, i)
+                    mut j := i
+                    while j > 0 {
+                        prior := arena_get(buf, j - 1)
+                        if prior <= key { break }
+                        arena_set(inout buf, j, prior)
+                        j -= 1
+                    }
+                    arena_set(inout buf, j, key)
+                }
+            }
+            /// First index with value >= target in an ascending buffer, or its length.
+            fn vec_lower_bound(inout buf: ~Arena, target: i64) -> i64 {
+                mut lo := 0
+                mut hi := arena_len(buf)
+                while lo < hi {
+                    mid := lo + (hi - lo) / 2
+                    if arena_get(buf, mid) < target { lo = mid + 1 } else { hi = mid }
+                }
+                return lo
+            }
+            /// First index with value > target in an ascending buffer, or its length.
+            fn vec_upper_bound(inout buf: ~Arena, target: i64) -> i64 {
+                mut lo := 0
+                mut hi := arena_len(buf)
+                while lo < hi {
+                    mid := lo + (hi - lo) / 2
+                    if arena_get(buf, mid) <= target { lo = mid + 1 } else { hi = mid }
+                }
+                return lo
+            }
+            /// Binary search in ascending order. Return the first matching index or -1.
+            fn vec_binary_search(inout buf: ~Arena, target: i64) -> i64 {
+                index := vec_lower_bound(inout buf, target)
+                if index == arena_len(buf) { return -1 }
+                if arena_get(buf, index) == target { return index }
+                return -1
+            }
             /// Reverses the elements of `buf` in place.
             fn vec_reverse(inout buf: ~Arena) {
                 n := arena_len(buf)
@@ -2826,27 +2876,14 @@ fn resolve_module(
     let mut seen_std = BTreeSet::new();
 
     for item in &root.items {
-        if let Item::ImportDecl {
-            path,
-            members,
-            allowed_effects,
-            span,
-        } = item
-        {
+        if let Item::ImportDecl { path, span, .. } = item {
             if path.first().map(String::as_str) == Some("std") {
                 let std_key = path.join(".");
                 if seen_std.insert(std_key) {
                     if let Some(std_src) = builtin_std_module(path) {
                         if !std_src.trim().is_empty() {
                             let std_mod = parse_source(std_src).map_err(|e| vec![e])?;
-                            let filtered = filter_imported_items(std_mod.items, members);
-                            enforce_import_capability_firewall(
-                                path,
-                                &filtered,
-                                allowed_effects.as_deref(),
-                                *span,
-                            )?;
-                            merged_items.extend(filtered);
+                            merged_items.extend(select_imports(path, &root.items, std_mod.items)?);
                         }
                     } else {
                         return Err(vec![Diagnostic::error(
@@ -2901,14 +2938,7 @@ fn resolve_module(
                     if let Some(buf) = &mut inputs {
                         buf.push_str(&format!("dep:{}={sub_hash}\n", path.join(".")));
                     }
-                    let filtered = filter_imported_items(sub_mod.items, members);
-                    enforce_import_capability_firewall(
-                        path,
-                        &filtered,
-                        allowed_effects.as_deref(),
-                        *span,
-                    )?;
-                    merged_items.extend(filtered);
+                    merged_items.extend(select_imports(path, &root.items, sub_mod.items)?);
                 }
             }
         }
@@ -2928,249 +2958,301 @@ fn expand_embed_files(
     base_dir: Option<&Path>,
     inputs: Option<&mut String>,
 ) -> Result<(), Vec<Diagnostic>> {
-    struct Embeds<'a> {
-        errors: Vec<Diagnostic>,
-        inputs: Option<&'a mut String>,
-    }
-    fn visit_expr(expr: &mut crate::ast::Expr, base_dir: Option<&Path>, diags: &mut Embeds<'_>) {
-        use crate::ast::Expr;
-        match expr {
-            Expr::EmbedFile { path, span } => {
-                let resolved = if Path::new(path.as_str()).is_absolute() {
-                    PathBuf::from(path.as_str())
-                } else if let Some(dir) = base_dir {
-                    dir.join(path.as_str())
-                } else {
-                    PathBuf::from(path.as_str())
-                };
-                match fs::read_to_string(&resolved) {
-                    Ok(contents) => {
-                        if let Some(buf) = &mut diags.inputs {
-                            buf.push_str(&format!(
-                                "embed={}\n",
-                                crate::lockfile::hash_source(&contents)
-                            ));
-                        }
-                        let s = *span;
-                        *expr = Expr::StringLit {
-                            prefix: None,
-                            value: contents,
-                            span: s,
-                        };
-                    }
-                    Err(e) => {
-                        diags.errors.push(Diagnostic::error(
-                            "E0023",
-                            format!(
-                                "`@embed_file(\"{path}\")` failed reading `{}`: {e}",
-                                resolved.display()
-                            ),
-                            *span,
+    let mut errors = Vec::new();
+    let mut inputs = inputs;
+    let mut expand = |expr: &mut Expr| {
+        if let Expr::EmbedFile { path, span } = expr {
+            let resolved = if Path::new(path.as_str()).is_absolute() {
+                PathBuf::from(path.as_str())
+            } else if let Some(dir) = base_dir {
+                dir.join(path.as_str())
+            } else {
+                PathBuf::from(path.as_str())
+            };
+            match fs::read_to_string(&resolved) {
+                Ok(contents) => {
+                    if let Some(buf) = &mut inputs {
+                        buf.push_str(&format!(
+                            "embed={}\n",
+                            crate::lockfile::hash_source(&contents)
                         ));
                     }
+                    let s = *span;
+                    *expr = Expr::StringLit {
+                        prefix: None,
+                        value: contents,
+                        span: s,
+                    };
                 }
-            }
-            Expr::ArrayLit { elements, .. } | Expr::Tuple { elements, .. } => {
-                for e in elements {
-                    visit_expr(e, base_dir, diags);
+                Err(e) => {
+                    errors.push(Diagnostic::error(
+                        "E0023",
+                        format!(
+                            "`@embed_file(\"{path}\")` failed reading `{}`: {e}",
+                            resolved.display()
+                        ),
+                        *span,
+                    ));
                 }
-            }
-            Expr::StructInit { fields, base, .. } => {
-                if let Some(b) = base {
-                    visit_expr(b, base_dir, diags);
-                }
-                for (_, e) in fields {
-                    visit_expr(e, base_dir, diags);
-                }
-            }
-            Expr::EnumArrayLit { entries, .. } => {
-                for (_, e, _) in entries {
-                    visit_expr(e, base_dir, diags);
-                }
-            }
-            Expr::BitPack { segments, .. } => {
-                for (e, _, _) in segments {
-                    visit_expr(e, base_dir, diags);
-                }
-            }
-            Expr::Call { callee, args, .. } => {
-                visit_expr(callee, base_dir, diags);
-                for a in args {
-                    visit_expr(&mut a.expr, base_dir, diags);
-                }
-            }
-            Expr::MethodCall { receiver, args, .. } => {
-                visit_expr(receiver, base_dir, diags);
-                for a in args {
-                    visit_expr(&mut a.expr, base_dir, diags);
-                }
-            }
-            Expr::FieldAccess { receiver, .. } => visit_expr(receiver, base_dir, diags),
-            Expr::Index {
-                receiver, index, ..
-            } => {
-                visit_expr(receiver, base_dir, diags);
-                visit_expr(index, base_dir, diags);
-            }
-            Expr::Try { inner, .. }
-            | Expr::UnaryNeg { inner, .. }
-            | Expr::UnaryNot { inner, .. } => visit_expr(inner, base_dir, diags),
-            Expr::Binary { lhs, rhs, .. } => {
-                visit_expr(lhs, base_dir, diags);
-                visit_expr(rhs, base_dir, diags);
-            }
-            Expr::Closure { body, .. } => visit_expr(body, base_dir, diags),
-            Expr::IfExpr {
-                cond,
-                then_expr,
-                else_expr,
-                ..
-            } => {
-                visit_expr(cond, base_dir, diags);
-                visit_expr(then_expr, base_dir, diags);
-                visit_expr(else_expr, base_dir, diags);
-            }
-            Expr::MatchExpr {
-                scrutinee, arms, ..
-            } => {
-                visit_expr(scrutinee, base_dir, diags);
-                for arm in arms {
-                    if let Some(g) = &mut arm.guard {
-                        visit_expr(g, base_dir, diags);
-                    }
-                    visit_stmts(&mut arm.body, base_dir, diags);
-                }
-            }
-            Expr::OrElse {
-                expr: inner,
-                fallback,
-                ..
-            } => {
-                visit_expr(inner, base_dir, diags);
-                visit_stmts(fallback, base_dir, diags);
-            }
-            Expr::Handle {
-                expr: inner,
-                arms,
-                handler,
-                ..
-            } => {
-                visit_expr(inner, base_dir, diags);
-                for a in arms {
-                    visit_expr(&mut a.body, base_dir, diags);
-                }
-                if let Some(h) = handler {
-                    visit_expr(h, base_dir, diags);
-                }
-            }
-            _ => {}
-        }
-    }
-
-    fn visit_stmts(
-        stmts: &mut [crate::ast::Stmt],
-        base_dir: Option<&Path>,
-        diags: &mut Embeds<'_>,
-    ) {
-        use crate::ast::Stmt;
-        for s in stmts {
-            match s {
-                Stmt::Let { init, .. }
-                | Stmt::TupleLet { init, .. }
-                | Stmt::ArrayLet { init, .. }
-                | Stmt::BitLet { init, .. }
-                | Stmt::Assign { value: init, .. }
-                | Stmt::IndexAssign { value: init, .. }
-                | Stmt::Expr { expr: init, .. }
-                | Stmt::Defer { expr: init, .. }
-                | Stmt::ErrDefer { expr: init, .. }
-                | Stmt::OkDefer { expr: init, .. } => visit_expr(init, base_dir, diags),
-                Stmt::StaticIf {
-                    cond,
-                    then_body,
-                    else_body,
-                    ..
-                } => {
-                    visit_expr(cond, base_dir, diags);
-                    visit_stmts(then_body, base_dir, diags);
-                    visit_stmts(else_body, base_dir, diags);
-                }
-                Stmt::StaticFor {
-                    start, end, body, ..
-                } => {
-                    visit_expr(start, base_dir, diags);
-                    visit_expr(end, base_dir, diags);
-                    visit_stmts(body, base_dir, diags);
-                }
-                Stmt::Return { expr: Some(e), .. } => visit_expr(e, base_dir, diags),
-                Stmt::If {
-                    cond,
-                    then_body,
-                    else_body,
-                    ..
-                } => {
-                    visit_expr(cond, base_dir, diags);
-                    visit_stmts(then_body, base_dir, diags);
-                    visit_stmts(else_body, base_dir, diags);
-                }
-                Stmt::While { cond, body, .. } => {
-                    visit_expr(cond, base_dir, diags);
-                    visit_stmts(body, base_dir, diags);
-                }
-                Stmt::ForRange {
-                    start, end, body, ..
-                } => {
-                    visit_expr(start, base_dir, diags);
-                    visit_expr(end, base_dir, diags);
-                    visit_stmts(body, base_dir, diags);
-                }
-                Stmt::ForIn { iter, body, .. } => {
-                    visit_expr(iter, base_dir, diags);
-                    visit_stmts(body, base_dir, diags);
-                }
-                Stmt::Match {
-                    scrutinee, arms, ..
-                } => {
-                    visit_expr(scrutinee, base_dir, diags);
-                    for arm in arms {
-                        if let Some(g) = &mut arm.guard {
-                            visit_expr(g, base_dir, diags);
-                        }
-                        visit_stmts(&mut arm.body, base_dir, diags);
-                    }
-                }
-                Stmt::GhostBlock { body, .. } => visit_stmts(body, base_dir, diags),
-                _ => {}
             }
         }
-    }
-
-    let mut diags = Embeds {
-        errors: Vec::new(),
-        inputs,
     };
     for item in items {
         match item {
-            Item::ConstDecl { value, .. } => visit_expr(value, base_dir, &mut diags),
-            Item::FnDecl(f) => visit_stmts(&mut f.body, base_dir, &mut diags),
+            Item::ConstDecl { value, .. } => visit_expr(value, &mut expand),
+            Item::FnDecl(f) => visit_stmts(&mut f.body, &mut expand),
             Item::ImplDecl { methods, .. } => {
                 for m in methods {
-                    visit_stmts(&mut m.body, base_dir, &mut diags);
+                    visit_stmts(&mut m.body, &mut expand);
                 }
             }
             _ => {}
         }
     }
-    if diags.errors.is_empty() {
+    if errors.is_empty() {
         Ok(())
     } else {
-        Err(diags.errors)
+        Err(errors)
     }
 }
 
-fn enforce_import_capability_firewall(
+// Share the expression traversal between embedded-file expansion and selective imports.
+fn visit_expr(expr: &mut Expr, visit: &mut impl FnMut(&mut Expr)) {
+    match expr {
+        Expr::ArrayLit { elements, .. } | Expr::Tuple { elements, .. } => {
+            for e in elements {
+                visit_expr(e, visit);
+            }
+        }
+        Expr::StructInit { fields, base, .. } => {
+            if let Some(b) = base {
+                visit_expr(b, visit);
+            }
+            for (_, e) in fields {
+                visit_expr(e, visit);
+            }
+        }
+        Expr::EnumArrayLit { entries, .. } => {
+            for (_, e, _) in entries {
+                visit_expr(e, visit);
+            }
+        }
+        Expr::BitPack { segments, .. } => {
+            for (e, _, _) in segments {
+                visit_expr(e, visit);
+            }
+        }
+        Expr::Call { callee, args, .. } => {
+            visit_expr(callee, visit);
+            for a in args {
+                visit_expr(&mut a.expr, visit);
+            }
+        }
+        Expr::MethodCall { receiver, args, .. } => {
+            visit_expr(receiver, visit);
+            for a in args {
+                visit_expr(&mut a.expr, visit);
+            }
+        }
+        Expr::Block { stmts, .. } => visit_stmts(stmts, visit),
+        Expr::InferredVariant {
+            payload: Some(e), ..
+        } => visit_expr(e, visit),
+        Expr::MultiIndex {
+            receiver, indices, ..
+        } => {
+            visit_expr(receiver, visit);
+            for index in indices {
+                visit_expr(index, visit);
+            }
+        }
+        Expr::Slice {
+            receiver,
+            start,
+            end,
+            ..
+        } => {
+            visit_expr(receiver, visit);
+            visit_expr(start, visit);
+            visit_expr(end, visit);
+        }
+        Expr::DynamicField { receiver, .. } | Expr::FieldAccess { receiver, .. } => {
+            visit_expr(receiver, visit)
+        }
+        Expr::Index {
+            receiver, index, ..
+        } => {
+            visit_expr(receiver, visit);
+            visit_expr(index, visit);
+        }
+        Expr::Try { inner, .. } | Expr::UnaryNeg { inner, .. } | Expr::UnaryNot { inner, .. } => {
+            visit_expr(inner, visit)
+        }
+        Expr::Binary { lhs, rhs, .. } => {
+            visit_expr(lhs, visit);
+            visit_expr(rhs, visit);
+        }
+        Expr::Closure { body, .. } => visit_expr(body, visit),
+        Expr::IfExpr {
+            cond,
+            then_expr,
+            else_expr,
+            ..
+        } => {
+            visit_expr(cond, visit);
+            visit_expr(then_expr, visit);
+            visit_expr(else_expr, visit);
+        }
+        Expr::MatchExpr {
+            scrutinee, arms, ..
+        } => {
+            visit_expr(scrutinee, visit);
+            for arm in arms {
+                if let Some(g) = &mut arm.guard {
+                    visit_expr(g, visit);
+                }
+                visit_stmts(&mut arm.body, visit);
+            }
+        }
+        Expr::OrElse {
+            expr: inner,
+            fallback,
+            ..
+        } => {
+            visit_expr(inner, visit);
+            visit_stmts(fallback, visit);
+        }
+        Expr::Handle {
+            expr: inner,
+            arms,
+            handler,
+            ..
+        } => {
+            visit_expr(inner, visit);
+            for a in arms {
+                visit_expr(&mut a.body, visit);
+            }
+            if let Some(h) = handler {
+                visit_expr(h, visit);
+            }
+        }
+        _ => {}
+    }
+    visit(expr);
+}
+
+fn visit_stmts(stmts: &mut [Stmt], visit: &mut impl FnMut(&mut Expr)) {
+    for s in stmts {
+        match s {
+            Stmt::Let { init, .. }
+            | Stmt::TupleLet { init, .. }
+            | Stmt::ArrayLet { init, .. }
+            | Stmt::BitLet { init, .. }
+            | Stmt::Assign { value: init, .. }
+            | Stmt::DynamicFieldAssign { value: init, .. }
+            | Stmt::Expr { expr: init, .. }
+            | Stmt::Defer { expr: init, .. }
+            | Stmt::ErrDefer { expr: init, .. }
+            | Stmt::OkDefer { expr: init, .. } => visit_expr(init, visit),
+            Stmt::IndexAssign { index, value, .. } => {
+                visit_expr(index, visit);
+                visit_expr(value, visit);
+            }
+            Stmt::MultiIndexAssign { indices, value, .. } => {
+                for index in indices {
+                    visit_expr(index, visit);
+                }
+                visit_expr(value, visit);
+            }
+            Stmt::Guard {
+                cond, else_body, ..
+            } => {
+                visit_expr(cond, visit);
+                visit_stmts(else_body, visit);
+            }
+            Stmt::Calc {
+                start_expr, steps, ..
+            } => {
+                visit_expr(start_expr, visit);
+                for (_, expr, _) in steps {
+                    visit_expr(expr, visit);
+                }
+            }
+            Stmt::StaticIf {
+                cond,
+                then_body,
+                else_body,
+                ..
+            } => {
+                visit_expr(cond, visit);
+                visit_stmts(then_body, visit);
+                visit_stmts(else_body, visit);
+            }
+            Stmt::StaticFor {
+                start, end, body, ..
+            } => {
+                visit_expr(start, visit);
+                visit_expr(end, visit);
+                visit_stmts(body, visit);
+            }
+            Stmt::Return { expr: Some(e), .. } => visit_expr(e, visit),
+            Stmt::If {
+                cond,
+                then_body,
+                else_body,
+                ..
+            } => {
+                visit_expr(cond, visit);
+                visit_stmts(then_body, visit);
+                visit_stmts(else_body, visit);
+            }
+            Stmt::While {
+                cond,
+                body,
+                invariant,
+                decreases,
+                ..
+            } => {
+                if let Some(e) = invariant {
+                    visit_expr(e, visit);
+                }
+                if let Some(e) = decreases {
+                    visit_expr(e, visit);
+                }
+                visit_expr(cond, visit);
+                visit_stmts(body, visit);
+            }
+            Stmt::ForRange {
+                start, end, body, ..
+            } => {
+                visit_expr(start, visit);
+                visit_expr(end, visit);
+                visit_stmts(body, visit);
+            }
+            Stmt::ForIn { iter, body, .. } => {
+                visit_expr(iter, visit);
+                visit_stmts(body, visit);
+            }
+            Stmt::Match {
+                scrutinee, arms, ..
+            } => {
+                visit_expr(scrutinee, visit);
+                for arm in arms {
+                    if let Some(g) = &mut arm.guard {
+                        visit_expr(g, visit);
+                    }
+                    visit_stmts(&mut arm.body, visit);
+                }
+            }
+            Stmt::GhostBlock { body, .. } => visit_stmts(body, visit),
+            _ => {}
+        }
+    }
+}
+
+fn enforce_import_capability_firewall<'a>(
     path: &[String],
-    items: &[Item],
+    items: impl Iterator<Item = &'a Item>,
     allowed_effects: Option<&[String]>,
     span: Span,
 ) -> Result<(), Vec<Diagnostic>> {
@@ -3234,38 +3316,164 @@ fn collect_type_expr_names(te: &crate::ast::TypeExpr, out: &mut BTreeSet<String>
     }
 }
 
-fn filter_imported_items(items: Vec<Item>, members: &[String]) -> Vec<Item> {
-    if members.is_empty() {
-        return items;
+fn import_name(item: &Item) -> Option<&str> {
+    match item {
+        Item::FnDecl(f) => Some(&f.name),
+        Item::ConstDecl { name, .. }
+        | Item::UnitDecl { name, .. }
+        | Item::SpaceDecl { name, .. }
+        | Item::TypeDecl { name, .. }
+        | Item::EnumDecl { name, .. }
+        | Item::TraitDecl { name, .. } => Some(name),
+        _ => None,
     }
-    let mut referenced = BTreeSet::new();
-    for it in &items {
-        if let Item::FnDecl(f) = it {
-            if members.iter().any(|m| m == &f.name) {
-                for p in &f.params {
-                    collect_type_expr_names(&p.ty, &mut referenced);
+}
+
+// Both dependency discovery and private-name rewriting must cover contracts as well as bodies.
+fn visit_import_refs(item: &mut Item, visit: &mut impl FnMut(&mut Expr)) {
+    match item {
+        Item::FnDecl(f) => {
+            for expr in f.requires.iter_mut().chain(&mut f.ensures) {
+                visit_expr(expr, visit);
+            }
+            for attr in &mut f.attrs {
+                for (_, expr) in &mut attr.args {
+                    visit_expr(expr, visit);
                 }
-                if let Some(rt) = &f.ret_ty {
-                    collect_type_expr_names(rt, &mut referenced);
+            }
+            visit_stmts(&mut f.body, visit);
+        }
+        Item::ConstDecl { value, .. } => visit_expr(value, visit),
+        _ => {}
+    }
+}
+
+// Only rewrite a function in call position, never a same-named parameter or local.
+fn visit_import_names(
+    item: &mut Item,
+    constants: &BTreeSet<String>,
+    mut visit: impl FnMut(&mut String),
+) {
+    visit_import_refs(item, &mut |expr| match expr {
+        Expr::Call { callee, .. } => {
+            if let Expr::Path { segments, .. } = callee.as_mut() {
+                if let [name] = segments.as_mut_slice() {
+                    visit(name);
                 }
             }
         }
-    }
-    items
-        .into_iter()
-        .filter(|it| match it {
-            Item::UnitDecl { name, .. }
-            | Item::SpaceDecl { name, .. }
-            | Item::TypeDecl { name, .. }
-            | Item::EnumDecl { name, .. }
-            | Item::TraitDecl { name, .. } => {
-                members.iter().any(|m| m == name) || referenced.contains(name)
+        Expr::Path { segments, .. } => {
+            if let [name] = segments.as_mut_slice() {
+                if constants.contains(name) {
+                    visit(name);
+                }
             }
-            Item::ConstDecl { name, .. } => members.iter().any(|m| m == name),
-            Item::FnDecl(f) => members.iter().any(|m| m == &f.name),
-            _ => true,
+        }
+        _ => {}
+    });
+}
+
+/// Combine repeated selections in source order, checking each declaration's effect
+/// boundary against its own transitive dependencies before merging the results.
+fn select_imports(
+    path: &[String],
+    imports: &[Item],
+    mut items: Vec<Item>,
+) -> Result<Vec<Item>, Vec<Diagnostic>> {
+    let declarations: Vec<_> = imports
+        .iter()
+        .filter_map(|it| match it {
+            Item::ImportDecl {
+                path: p,
+                members,
+                allowed_effects,
+                span,
+            } if p == path => Some((members, allowed_effects.as_deref(), *span)),
+            _ => None,
         })
-        .collect()
+        .collect();
+    if declarations.iter().all(|(names, _, _)| names.is_empty()) {
+        for (_, effects, span) in declarations {
+            enforce_import_capability_firewall(path, items.iter(), effects, span)?;
+        }
+        return Ok(items);
+    }
+
+    let constants: BTreeSet<_> = items
+        .iter()
+        .filter_map(|it| match it {
+            Item::ConstDecl { name, .. } => Some(name.clone()),
+            _ => None,
+        })
+        .collect();
+    let mut deps = BTreeMap::<String, BTreeSet<String>>::new();
+    for it in &mut items {
+        let Some(name) = import_name(it) else {
+            continue;
+        };
+        let refs = deps.entry(name.to_owned()).or_default();
+        if let Item::FnDecl(f) = it {
+            for param in &f.params {
+                collect_type_expr_names(&param.ty, refs);
+            }
+            if let Some(ty) = &f.ret_ty {
+                collect_type_expr_names(ty, refs);
+            }
+        }
+        visit_import_names(it, &constants, |name| {
+            refs.insert(name.clone());
+        });
+    }
+    let mut public = BTreeSet::new();
+    let mut included = BTreeSet::new();
+    for (members, effects, span) in declarations {
+        let mut pending = if members.is_empty() {
+            deps.keys().cloned().collect()
+        } else {
+            members.clone()
+        };
+        public.extend(pending.iter().cloned());
+        let mut selected = BTreeSet::new();
+        while let Some(name) = pending.pop() {
+            if selected.insert(name.clone()) {
+                if let Some(refs) = deps.get(&name) {
+                    pending.extend(refs.iter().cloned());
+                }
+            }
+        }
+        let visible = items
+            .iter()
+            .filter(|it| import_name(it).is_none_or(|n| selected.contains(n)));
+        enforce_import_capability_firewall(path, visible, effects, span)?;
+        included.extend(selected);
+    }
+    items.retain(|it| import_name(it).is_none_or(|name| included.contains(name)));
+
+    // Imports share a flat namespace. Keep helper functions and constants out of the
+    // caller's namespace, including when the caller defines its own helper.
+    let mut private = BTreeMap::new();
+    for it in &mut items {
+        let name = match it {
+            Item::FnDecl(f) => &mut f.name,
+            Item::ConstDecl { name, .. } => name,
+            _ => continue,
+        };
+        if !public.contains(name) {
+            let internal = format!("__apsis_{}_{}", path.join("_"), name);
+            private.insert(name.clone(), internal.clone());
+            *name = internal;
+        }
+    }
+    if !private.is_empty() {
+        for it in &mut items {
+            visit_import_names(it, &constants, |name| {
+                if let Some(new) = private.get(name) {
+                    name.clone_from(new);
+                }
+            });
+        }
+    }
+    Ok(items)
 }
 
 fn deduplicate_decls(items: Vec<Item>) -> Vec<Item> {

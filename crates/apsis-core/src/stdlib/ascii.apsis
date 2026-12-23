@@ -43,3 +43,43 @@ fn ascii_upper(b: i64 in 0..=255) -> i64
     if b >= 97 && b <= 122 { return b - 32 }
     return b
 }
+
+/// Recognize a decimal digit without converting it.
+@verified
+fn ascii_is_digit(b: i64 in 0..=255) -> bool
+    ensures |yes| yes == (b >= 48 && b <= 57)
+{
+    return b >= 48 && b <= 57
+}
+
+/// Recognize ASCII letters and decimal digits.
+@verified
+fn ascii_is_alnum(b: i64 in 0..=255) -> bool
+    ensures |yes| yes == (ascii_is_alpha(b) || ascii_is_digit(b))
+{
+    return ascii_is_alpha(b) || ascii_is_digit(b)
+}
+
+/// Recognize printable ASCII including space and excluding DEL.
+@verified
+fn ascii_is_printable(b: i64 in 0..=255) -> bool
+    ensures |yes| yes == (b >= 32 && b <= 126)
+{
+    return b >= 32 && b <= 126
+}
+
+/// Recognize an ASCII identifier's first byte, a letter or underscore.
+@verified
+fn ascii_is_ident_start(b: i64 in 0..=255) -> bool
+    ensures |yes| yes == (ascii_is_alpha(b) || b == 95)
+{
+    return ascii_is_alpha(b) || b == 95
+}
+
+/// Recognize a subsequent ASCII identifier byte, including digits.
+@verified
+fn ascii_is_ident_continue(b: i64 in 0..=255) -> bool
+    ensures |yes| yes == (ascii_is_ident_start(b) || ascii_is_digit(b))
+{
+    return ascii_is_alnum(b) || b == 95
+}

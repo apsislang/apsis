@@ -131,6 +131,26 @@ apsis prove examples/77_booster_ev_robotics.apsis --strict
 
 [Example 78](../examples/78_hex_utf8_stream.apsis) decodes mixed-case hex digits with `hex_byte`. Start `utf8_step` at zero and carry its result across chunks. A positive state means the character needs more bytes. A negative state signals invalid input. Call `utf8_complete` at the end to catch a truncated character.
 
+### Selecting individual functions
+
+Imports from the same module combine. You can call `read_le32` without importing its internal helpers. Each import's effect restrictions apply to its helpers too.
+
+```apsis
+import std.bytes.{read_le32}
+import std.bytes.{read_be24, sign_extend24}
+import std.time.{ticks_elapsed32}
+
+fn main() -> i64 {
+    stamp := read_le32(254, 255, 255, 255)
+    if ticks_elapsed32(3, stamp) > 5 { return 0 }
+    return sign_extend24(read_be24(255, 255, 254))
+}
+```
+
+The clock wraps from 4,294,967,295 to zero. The sample is five ticks old and decodes to −2. [Example 79](../examples/79_selective_imports_and_telemetry.apsis) also checks half-turn ties and UTF-8 continuation counts.
+
+For a small buffer of readings, `vec_sort` performs stable insertion sort in place. On ascending data, `vec_lower_bound` and `vec_upper_bound` give the start and exclusive end of a run of equal values. `vec_binary_search` returns the first match or −1. See [Example 54](../examples/54_fs_vec_and_neon_simd.apsis).
+
 ---
 
 ## 8. Editor Support

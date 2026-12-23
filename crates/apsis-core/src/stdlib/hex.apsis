@@ -34,3 +34,21 @@ fn hex_byte(first: i64 in 0..=255, second: i64 in 0..=255) -> i64
     if hi < 0 || lo < 0 { return -1 }
     return hi * 16 + lo
 }
+
+/// Encode the first ASCII hex digit of a byte, including a leading zero.
+@verified
+fn hex_high_digit(b: i64 in 0..=255, upper: bool) -> i64
+    ensures |ch| ch >= 48 && ch <= 102
+    ensures |ch| ch == hex_digit(b >> 4, upper)
+{
+    return hex_digit(b >> 4, upper)
+}
+
+/// Encode the second ASCII hex digit of a byte.
+@verified
+fn hex_low_digit(b: i64 in 0..=255, upper: bool) -> i64
+    ensures |ch| ch >= 48 && ch <= 102
+    ensures |ch| ch == hex_digit(b % 16, upper)
+{
+    return hex_digit(b % 16, upper)
+}

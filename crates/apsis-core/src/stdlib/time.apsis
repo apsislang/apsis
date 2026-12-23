@@ -28,3 +28,32 @@ fn deadline_after(now: i64 in 0..=9223372036854775807, duration: i64 in 0..=9223
     if duration > 9223372036854775807 - now { return 9223372036854775807 }
     return now + duration
 }
+
+/// Elapsed monotonic ticks since start, or zero if start is in the future.
+@verified
+fn ticks_elapsed(now: i64 in 0..=9223372036854775807, start: i64 in 0..=9223372036854775807) -> i64
+    ensures |n| n >= 0 && n <= now
+    ensures |n| (start > now && n == 0) || n == now - start
+{
+    if start > now { return 0 }
+    return now - start
+}
+
+/// Elapsed ticks on a wrapping 32-bit clock. Readings must be less than one full cycle apart.
+@verified
+fn ticks_elapsed32(now: i64 in 0..=4294967295, start: i64 in 0..=4294967295) -> i64
+    ensures |n| n >= 0 && n <= 4294967295
+    ensures |n| n == (if now >= start { now - start } else { now - start + 4294967296 })
+{
+    if now < start { return 4294967296 - start + now }
+    return now - start
+}
+
+/// Check a wrapping 32-bit deadline. Readings must be less than half a cycle apart.
+/// Equality counts as due. The ambiguous exact half-cycle is treated as pending.
+@verified
+fn deadline_reached32(now: i64 in 0..=4294967295, deadline: i64 in 0..=4294967295) -> bool
+    ensures |due| due == (ticks_elapsed32(now, deadline) < 2147483648)
+{
+    return ticks_elapsed32(now, deadline) < 2147483648
+}

@@ -33,3 +33,87 @@ fn low_byte16(word: i64 in 0..=65535) -> i64
 {
     return word % 256
 }
+
+/// Decode an unsigned 24-bit field, most significant byte first.
+@verified
+fn read_be24(a: i64 in 0..=255, b: i64 in 0..=255, c: i64 in 0..=255) -> i64
+    ensures |n| n >= 0 && n <= 16777215
+    ensures |n| n == a * 65536 + b * 256 + c
+{
+    return read_be16(a, b) * 256 + c
+}
+
+/// Decode an unsigned 24-bit field, least significant byte first.
+@verified
+fn read_le24(a: i64 in 0..=255, b: i64 in 0..=255, c: i64 in 0..=255) -> i64
+    ensures |n| n >= 0 && n <= 16777215
+    ensures |n| n == a + b * 256 + c * 65536
+{
+    return read_be24(c, b, a)
+}
+
+/// Decode an unsigned 32-bit field, most significant byte first.
+@verified
+fn read_be32(a: i64 in 0..=255, b: i64 in 0..=255, c: i64 in 0..=255, d: i64 in 0..=255) -> i64
+    ensures |n| n >= 0 && n <= 4294967295
+    ensures |n| n == a * 16777216 + b * 65536 + c * 256 + d
+{
+    return read_be16(a, b) * 65536 + read_be16(c, d)
+}
+
+/// Decode an unsigned 32-bit field, least significant byte first.
+@verified
+fn read_le32(a: i64 in 0..=255, b: i64 in 0..=255, c: i64 in 0..=255, d: i64 in 0..=255) -> i64
+    ensures |n| n >= 0 && n <= 4294967295
+    ensures |n| n == a + b * 256 + c * 65536 + d * 16777216
+{
+    return read_be32(d, c, b, a)
+}
+
+/// Extract the upper 16 bits of an unsigned 32-bit field.
+@verified
+fn high_word32(n: i64 in 0..=4294967295) -> i64
+    ensures |word| word >= 0 && word <= 65535
+    ensures |word| word == (n >> 16)
+{
+    return n >> 16
+}
+
+/// Extract the lower 16 bits of an unsigned 32-bit field.
+@verified
+fn low_word32(n: i64 in 0..=4294967295) -> i64
+    ensures |word| word >= 0 && word <= 65535
+    ensures |word| word == n % 65536
+{
+    return n % 65536
+}
+
+/// Interpret a decoded unsigned 16-bit word as a signed two's complement value.
+@verified
+fn sign_extend16(word: i64 in 0..=65535) -> i64
+    ensures |n| n >= -32768 && n <= 32767
+    ensures |n| n == (if word < 32768 { word } else { word - 65536 })
+{
+    if word < 32768 { return word }
+    return word - 65536
+}
+
+/// Interpret a decoded unsigned 24-bit sample as a signed two's complement value.
+@verified
+fn sign_extend24(word: i64 in 0..=16777215) -> i64
+    ensures |n| n >= -8388608 && n <= 8388607
+    ensures |n| n == (if word < 8388608 { word } else { word - 16777216 })
+{
+    if word < 8388608 { return word }
+    return word - 16777216
+}
+
+/// Interpret a decoded unsigned 32-bit word as a signed two's complement value.
+@verified
+fn sign_extend32(word: i64 in 0..=4294967295) -> i64
+    ensures |n| n >= -2147483648 && n <= 2147483647
+    ensures |n| n == (if word < 2147483648 { word } else { word - 4294967296 })
+{
+    if word < 2147483648 { return word }
+    return word - 4294967296
+}

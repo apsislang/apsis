@@ -30,3 +30,27 @@ fn wheel_permille(forward: i64 in -1000..=1000, turn: i64 in -1000..=1000, left:
     if mixed > 1000 { return 1000 }
     return mixed
 }
+
+/// Shortest signed turn between headings in millidegrees. Half-turn ties use -180000.
+@verified
+fn heading_delta_mdeg(current: i64 in 0..=359999, goal: i64 in 0..=359999) -> i64
+    ensures |turn| turn >= -180000 && turn < 180000
+    ensures |turn| current + turn == goal || current + turn == goal - 360000 || current + turn == goal + 360000
+{
+    delta := goal - current
+    if delta >= 180000 { return delta - 360000 }
+    if delta < -180000 { return delta + 360000 }
+    return delta
+}
+
+/// Apply up to one revolution of signed motion and wrap the heading into [0, 360000).
+@verified
+fn heading_after_mdeg(current: i64 in 0..=359999, turn: i64 in -360000..=360000) -> i64
+    ensures |angle| angle >= 0 && angle <= 359999
+    ensures |angle| angle == current + turn || angle == current + turn - 360000 || angle == current + turn + 360000
+{
+    raw := current + turn
+    if raw < 0 { return raw + 360000 }
+    if raw >= 360000 { return raw - 360000 }
+    return raw
+}

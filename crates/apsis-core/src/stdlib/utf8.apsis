@@ -64,3 +64,38 @@ fn utf8_complete(state: i64 in -1..=7) -> bool
 {
     return state == 0
 }
+
+/// Recognize a continuation byte. Use utf8_step to validate it in context.
+@verified
+fn utf8_is_continuation(b: i64 in 0..=255) -> bool
+    ensures |yes| yes == (b >= 128 && b <= 191)
+{
+    return b >= 128 && b <= 191
+}
+
+/// Return the expected sequence length from its first byte, or zero for an invalid lead.
+@verified
+fn utf8_lead_width(b: i64 in 0..=255) -> i64
+    ensures |n| n >= 0 && n <= 4
+    ensures |n| (n == 1) == (b < 128)
+    ensures |n| (n == 2) == (b >= 194 && b <= 223)
+    ensures |n| (n == 3) == (b >= 224 && b <= 239)
+    ensures |n| (n == 4) == (b >= 240 && b <= 244)
+{
+    if b < 128 { return 1 }
+    if b < 194 || b > 244 { return 0 }
+    if b < 224 { return 2 }
+    if b < 240 { return 3 }
+    return 4
+}
+
+/// Number of continuation bytes still required by utf8_step, or -1 after an error.
+@verified
+fn utf8_remaining(state: i64 in -1..=7) -> i64
+    ensures |n| n >= -1 && n <= 3
+    ensures |n| n == (if state <= 3 { state } else { if state <= 5 { 2 } else { 3 } })
+{
+    if state <= 3 { return state }
+    if state <= 5 { return 2 }
+    return 3
+}
