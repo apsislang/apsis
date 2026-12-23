@@ -547,7 +547,6 @@ impl<'a> Solver<'a> {
             }
         }
         // Partition into variable-connected components.
-        let total = tb.facts.len();
         let mut parent: HashMap<Var, Var> = HashMap::new();
         fn find(p: &mut HashMap<Var, Var>, v: Var) -> Var {
             let mut r = v;
@@ -567,8 +566,8 @@ impl<'a> Solver<'a> {
             }
             r
         }
-        for i in 0..total {
-            let vs: Vec<Var> = tb.facts[i].lin.vars().collect();
+        for fact in &tb.facts {
+            let vs: Vec<Var> = fact.lin.vars().collect();
             for &v in &vs {
                 parent.entry(v).or_insert(v);
             }
@@ -580,8 +579,8 @@ impl<'a> Solver<'a> {
             }
         }
         let mut comps: BTreeMap<Var, Vec<usize>> = BTreeMap::new();
-        for i in 0..total {
-            if let Some(v) = tb.facts[i].lin.vars().next() {
+        for (i, fact) in tb.facts.iter().enumerate() {
+            if let Some(v) = fact.lin.vars().next() {
                 let r = find(&mut parent, v);
                 comps.entry(r).or_default().push(i);
             }
