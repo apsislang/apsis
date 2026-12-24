@@ -6945,6 +6945,7 @@ fn lower_expr(b: &mut FnBuilder<'_>, expr: &Expr) -> (ValueId, IrType) {
                     | "uart_write_byte"
                     | "print_f64"
                     | "print_str"
+                    | "job_io"
                     | "fs_write_str"
                     | "fs_read_len"
                     | "fs_read_byte"

@@ -1,6 +1,7 @@
 pub mod autodiff;
 pub mod crystallize;
 pub mod ir;
+pub mod job;
 pub mod opt;
 pub mod quantum;
 pub mod stdlib_tests;

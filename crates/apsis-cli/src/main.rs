@@ -1,4 +1,5 @@
 mod cobol;
+mod job;
 mod lsp;
 mod mcp;
 mod playground;
@@ -137,6 +138,9 @@ fn print_usage() {
          \x20 apsis build <file.apsis> --require-proof                 Refuse to emit a binary unless every check is proved\n\
          \x20 apsis verify-cert <binary> <file.apsiscert>               Verify SHA3-256 Proof-Carrying Binary certificate offline\n\
          \x20 apsis audit [file | dir]... [--tcb] [--json]              Run static security, constant-time, enclave, envelope & TCB boundary audit\n\
+         \x20 apsis ksds <import | export> NAME file --catalog path [--lrecl N --key-width K]  Transfer fixed logical records\n\
+         \x20 apsis job <job.jcl | main.cbl | main.apsis> [--program NAME=file] [--load file.cbl:OUTPUT] [--catalog path | --db2 ALIAS]  Run job services\n\
+         \x20 apsis job --submit-zowe <job.jcl>                         Submit original JCL to the configured Zowe profile\n\
          \x20 apsis transcode <in> --from <code> --to <code> -o <out>   UTF-8 / IBM 037, 500, 1047, 1140, 1148\n\
          \x20 apsis bindgen <header.h | record.cpy> [-I dir] [--encoding code] [--lrecl 80] [-o <out.apsis>]   Import C11 headers or logical COBOL records\n\
          \x20 apsis lift <file.c | file.cob | file.cbl | binary> [-o <out.apsis>] [--result FIELD] [--verify] [-I dir] [--link file:OUTPUT] [--encoding code] [--lrecl 80] [--data-encoding code]   Translate to Apsis and optionally compare samples\n\
@@ -190,6 +194,20 @@ fn main() -> ExitCode {
         "verify-codegen" => cmd_verify_codegen(&args[1..]),
         "verify-cert" => cmd_verify_cert(&args[1..]),
         "audit" => cmd_audit(&args[1..]),
+        "ksds" => match job::ksds(&args[1..]) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(e) => {
+                eprintln!("ksds: {e}");
+                ExitCode::FAILURE
+            }
+        },
+        "job" => match job::run(&args[1..]) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(e) => {
+                eprintln!("job: {e}");
+                ExitCode::FAILURE
+            }
+        },
         "transcode" => match cobol::transcode(&args[1..]) {
             Ok(()) => ExitCode::SUCCESS,
             Err(e) => {

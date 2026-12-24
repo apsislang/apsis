@@ -274,7 +274,20 @@ struct ChanQueue {
 type SharedChanEntry = Arc<(Mutex<ChanQueue>, Condvar)>;
 type SharedChannels = Arc<Mutex<Vec<Option<SharedChanEntry>>>>;
 
+/// Optional job-scoped services. Normal runs, tests and proof evaluation have no host.
+pub trait JobHost {
+    fn request(
+        &mut self,
+        op: &str,
+        name: &str,
+        data: &mut [i64],
+        a: i64,
+        b: i64,
+    ) -> Result<i64, String>;
+}
+
 pub struct Vm<'a> {
+    pub job: Option<&'a mut dyn JobHost>,
     module: &'a IrModule,
     pub timeline: Timeline,
     pub crystal: CrystallizeTable,
@@ -307,6 +320,7 @@ impl<'a> Vm<'a> {
             }
         }
         Self {
+            job: None,
             module,
             timeline,
             crystal,
@@ -1166,6 +1180,29 @@ impl<'a> Vm<'a> {
                     other => other.as_i64(),
                 };
                 Ok(Some(Val::Int(n)))
+            }
+            "job_io" => {
+                let [Val::Str(op), Val::Str(resource), Val::Int(handle), Val::Int(a), Val::Int(b)] =
+                    args
+                else {
+                    return Err("invalid job_io arguments".into());
+                };
+                let host = self
+                    .job
+                    .as_deref_mut()
+                    .ok_or("this program requires apsis job")?;
+                let arena = self
+                    .arenas
+                    .get_mut(*handle as usize)
+                    .and_then(Option::as_mut)
+                    .ok_or("invalid job buffer")?;
+                Ok(Some(Val::Int(host.request(
+                    op,
+                    resource,
+                    &mut arena.data[..arena.len],
+                    *a,
+                    *b,
+                )?)))
             }
             "fs_write_str" if args.len() >= 2 => {
                 let res = match (&args[0], &args[1]) {

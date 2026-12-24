@@ -708,6 +708,99 @@ pub extern "C" fn apsis_std_test_sources() -> u64 {
     pack_json(&format!("{{{}}}", entries.join(",")))
 }
 
+/// Run only the bundled, in-memory accounts deck. The browser has no
+/// external database adapter, arbitrary module loader or submission path.
+#[no_mangle]
+pub extern "C" fn apsis_payment_job(debit: u32, scenario: u32) -> u64 {
+    match payment_job(debit, scenario) {
+        Ok(json) => pack_json(&json),
+        Err(e) => pack_json(&format!(r#"{{"ok":false,"error":"{}"}}"#, escape_json(&e))),
+    }
+}
+
+fn payment_job(debit: u32, scenario: u32) -> Result<String, String> {
+    use apsis_core::cobol::{lift_job_source, load_module_source};
+    use apsis_ir::job::{self, Host};
+    if debit > 49950 || scenario > 2 {
+        return Err("invalid payment scenario".into());
+    }
+    let mut deck = include_str!("../../../examples/cobol/accounts.jcl").to_owned();
+    if scenario == 2 {
+        deck=deck.replace("//AUDIT", "//REPEAT EXEC PGM=PAYMENT,COND=(0,NE)\n//LEDGER DD DSN=DEMO.ACCOUNTS,DISP=OLD\n//AUDIT");
+    }
+    let expected = 50000 - debit - if debit > 0 { 50 } else { 0 };
+    let pay = include_str!("../../../examples/cobol/pay.cbl").replace(
+        "value 125.",
+        &format!("value {}.{:02}.", debit / 100, debit % 100),
+    );
+    let audit = include_str!("../../../examples/cobol/audit.cbl").replace(
+        "374.50",
+        &format!("{}.{:02}", expected / 100, expected % 100),
+    );
+    let mut programs = std::collections::BTreeMap::new();
+    for (name, src) in [
+        ("INIT", include_str!("../../../examples/cobol/init.cbl")),
+        ("PAYMENT", &pay),
+        ("CHECKBAL", &audit),
+    ] {
+        programs.insert(
+            name.to_string(),
+            job::compile(&lift_job_source(src)?.source)?,
+        );
+    }
+    let mut host = Host::default();
+    if scenario != 1 {
+        let (id, sig, module) = load_module_source(
+            include_str!("../../../examples/cobol/settle.cbl"),
+            "CLOSING-CHF",
+        )?;
+        host.register(id, sig, module)?;
+    }
+    let mut log = vec![];
+    let rc = job::execute(&mut host, job::jcl::parse(&deck)?, &programs, |line| {
+        log.push(line.to_string())
+    })?;
+    let row = host
+        .catalog
+        .tables
+        .get("KS:DEMO.ACCOUNTS")
+        .and_then(|t| t.rows.get(&42))
+        .ok_or("missing account")?;
+    let hex = hex_bytes(row);
+    let balance = hex
+        .get(10..21)
+        .and_then(|s| s.parse::<u32>().ok())
+        .ok_or("invalid packed amount")?;
+    let postings = host
+        .catalog
+        .tables
+        .get("SQL:POSTINGS")
+        .map_or(0, |t| t.rows.len());
+    Ok(format!(
+        r#"{{"ok":true,"rc":{rc},"log":"{}","balance":{balance},"postings":{postings},"record":"{hex}"}}"#,
+        escape_json(&log.join("\n"))
+    ))
+}
+
+#[test]
+fn payments_run_with_real_job_services() {
+    for (debit, scenario, balance, rc) in [
+        (12500, 0, 37450, 0),
+        (0, 0, 50000, 0),
+        (49950, 0, 0, 0),
+        (500, 1, 50000, 8),
+        (100, 2, 49850, 12),
+    ] {
+        let result = payment_job(debit, scenario).unwrap();
+        assert!(
+            result.contains(&format!("\"balance\":{balance},"))
+                && result.contains(&format!("\"rc\":{rc},")),
+            "{result}"
+        );
+    }
+    assert!(payment_job(50000, 0).is_err());
+}
+
 fn pack_json(json: &str) -> u64 {
     let bytes = json.as_bytes();
     let out = apsis_alloc(bytes.len());

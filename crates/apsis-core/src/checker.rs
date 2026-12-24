@@ -5907,7 +5907,8 @@ impl Checker {
                         };
                     }
                     // Native `!FS` file I/O & process CLI args (capability-gated, blocked by @no_ambient_effects / @enclave / freestanding)
-                    "fs_write_str"
+                    "job_io"
+                    | "fs_write_str"
                     | "fs_read_len"
                     | "fs_read_byte"
                     | "fs_exists"
@@ -5918,6 +5919,21 @@ impl Checker {
                     | "fs_write_path_arena_u8"
                     | "cli_argc"
                     | "cli_arg_arena_u8" => {
+                        if callee_name == "job_io" {
+                            let valid = arg_tys.len() == 5 && args[2].mode == ArgMode::Inout &&
+                                arg_tys.iter().enumerate().all(|(i,(_,ty))| match i {
+                                    0 | 1 => matches!(ty, Ty::Named { name } if name=="Str"),
+                                    2 => matches!(ty, Ty::Linear { name } if name=="Arena"),
+                                    _ => matches!(ty, Ty::Scalar {base,unit} if is_int_scalar_base(base) && unit.is_empty()),
+                                });
+                            if !valid {
+                                self.diagnostics.push(Diagnostic::error(
+                                    "E0304",
+                                    "job_io expects two strings, an inout arena and two integers",
+                                    *span,
+                                ));
+                            }
+                        }
                         if !ctx.caller_effects.contains("FS") {
                             self.diagnostics.push(Diagnostic::error(
                                 "E0401",

@@ -75,7 +75,7 @@ apsis test examples/87_monthly_payments.apsis
 The balance is 12,350 rappen. The generated caller and callee are ordinary Apsis functions. Review the following translation limits before migrating a job.
 
 - `COPY` resolves bare or quoted member names next to the including file, then in directories supplied with `-I dir`. It tries the exact name, `.cpy` and `.copy`, ignoring case. Nested includes and single-word `REPLACING old BY new` or `REPLACING ==old== BY ==new==` are supported. Paths, ambiguous members, cycles and nesting beyond 32 files are rejected.
-- Supply one `--link source.cbl:OUTPUT` per external program. Literal `CALL` targets resolve by program ID at translation time. Use matching numeric pictures in `USING` order, by reference, with read-only inputs and a distinct final output. Each linked program must be self-contained and use implicit success status. There is no runtime lookup or native mainframe ABI.
+- Supply one `--link source.cbl:OUTPUT` per external program. Literal `CALL` targets resolve by program ID at translation time. Use matching numeric pictures in `USING` order, by reference, with read-only inputs and a distinct final output. Each linked program must be self-contained and use implicit success status. For identifier-based calls, see [mainframe jobs](#mainframe-jobs).
 - Use inline `PERFORM … END-PERFORM` or call a single-sentence paragraph defined after the entry point’s terminating `GOBACK.`. Counts with `TIMES`, pretested `UNTIL` and integer `VARYING … FROM … BY … UNTIL` are supported. Paragraphs can also run once.
 
 ### Batch files and EBCDIC
@@ -103,7 +103,63 @@ Expect one processed record and bytes `f0 f0 f0 f0 f1 00 00 00 37 45 0c`. Liftin
 - Numeric fields support unsigned DISPLAY digits, EBCDIC trailing signed DISPLAY and signed or unsigned COMP-3. Signed fields accept [IBM sign codes](https://www.ibm.com/docs/en/cobol-zos/6.4.0?topic=arithmetic-sign-representation-zoned-packed-decimal-data) and write C for positive or zero and D for negative. Unsigned packed data requires F. Negative zero normalizes to zero.
 - [Text and packed record example](../examples/cobol/copytext.cbl) uses `MOVE` between `PIC X` fields. Bytes are preserved, right-truncated or space-padded to the receiving width. No character set conversion occurs inside the record.
 
-This is a source migration subset. It does not provide complete Enterprise COBOL or z/OS compatibility. Remaining gaps include dynamic calls, persistent subprogram storage, `REDEFINES`, `OCCURS`, edited pictures, rounding and size-error handlers, variable-length or indexed files, VSAM, CICS, Db2 and JCL. Validate migrated jobs against production-dialect reference results before deployment.
+The source translator still excludes persistent subprogram storage, `REDEFINES`, `OCCURS`, edited pictures, rounding and size-error handlers, and variable-length files. For keyed files and transactions use the job runner below.
+
+### Mainframe jobs
+
+[Try the payment job in your browser](https://apsislang.org/tour/#mainframe). The WebAssembly build runs the same COBOL translator, VM and local job services as the CLI. The example uses synthetic data. Every browser run starts with a fresh catalog.
+
+From the compiler repository root, run the [three-step deck](../examples/cobol/accounts.jcl) locally.
+
+```sh
+apsis job examples/cobol/accounts.jcl \
+  --program INIT=examples/cobol/init.cbl \
+  --program PAYMENT=examples/cobol/pay.cbl \
+  --program CHECKBAL=examples/cobol/audit.cbl \
+  --load examples/cobol/settle.cbl:closing-chf
+```
+
+| Step | What runs | Expected result |
+| --- | --- | --- |
+| SEED | [INIT](../examples/cobol/init.cbl) creates a keyed record for account 42 | CHF 500.00 |
+| PAY | [PAYMENT](../examples/cobol/pay.cbl) reads for update, resolves a module name at runtime, rewrites the balance and inserts an SQL posting | CHF 374.50 after CHF 125.00 plus CHF 0.50 |
+| AUDIT | [CHECKBAL](../examples/cobol/audit.cbl) compares the packed record and SQL result | Both equal 37,450 rappen |
+
+All three steps should report `RC=0000`. Remove `--load` to exercise the missing-module path. PAY returns 8, its changes roll back and the deck skips AUDIT. Add `--data-encoding 1148` to exercise EBCDIC digits and program-name bytes. The browser also offers a repeated payment to exercise duplicate-key rollback.
+
+**Execution and transaction boundaries**
+
+- `apsis job main.cbl` lifts and executes one program. To inspect the translation first, run `apsis lift main.cbl -o main.apsis` and then `apsis job main.apsis`. Host operations require `!FS` and a VM job host. Lifting does not run them. The sample-based `--verify` option excludes host operations. Test jobs against fixtures.
+- By default a catalog lives for one invocation. Add `--catalog fresh.cat` to keep records and SQL rows across invocations. Use a new path for the sample. `OPEN OUTPUT` replaces its dataset, and a previous SQL posting would cause a duplicate. The catalog is a single-writer fixture file with a sibling lock and a 64 MiB snapshot limit. It contains readable data. Use synthetic or de-identified fixtures.
+- A local commit saves all pending keyed and SQL changes together. Rollback restores the last commit. An explicitly committed change survives a subsequent failure. Zero step status commits outstanding changes. A nonzero status discards them. These rules do not cover ordinary sequential files, other filesystem writes or external programs.
+- Local JCL supports a named `JOB` card, one-line `EXEC PGM=`, keyed `DD DSN=` bindings and `COND=(code,op[,step])`. The comparison places the literal on the left. A true comparison against a selected previous return code **skips** the step. The runner reports each executed or skipped step and fails if any executed step returns nonzero. Bind every program with `--program NAME=file`. The runner checks bindings before execution. JOB accounting operands and DD dispositions `SHR` and `OLD` have no scheduling or allocation effects here. Procedures, continuations, in-stream data and JES scheduling require an external system.
+
+**Supported COBOL services**
+
+| Service | Local behavior | Boundaries |
+| --- | --- | --- |
+| Dynamic linkage | `CALL identifier USING … END-CALL` reads a working-storage or record `PIC X` name of up to 64 bytes. `--load module.cbl:OUTPUT` registers a translated module by program ID. A missing target can run `ON EXCEPTION MOVE 8 TO RETURN-CODE`. | Up to eight numeric inputs and a distinct final output. Pictures must match. Each call initializes working storage. Only explicitly registered modules are eligible. No native load modules or Language Environment ABI. |
+| VSAM-style KSDS | `ORGANIZATION IS INDEXED ACCESS MODE IS RANDOM RECORD KEY IS key FILE STATUS IS status`. Open INPUT, OUTPUT or I-O, then READ, WRITE, REWRITE, DELETE and CLOSE. Check the two-digit numeric status after each command, including 22 for duplicate key and 23 for missing key. | One fixed, flat record with an unsigned DISPLAY key first and a separate `PIC 99` status. No direct VSAM control intervals, alternate indexes, RRDS or ESDS. |
+| CICS file control | `EXEC CICS READ FILE('LEDGER') RIDFLD(id) INTO(row) UPDATE RESP(rc) END-EXEC` retrieves a flat working-storage group. REWRITE requires a prior READ UPDATE with the same key. WRITE and DELETE use RIDFLD. SYNCPOINT, SYNCPOINT ROLLBACK and final RETURN are supported. | One outstanding update per dataset. Inspect RESP for 13 (missing), 14 (duplicate) or 16 (invalid request). No CICS region, terminal maps, distributed locking or transaction routing. |
+| Db2-style SQL | `EXEC SQL` with `INCLUDE SQLCA`, INSERT, SELECT INTO, UPDATE, DELETE, COMMIT or ROLLBACK. Bind numeric `:host-fields`. SELECT checks the receiving picture. Check SQLCODE after every statement, including 100 for no row and −803 for duplicate key. | Local tables have a single numeric key and one numeric value. First INSERT defines column names and scales. WHERE compares the key for equality. No arbitrary SQL, joins, cursors, NULL indicators or full SQLCA. |
+
+**Exchange fixed-length KSDS records**
+
+The following round trip uses a sequential unload of 11-byte logical records with a five-digit leading DISPLAY key. Use fresh output paths. Import rejects duplicate keys, incomplete records and invalid key digits. Export writes records in ascending key order. It retains packed bytes and the original ASCII or EBCDIC key encoding.
+
+```sh
+apsis ksds import DEMO.ACCOUNTS accounts.dat --catalog demo.cat --lrecl 11 --key-width 5
+apsis ksds export DEMO.ACCOUNTS sorted.dat --catalog demo.cat
+```
+
+**Optional live connections**
+
+These options can change external systems. Use an authorized test environment and inspect the original source or job deck first. The local integration tests substitute command-line clients. They do not establish interoperability with a specific IBM installation.
+
+- `apsis job query.cbl --db2 ALIAS` connects through an installed, configured IBM Db2 CLP. Supply an existing database alias and pre-existing tables with a unique key and matching numeric scales. The adapter issues a restricted set of SQL statements using exact decimal literals. The client runs with autocommit disabled. Handle SQLCODE explicitly and return nonzero on errors that should roll back. Numeric values appear in local process arguments. Live Db2 mode excludes the local catalog and keyed record services. It does not coordinate a distributed transaction. See [IBM CLP connection behavior](https://www.ibm.com/docs/en/db2/11.5.x?topic=clp-command-line-processor-features).
+- `apsis job --submit-zowe approved.jcl` sends the original file to JES through the configured [Zowe CLI](https://docs.zowe.org/stable/CLIReference_Zowe.pdf). It waits for output status. Inspect the returned job ID and spool for actual completion codes. This does not deploy translated Apsis programs. The sample deck above is intended for local execution.
+
+For comparison with the source environment, see [IBM CICS record updates](https://www.ibm.com/docs/en/cics-ts/6.x?topic=operations-updating-records) and [Db2 SQL status codes](https://www.ibm.com/docs/en/db2-for-zos/12.0.0?topic=codes-success-warning-sql). Validate representative input, output and failure paths against the original system before migrating a workload.
 
 ### Booting a RISC-V image without a guest OS
 

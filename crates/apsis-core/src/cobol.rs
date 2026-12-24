@@ -3,6 +3,8 @@
 //! Copybooks describe logical values, never a native or packed-record ABI.
 mod encoding;
 mod files;
+mod services;
+pub use services::{lift_job_source, load_module, load_module_source};
 mod source;
 pub use encoding::Encoding;
 pub use source::SourceOptions;
@@ -91,7 +93,9 @@ impl Tokens {
                         continue;
                     }
                     b'A'..=b'Z' | b'0'..=b'9' => {
-                        while n < b.len() && (b[n].is_ascii_alphanumeric() || b[n] == b'-') {
+                        while n < b.len()
+                            && (b[n].is_ascii_alphanumeric() || matches!(b[n], b'-' | b'_'))
+                        {
                             n += 1;
                         }
                         if b[0].is_ascii_digit()
@@ -105,7 +109,7 @@ impl Tokens {
                         }
                     }
                     b'<' | b'>' if b.get(1) == Some(&b'=') || rest.starts_with("<>") => n = 2,
-                    b'.' | b'(' | b')' | b'+' | b'-' | b'*' | b'=' | b'<' | b'>' => {}
+                    b':' | b'_' | b'.' | b'(' | b')' | b'+' | b'-' | b'*' | b'=' | b'<' | b'>' => {}
                     _ => {
                         return Err(format!(
                             "line {line}: unsupported character {:?}",
@@ -502,6 +506,7 @@ enum Repeat {
 }
 
 enum Statement {
+    Service(services::Op),
     File(files::Operation),
     Store(String, Expr),
     If(Condition, Vec<Statement>, Vec<Statement>),
@@ -510,6 +515,8 @@ enum Statement {
 }
 
 struct Program {
+    job: bool,
+    text_initial: BTreeMap<String, String>,
     files: BTreeMap<String, files::File>,
     texts: BTreeMap<String, u32>,
     data_encoding: Encoding,
@@ -541,6 +548,7 @@ impl Program {
                 .checked_sub(1)
                 .ok_or("COBOL sample exceeds one million statements")?;
             match stmt {
+                Statement::Service(_) => return Err("job services cannot be sampled".into()),
                 Statement::File(_) => {
                     return Err("file programs cannot run during verification".into())
                 }
@@ -615,6 +623,7 @@ impl Program {
                     }
                     initialized |= n == &self.result;
                 }
+                Statement::Service(op) => self.emit_service(op, out, pad)?,
                 Statement::File(op) => self.emit_file(op, out, pad)?,
                 Statement::Call(name, args, dst) => {
                     if self.inputs.contains(dst) || (!initialized && args.contains(&self.result)) {
@@ -672,12 +681,18 @@ impl Program {
 
     fn translate(&self, verify: bool) -> Result<LiftedCobol> {
         self.check_files()?;
+        if self.job && (verify || self.callable) {
+            return Err(
+                "job services require a standalone program and fixture tests without --verify"
+                    .into(),
+            );
+        }
         if verify && !self.files.is_empty() {
             return Err(
                 "--verify does not run file I/O, lift without it and test on fixture data".into(),
             );
         }
-        let effects = if self.files.is_empty() {
+        let effects = if self.files.is_empty() && !self.job {
             ""
         } else {
             " with !FS"
@@ -711,6 +726,20 @@ impl Program {
             self.result, self.fields[&self.result].scale
         )
         .unwrap();
+        if self.job {
+            source.push_str("    mut job_data := arena_new(128)\n    defer arena_free(take job_data)\n    arena_push(inout job_data, 0)\n    mut job_rc := 0\n");
+            for (name, file) in &self.files {
+                if file.index.is_some() || file.group {
+                    let id = ident(name);
+                    writeln!(
+                        source,
+                        "    mut buf_{id} := arena_new({})\n    defer arena_free(take buf_{id})",
+                        file.bytes
+                    )
+                    .unwrap();
+                }
+            }
+        }
         for (n, width) in &self.texts {
             let field = var(n);
             let space = if self.data_encoding == Encoding::Utf8 {
@@ -725,6 +754,9 @@ impl Program {
     for i in 0..{width} {{ arena_push(inout {field}, {space}) }}"
             )
             .unwrap();
+            if let Some(value) = self.text_initial.get(n) {
+                self.write_text(n, value, &mut source, "    ")?;
+            }
         }
         for n in self.fields.keys().filter(|n| !self.inputs.contains(n)) {
             if n == "RETURN-CODE" && self.result != "RETURN-CODE" && !self.uses_status {
@@ -938,7 +970,7 @@ impl Tokens {
     fn call(&mut self, p: &Program) -> Result<Statement> {
         let literal = self.next()?;
         if !literal.starts_with('"') {
-            return Err(self.error("expected literal CALL target"));
+            return self.dynamic_call(p, literal);
         }
         let name = literal.trim_matches('"').to_ascii_uppercase();
         let target = p
@@ -987,7 +1019,31 @@ impl Tokens {
             let stmt = match self.peek() {
                 "" | "GOBACK" | "STOP" | "END" | "EXIT" if depth == 0 => break,
                 "ELSE" | "END-IF" | "END-PERFORM" | "END-READ" | "NOT" if depth != 0 => break,
-                "OPEN" | "READ" | "WRITE" | "CLOSE" => Statement::File(self.file_op(p, depth)?),
+                "EXEC" => Statement::Service(self.exec(p)?),
+                "OPEN" | "READ" | "WRITE" | "CLOSE" | "REWRITE" | "DELETE" => {
+                    if let Some(op) = self.index_op(p)? {
+                        Statement::Service(op)
+                    } else if matches!(self.peek(), "REWRITE" | "DELETE") {
+                        return Err(self.error("expected an indexed file"));
+                    } else {
+                        Statement::File(self.file_op(p, depth)?)
+                    }
+                }
+                "MOVE"
+                    if self
+                        .words
+                        .get(self.pos + 1)
+                        .is_some_and(|(_, w)| w.starts_with('"')) =>
+                {
+                    self.pos += 1;
+                    let literal = self.next()?;
+                    self.need("TO")?;
+                    let n = self.name()?;
+                    if !p.texts.contains_key(&n) {
+                        return Err(self.error("expected PIC X"));
+                    }
+                    Statement::Service(services::Op::Text(n, literal.trim_matches('"').into()))
+                }
                 "" => break,
                 "PERFORM" => {
                     self.pos += 1;
@@ -1114,6 +1170,11 @@ fn parse_program(
     let id = t.name()?;
     t.need(".")?;
     let mut p = Program {
+        job: t.words.iter().enumerate().any(|(i, (_, w))| {
+            matches!(w.as_str(), "EXEC" | "INDEXED")
+                || w == "CALL" && t.words.get(i + 1).is_some_and(|(_, s)| !s.starts_with('"'))
+        }),
+        text_initial: BTreeMap::new(),
         files: BTreeMap::new(),
         texts: BTreeMap::new(),
         data_encoding: Encoding::Utf8,
@@ -1143,6 +1204,12 @@ fn parse_program(
             t.need("SECTION")?;
             t.need(".")?;
             while !matches!(t.peek(), "LINKAGE" | "PROCEDURE") {
+                if t.take("EXEC") {
+                    for word in ["SQL", "INCLUDE", "SQLCA", "END-EXEC", "."] {
+                        t.need(word)?;
+                    }
+                    continue;
+                }
                 if !matches!(t.level()?, 1 | 77) {
                     return Err(t.error("expected scalar 01 or 77 field"));
                 }
@@ -1155,9 +1222,34 @@ fn parse_program(
                 {
                     return Err(t.error("duplicate or reserved name"));
                 }
+                if t.peek() == "." && section == "WORKING-STORAGE" && p.job {
+                    let mut group = files::File {
+                        group: true,
+                        ..Default::default()
+                    };
+                    t.record(&mut p, &mut group, name.clone())?;
+                    if p.files.insert(name, group).is_some() {
+                        return Err(t.error("duplicate record group"));
+                    }
+                    continue;
+                }
                 let pic = t.picture()?;
                 if pic.alpha {
-                    return Err(t.error("text fields are only supported in copybooks"));
+                    if section != "WORKING-STORAGE" || pic.width > 1048576 {
+                        return Err(t.error("expected a bounded working-storage PIC X"));
+                    }
+                    if t.take("VALUE") {
+                        t.take("IS");
+                        let value = t.next()?;
+                        if !value.starts_with('"') {
+                            return Err(t.error("expected quoted text"));
+                        }
+                        p.text_initial
+                            .insert(name.clone(), value.trim_matches('"').into());
+                    }
+                    t.need(".")?;
+                    p.texts.insert(name, pic.width);
+                    continue;
                 }
                 p.fields.insert(name.clone(), pic.clone());
                 if section == "LINKAGE" {
@@ -1183,6 +1275,20 @@ fn parse_program(
                 t.need(".")?;
             }
         }
+    }
+    if p.job && !p.fields.contains_key("SQLCODE") {
+        p.fields.insert(
+            "SQLCODE".into(),
+            Pic {
+                width: 9,
+                scale: 0,
+                signed: true,
+                alpha: false,
+                packed: false,
+                text: "S9(9)".into(),
+            },
+        );
+        p.initial.insert("SQLCODE".into(), 0);
     }
     t.need("PROCEDURE")?;
     t.need("DIVISION")?;

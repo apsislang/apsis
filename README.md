@@ -335,11 +335,16 @@ apsis lift examples/cobol/settle.cbl --result CLOSING-CHF --verify -o settle.aps
 apsis test examples/86_cobol_settlement.apsis
 ```
 
-[Example 87](https://apsislang.org/playground/#monthly) uses `COPY`, `PERFORM` and a static external `CALL`. The [batch guide](docs/TOUR.md#batch-files-and-ebcdic) covers fixed sequential files, packed and zoned amounts, EBCDIC source decks and text conversion. This subset does not implement a full mainframe runtime.
+[Example 87](https://apsislang.org/playground/#monthly) uses `COPY`, `PERFORM` and a static external `CALL`. The [batch guide](docs/TOUR.md#batch-files-and-ebcdic) covers fixed sequential files, packed and zoned amounts, EBCDIC source decks and text conversion. Use the [mainframe job runner](docs/TOUR.md#mainframe-jobs) for dynamic calls, keyed records, CICS file operations, numeric Db2 SQL and JCL steps. [Try a payment and a rollback in the browser](https://apsislang.org/tour/#mainframe). The local catalog models a subset of IBM services.
 
 ```sh
 apsis lift examples/cobol/monthly.cbl --link examples/cobol/settle.cbl:closing-chf --result closing-chf --verify -o monthly.apsis
 apsis run monthly.apsis
+apsis job examples/cobol/accounts.jcl \
+  --program INIT=examples/cobol/init.cbl \
+  --program PAYMENT=examples/cobol/pay.cbl \
+  --program CHECKBAL=examples/cobol/audit.cbl \
+  --load examples/cobol/settle.cbl:closing-chf
 ```
 
 [Choose a prompt and download a trained language model](https://apsislang.org/tour/#tinystories) or [build the TinyStories firmware](firmware/tinystories/README.md). Apsis computes each token on the RV64 guest and prints the story over serial.
