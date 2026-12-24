@@ -1,8 +1,14 @@
 //! A deliberately bounded COBOL migration frontend. Numeric fields carry their
 //! implied decimal point through each expression. Only a store truncates digits.
 //! Copybooks describe logical values, never a native or packed-record ABI.
+mod encoding;
+mod files;
+mod source;
+pub use encoding::Encoding;
+pub use source::SourceOptions;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write;
+use std::path::Path;
 
 type Result<T> = std::result::Result<T, String>;
 
@@ -17,7 +23,7 @@ impl Tokens {
         let mut fixed = None;
         for (i, raw) in source.lines().enumerate() {
             let line = i + 1;
-            if !raw.is_ascii() {
+            if !raw.split("*>").next().unwrap().is_ascii() && raw.as_bytes().get(6) != Some(&b'*') {
                 return Err(format!(
                     "line {line}: convert COBOL to ASCII before importing"
                 ));
@@ -36,7 +42,11 @@ impl Tokens {
                 }
                 match raw.as_bytes()[6] {
                     b'*' | b'/' => continue,
-                    b' ' => s = &raw[7..raw.len().min(72)],
+                    b' ' => {
+                        s = raw.get(7..raw.len().min(72)).ok_or_else(|| {
+                            format!("line {line}: invalid fixed-format byte boundary")
+                        })?
+                    }
                     _ => {
                         return Err(format!(
                             "line {line}: unsupported fixed-format indicator or continuation"
@@ -44,7 +54,11 @@ impl Tokens {
                     }
                 }
             }
-            let upper = s.split("*>").next().unwrap().trim().to_ascii_uppercase();
+            let original = s.split("*>").next().unwrap().trim();
+            if !original.is_ascii() {
+                return Err(format!("line {line}: unsupported non-ASCII source token"));
+            }
+            let upper = original.to_ascii_uppercase();
             match upper.as_str() {
                 ">>SOURCE FORMAT FREE" | ">>SOURCE FORMAT IS FREE" => {
                     fixed = Some(false);
@@ -63,6 +77,17 @@ impl Tokens {
                 match b[0] {
                     b' ' | b'\t' | b',' => {
                         rest = &rest[1..];
+                        continue;
+                    }
+                    b'\'' | b'"' => {
+                        let end = b[1..]
+                            .iter()
+                            .position(|c| *c == b[0])
+                            .ok_or_else(|| format!("line {line}: unterminated literal"))?
+                            + 1;
+                        let start = original.len() - rest.len();
+                        words.push((line, format!("\"{}\"", &original[start + 1..start + end])));
+                        rest = &rest[end + 1..];
                         continue;
                     }
                     b'A'..=b'Z' | b'0'..=b'9' => {
@@ -258,7 +283,12 @@ impl Pic {
 /// Import flat 01 records with elementary children. Byte offsets refer to
 /// the source record. Apsis fields contain decoded strings and scaled i64s.
 pub fn import_copybook(source: &str) -> Result<String> {
-    let mut t = Tokens::new(source)?;
+    import_records(Tokens::new(source)?)
+}
+pub fn import_copybook_file(path: &Path, options: &SourceOptions) -> Result<String> {
+    import_records(options.tokens(path)?)
+}
+fn import_records(mut t: Tokens) -> Result<String> {
     let mut out = String::from("// Logical COBOL records. Decode DISPLAY and COMP-3 before use.\n");
     let mut seen = BTreeSet::new();
     while !t.peek().is_empty() {
@@ -441,12 +471,54 @@ fn var(n: &str) -> String {
     format!("cob_{}", ident(n))
 }
 
+struct Condition(Expr, String, Expr);
+impl Condition {
+    fn eval(&self, p: &Program, v: &Values) -> bool {
+        let (x, s) = self.0.eval(p, v);
+        let (y, t) = self.2.eval(p, v);
+        let a = x * 10i128.pow(t);
+        let b = y * 10i128.pow(s);
+        match self.1.as_str() {
+            "==" => a == b,
+            "!=" => a != b,
+            ">" => a > b,
+            "<" => a < b,
+            ">=" => a >= b,
+            "<=" => a <= b,
+            _ => unreachable!(),
+        }
+    }
+    fn emit(&self, p: &Program, init: bool) -> Result<String> {
+        let mut a = self.0.emit(p, init)?;
+        let mut b = self.2.emit(p, init)?;
+        align(&mut a, &mut b)?;
+        Ok(format!("{} {} {}", a.code, self.1, b.code))
+    }
+}
+enum Repeat {
+    Once,
+    Times(Expr),
+    Until(Condition),
+}
+
 enum Statement {
+    File(files::Operation),
     Store(String, Expr),
-    If(Expr, String, Expr, Vec<Statement>, Vec<Statement>),
+    If(Condition, Vec<Statement>, Vec<Statement>),
+    Perform(Repeat, Vec<Statement>),
+    Call(String, Vec<String>, String),
 }
 
 struct Program {
+    files: BTreeMap<String, files::File>,
+    texts: BTreeMap<String, u32>,
+    data_encoding: Encoding,
+    id: String,
+    callable: bool,
+    using: Vec<String>,
+    links: BTreeMap<String, Program>,
+    paragraphs: BTreeMap<String, Vec<(usize, String)>>,
+    budget: std::cell::Cell<usize>,
     fields: BTreeMap<String, Pic>,
     inputs: Vec<String>,
     result: String,
@@ -463,9 +535,15 @@ pub struct LiftedCobol {
 }
 
 impl Program {
-    fn eval(&self, block: &[Statement], vars: &mut Values) {
+    fn eval(&self, block: &[Statement], vars: &mut Values, fuel: &mut usize) -> Result<()> {
         for stmt in block {
+            *fuel = fuel
+                .checked_sub(1)
+                .ok_or("COBOL sample exceeds one million statements")?;
             match stmt {
+                Statement::File(_) => {
+                    return Err("file programs cannot run during verification".into())
+                }
                 Statement::Store(n, e) => {
                     let p = &self.fields[n];
                     let (v, s) = e.eval(self, vars);
@@ -473,24 +551,35 @@ impl Program {
                     let x = (x % 10i128.pow(p.width)) as i64;
                     vars.insert(n.clone(), if p.signed { x } else { x.abs() });
                 }
-                Statement::If(l, op, r, yes, no) => {
-                    let (x, s) = l.eval(self, vars);
-                    let (y, t) = r.eval(self, vars);
-                    let a = x * 10i128.pow(t);
-                    let b = y * 10i128.pow(s);
-                    let test = match op.as_str() {
-                        "==" => a == b,
-                        "!=" => a != b,
-                        ">" => a > b,
-                        "<" => a < b,
-                        ">=" => a >= b,
-                        "<=" => a <= b,
-                        _ => unreachable!(),
-                    };
-                    self.eval(if test { yes } else { no }, vars);
+                Statement::If(test, yes, no) => {
+                    self.eval(if test.eval(self, vars) { yes } else { no }, vars, fuel)?
+                }
+                Statement::Perform(mode, body) => match mode {
+                    Repeat::Once => self.eval(body, vars, fuel)?,
+                    Repeat::Times(n) => {
+                        for _ in 0..n.eval(self, vars).0 {
+                            self.eval(body, vars, fuel)?
+                        }
+                    }
+                    Repeat::Until(test) => {
+                        while !test.eval(self, vars) {
+                            self.eval(body, vars, fuel)?
+                        }
+                    }
+                },
+                Statement::Call(name, args, out) => {
+                    let callee = &self.links[name];
+                    let mut local = callee.initial.clone();
+                    for (n, arg) in callee.inputs.iter().zip(args) {
+                        local.insert(n.clone(), vars[arg]);
+                    }
+                    callee.eval(&callee.body, &mut local, fuel)?;
+                    vars.insert(out.clone(), local[&callee.result]);
+                    vars.insert("RETURN-CODE".into(), 0);
                 }
             }
         }
+        Ok(())
     }
 
     fn emit(
@@ -526,11 +615,47 @@ impl Program {
                     }
                     initialized |= n == &self.result;
                 }
-                Statement::If(l, op, r, yes, no) => {
-                    let mut a = l.emit(self, initialized)?;
-                    let mut b = r.emit(self, initialized)?;
-                    align(&mut a, &mut b)?;
-                    writeln!(out, "{pad}if {} {op} {} {{", a.code, b.code).unwrap();
+                Statement::File(op) => self.emit_file(op, out, pad)?,
+                Statement::Call(name, args, dst) => {
+                    if self.inputs.contains(dst) || (!initialized && args.contains(&self.result)) {
+                        return Err("invalid CALL input or output".into());
+                    }
+                    let arglist = args.iter().map(|n| var(n)).collect::<Vec<_>>().join(", ");
+                    writeln!(out, "{pad}{} = {}({arglist})", var(dst), ident(name)).unwrap();
+                    if self.uses_status || self.result == "RETURN-CODE" {
+                        writeln!(out, "{pad}cob_return_code = 0").unwrap();
+                    }
+                    initialized |= dst == &self.result;
+                }
+                Statement::Perform(mode, body) => {
+                    match mode {
+                        Repeat::Once => {
+                            initialized = self.emit(body, out, pad, initialized)?;
+                            continue;
+                        }
+                        Repeat::Times(n) => {
+                            let term = n.emit(self, initialized)?;
+                            if term.scale != 0 {
+                                return Err("PERFORM TIMES requires an integer".into());
+                            }
+                            writeln!(
+                                out,
+                                "{pad}for iteration_{} in 0..({}) {{",
+                                pad.len(),
+                                term.code
+                            )
+                            .unwrap();
+                        }
+                        Repeat::Until(test) => {
+                            writeln!(out, "{pad}while !({}) {{", test.emit(self, initialized)?)
+                                .unwrap()
+                        }
+                    }
+                    self.emit(body, out, &format!("{pad}    "), initialized)?;
+                    writeln!(out, "{pad}}}").unwrap();
+                }
+                Statement::If(test, yes, no) => {
+                    writeln!(out, "{pad}if {} {{", test.emit(self, initialized)?).unwrap();
                     let inner = format!("{pad}    ");
                     let then_set = self.emit(yes, out, &inner, initialized)?;
                     if !no.is_empty() {
@@ -545,7 +670,20 @@ impl Program {
         Ok(initialized)
     }
 
-    fn translate(&self, program_id: &str, callable: bool) -> Result<LiftedCobol> {
+    fn translate(&self, verify: bool) -> Result<LiftedCobol> {
+        self.check_files()?;
+        if verify && !self.files.is_empty() {
+            return Err(
+                "--verify does not run file I/O, lift without it and test on fixture data".into(),
+            );
+        }
+        let effects = if self.files.is_empty() {
+            ""
+        } else {
+            " with !FS"
+        };
+        let program_id = &self.id;
+        let callable = self.callable;
         let name = if callable {
             ident(program_id)
         } else {
@@ -569,17 +707,40 @@ impl Program {
             .join(", ");
         writeln!(
             source,
-            "// Result: {}, scale {}\nfn {name}({params}) -> i64 {{",
+            "// Result: {}, scale {}\nfn {name}({params}) -> i64{effects} {{",
             self.result, self.fields[&self.result].scale
         )
         .unwrap();
+        for (n, width) in &self.texts {
+            let field = var(n);
+            let space = if self.data_encoding == Encoding::Utf8 {
+                32
+            } else {
+                64
+            };
+            writeln!(
+                source,
+                "    mut {field} := arena_new({width})
+    defer arena_free(take {field})
+    for i in 0..{width} {{ arena_push(inout {field}, {space}) }}"
+            )
+            .unwrap();
+        }
         for n in self.fields.keys().filter(|n| !self.inputs.contains(n)) {
             if n == "RETURN-CODE" && self.result != "RETURN-CODE" && !self.uses_status {
                 continue;
             }
+            // Preserve the PIC invariant across loop back-edges into linked calls.
+            // Unsigned stores take the magnitude in a separate assignment.
+            let pic = &self.fields[n];
+            let range = if self.files.is_empty() && !self.links.is_empty() && pic.signed {
+                format!(" in {}..={}", pic.min(), pic.max())
+            } else {
+                String::new()
+            };
             writeln!(
                 source,
-                "    mut {}: i64 = {}",
+                "    mut {}: i64{range} = {}",
                 var(n),
                 self.initial.get(n).unwrap_or(&0)
             )
@@ -594,7 +755,18 @@ impl Program {
             return Err(format!("{} must be assigned on every path", self.result));
         }
         writeln!(source, "    return {}\n}}", var(&self.result)).unwrap();
+        for target in self.links.values() {
+            source.push('\n');
+            source.push_str(&target.translate(false)?.source);
+        }
         check_generated(&source)?;
+        if !verify {
+            return Ok(LiftedCobol {
+                name,
+                source,
+                samples: vec![],
+            });
+        }
         let mut vectors = BTreeSet::from([vec![0; self.inputs.len()]]);
         for (i, n) in self.inputs.iter().enumerate() {
             let p = &self.fields[n];
@@ -625,10 +797,10 @@ impl Program {
             .map(|args| {
                 let mut vars = self.initial.clone();
                 vars.extend(self.inputs.iter().cloned().zip(args.iter().copied()));
-                self.eval(&self.body, &mut vars);
-                (args, vars[&self.result])
+                self.eval(&self.body, &mut vars, &mut 1_000_000)?;
+                Ok((args, vars[&self.result]))
             })
-            .collect();
+            .collect::<Result<Vec<_>>>()?;
         Ok(LiftedCobol {
             name,
             source,
@@ -690,19 +862,156 @@ impl Tokens {
         }
         Ok(left)
     }
+    fn condition(&mut self, p: &Program) -> Result<Condition> {
+        let a = self.expr(p, 0, 0)?;
+        let op = match self.next()?.as_str() {
+            "=" => "==",
+            "<>" => "!=",
+            ">" => ">",
+            "<" => "<",
+            ">=" => ">=",
+            "<=" => "<=",
+            _ => return Err(self.error("unsupported comparison")),
+        };
+        let b = self.expr(p, 0, 0)?;
+        Ok(Condition(a, op.into(), b))
+    }
+    fn perform(&mut self, p: &Program, depth: usize) -> Result<Statement> {
+        let paragraph = if p.paragraphs.contains_key(self.peek()) {
+            Some(self.next()?)
+        } else {
+            None
+        };
+        let varying = if self.take("VARYING") {
+            let n = self.field(p)?;
+            self.need("FROM")?;
+            let start = self.atom(p)?;
+            self.need("BY")?;
+            let step = self.atom(p)?;
+            if self.peek() != "UNTIL" || p.fields[&n].scale != 0 {
+                return Err(self.error("expected integral VARYING with UNTIL"));
+            }
+            Some((n, start, step))
+        } else {
+            None
+        };
+        let mode = if self.take("UNTIL") {
+            Repeat::Until(self.condition(p)?)
+        } else if self
+            .words
+            .get(self.pos + 1)
+            .is_some_and(|(_, w)| w == "TIMES")
+        {
+            let n = self.atom(p)?;
+            self.need("TIMES")?;
+            Repeat::Times(n)
+        } else if paragraph.is_some() {
+            Repeat::Once
+        } else {
+            return Err(self.error("expected a paragraph, count TIMES or UNTIL"));
+        };
+        let mut body = if let Some(name) = paragraph {
+            let mut t = Tokens {
+                words: p.paragraphs[&name].clone(),
+                pos: 0,
+            };
+            let body = t.block(p, depth + 1)?;
+            if !t.peek().is_empty() {
+                return Err(t.error("unmatched paragraph terminator"));
+            }
+            body
+        } else {
+            let body = self.block(p, depth + 1)?;
+            self.need("END-PERFORM")?;
+            body
+        };
+        if let Some((n, start, step)) = varying {
+            let increment = Expr::Binary('+', Box::new(Expr::Field(n.clone())), Box::new(step));
+            body.push(Statement::Store(n.clone(), increment));
+            return Ok(Statement::Perform(
+                Repeat::Once,
+                vec![Statement::Store(n, start), Statement::Perform(mode, body)],
+            ));
+        }
+        Ok(Statement::Perform(mode, body))
+    }
+    fn call(&mut self, p: &Program) -> Result<Statement> {
+        let literal = self.next()?;
+        if !literal.starts_with('"') {
+            return Err(self.error("expected literal CALL target"));
+        }
+        let name = literal.trim_matches('"').to_ascii_uppercase();
+        let target = p
+            .links
+            .get(&name)
+            .ok_or_else(|| format!("unresolved CALL {name}, supply --link file.cbl:OUTPUT"))?;
+        self.need("USING")?;
+        let mut args = Vec::new();
+        for formal in &target.using {
+            if self.take("BY") {
+                self.need("REFERENCE")?;
+            }
+            let n = self.field(p)?;
+            let a = &p.fields[&n];
+            let b = &target.fields[formal];
+            if (a.width, a.scale, a.signed, a.packed) != (b.width, b.scale, b.signed, b.packed) {
+                return Err(format!(
+                    "CALL {name}: incompatible PIC for {n} and {formal}"
+                ));
+            }
+            args.push(n);
+        }
+        let dst = args.pop().ok_or("CALL needs a final output argument")?;
+        if args.contains(&dst) {
+            return Err("CALL output aliases an input".into());
+        }
+        self.take("END-CALL");
+        Ok(Statement::Call(name, args, dst))
+    }
     fn block(&mut self, p: &Program, depth: usize) -> Result<Vec<Statement>> {
         if depth > 32 {
-            return Err(self.error("IF nested too deeply"));
+            return Err(self.error("recursive or deeply nested statement"));
         }
         let mut block = Vec::new();
         loop {
             if depth == 0 && self.take(".") {
                 continue;
             }
+            p.budget.set(
+                p.budget
+                    .get()
+                    .checked_sub(1)
+                    .ok_or("recursive or excessively large PERFORM expansion")?,
+            );
             let start = self.pos;
             let stmt = match self.peek() {
                 "" | "GOBACK" | "STOP" | "END" | "EXIT" if depth == 0 => break,
-                "ELSE" | "END-IF" if depth != 0 => break,
+                "ELSE" | "END-IF" | "END-PERFORM" | "END-READ" | "NOT" if depth != 0 => break,
+                "OPEN" | "READ" | "WRITE" | "CLOSE" => Statement::File(self.file_op(p, depth)?),
+                "" => break,
+                "PERFORM" => {
+                    self.pos += 1;
+                    self.perform(p, depth)?
+                }
+                "CALL" => {
+                    self.pos += 1;
+                    self.call(p)?
+                }
+                "MOVE"
+                    if self
+                        .words
+                        .get(self.pos + 1)
+                        .is_some_and(|(_, n)| p.texts.contains_key(n)) =>
+                {
+                    self.pos += 1;
+                    let src = self.name()?;
+                    self.need("TO")?;
+                    let dst = self.name()?;
+                    if !p.texts.contains_key(&dst) {
+                        return Err(self.error("expected a PIC X destination"));
+                    }
+                    Statement::File(files::Operation::MoveBytes(src, dst))
+                }
                 "MOVE" => {
                     self.pos += 1;
                     let v = self.atom(p)?;
@@ -735,17 +1044,7 @@ impl Tokens {
                 }
                 "IF" => {
                     self.pos += 1;
-                    let a = self.expr(p, 0, 0)?;
-                    let op = match self.next()?.as_str() {
-                        "=" => "==",
-                        "<>" => "!=",
-                        ">" => ">",
-                        "<" => "<",
-                        ">=" => ">=",
-                        "<=" => "<=",
-                        _ => return Err(self.error("unsupported comparison")),
-                    };
-                    let b = self.expr(p, 0, 0)?;
+                    let test = self.condition(p)?;
                     self.take("THEN");
                     let yes = self.block(p, depth + 1)?;
                     let no = if self.take("ELSE") {
@@ -754,11 +1053,11 @@ impl Tokens {
                         vec![]
                     };
                     self.need("END-IF")?;
-                    Statement::If(a, op.into(), b, yes, no)
+                    Statement::If(test, yes, no)
                 }
                 _ => return Err(self.error("unsupported statement or clause")),
             };
-            if self.pos - start > 256 && !matches!(stmt, Statement::If(..)) {
+            if self.pos - start > 256 && matches!(stmt, Statement::Store(..)) {
                 return Err(self.error("statement too long"));
             }
             block.push(stmt);
@@ -773,7 +1072,38 @@ impl Tokens {
 /// Lift a numeric batch program or a scalar, single-output subprogram.
 /// A selected USING output becomes the return value, never an aliased input.
 pub fn lift_cobol(source: &str, result: Option<&str>) -> Result<LiftedCobol> {
-    let mut t = Tokens::new(source)?;
+    parse_program(Tokens::new(source)?, result, BTreeMap::new())?.translate(true)
+}
+
+pub fn lift_cobol_file(
+    path: &Path,
+    result: Option<&str>,
+    opts: &SourceOptions,
+    verify: bool,
+) -> Result<LiftedCobol> {
+    let mut links = BTreeMap::new();
+    for (file, out) in &opts.links {
+        let module = parse_program(opts.tokens(file)?, Some(out), BTreeMap::new())?;
+        if !module.callable || module.using.last() != Some(&module.result) || module.uses_status {
+            return Err(format!(
+                "{} requires a final USING output and implicit success status",
+                module.id
+            ));
+        }
+        if links.insert(module.id.clone(), module).is_some() {
+            return Err("duplicate external program".into());
+        }
+    }
+    let mut program = parse_program(opts.tokens(path)?, result, links)?;
+    program.data_encoding = opts.data_encoding;
+    program.translate(verify)
+}
+
+fn parse_program(
+    mut t: Tokens,
+    result: Option<&str>,
+    links: BTreeMap<String, Program>,
+) -> Result<Program> {
     if !t.take("ID") {
         t.need("IDENTIFICATION")?;
     }
@@ -784,6 +1114,15 @@ pub fn lift_cobol(source: &str, result: Option<&str>) -> Result<LiftedCobol> {
     let id = t.name()?;
     t.need(".")?;
     let mut p = Program {
+        files: BTreeMap::new(),
+        texts: BTreeMap::new(),
+        data_encoding: Encoding::Utf8,
+        id: id.clone(),
+        callable: false,
+        using: vec![],
+        links,
+        paragraphs: BTreeMap::new(),
+        budget: std::cell::Cell::new(50000),
         fields: BTreeMap::new(),
         inputs: vec![],
         result: result.unwrap_or("RETURN-CODE").to_ascii_uppercase(),
@@ -791,10 +1130,12 @@ pub fn lift_cobol(source: &str, result: Option<&str>) -> Result<LiftedCobol> {
         body: vec![],
         uses_status: t.words.iter().any(|(_, w)| w == "RETURN-CODE"),
     };
+    t.environment(&mut p)?;
     let mut linkage = BTreeSet::new();
     if t.take("DATA") {
         t.need("DIVISION")?;
         t.need(".")?;
+        t.descriptions(&mut p)?;
         for section in ["WORKING-STORAGE", "LINKAGE"] {
             if !t.take(section) {
                 continue;
@@ -810,6 +1151,7 @@ pub fn lift_cobol(source: &str, result: Option<&str>) -> Result<LiftedCobol> {
                     name.as_str(),
                     "RETURN-CODE" | "ZERO" | "ZEROS" | "ZEROES" | "FILLER"
                 ) || p.fields.contains_key(&name)
+                    || p.texts.contains_key(&name)
                 {
                     return Err(t.error("duplicate or reserved name"));
                 }
@@ -845,6 +1187,7 @@ pub fn lift_cobol(source: &str, result: Option<&str>) -> Result<LiftedCobol> {
     t.need("PROCEDURE")?;
     t.need("DIVISION")?;
     let callable = t.take("USING");
+    p.callable = callable;
     if callable {
         if matches!(t.peek(), "." | "RETURNING") {
             return Err(t.error("empty USING list"));
@@ -857,6 +1200,7 @@ pub fn lift_cobol(source: &str, result: Option<&str>) -> Result<LiftedCobol> {
             if !linkage.remove(&n) {
                 return Err(t.error("duplicate USING argument or missing LINKAGE item"));
             }
+            p.using.push(n.clone());
             if n != p.result {
                 p.inputs.push(n)
             }
@@ -893,6 +1237,35 @@ pub fn lift_cobol(source: &str, result: Option<&str>) -> Result<LiftedCobol> {
     if !p.fields.contains_key(&p.result) {
         return Err(format!("unknown --result field {}", p.result));
     }
+    // A terminating GOBACK/STOP RUN separates the entry body from the
+    // out-of-line paragraphs. Expand only explicitly performed paragraphs.
+    if let Some(i) = t.words[t.pos..]
+        .iter()
+        .position(|(_, w)| matches!(w.as_str(), "GOBACK" | "STOP" | "EXIT"))
+    {
+        let at = t.pos + i;
+        let end = at + if t.words[at].1 == "GOBACK" { 2 } else { 3 };
+        if end < t.words.len() && t.words[end].1 != "END" {
+            let mut tail = Tokens {
+                words: t.words.split_off(end),
+                pos: 0,
+            };
+            while !matches!(tail.peek(), "" | "END") {
+                let name = tail.name()?;
+                tail.need(".")?;
+                let mut body = Vec::new();
+                while tail.peek() != "." {
+                    let line = tail.words.get(tail.pos).map_or(0, |t| t.0);
+                    body.push((line, tail.next()?));
+                }
+                tail.need(".")?;
+                if p.paragraphs.insert(name, body).is_some() {
+                    return Err("duplicate paragraph".into());
+                }
+            }
+            t.words.extend_from_slice(&tail.words[tail.pos..]);
+        }
+    }
     p.body = t.block(&p, 0)?;
     if t.take("STOP") {
         if callable {
@@ -916,7 +1289,7 @@ pub fn lift_cobol(source: &str, result: Option<&str>) -> Result<LiftedCobol> {
     if !t.peek().is_empty() {
         return Err(t.error("unexpected trailing statement"));
     }
-    p.translate(&id, callable)
+    Ok(p)
 }
 
 #[cfg(test)]

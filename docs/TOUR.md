@@ -49,7 +49,7 @@ fn main() -> i64 {
 
 **Copybooks.** For a flat level-01 record, `bindgen` emits a logical record type with source byte offsets, widths and scales in comments. `PIC X` becomes a decoded string. A numeric field becomes an integer scaled by its implied decimal point. For example, `S9(9)V99 COMP-3` occupies six source bytes and has scale two. Supply decoded values at the boundary. The generated type does not unpack bytes or transcode EBCDIC. See the [GnuCOBOL data representation guide](https://gnucobol.sourceforge.io/HTML/gnucobpg.html).
 
-**Programs.** Use ASCII fixed-format or free-format source. Fixed format uses columns 8–72. A `>>SOURCE FORMAT FREE` directive removes ambiguity. The translator supports scalar level-01 and level-77 numeric fields with up to 18 digits, `VALUE`, `DISPLAY` storage, `COMP-3`, `MOVE`, `ADD`, `SUBTRACT`, `MULTIPLY`, `COMPUTE` with `+`, `-`, `*` and parentheses, and comparisons with explicit `END-IF`. Expand `COPY` before lifting. File I/O, `CALL`, `PERFORM`, `REDEFINES`, `OCCURS`, edited pictures, rounding and size-error handlers are outside this subset.
+**Programs.** Use ASCII fixed-format or free-format source. Fixed format uses columns 8–72. A `>>SOURCE FORMAT FREE` directive removes ambiguity. The translator supports scalar level-01 and level-77 numeric fields with up to 18 digits, `VALUE`, `DISPLAY` storage, `COMP-3`, `MOVE`, `ADD`, `SUBTRACT`, `MULTIPLY`, `COMPUTE` with `+`, `-`, `*` and parentheses, and comparisons with explicit `END-IF`. The following sections cover includes, external programs, loops and sequential files.
 
 A standalone program becomes `main`. A `PROCEDURE DIVISION USING` subprogram becomes a function named after its program ID with up to eight scalar inputs. Each call initializes its own working storage. Use `--result` to select the output or use a `RETURNING` field. The default is `RETURN-CODE`. A selected linkage output must be written before being read on every path. Other arguments are read-only. Source names become lowercase and hyphens become underscores.
 
@@ -61,6 +61,49 @@ For an independent comparison with GnuCOBOL, run the supplied driver. Its four r
 cobc -x -free -o probe crates/apsis-cli/tests/fixtures/settle_driver.cob examples/cobol/settle.cbl
 ./probe
 ```
+
+### External COBOL programs and loops
+
+[Example 87](https://apsislang.org/playground/#monthly) pays three instalments from CHF 500.00. The [caller](../examples/cobol/monthly.cbl) includes its declarations with `COPY`, repeats a paragraph with `PERFORM` and calls the settlement module. Run these commands from the repository root.
+
+```sh
+apsis lift examples/cobol/monthly.cbl --link examples/cobol/settle.cbl:closing-chf --result closing-chf --verify -o monthly.apsis
+apsis run monthly.apsis
+apsis test examples/87_monthly_payments.apsis
+```
+
+The balance is 12,350 rappen. The generated caller and callee are ordinary Apsis functions. Review the following translation limits before migrating a job.
+
+- `COPY` resolves bare or quoted member names next to the including file, then in directories supplied with `-I dir`. It tries the exact name, `.cpy` and `.copy`, ignoring case. Nested includes and single-word `REPLACING old BY new` or `REPLACING ==old== BY ==new==` are supported. Paths, ambiguous members, cycles and nesting beyond 32 files are rejected.
+- Supply one `--link source.cbl:OUTPUT` per external program. Literal `CALL` targets resolve by program ID at translation time. Use matching numeric pictures in `USING` order, by reference, with read-only inputs and a distinct final output. Each linked program must be self-contained and use implicit success status. There is no runtime lookup or native mainframe ABI.
+- Use inline `PERFORM … END-PERFORM` or call a single-sentence paragraph defined after the entry point’s terminating `GOBACK.`. Counts with `TIMES`, pretested `UNTIL` and integer `VARYING … FROM … BY … UNTIL` are supported. Paragraphs can also run once.
+
+### Batch files and EBCDIC
+
+Use `--encoding` for the source, copybooks and linked modules. Pass `--lrecl 80` for a stream of 80-byte source records without line separators. Use `--data-encoding` independently for record digits and space padding. Text conversion supports UTF-8 and [IBM CCSIDs](https://www.ibm.com/docs/en/zos/3.2.0?topic=support-supported-ccsids) 037, 500, 1047, 1140 and 1148. Conversion fails if a character cannot be represented.
+
+```sh
+apsis transcode notes.txt --from utf8 --to 1148 -o notes.ebc
+apsis transcode notes.ebc --from 1148 --to utf8 -o restored.txt
+apsis bindgen deck.cpy --encoding 500 --lrecl 80 -I copybooks -o deck.apsis
+```
+
+Do not transcode whole records containing packed amounts. The [batch example](../examples/cobol/batch.cbl) reads 21-byte records from `payments.dat` and replaces `balances.dat` at `CLOSE`. Use a scratch directory with fixture data. Here is a single payment with an EBCDIC account number, an opening balance of CHF 500, a debit of CHF 125 and a fee of CHF 0.50.
+
+```sh
+apsis lift examples/cobol/batch.cbl --link examples/cobol/settle.cbl:closing-chf --result processed --data-encoding 1148 -o batch.apsis
+python3 -c 'from pathlib import Path; Path("payments.dat").write_bytes(bytes.fromhex("f0f0f0f0f1 00000050000c 00000012500f 0000050f"))'
+apsis run batch.apsis
+od -An -tx1 balances.dat
+```
+
+Expect one processed record and bytes `f0 f0 f0 f0 f1 00 00 00 37 45 0c`. Lifting only generates code. Running the generated `main` uses `!FS`. The `--verify` sampler refuses file programs, so compare fixture outputs with the original job. The generated program returns −1 for input errors or incomplete records, −2 for invalid numeric data and −3 for output capacity or write errors.
+
+- Use one flat, fixed-length `FD` per `SELECT` with a quoted local file name. Each sequential file is buffered up to 1 MiB. Use one unconditional `OPEN INPUT` or `OPEN OUTPUT` and `CLOSE` per file. Use `READ … AT END … NOT AT END … END-READ` and `WRITE record`.
+- Numeric fields support unsigned DISPLAY digits, EBCDIC trailing signed DISPLAY and signed or unsigned COMP-3. Signed fields accept [IBM sign codes](https://www.ibm.com/docs/en/cobol-zos/6.4.0?topic=arithmetic-sign-representation-zoned-packed-decimal-data) and write C for positive or zero and D for negative. Unsigned packed data requires F. Negative zero normalizes to zero.
+- [Text and packed record example](../examples/cobol/copytext.cbl) uses `MOVE` between `PIC X` fields. Bytes are preserved, right-truncated or space-padded to the receiving width. No character set conversion occurs inside the record.
+
+This is a source migration subset. It does not provide complete Enterprise COBOL or z/OS compatibility. Remaining gaps include dynamic calls, persistent subprogram storage, `REDEFINES`, `OCCURS`, edited pictures, rounding and size-error handlers, variable-length or indexed files, VSAM, CICS, Db2 and JCL. Validate migrated jobs against production-dialect reference results before deployment.
 
 ### Booting a RISC-V image without a guest OS
 
@@ -74,6 +117,18 @@ qemu-system-riscv64 -machine virt -m 128M -nographic -bios apsis-virt.bin
 Expect `102102` on the serial console, followed by shutdown. Alternatively, choose **Download RV64 firmware** in the playground and run the QEMU command on the downloaded file. The browser builds the current editor contents. Use the CLI for the optional source proof gate.
 
 The board option selects `freestanding-riscv64` and packages a raw machine-mode image for [QEMU’s virt board](https://www.qemu.org/docs/master/system/riscv/virt.html). It starts at 0x80000000, parks secondary cores, enables floating point and sets a 16-byte-aligned stack. The first MiB is reserved for code, with seven MiB for a statically bounded stack. Use a parameterless `fn main() -> i64` without host I/O. The startup code writes the signed result to the UART and signals completion. The default freestanding payload still expects a loader. Physical boards require their own memory map and startup code.
+
+### Running a pretrained transformer
+
+[Set a prompt and download TinyStories firmware](https://apsislang.org/tour/#tinystories) or [build it from source](../firmware/tinystories/README.md). Boot the downloaded file with the following command.
+
+```sh
+qemu-system-riscv64 -machine virt -m 128M -nographic -bios tinystories-rv64.bin
+```
+
+The host encodes the prompt. Apsis executes the five transformer layers on the guest CPU, caches keys and values and chooses each new token. The 260,032-parameter model shares a 512-token context between prompt and continuation. The UART prints the generated story and then the exit value.
+
+Use `--board qemu-virt --rom data.bin` to append up to 96 MiB of data at 0x80100000. The stack moves above this data. The guest reads the byte length with `rom_len()`, bytes with `rom_byte(i)` and little-endian float32 words with `rom_f32_as_f64(i)`. The last index counts words. Out-of-range loads return zero. The `uart_write_byte(i)` intrinsic requires `!IO`.
 
 ---
 

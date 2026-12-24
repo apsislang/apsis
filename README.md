@@ -290,7 +290,7 @@ In CI (`proves_stage2_stage3_selfhost_fixed_point_all_25_targets_and_prover`), S
 
 ---
 
-## Mission-Critical Sectors, Enterprise Assurance & Golden Examples (`01`–`86`)
+## Mission-Critical Sectors, Enterprise Assurance & Golden Examples (`01`–`87`)
 
 | Sector & Industry Deployments | Static Guarantees, Certification Profiles & Embedded `std.*` Modules | Canonical Runnable Examples |
 | :--- | :--- | :--- |
@@ -333,6 +333,19 @@ Import a [payment copybook](examples/cobol/payment.cpy) as a logical record and 
 apsis bindgen examples/cobol/payment.cpy -o payment.apsis
 apsis lift examples/cobol/settle.cbl --result CLOSING-CHF --verify -o settle.apsis
 apsis test examples/86_cobol_settlement.apsis
+```
+
+[Example 87](https://apsislang.org/playground/#monthly) uses `COPY`, `PERFORM` and a static external `CALL`. The [batch guide](docs/TOUR.md#batch-files-and-ebcdic) covers fixed sequential files, packed and zoned amounts, EBCDIC source decks and text conversion. This subset does not implement a full mainframe runtime.
+
+```sh
+apsis lift examples/cobol/monthly.cbl --link examples/cobol/settle.cbl:closing-chf --result closing-chf --verify -o monthly.apsis
+apsis run monthly.apsis
+```
+
+[Choose a prompt and download a trained language model](https://apsislang.org/tour/#tinystories) or [build the TinyStories firmware](firmware/tinystories/README.md). Apsis computes each token on the RV64 guest and prints the story over serial.
+
+```sh
+qemu-system-riscv64 -machine virt -m 128M -nographic -bios tinystories-rv64.bin
 ```
 
 Boot a small integer inference program on the QEMU RISC-V virt board. Its startup code initializes the stack, calls `main`, prints `102102` over serial and shuts down without a guest OS.
@@ -417,7 +430,7 @@ apsis/
 │   ├── apsis-rt/       # libapsis_rt: CSI-2/VLP-16/V4L2 DMA rings, RoCEv2/IB RDMA collectives & `apsisd`
 │   └── apsis-cli/      # Unified `apsis` CLI binary, project templates & Language Server (`apsis lsp`)
 ├── selfhost/           # Pure-Apsis `apsisc` compiler, prover, 25 backends, Stage-3 runtime, `proof_kernel.apsis` & `protocol_model.apsis` (`Stage-2 == Stage-3`)
-├── examples/           # 86 verified golden `.apsis` programs across every target domain (`01`..`86`)
+├── examples/           # 87 verified golden `.apsis` programs across every target domain (`01`..`87`)
 ├── skills/             # Official AI Agent Skills (`apsis-lang`, `apsis-proofs`)
 ├── Formula/            # Official Homebrew formula (`Formula/apsis.rb`) + root GitHub Action (`action.yml`)
 ├── benches/            # Reproducible native ARM64 benchmark suite vs `clang++ -O3` & `rustc -O`

@@ -17,7 +17,7 @@ struct RvBranchPatch {
 }
 
 pub fn emit_freestanding_riscv64(module: &IrModule) -> Result<Vec<u8>, String> {
-    let (words, fn_words) = compile_rv64_words(module)?;
+    let (words, fn_words) = compile_rv64_words(module, None)?;
     let Some(&main_w) = fn_words.get("main") else {
         return Err("module has no `main` entrypoint".to_string());
     };
@@ -39,7 +39,16 @@ pub fn emit_freestanding_riscv64(module: &IrModule) -> Result<Vec<u8>, String> {
 /// Reserve the first MiB for text (JAL reach), then 7 MiB for the stack.
 /// No OpenSBI, syscall handler or preinitialized registers are required.
 pub fn emit_qemu_virt(module: &IrModule) -> Result<Vec<u8>, String> {
+    emit_qemu_virt_with_rom(module, &[])
+}
+
+/// An optional, byte-addressable read-only data image starts one MiB after
+/// reset. Keep the stack above it, without changing ordinary board binaries.
+pub fn emit_qemu_virt_with_rom(module: &IrModule, rom: &[u8]) -> Result<Vec<u8>, String> {
     use crate::Target::FreestandingRiscv64;
+    if rom.len() > 96 * 1024 * 1024 {
+        return Err("qemu-virt ROM exceeds 96 MiB".into());
+    }
     if let Some(e) = module.lowering_errors.first() {
         return Err(e.clone());
     }
@@ -53,7 +62,7 @@ pub fn emit_qemu_virt(module: &IrModule) -> Result<Vec<u8>, String> {
     if stack["main"].1 > 7 * 1024 * 1024 {
         return Err("qemu-virt requires a statically bounded stack of at most 7 MiB".into());
     }
-    let (body, entries) = compile_rv64_words(&m)?;
+    let (body, entries) = compile_rv64_words(&m, Some(rom.len()))?;
     let main = entries.get("main").ok_or("missing executable main")?;
     let mut words = vec![
         0xf140_22f3, // csrr t0, mhartid
@@ -63,7 +72,11 @@ pub fn emit_qemu_virt(module: &IrModule) -> Result<Vec<u8>, String> {
         0x0000_22b7, // lui t0, 2
         0x3002_a073, // csrs mstatus, t0 (enable floating-point state)
     ];
-    emit_li_rv64(&mut words, 2, 0x8080_0000);
+    emit_li_rv64(
+        &mut words,
+        2,
+        0x8080_0000 + rom.len().next_multiple_of(16) as i64,
+    );
     let call = words.len();
     words.push(0);
     emit_decimal_line(&mut words);
@@ -87,7 +100,12 @@ pub fn emit_qemu_virt(module: &IrModule) -> Result<Vec<u8>, String> {
     }
     words[call] = enc_jal(1, ((words.len() + main - call) * 4) as i32);
     words.extend(body);
-    Ok(words.into_iter().flat_map(u32::to_le_bytes).collect())
+    let mut image: Vec<_> = words.into_iter().flat_map(u32::to_le_bytes).collect();
+    if !rom.is_empty() {
+        image.resize(1 << 20, 0);
+        image.extend_from_slice(rom);
+    }
+    Ok(image)
 }
 
 /// Format signed a0 plus newline in a fresh 32-byte stack slot, starting at t0.
@@ -118,7 +136,7 @@ fn emit_decimal_line(words: &mut Vec<u32>) {
 }
 
 pub fn emit_linux_riscv64_elf(module: &IrModule) -> Result<Vec<u8>, String> {
-    let (words, fn_words) = compile_rv64_words(module)?;
+    let (words, fn_words) = compile_rv64_words(module, None)?;
     let Some(&main_w) = fn_words.get("main") else {
         return Err("module has no `main` entrypoint".to_string());
     };
@@ -187,7 +205,10 @@ pub fn emit_zkvm_riscv64_elf(module: &IrModule) -> Result<Vec<u8>, String> {
     Ok(elf)
 }
 
-fn compile_rv64_words(module: &IrModule) -> Result<(Vec<u32>, BTreeMap<String, usize>), String> {
+fn compile_rv64_words(
+    module: &IrModule,
+    board_rom: Option<usize>,
+) -> Result<(Vec<u32>, BTreeMap<String, usize>), String> {
     let mut pruned;
     let module = if module.functions.iter().any(|f| f.name == "main") {
         pruned = module.clone();
@@ -205,7 +226,7 @@ fn compile_rv64_words(module: &IrModule) -> Result<(Vec<u32>, BTreeMap<String, u
             continue;
         }
         fn_words.insert(f.name.clone(), words.len());
-        compile_fn_rv64(f, &mut words, &mut call_patches)?;
+        compile_fn_rv64(f, &mut words, &mut call_patches, board_rom)?;
     }
 
     for cp in call_patches {
@@ -223,6 +244,7 @@ fn compile_fn_rv64(
     f: &IrFunction,
     words: &mut Vec<u32>,
     call_patches: &mut Vec<RvCallPatch>,
+    board_rom: Option<usize>,
 ) -> Result<(), String> {
     // Registers: sp=x2, ra=x1, fp/s0=x8, a0..a7=x10..x17, t0=x5, t1=x6, t2=x7, t3=x28, t4=x29
     let mut extra_arena_qwords: usize = f.arrays.iter().map(Vec::len).sum();
@@ -666,6 +688,49 @@ fn compile_fn_rv64(
                             words.push(enc_addi(28, 7, 1)); // t3 = idx + 1
                             words.push(enc_sd(28, 5, 0)); // len = idx + 1
                             store_val(words, 7, vid); // ret idx
+                        }
+                        "rom_len" | "rom_byte" | "rom_f32_as_f64" => {
+                            let len = board_rom
+                                .filter(|n| *n > 0)
+                                .ok_or("ROM access requires --board qemu-virt --rom <file>")?;
+                            if c.callee == "rom_len" {
+                                emit_li_rv64(words, 5, len as i64);
+                            } else {
+                                let float = c.callee == "rom_f32_as_f64";
+                                load_val(words, 5, c.args[0]);
+                                // Unsigned range check also excludes negative indices.
+                                emit_li_rv64(words, 6, (if float { len / 4 } else { len }) as i64);
+                                words.push(enc_r(0, 6, 5, 3, 7, 0x33)); // sltu t2,t0,t1
+                                words.push(enc_bne(7, 0, 12));
+                                words.push(enc_addi(5, 0, 0));
+                                let skip = words.len();
+                                words.push(0);
+                                if float {
+                                    words.push(0x0022_9293);
+                                } // slli t0,t0,2
+                                emit_li_rv64(words, 6, 0x8010_0000);
+                                words.push(enc_r(0, 6, 5, 0, 5, 0x33));
+                                if float {
+                                    words.push(0x0002_a007); // flw f0,0(t0)
+                                    words.push(0x4200_0053); // fcvt.d.s f0,f0
+                                    words.push(enc_r(0x71, 0, 0, 0, 5, 0x53)); // fmv.x.d t0,f0
+                                } else {
+                                    words.push(0x0002_c283); // lbu t0,0(t0)
+                                }
+                                words[skip] = enc_jal(0, ((words.len() - skip) * 4) as i32);
+                            }
+                            store_val(words, 5, vid);
+                        }
+                        "uart_write_byte" if c.args.len() == 1 => {
+                            if board_rom.is_none() {
+                                return Err("uart_write_byte requires --board qemu-virt".into());
+                            }
+                            load_val(words, 5, c.args[0]);
+                            words.push(0x1000_03b7);
+                            words.push(0x0053_ce03);
+                            words.push(0x020e_7e13);
+                            words.push(enc_beq(28, 0, -8));
+                            words.push(enc_sb(5, 7, 0));
                         }
                         "arena_get" | "place_get" if c.args.len() == 2 => {
                             load_val(words, 5, c.args[0]);

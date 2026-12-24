@@ -6942,6 +6942,7 @@ fn lower_expr(b: &mut FnBuilder<'_>, expr: &Expr) -> (ValueId, IrType) {
             let is_effect = matches!(
                 callee_name.as_str(),
                 "print_i64"
+                    | "uart_write_byte"
                     | "print_f64"
                     | "print_str"
                     | "fs_write_str"

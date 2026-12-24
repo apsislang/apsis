@@ -1,0 +1,165 @@
+// Greedy inference for karpathy/tinyllamas stories260K, using only firmware ROM,
+// an activation arena and the UART. All offsets in the weight block count f32s.
+// The activation arena holds signed fixed-point intermediates (30 fraction bits).
+fn read_act(inout a: ~Arena, index: i64) -> f64 {
+    return i64_to_f64(arena_get(a, index)) / 1073741824.0
+}
+
+fn write_act(inout a: ~Arena, index: i64, v: f64) {
+    arena_set(inout a, index, f64_to_i64(v * 1073741824.0))
+}
+
+// exp(x) for nonpositive x. Reduce by 2^12, then square twelve times.
+fn decay(x: f64) -> f64 {
+    if x < -40.0 { return 0.0 }
+    z := x / 4096.0
+    mut r := 1.0 + z + z * z * (0.5 + z / 6.0)
+    for i in 0..12 { r = r * r }
+    return r
+}
+
+fn norm(inout a: ~Arena, weight: i64) {
+    mut sum := 0.0
+    for i in 0..64 {
+        v := read_act(inout a, i)
+        sum += v * v
+    }
+    mean := sum / 64.0 + 0.00001
+    mut root := 1.0
+    for i in 0..18 { root = 0.5 * (root + mean / root) }
+    for i in 0..64 {
+        v := read_act(inout a, i) * rom_f32_as_f64(weight + i) / root
+        write_act(inout a, 64 + i, v)
+    }
+}
+
+fn project(inout a: ~Arena, w: i64, src: i64, dst: i64, rows: i64, cols: i64) {
+    for row in 0..rows {
+        mut sum := 0.0
+        base := w + row * cols
+        for col in 0..cols {
+            sum += read_act(inout a, src + col) * rom_f32_as_f64(base + col)
+        }
+        write_act(inout a, dst + row, sum)
+    }
+}
+
+// Use the checkpoint's precomputed RoPE tables, four complex pairs per head.
+fn rotate(inout a: ~Arena, base: i64, pairs: i64, pos: i64) {
+    for i in 0..pairs {
+        idx := base + i * 2
+        angle := pos * 4 + i % 4
+        c := rom_f32_as_f64(260032 + angle)
+        s := rom_f32_as_f64(262080 + angle)
+        x := read_act(inout a, idx)
+        y := read_act(inout a, idx + 1)
+        write_act(inout a, idx, x * c - y * s)
+        write_act(inout a, idx + 1, y * c + x * s)
+    }
+}
+
+// Two query heads share each KV head. Scores at 1024..1535 are reused.
+fn attend(inout a: ~Arena, cache: i64, pos: i64) {
+    for head in 0..8 {
+        q := 128 + head * 8
+        kv := cache + (head / 2) * 8
+        mut peak := -1000000.0
+        for t in 0..(pos + 1) {
+            mut dot := 0.0
+            for i in 0..8 {
+                dot += read_act(inout a, q + i) * read_act(inout a, kv + 64 * t + i)
+            }
+            score := dot / 2.82842712474619
+            if score > peak { peak = score }
+            write_act(inout a, 1024 + t, score)
+        }
+        mut total := 0.0
+        for t in 0..(pos + 1) {
+            e := decay(read_act(inout a, 1024 + t) - peak)
+            total += e
+            write_act(inout a, 1024 + t, e)
+        }
+        for i in 0..8 {
+            mut value := 0.0
+            for t in 0..(pos + 1) {
+                value += read_act(inout a, 1024 + t) * read_act(inout a, kv + 64 * t + 32 + i)
+            }
+            write_act(inout a, 192 + head * 8 + i, value / total)
+        }
+    }
+}
+
+fn residual(inout a: ~Arena) {
+    for i in 0..64 {
+        v := read_act(inout a, i) + read_act(inout a, 256 + i)
+        write_act(inout a, i, v)
+    }
+}
+
+fn forward(inout a: ~Arena, token: i64, pos: i64) -> i64 {
+    for i in 0..64 {
+        write_act(inout a, i, rom_f32_as_f64(token * 64 + i))
+    }
+    for layer in 0..5 {
+        norm(inout a, 32768 + layer * 64)
+        cache := 1536 + layer * 32768
+        k := cache + pos * 64
+        project(inout a, 33088 + layer * 4096, 64, 128, 64, 64)
+        project(inout a, 53568 + layer * 2048, 64, k, 32, 64)
+        project(inout a, 63808 + layer * 2048, 64, k + 32, 32, 64)
+        rotate(inout a, 128, 32, pos)
+        rotate(inout a, k, 16, pos)
+        attend(inout a, cache, pos)
+        project(inout a, 74048 + layer * 4096, 192, 256, 64, 64)
+        residual(inout a)
+        norm(inout a, 94528 + layer * 64)
+        project(inout a, 94848 + layer * 11008, 64, 320, 172, 64)
+        project(inout a, 204928 + layer * 11008, 64, 492, 172, 64)
+        for i in 0..172 {
+            x := read_act(inout a, 320 + i)
+            e := decay(if x > 0.0 { -x } else { x })
+            sigmoid := if x > 0.0 { 1.0 / (1.0 + e) } else { e / (1.0 + e) }
+            h := x * sigmoid * read_act(inout a, 492 + i)
+            write_act(inout a, 320 + i, h)
+        }
+        project(inout a, 149888 + layer * 11008, 320, 256, 64, 172)
+        residual(inout a)
+    }
+    norm(inout a, 259968)
+    // Tied embedding and classification weights.
+    project(inout a, 0, 64, 320, 512, 64)
+    mut best := 0
+    for i in 1..512 {
+        if arena_get(a, 320 + i) > arena_get(a, 320 + best) { best = i }
+    }
+    return best
+}
+
+fn word_at(idx: i64) -> i64 {
+    return rom_byte(idx) + 256 * rom_byte(idx + 1)
+}
+
+fn main() -> i64 with !IO {
+    prefix := word_at(1060608)
+    steps := word_at(1060610)
+    if rom_len() < 1061636 || steps < 1 || prefix + steps > 512 { return -1 }
+    mut a := arena_new(165376)
+    defer arena_free(take a)
+    for i in 0..165376 { arena_push(inout a, 0) }
+    mut token := 1
+    for pos in 0..(prefix + steps) {
+        predicted := forward(inout a, token, pos)
+        token = if pos < prefix { word_at(1060612 + pos * 2) } else { predicted }
+        if token < 3 || token >= 512 { break }
+        entry := 1056512 + token * 8
+        if rom_byte(entry) > 7 { return -1 }
+        for j in 0..rom_byte(entry) {
+            ch := rom_byte(entry + j + 1)
+            if (ch >= 32 || ch == 10) && !(pos == 0 && j == 0 && ch == 32) {
+                uart_write_byte(ch)
+            }
+        }
+    }
+    uart_write_byte(10)
+    return 0
+}

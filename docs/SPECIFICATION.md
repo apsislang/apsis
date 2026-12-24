@@ -243,8 +243,8 @@ Apsis models hybrid classical-quantum programs *directly* from its core linear t
 
 * **Zero-Clang Native C Header Ingestion (`@import_c`):** Built-in C11 preprocessor and declaration parser maps C headers directly into Apsis signatures with zero dependency on `libclang`.
 * **Legacy lifting** supports C11 source, selected machine-code binaries and a numeric COBOL subset. The commands in the [tour](TOUR.md#translating-a-cobol-calculation) describe sample-based verification and unsupported constructs.
-* **COBOL declarations and translation.** `apsis bindgen` accepts flat `.cpy` records. Source offsets describe DISPLAY or COMP-3 storage. Apsis fields contain decoded strings and scaled integers. `apsis lift` accepts `.cob` and `.cbl` programs with scalar arithmetic, comparisons and one selected output. Input values must fit their declared pictures.
-* **RISC-V board firmware.** `apsis build --board qemu-virt` selects the freestanding RV64 backend and adds machine-mode startup, a bounded stack, serial output and shutdown for QEMU virt. The [boot example](TOUR.md#booting-a-risc-v-image-without-a-guest-os) uses a parameterless integer entry point.
+* **COBOL declarations and translation.** `apsis bindgen` accepts flat `.cpy` records. Source offsets describe DISPLAY or COMP-3 storage. Apsis fields contain decoded strings and scaled integers. `apsis lift` accepts `.cob` and `.cbl` programs with scalar arithmetic, comparisons and one selected output. Input values must fit their declared pictures. The [batch subset](TOUR.md#batch-files-and-ebcdic) adds COPY, statically linked CALL, PERFORM and fixed sequential I/O, including EBCDIC zoned and packed decimals. `apsis transcode` converts text between UTF-8 and IBM 037, 500, 1047, 1140 or 1148. No z/OS runtime or native linkage is implied.
+* **RISC-V board firmware.** `apsis build --board qemu-virt` selects the freestanding RV64 backend and adds machine-mode startup, a bounded stack, serial output and shutdown for QEMU virt. The [boot example](TOUR.md#booting-a-risc-v-image-without-a-guest-os) uses a parameterless integer entry point. The [TinyStories firmware](TOUR.md#running-a-pretrained-transformer) uses `--rom` for weights and tokenizer data and `uart_write_byte` for generated text.
 * **Auditable Synthesis & Counterexample Repair (`@synthesize` / `apsis repair`):** Materializes readable `.apsis` implementations verified against `requires`/`ensures` contracts—never silently mutating source code behind the developer's back during compilation.
 
 ---
@@ -287,7 +287,7 @@ Apsis is explicitly designed so that its entire compiler (`apsisc`), multi-level
 
 ## 13. Stage-0 Implementation Status & Extensions
 
-Stage-0 through Stage-3 of this specification are **feature-complete** in the pure-Rust seed toolchain (`apsis-core`, `apsis-ir`, `apsis-codegen`, `apsis-wasm`, `apsis-rt`, `apsis-cli`) and pure-Apsis self-hosted toolchain (`selfhost/*.apsis`) across **86 golden examples**, **64 embedded `std.*` modules**, **10 safety & enterprise certification profiles**, **25 codegen targets**, and **331 Rust tests and 601 Apsis tests** (see [THREAT_MODEL.md](THREAT_MODEL.md) for the formal verification scope and Dual-Kernel Trusted Computing Base):
+Stage-0 through Stage-3 of this specification are **feature-complete** in the pure-Rust seed toolchain (`apsis-core`, `apsis-ir`, `apsis-codegen`, `apsis-wasm`, `apsis-rt`, `apsis-cli`) and pure-Apsis self-hosted toolchain (`selfhost/*.apsis`) across **87 golden examples**, **64 embedded `std.*` modules**, **10 safety & enterprise certification profiles**, **25 codegen targets**, and **339 Rust tests and 603 Apsis tests** (see [THREAT_MODEL.md](THREAT_MODEL.md) for the formal verification scope and Dual-Kernel Trusted Computing Base):
 
 | Spec Section | Status | Notes |
 | :--- | :---: | :--- |

@@ -1,3 +1,4 @@
+mod cobol;
 mod lsp;
 mod mcp;
 mod playground;
@@ -128,7 +129,7 @@ fn print_usage() {
          \x20 apsis context [--compact] [--search <query>] [--mcp-config] Emit token-dense LLM/agent cheat-sheet, search embedded `std.*` modules, or print `.mcp.json`\n\
          \x20 apsis replay <trace.apsislog> <file.apsis>                Deterministically replay & verify hash-chained flight log\n\
          \x20 apsis replay --verify <trace.apsislog>                    Verify SHA-256 hash chain integrity of a flight log standalone\n\
-         \x20 apsis build <file.apsis> [-o <out>] [--target <target>] [--board qemu-virt] [--cert] [--prove-codegen] [--emit-header] Emit Zero-LLVM binary (`macos-arm64`, `ios-arm64`, `android-arm64`, `linux-arm64`, `linux-x86_64`, `windows-x86_64`, `windows-arm64`, `freestanding-x86_64`, `linux-riscv64`, `freestanding-arm64`, `freestanding-riscv64`, `wasm32`, `wasip1`, `wasm-contract`, `solana-sbpf`, `ebpf`, `evm`, `zkvm-rv64`, `ptx`, `metal`, `spirv`, `wgsl`, `qasm3`, `qir`, `r1cs`) + optional `.apsiscert` & C/Swift/JNI/EVM-ABI\n\
+         \x20 apsis build <file.apsis> [-o <out>] [--target <target>] [--board qemu-virt] [--rom <image>] [--cert] [--prove-codegen] [--emit-header] Emit Zero-LLVM binary (`macos-arm64`, `ios-arm64`, `android-arm64`, `linux-arm64`, `linux-x86_64`, `windows-x86_64`, `windows-arm64`, `freestanding-x86_64`, `linux-riscv64`, `freestanding-arm64`, `freestanding-riscv64`, `wasm32`, `wasip1`, `wasm-contract`, `solana-sbpf`, `ebpf`, `evm`, `zkvm-rv64`, `ptx`, `metal`, `spirv`, `wgsl`, `qasm3`, `qir`, `r1cs`) + optional `.apsiscert` & C/Swift/JNI/EVM-ABI\n\
          \x20 apsis verify-codegen <file.apsis>                         Prove O3 byte-determinism, stack bounds & multi-input @test/@fuzz ISA equivalence\n\
          \x20 apsis prove <file.apsis> [--cert out.apc] [--compliance] [--strict] Sound deductive verification with kernel-checked proof certificates\n\
          \x20 apsis model <file.apsis> [--actors N] [--faults F] [--json] Exhaustively explore concurrent in-flight retries & interleaving schedules\n\
@@ -136,8 +137,9 @@ fn print_usage() {
          \x20 apsis build <file.apsis> --require-proof                 Refuse to emit a binary unless every check is proved\n\
          \x20 apsis verify-cert <binary> <file.apsiscert>               Verify SHA3-256 Proof-Carrying Binary certificate offline\n\
          \x20 apsis audit [file | dir]... [--tcb] [--json]              Run static security, constant-time, enclave, envelope & TCB boundary audit\n\
-         \x20 apsis bindgen <header.h | record.cpy> [-o <out.apsis>]   Import C11 headers or logical COBOL records\n\
-         \x20 apsis lift <file.c | file.cob | file.cbl | binary> [-o <out.apsis>] [--result FIELD] [--verify]   Translate to Apsis and optionally compare samples\n\
+         \x20 apsis transcode <in> --from <code> --to <code> -o <out>   UTF-8 / IBM 037, 500, 1047, 1140, 1148\n\
+         \x20 apsis bindgen <header.h | record.cpy> [-I dir] [--encoding code] [--lrecl 80] [-o <out.apsis>]   Import C11 headers or logical COBOL records\n\
+         \x20 apsis lift <file.c | file.cob | file.cbl | binary> [-o <out.apsis>] [--result FIELD] [--verify] [-I dir] [--link file:OUTPUT] [--encoding code] [--lrecl 80] [--data-encoding code]   Translate to Apsis and optionally compare samples\n\
          \x20 apsis repair <file.apsis> [--apply]                       Counterexample-guided contract repair & `@synthesize` (auditable diff)\n\
          \x20 apsis diff <old.apsis> <new.apsis>                        Semantic AST/contract/effect diff (ignores whitespace & comments)\n\
          \x20 apsis snap <file.apsis> [-o <out.apsissnap>]              Emit Merkle-tree semantic proof snapshot\n\
@@ -188,6 +190,13 @@ fn main() -> ExitCode {
         "verify-codegen" => cmd_verify_codegen(&args[1..]),
         "verify-cert" => cmd_verify_cert(&args[1..]),
         "audit" => cmd_audit(&args[1..]),
+        "transcode" => match cobol::transcode(&args[1..]) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(e) => {
+                eprintln!("transcode: {e}");
+                ExitCode::FAILURE
+            }
+        },
         "bindgen" => cmd_bindgen(&args[1..]),
         "lift" => cmd_lift(&args[1..]),
         "repair" => cmd_repair(&args[1..]),
@@ -1431,6 +1440,7 @@ fn cmd_build(args: &[String]) -> ExitCode {
 
     let mut target = Target::host_default();
     let mut qemu_virt = false;
+    let mut rom_path = None;
     let mut explicit_target = false;
     let mut out_path: Option<PathBuf> = None;
     let mut emit_cert = false;
@@ -1442,6 +1452,14 @@ fn cmd_build(args: &[String]) -> ExitCode {
         match args[i].as_str() {
             "-o" => {
                 out_path = args.get(i + 1).map(PathBuf::from);
+                i += 2;
+            }
+            "--rom" => {
+                let Some(path) = args.get(i + 1).filter(|p| !p.starts_with('-')) else {
+                    eprintln!("error: --rom requires a file");
+                    return ExitCode::FAILURE;
+                };
+                rom_path = Some(path);
                 i += 2;
             }
             "--board" => {
@@ -1487,6 +1505,10 @@ fn cmd_build(args: &[String]) -> ExitCode {
         }
     }
 
+    if rom_path.is_some() && !qemu_virt {
+        eprintln!("error: --rom requires --board qemu-virt");
+        return ExitCode::FAILURE;
+    }
     if qemu_virt {
         if explicit_target && target != Target::FreestandingRiscv64 {
             eprintln!("error: --board qemu-virt requires --target freestanding-riscv64");
@@ -1564,7 +1586,12 @@ fn cmd_build(args: &[String]) -> ExitCode {
 
     let ir = lower_module(&ast);
     let image = if qemu_virt {
-        apsis_codegen::riscv64::emit_qemu_virt(&ir)
+        match rom_path {
+            None => apsis_codegen::riscv64::emit_qemu_virt(&ir),
+            Some(path) => fs::read(path)
+                .map_err(|e| format!("cannot read ROM {path}: {e}"))
+                .and_then(|bytes| apsis_codegen::riscv64::emit_qemu_virt_with_rom(&ir, &bytes)),
+        }
     } else {
         emit_target_binary(&ir, target)
     };
@@ -3408,11 +3435,36 @@ fn cmd_bindgen(args: &[String]) -> ExitCode {
         print_usage();
         return ExitCode::FAILURE;
     };
-    let mut out_path: Option<PathBuf> = None;
-    if args.get(1).map(String::as_str) == Some("-o") {
-        out_path = args.get(2).map(PathBuf::from);
+    let mut out_path = None;
+    let mut opts = apsis_core::cobol::SourceOptions::default();
+    let is_copy = has_extension(hdr_path, &["cpy", "copy", "copybook"]);
+    let mut values = args[1..].iter();
+    while let Some(key) = values.next() {
+        let Some(value) = values.next() else {
+            eprintln!("expected a value for {key}");
+            return ExitCode::FAILURE;
+        };
+        if key == "-o" {
+            out_path = Some(PathBuf::from(value))
+        } else if is_copy && matches!(key.as_str(), "--encoding" | "--lrecl" | "-I") {
+            if let Err(e) = cobol::option(&mut opts, key, value) {
+                eprintln!("{e}");
+                return ExitCode::FAILURE;
+            }
+        } else {
+            eprintln!("unknown option {key}");
+            return ExitCode::FAILURE;
+        }
     }
-
+    if is_copy {
+        return match apsis_core::cobol::import_copybook_file(Path::new(hdr_path), &opts) {
+            Ok(src) => write_translation(&src, out_path.as_deref()),
+            Err(e) => {
+                eprintln!("COBOL bindgen error: {e}");
+                ExitCode::FAILURE
+            }
+        };
+    }
     let c_src = match fs::read_to_string(hdr_path) {
         Ok(s) => s,
         Err(e) => {
@@ -3421,15 +3473,6 @@ fn cmd_bindgen(args: &[String]) -> ExitCode {
         }
     };
 
-    if has_extension(hdr_path, &["cpy", "copy", "copybook"]) {
-        return match apsis_core::cobol::import_copybook(&c_src) {
-            Ok(src) => write_translation(&src, out_path.as_deref()),
-            Err(e) => {
-                eprintln!("COBOL bindgen error: {e}");
-                ExitCode::FAILURE
-            }
-        };
-    }
     match import_c_header(&c_src) {
         Ok(imported) => {
             if let Some(out) = out_path {
@@ -3926,9 +3969,13 @@ fn verify_c_lift_equivalence(prog: &CProgram, apsis_src: &str) -> Result<usize, 
     Ok(vectors_checked)
 }
 
-fn translate_cobol(path: &str, result: Option<&str>, verify: bool) -> Result<String, String> {
-    let source = fs::read_to_string(path).map_err(|e| e.to_string())?;
-    let lifted = apsis_core::cobol::lift_cobol(&source, result)?;
+fn translate_cobol(
+    path: &str,
+    result: Option<&str>,
+    verify: bool,
+    opts: &apsis_core::cobol::SourceOptions,
+) -> Result<String, String> {
+    let lifted = apsis_core::cobol::lift_cobol_file(Path::new(path), result, opts, verify)?;
     if verify {
         let (ast, _) =
             apsis_core::check_source(&lifted.source).map_err(|ds| ds[0].message.clone())?;
@@ -3953,6 +4000,8 @@ fn translate_cobol(path: &str, result: Option<&str>, verify: bool) -> Result<Str
 }
 
 fn cmd_lift(args: &[String]) -> ExitCode {
+    let mut opts = apsis_core::cobol::SourceOptions::default();
+    let mut cobol_options = false;
     let mut input = None;
     let mut output = None;
     let mut verify = false;
@@ -3960,6 +4009,17 @@ fn cmd_lift(args: &[String]) -> ExitCode {
     let mut args = args.iter().map(String::as_str);
     while let Some(arg) = args.next() {
         match arg {
+            "-I" | "--encoding" | "--data-encoding" | "--link" | "--lrecl" => {
+                let Some(v) = args.next() else {
+                    eprintln!("{arg} requires a value");
+                    return ExitCode::FAILURE;
+                };
+                if let Err(e) = cobol::option(&mut opts, arg, v) {
+                    eprintln!("{e}");
+                    return ExitCode::FAILURE;
+                }
+                cobol_options = true;
+            }
             "-o" | "--result" => {
                 let Some(value) = args.next().filter(|v| !v.starts_with('-')) else {
                     eprintln!("error: {arg} requires a value");
@@ -3984,7 +4044,7 @@ fn cmd_lift(args: &[String]) -> ExitCode {
         return ExitCode::FAILURE;
     };
     if has_extension(&path, &["cob", "cbl", "cobol"]) {
-        return match translate_cobol(&path, result, verify) {
+        return match translate_cobol(&path, result, verify, &opts) {
             Ok(src) => write_translation(&src, output.as_deref().map(Path::new)),
             Err(e) => {
                 eprintln!("COBOL lift error in {path}: {e}");
@@ -3992,8 +4052,8 @@ fn cmd_lift(args: &[String]) -> ExitCode {
             }
         };
     }
-    if result.is_some() {
-        eprintln!("--result requires COBOL source");
+    if result.is_some() || cobol_options {
+        eprintln!("COBOL options require COBOL source");
         return ExitCode::FAILURE;
     }
     let raw_bytes = match fs::read(&path) {

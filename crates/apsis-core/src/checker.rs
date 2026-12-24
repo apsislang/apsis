@@ -6244,6 +6244,32 @@ impl Checker {
                     "budget_spend" | "budget_close" => {
                         return Ty::UnitVoid;
                     }
+                    "rom_byte" | "rom_f32_as_f64" | "rom_len" | "uart_write_byte" => {
+                        let uart = callee_name == "uart_write_byte";
+                        let expected = usize::from(callee_name != "rom_len");
+                        if arg_tys.len()!=expected || arg_tys.iter().any(|(_,ty)|!matches!(ty,Ty::Scalar{base,unit} if is_int_scalar_base(base) && unit.is_empty())) {
+                            self.diagnostics.push(Diagnostic::error("E0304",format!("`{callee_name}` expects {expected} plain integer argument(s)"),*span));
+                        }
+                        if uart {
+                            if !ctx.caller_effects.contains("IO") {
+                                self.diagnostics.push(Diagnostic::error(
+                                    "E0401",
+                                    "uart_write_byte requires with !IO",
+                                    *span,
+                                ));
+                            }
+                            return Ty::UnitVoid;
+                        }
+                        return Ty::Scalar {
+                            base: if callee_name == "rom_f32_as_f64" {
+                                "f64"
+                            } else {
+                                "i64"
+                            }
+                            .into(),
+                            unit: UnitMap::new(),
+                        };
+                    }
                     "i64_to_f64" if arg_tys.len() == 1 => {
                         return Ty::Scalar {
                             base: "f64".to_string(),
