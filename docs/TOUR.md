@@ -117,10 +117,10 @@ fn sorted4_max(a: Array[i64, 4]) -> i64
 
 ---
 
-## 7. Standard Library (50 Modules, 420 Functions)
+## 7. Standard Library (51 Modules, 430 Functions)
 
 Importable with `import std.<module>` (with optional Austral capability firewalls `allow !Pure`):
-`std.units`, `std.space`, `std.math`, `std.bits`, `std.core`, `std.stats`, `std.interval`, `std.vec`, `std.ascii`, `std.hex`, `std.utf8`, `std.csv`, `std.decimal`, `std.text` (6.5 GB/s 64-bit SWAR scanners), `std.arena` (proved generational handles), `std.simd`, `std.nn`, `std.optim`, `std.quantum`, `std.crypto`, `std.bytes`, `std.calendar`, `std.time`, `std.io`, `std.sync`, `std.os`, `std.net`, `std.db` (zero-GC MVCC & O(1) live queries), `std.arrow`, `std.dsp`, `std.world`, `std.control`, `std.ui`, `std.chem`, `std.fin`, `std.bio`, `std.dist`, `std.orbit`, `std.safety`, `std.bpf`, `std.chain`, `std.tx`, `std.enterprise`, `std.aviation`, `std.launch`, `std.recovery`, `std.ev`, `std.robotics`, `std.rail`, `std.medical`.
+`std.units`, `std.space`, `std.math`, `std.bits`, `std.core`, `std.testing`, `std.stats`, `std.interval`, `std.vec`, `std.ascii`, `std.hex`, `std.utf8`, `std.csv`, `std.decimal`, `std.text` (6.5 GB/s 64-bit SWAR scanners), `std.arena` (proved generational handles), `std.simd`, `std.nn`, `std.optim`, `std.quantum`, `std.crypto`, `std.bytes`, `std.calendar`, `std.time`, `std.io`, `std.sync`, `std.os`, `std.net`, `std.db` (zero-GC MVCC & O(1) live queries), `std.arrow`, `std.dsp`, `std.world`, `std.control`, `std.ui`, `std.chem`, `std.fin`, `std.bio`, `std.dist`, `std.orbit`, `std.safety`, `std.bpf`, `std.chain`, `std.tx`, `std.enterprise`, `std.aviation`, `std.launch`, `std.recovery`, `std.ev`, `std.robotics`, `std.rail`, `std.medical`.
 
 [Example 77](../examples/77_booster_ev_robotics.apsis) combines byte decoding and monotonic timestamps with reusable booster maintenance, EV energy budgets and a simulated robot arm. Run its boundary tests and check the contracts with the proof kernel.
 
@@ -163,6 +163,34 @@ The clock wraps from 4,294,967,295 to zero. The sample is five ticks old and dec
 
 For a small buffer of readings, `vec_sort` performs stable insertion sort in place. On ascending data, `vec_lower_bound` and `vec_upper_bound` give the start and exclusive end of a run of equal values. `vec_binary_search` returns the first match or −1. See [Example 54](../examples/54_fs_vec_and_neon_simd.apsis).
 
+### Unit and package tests
+
+[Example 82](../examples/82_unit_tests.apsis) checks a percentage at both limits, compares a floating-point sum within a tolerance and checks a string. Open the [unit test playground](https://apsislang.org/playground/#testing), choose **Run tests**, then **Inject Bug** to see a failing comparison.
+
+```apsis
+import std.testing.{assert_eq_i64, assert_near_f64}
+
+@test
+fn test_measurement() {
+    assert_eq_i64(6 * 7, 42)
+    assert_near_f64(0.1 + 0.2, 0.3, 0.000001)
+}
+```
+
+Declare a zero-argument `@test` next to the function it checks. Inside a package, `apsis test` finds the nearest `apsis.toml`, scans `src/` and `tests/` recursively and includes the package entry file. From `tests/`, use the package name in an import. For example, `import counter` loads `src/lib.apsis` in a package named `counter`, falling back to the configured entry. Importing a file leaves its tests callable. Only the declaring file schedules them.
+
+```sh
+apsis test
+apsis test apsis.toml --filter limits --json
+apsis test examples/82_unit_tests.apsis
+apsis test std
+apsis test std.math std.testing
+```
+
+Each selected test gets a fresh VM. A failed runtime assertion, a returned `false` or a VM error fails that test. The next test still runs. Static diagnostics can reject a file before execution. Use `--filter` for a case-sensitive substring of the function name. A filter matching no tests fails. The MCP tool `apsis_test` accepts the same paths and a `filter` field.
+
+[`std.testing`](https://apsislang.org/docs/#std.testing) offers `assert_true`, `assert_false`, `assert_eq_i64`, `assert_ne_i64`, `assert_in_range_i64`, `assert_eq_str` and `assert_near_f64`. Range endpoints and absolute tolerance are inclusive. The predicates `equal_i64`, `in_range_i64` and `approx_eq_f64` return booleans. Normal builds erase assertion statements. Use `apsis test` for runtime checks and `apsis prove` for proof obligations.
+
 ### Following a wrapping encoder
 
 [Example 81](../examples/81_encoder_packet.apsis) reads three redundant encoder values from a simulated packet. [Try it in the playground](https://apsislang.org/playground/#encoder).
@@ -175,7 +203,7 @@ Change the last reading to 2. The three readings now disagree, so the example re
 
 ### New functions by module
 
-Each of the 50 modules now has at least one additional function. Search the [API reference](https://apsislang.org/docs/) for a signature or run `apsis context --search encoder_delta16` locally. To import a single function, write `import std.robotics.{encoder_delta16}`.
+The table lists the additions to the 50 existing modules. See [Unit and package tests](#unit-and-package-tests) for the new testing module. Search the [API reference](https://apsislang.org/docs/) for a signature or run `apsis context --search encoder_delta16` locally. To import a single function, write `import std.robotics.{encoder_delta16}`.
 
 | Module | Additions |
 | --- | --- |

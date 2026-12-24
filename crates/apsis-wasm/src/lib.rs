@@ -60,42 +60,77 @@ pub fn check_and_run_json(source: &str) -> String {
                 1,
             )
         }
-        Err(diags) => {
-            let rendered: Vec<String> = diags
-                .iter()
-                .map(|d| match d.effective_help() {
-                    Some(h) => {
-                        format!(
-                            "[{}] line {}: {}\n  = help: {h}",
-                            d.kind,
-                            d.span.line.max(1),
-                            d.message
-                        )
-                    }
-                    None => format!("[{}] line {}: {}", d.kind, d.span.line.max(1), d.message),
-                })
-                .collect();
-            let diag_objs: Vec<String> = diags
-                .iter()
-                .map(|d| {
-                    let help_str = d.effective_help().unwrap_or_default();
-                    format!(
-                        "{{\"code\":\"{}\",\"line\":{},\"col\":{},\"message\":\"{}\",\"help\":\"{}\"}}",
-                        escape_json(d.kind),
-                        d.span.line.max(1),
-                        d.span.col.max(1),
-                        escape_json(&d.message),
-                        escape_json(&help_str)
-                    )
-                })
-                .collect();
+        Err(diags) => diagnostics_json(&diags),
+    }
+}
+
+/// Run only the editor's unit tests, independently of main and the inspector.
+pub fn test_json(source: &str) -> String {
+    let (ast, _) = match check_source(source) {
+        Ok(checked) => checked,
+        Err(diags) => return diagnostics_json(&diags),
+    };
+    let tests = apsis_ir::run_tests(&ast, None);
+    let failed = tests.iter().filter(|(_, result)| result.is_err()).count();
+    let entries: Vec<_> = tests
+        .iter()
+        .map(|(name, result)| {
             format!(
+                r#"{{"name":"{}","ok":{},"error":"{}"}}"#,
+                escape_json(name),
+                result.is_ok(),
+                escape_json(
+                    result
+                        .as_ref()
+                        .err()
+                        .map(String::as_str)
+                        .unwrap_or_default()
+                )
+            )
+        })
+        .collect();
+    format!(
+        r#"{{"ok":{},"passed":{},"failed":{failed},"tests":[{}]}}"#,
+        failed == 0,
+        tests.len() - failed,
+        entries.join(",")
+    )
+}
+
+fn diagnostics_json(diags: &[apsis_core::diag::Diagnostic]) -> String {
+    let rendered: Vec<String> = diags
+        .iter()
+        .map(|d| match d.effective_help() {
+            Some(h) => {
+                format!(
+                    "[{}] line {}: {}\n  = help: {h}",
+                    d.kind,
+                    d.span.line.max(1),
+                    d.message
+                )
+            }
+            None => format!("[{}] line {}: {}", d.kind, d.span.line.max(1), d.message),
+        })
+        .collect();
+    let diag_objs: Vec<String> = diags
+        .iter()
+        .map(|d| {
+            let help_str = d.effective_help().unwrap_or_default();
+            format!(
+                "{{\"code\":\"{}\",\"line\":{},\"col\":{},\"message\":\"{}\",\"help\":\"{}\"}}",
+                escape_json(d.kind),
+                d.span.line.max(1),
+                d.span.col.max(1),
+                escape_json(&d.message),
+                escape_json(&help_str)
+            )
+        })
+        .collect();
+    format!(
                 "{{\"ok\":false,\"types\":0,\"functions\":0,\"contracts\":0,\"units\":0,\"spaces\":0,\"result\":\"\",\"stdout\":\"\",\"error\":\"{}\",\"diagnostics\":[{}],\"ir\":\"\",\"native\":\"\",\"gpu\":\"\",\"qasm\":\"\",\"chain\":\"\",\"smt\":\"\"}}",
                 escape_json(&rendered.join("\n")),
                 diag_objs.join(",")
             )
-        }
-    }
 }
 
 fn hex_digest(bytes: &[u8]) -> String {
@@ -624,6 +659,20 @@ pub unsafe extern "C" fn apsis_check_and_run(ptr: *const u8, len: usize) -> u64 
     let slice = unsafe { std::slice::from_raw_parts(ptr, len) };
     let src = std::str::from_utf8(slice).unwrap_or("");
     let json = check_and_run_json(src);
+    pack_json(&json)
+}
+
+/// Run all @test functions and return packed UTF-8 JSON as in apsis_check_and_run.
+///
+/// # Safety
+/// `ptr..ptr+len` must be valid UTF-8 bytes in WASM linear memory.
+#[no_mangle]
+pub unsafe extern "C" fn apsis_test(ptr: *const u8, len: usize) -> u64 {
+    let slice = unsafe { std::slice::from_raw_parts(ptr, len) };
+    pack_json(&test_json(std::str::from_utf8(slice).unwrap_or("")))
+}
+
+fn pack_json(json: &str) -> u64 {
     let bytes = json.as_bytes();
     let out = apsis_alloc(bytes.len());
     if !out.is_null() {
@@ -668,6 +717,20 @@ mod tests {
             out.contains("Solana sBPF (.so)") && out.contains("Ethereum EVM (.bin)"),
             "missing chain tab: {out}"
         );
+    }
+
+    #[test]
+    fn playground_tests_report_failures_without_running_main() {
+        let out = test_json(
+            r#"
+            import std.testing
+            @test fn good() { assert_eq_str("x", "x") }
+            @test fn bad() { assert_near_f64(1.0, 1.5, 0.1) }
+        "#,
+        );
+        assert!(out.contains(r#""passed":1,"failed":1"#), "{out}");
+        assert!(out.contains("assertion failed in assert_near_f64"), "{out}");
+        assert!(test_json("fn main() {}").contains(r#""tests":[]"#));
     }
 
     #[test]

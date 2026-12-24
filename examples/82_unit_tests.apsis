@@ -1,0 +1,33 @@
+// Run with apsis test examples/82_unit_tests.apsis or choose Run tests in the playground.
+import std.testing.{assert_eq_i64, assert_in_range_i64, assert_near_f64, assert_eq_str}
+
+@verified
+fn percent(reading: i64) -> i64
+    ensures |n| n >= 0 && n <= 100
+{
+    if reading < 0 { return 0 }
+    if reading > 100 { return 100 }
+    return reading
+}
+
+@test
+fn test_limits() {
+    assert_eq_i64(percent(-1), 0)
+    assert_eq_i64(percent(101), 100)
+    assert_in_range_i64(percent(50), 0, 100)
+}
+
+@test
+fn test_tolerance() {
+    assert_near_f64(0.1 + 0.2, 0.3, 0.000001)
+}
+
+@test
+fn test_label() {
+    label := "charge"
+    assert_eq_str(label, "charge")
+}
+
+fn main() -> i64 {
+    return percent(105)
+}

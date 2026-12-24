@@ -5,6 +5,9 @@ mod prove_cmd;
 mod repl;
 mod rpc;
 mod runtime;
+mod testing;
+
+use testing::cmd_test;
 
 use std::env;
 use std::fs;
@@ -112,7 +115,7 @@ fn print_usage() {
          \n\
          USAGE:\n\
          \x20 apsis check [file | dir]... [--json] [-e <code> | --stdin] [--lock] [--frozen] Verify MVS, linearity, SI units, Pose frames, WCET & contracts\n\
-         \x20 apsis test [file | dir]... [--json] [-e <code> | --stdin] Execute `@test` functions across .apsis modules\n\
+         \x20 apsis test [file | dir | std | std.name]... [--filter <name>] [--json] [-e <code> | --stdin] Run package or standard library tests\n\
          \x20 apsis bench [file | dir]... [--iters N]                   Benchmark `@bench` functions (`ns/op` & throughput)\n\
          \x20 apsis fuzz [file | dir]... [--iters N]                    Fuzz `@fuzz` functions with edge-case + mutated inputs\n\
          \x20 apsis watch [file | dir]... [--test] [--once]             Watch .apsis files and re-verify (or re-test) on save\n\
@@ -2701,200 +2704,6 @@ fn cmd_audit(args: &[String]) -> ExitCode {
     if failed == 0 {
         ExitCode::SUCCESS
     } else {
-        ExitCode::FAILURE
-    }
-}
-
-fn cmd_test(args: &[String]) -> ExitCode {
-    let mut json_mode = false;
-    let mut raw_paths = Vec::new();
-    let mut i = 0usize;
-    while i < args.len() {
-        match args[i].as_str() {
-            "--json" => json_mode = true,
-            "-e" | "--eval" => {
-                i += 2;
-                continue;
-            }
-            "--stdin" | "-" => {}
-            other => raw_paths.push(PathBuf::from(other)),
-        }
-        i += 1;
-    }
-
-    match extract_inline_or_stdin(args) {
-        Ok(Some((label, src))) => {
-            let (ok, json) = mcp::eval_test_source_json(&label, &src, None);
-            if json_mode {
-                println!("{json}");
-            } else if ok {
-                println!("  \x1b[32m✓\x1b[0m {label} -> {json}");
-            } else {
-                eprintln!("  \x1b[31m✗\x1b[0m {label} -> {json}");
-            }
-            return if ok {
-                ExitCode::SUCCESS
-            } else {
-                ExitCode::FAILURE
-            };
-        }
-        Err(e) => {
-            if json_mode {
-                println!("{{\"ok\":false,\"error\":\"{}\"}}", mcp::json_esc(&e));
-            } else {
-                eprintln!("error: {e}");
-            }
-            return ExitCode::FAILURE;
-        }
-        Ok(None) => {}
-    }
-
-    let targets = if !raw_paths.is_empty() {
-        raw_paths
-    } else if let Some((root, manifest)) = env::current_dir()
-        .ok()
-        .and_then(|d| apsis_core::loader::find_workspace_manifest(&d))
-    {
-        let src_dir = root.join("src");
-        if src_dir.is_dir() {
-            vec![src_dir]
-        } else {
-            vec![manifest.entry]
-        }
-    } else {
-        vec![PathBuf::from("examples")]
-    };
-    let mut files = Vec::new();
-    for t in &targets {
-        if let Err(e) = collect_apsis_files(t, &mut files) {
-            eprintln!("error: cannot read `{}`: {e}", t.display());
-            return ExitCode::FAILURE;
-        }
-    }
-
-    let t0 = Instant::now();
-
-    enum TestFileOutcome {
-        CheckErr {
-            disp: String,
-            src: String,
-            diags: Vec<apsis_core::diag::Diagnostic>,
-        },
-        Ran {
-            disp: String,
-            results: Vec<(String, Result<(), String>)>,
-        },
-    }
-
-    let outcomes = parallel_map(&files, |file| {
-        let disp = file.display().to_string();
-        let (_, ast, _) = match check_file(file) {
-            Ok(v) => v,
-            Err(diags) => {
-                let src = fs::read_to_string(file).unwrap_or_default();
-                return TestFileOutcome::CheckErr { disp, src, diags };
-            }
-        };
-        let ir = lower_module(&ast);
-        let test_names: Vec<String> = ir
-            .functions
-            .iter()
-            .filter(|f| f.is_test)
-            .map(|f| f.name.clone())
-            .collect();
-
-        let mut results = Vec::with_capacity(test_names.len());
-        for tname in test_names {
-            let mut vm = Vm::new(&ir, Timeline::new_live());
-            match vm.call_fn(&tname, Vec::new()) {
-                Ok((Val::Bool(false), _)) => {
-                    results.push((tname, Err("returned false".to_string())));
-                }
-                Ok(_) => {
-                    results.push((tname, Ok(())));
-                }
-                Err(e) => {
-                    results.push((tname, Err(e.to_string())));
-                }
-            }
-        }
-        TestFileOutcome::Ran { disp, results }
-    });
-
-    let mut passed = 0usize;
-    let mut failed = 0usize;
-    let mut json_tests = Vec::new();
-    let mut json_diags = Vec::new();
-
-    for outcome in outcomes {
-        match outcome {
-            TestFileOutcome::CheckErr { disp, src, diags } => {
-                if json_mode {
-                    for d in &diags {
-                        json_diags.push(d.to_json(Some(&disp)));
-                    }
-                } else {
-                    for d in diags {
-                        eprint!("{}", d.render(&disp, &src));
-                    }
-                }
-                failed += 1;
-            }
-            TestFileOutcome::Ran { disp, results } => {
-                for (tname, res) in results {
-                    match res {
-                        Ok(()) => {
-                            if json_mode {
-                                json_tests.push(format!(
-                                    "{{\"file\":\"{}\",\"name\":\"{}\",\"ok\":true}}",
-                                    mcp::json_esc(&disp),
-                                    mcp::json_esc(&tname)
-                                ));
-                            } else {
-                                println!("  \x1b[32m✓\x1b[0m {disp}::{tname}");
-                            }
-                            passed += 1;
-                        }
-                        Err(msg) => {
-                            if json_mode {
-                                json_tests.push(format!(
-                                    "{{\"file\":\"{}\",\"name\":\"{}\",\"ok\":false,\"error\":\"{}\"}}",
-                                    mcp::json_esc(&disp),
-                                    mcp::json_esc(&tname),
-                                    mcp::json_esc(&msg)
-                                ));
-                            } else {
-                                eprintln!("  \x1b[31m✗\x1b[0m {disp}::{tname} ({msg})");
-                            }
-                            failed += 1;
-                        }
-                    }
-                }
-            }
-        }
-    }
-
-    let ms = t0.elapsed().as_secs_f64() * 1000.0;
-    if json_mode {
-        let ok = failed == 0;
-        println!(
-            "{{\"ok\":{ok},\"passed\":{passed},\"failed\":{failed},\"tests\":[{}],\"diagnostics\":[{}],\"elapsed_ms\":{ms:.2}}}",
-            json_tests.join(","),
-            json_diags.join(",")
-        );
-        return if ok {
-            ExitCode::SUCCESS
-        } else {
-            ExitCode::FAILURE
-        };
-    }
-    if failed == 0 {
-        println!(
-            "\n\x1b[1;32mTest suite passed:\x1b[0m {passed} `@test` function(s) verified & executed in {ms:.2} ms."
-        );
-        ExitCode::SUCCESS
-    } else {
-        eprintln!("\n\x1b[1;31mTest suite failed:\x1b[0m {failed} failed, {passed} passed.");
         ExitCode::FAILURE
     }
 }

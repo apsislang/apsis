@@ -578,6 +578,32 @@ impl<'a> Vm<'a> {
                         let c = &func.calls[op.a as usize];
                         let mut call_args: Vec<Val> =
                             c.args.iter().map(|&id| regs[id as usize].clone()).collect();
+                        if c.callee == "@test.assert" {
+                            if !call_args[0].as_bool() {
+                                let mut message = format!(
+                                    "assertion failed in {} at {}:{}",
+                                    func.name,
+                                    call_args[1].as_i64(),
+                                    call_args[2].as_i64()
+                                );
+                                // Show the values passed to the assertion helper. Avoid
+                                // dumping buffers or other large application objects.
+                                if func.name.starts_with("assert_") {
+                                    for ((param, _, _), value) in func.params.iter().zip(&args) {
+                                        let text = match value {
+                                            Val::Int(n) => n.to_string(),
+                                            Val::Float(n) => n.to_string(),
+                                            Val::Bool(b) => b.to_string(),
+                                            Val::Str(s) if s.len() <= 80 => format!("{s:?}"),
+                                            _ => continue,
+                                        };
+                                        message.push_str(&format!(", {param}={text}"));
+                                    }
+                                }
+                                return Err(message);
+                            }
+                            continue;
+                        }
                         // Check dynamic algebraic effect handler stack (innermost first).
                         let matched = self.handler_stack.iter().enumerate().rev().find_map(
                             |(layer_idx, layer)| {

@@ -64,12 +64,71 @@ pub const STD_MODULES: &[(&str, &str, &str)] = &[
     ("std.ui", "Security & Domains", "Zero-GC native GUI layout, bounding-box hit-testing, RGBA8888 packing, and GPU SDF helpers."),
     ("std.chain", "Security & Domains", "Solana sBPF, EVM & zkVM smart-contract primitives: linear ~Lamports conservation, rent-exemption math, basis-point fees, constant-product AMM quotes, and signer/owner gates."),
     ("std.enterprise", "Enterprise & Banking", "Enterprise business & PostFinance-grade EFT: banker's half-even rounding, double-entry conservation, linear ~IdempotencyLease + fencing tokens, IBAN mod-97, tenant RBAC, and circuit breakers."),
+    ("std.testing", "Testing", "Unit test assertions for integers, booleans, strings, closed ranges and floating-point tolerances."),
 ];
 
 /// Returns built-in Apsis source text for embedded `std.*` modules.
 pub fn builtin_std_module(path: &[String]) -> Option<&'static str> {
     let key = path.join(".");
     match key.as_str() {
+        "std.testing" => Some(
+            r#"
+            /// Compare signed integers exactly, including both i64 endpoints.
+            @verified
+            fn equal_i64(actual: i64, expected: i64) -> bool
+                ensures |ok| ok == (actual == expected)
+            {
+                return actual == expected
+            }
+
+            /// Check a closed interval. Reversed bounds contain no values.
+            @verified
+            fn in_range_i64(value: i64, low: i64, high: i64) -> bool
+                ensures |ok| ok == (value >= low && value <= high)
+            {
+                return value >= low && value <= high
+            }
+
+            /// Compare using an inclusive absolute tolerance. Negative tolerances fail.
+            fn approx_eq_f64(actual: f64, expected: f64, tolerance: f64) -> bool {
+                if tolerance < 0.0 { return false }
+                if actual == expected { return true }
+                difference := actual - expected
+                return difference >= -tolerance && difference <= tolerance
+            }
+
+            /// Fail the current test unless the condition is true.
+            fn assert_true(condition: bool) { assert(condition) }
+
+            /// Fail the current test if the condition is true.
+            fn assert_false(condition: bool) { assert(!condition) }
+
+            /// Require identical signed integers during test execution.
+            fn assert_eq_i64(actual: i64, expected: i64) {
+                assert(equal_i64(actual, expected))
+            }
+
+            /// Require distinct signed integers during test execution.
+            fn assert_ne_i64(actual: i64, unexpected: i64) {
+                assert(!equal_i64(actual, unexpected))
+            }
+
+            /// Require a signed integer inside the inclusive bounds.
+            fn assert_in_range_i64(value: i64, low: i64, high: i64) {
+                assert(in_range_i64(value, low, high))
+            }
+
+            /// Require an exact string match, including case.
+            fn assert_eq_str(actual: str, expected: str) {
+                assert(str_eq(actual, expected))
+            }
+
+            /// Require two floating-point values within the specified absolute tolerance.
+            fn assert_near_f64(actual: f64, expected: f64, tolerance: f64) {
+                assert(approx_eq_f64(actual, expected, tolerance))
+            }
+            "#,
+        ),
         "std.units" => Some(
             r#"
             unit m
@@ -3323,7 +3382,7 @@ pub fn resolve_dep_module_file(
     path: &[String],
     span: Span,
 ) -> Result<Option<PathBuf>, Vec<Diagnostic>> {
-    let Some((_, manifest)) = find_workspace_manifest(dir) else {
+    let Some((root, manifest)) = find_workspace_manifest(dir) else {
         return Ok(None);
     };
     let Some(pkg) = path.first() else {
@@ -3365,11 +3424,16 @@ pub fn resolve_dep_module_file(
             }
         }
     }
-    let Some(dep_root) = manifest.deps.get(pkg) else {
+    // Integration tests in tests/ import the package through its manifest name.
+    let local = pkg == &manifest.name && !manifest.deps.contains_key(pkg);
+    let Some(dep_root) = manifest.deps.get(pkg).or_else(|| local.then_some(&root)) else {
         return Ok(None);
     };
     if path.len() == 1 {
         let lib = dep_root.join("src/lib.apsis");
+        if local && !lib.is_file() && manifest.entry.is_file() {
+            return Ok(Some(manifest.entry));
+        }
         if lib.is_file() {
             return Ok(Some(lib));
         }
@@ -3960,6 +4024,23 @@ fn select_imports(
     imports: &[Item],
     mut items: Vec<Item>,
 ) -> Result<Vec<Item>, Vec<Diagnostic>> {
+    // A test is discoverable only in its declaring file. Keep the function
+    // callable (the self-hosted compiler invokes its runtime checks directly).
+    // If a local test shares its name, reuse the private import renaming below.
+    let mut shadowed_tests = BTreeSet::new();
+    for item in &mut items {
+        if let Item::FnDecl(f) = item {
+            if f.attrs.iter().any(|a| a.name == "test") {
+                f.attrs.retain(|a| a.name != "test");
+                if imports
+                    .iter()
+                    .any(|it| matches!(it, Item::FnDecl(local) if local.name == f.name))
+                {
+                    shadowed_tests.insert(f.name.clone());
+                }
+            }
+        }
+    }
     let declarations: Vec<_> = imports
         .iter()
         .filter_map(|it| match it {
@@ -3972,7 +4053,7 @@ fn select_imports(
             _ => None,
         })
         .collect();
-    if declarations.iter().all(|(names, _, _)| names.is_empty()) {
+    if shadowed_tests.is_empty() && declarations.iter().all(|(names, _, _)| names.is_empty()) {
         for (_, effects, span) in declarations {
             enforce_import_capability_firewall(path, items.iter(), effects, span)?;
         }
@@ -4038,7 +4119,7 @@ fn select_imports(
             Item::ConstDecl { name, .. } => name,
             _ => continue,
         };
-        if !public.contains(name) {
+        if !public.contains(name) || shadowed_tests.contains(name) {
             let internal = format!("__apsis_{}_{}", path.join("_"), name);
             private.insert(name.clone(), internal.clone());
             *name = internal;

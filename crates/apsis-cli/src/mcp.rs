@@ -107,7 +107,7 @@ fn tools_schema_json() -> &'static str {
     concat!(
         r#"{"name":"apsis_check","description":"Statically verify Apsis (.apsis) source code or a file path in <5ms (MVS, linear ~T conservation, SI units, 3D Pose frames, @total + omega/grind/cc contracts, typed holes E0523, proof holes E0518) and return structured JSON diagnostics with actionable fix hints.","inputSchema":{"type":"object","properties":{"source":{"type":"string","description":"Inline .apsis source code to verify"},"path":{"type":"string","description":"Path to a .apsis file on disk (used if source is omitted)"}}}},"#,
         r#"{"name":"apsis_run","description":"Verify, compile (O3 ApsisIR), and execute main() in Apsis source code or a file path. Pass target='all' to prove bit-exact execution across up to 11 targets (ApsisVM, Linux x86_64, Windows x86_64/ARM64, bare-metal x86_64/ARM64/RV64, Solana sBPF, Linux eBPF, Ethereum EVM, zkVM-RV64).","inputSchema":{"type":"object","properties":{"source":{"type":"string","description":"Inline .apsis source code with fn main()"},"path":{"type":"string","description":"Path to a .apsis file on disk"},"target":{"type":"string","description":"Execution target: 'vm' (default), 'windows-arm64', 'freestanding-x86_64' or 'all' (11-target cross-ISA/sBPF/eBPF/EVM verification)"}}}},"#,
-        r#"{"name":"apsis_test","description":"Verify and execute all @test functions in Apsis source code or a file/directory path, returning structured JSON test results.","inputSchema":{"type":"object","properties":{"source":{"type":"string","description":"Inline .apsis source containing @test functions"},"path":{"type":"string","description":"Path to a .apsis file"}}}}, "#,
+        r#"{"name":"apsis_test","description":"Verify and execute all @test functions in Apsis source code or a file/directory path, returning structured JSON test results.","inputSchema":{"type":"object","properties":{"source":{"type":"string","description":"Inline .apsis source containing @test functions"},"path":{"type":"string","description":"File, directory, package manifest, std or std.module"},"filter":{"type":"string","description":"Substring of test name"}}}}, "#,
         r#"{"name":"apsis_repair","description":"Self-heal failing .apsis code: auto-inserts missing `import std.<mod>` declarations (E0215), missing `inout`/`take` call-site modifiers (E0305/E0303), and `clamp_i64`/`clamp_f64` postcondition bounds (E0501/@synthesize), then re-verifies.","inputSchema":{"type":"object","properties":{"source":{"type":"string","description":"Inline .apsis source to repair"},"path":{"type":"string","description":"Path to a .apsis file to repair"},"apply":{"type":"boolean","description":"Requires apsis mcp --allow-repair. Provide only path, an existing .apsis file under the server working directory."}}}}, "#,
         r#"{"name":"apsis_search_std","description":"Fuzzy-search all embedded Apsis `std.*` modules (functions, types, linear tokens, generational handles, SWAR NDJSON, embedded live-query DB, SI units, enterprise/EFT/aviation/ATC/rail/medical/launch safety contracts) by keyword so you never guess stdlib names.","inputSchema":{"type":"object","properties":{"query":{"type":"string","description":"Keyword or symbol name (e.g. 'swar', 'gen_pool', 'db_live', 'lamports', 'iban', 'fencing', 'tcas', 'etcs', 'radiation')"},"limit":{"type":"integer","description":"Max results to return (default 20)"}},"required":["query"]}},"#,
         r#"{"name":"apsis_prove","description":"Run the sound deductive verifier (`apsis prove`) with kernel-checked `.apc` proof certificates, exact machine-width overflow/AoRTE checks, `@idempotent` retry verification, `@lemma`/`calc` chains, content-addressed `ca:...` hashes, and safety certification compliance.","inputSchema":{"type":"object","properties":{"source":{"type":"string","description":"Inline .apsis source code to prove"},"path":{"type":"string","description":"Path to a .apsis file on disk"},"strict":{"type":"boolean","description":"Require every function to be 100% proved (default false)"}}}},"#,
@@ -165,30 +165,18 @@ fn dispatch_tool(name: &str, args_json: &str, repair_root: Option<&Path>) -> (bo
             }
         }
         "apsis_test" => {
-            if let Some(src) = source_opt {
-                let (ok, json) = eval_test_source_json("<mcp>", &src, None);
-                (!ok, json)
+            let filter = extract_json_str(args_json, "filter");
+            let (ok, json) = if let Some(src) = source_opt {
+                crate::testing::run_inline("<mcp>".into(), src, filter.as_deref(), true)
             } else if let Some(p) = path_opt {
-                match fs::read_to_string(&p) {
-                    Ok(src) => {
-                        let (ok, json) = eval_test_source_json(&p, &src, Some(Path::new(&p)));
-                        (!ok, json)
-                    }
-                    Err(e) => (
-                        true,
-                        format!(
-                            "{{\"ok\":false,\"error\":\"cannot read `{}`: {}\"}}",
-                            json_esc(&p),
-                            json_esc(&e.to_string())
-                        ),
-                    ),
-                }
+                crate::testing::run_paths(&[p], filter.as_deref(), true)
             } else {
                 (
-                    true,
-                    "{\"ok\":false,\"error\":\"provide `source` or `path`\"}".to_string(),
+                    false,
+                    r#"{"ok":false,"error":"provide `source` or `path`"}"#.to_owned(),
                 )
-            }
+            };
+            (!ok, json)
         }
         "apsis_repair" => {
             let apply = extract_json_bool(args_json, "apply").unwrap_or(false);
@@ -628,73 +616,6 @@ pub fn eval_run_source_json(
     )
 }
 
-pub fn eval_test_source_json(label: &str, src: &str, file_path: Option<&Path>) -> (bool, String) {
-    let t0 = Instant::now();
-    let checked = match file_path {
-        Some(p) => check_file(p).map(|(_, ast, _)| ast),
-        None => check_source(src).map(|(ast, _)| ast),
-    };
-    let ast = match checked {
-        Ok(a) => a,
-        Err(diags) => {
-            let ds: Vec<String> = diags.iter().map(|d| d.to_json(Some(label))).collect();
-            return (
-                false,
-                format!(
-                    "{{\"ok\":false,\"file\":\"{}\",\"diagnostics\":[{}],\"tests\":[],\"elapsed_ms\":{:.2}}}",
-                    json_esc(label),
-                    ds.join(","),
-                    t0.elapsed().as_secs_f64() * 1000.0
-                ),
-            );
-        }
-    };
-    let ir = lower_module(&ast);
-    let test_names: Vec<String> = ir
-        .functions
-        .iter()
-        .filter(|f| f.is_test)
-        .map(|f| f.name.clone())
-        .collect();
-    let mut passed = 0usize;
-    let mut failed = 0usize;
-    let mut entries = Vec::with_capacity(test_names.len());
-    for tname in test_names {
-        let mut vm = Vm::new(&ir, Timeline::new_live());
-        match vm.call_fn(&tname, Vec::new()) {
-            Ok((Val::Bool(false), _)) => {
-                failed += 1;
-                entries.push(format!(
-                    "{{\"name\":\"{}\",\"ok\":false,\"error\":\"returned false\"}}",
-                    json_esc(&tname)
-                ));
-            }
-            Ok(_) => {
-                passed += 1;
-                entries.push(format!("{{\"name\":\"{}\",\"ok\":true}}", json_esc(&tname)));
-            }
-            Err(e) => {
-                failed += 1;
-                entries.push(format!(
-                    "{{\"name\":\"{}\",\"ok\":false,\"error\":\"{}\"}}",
-                    json_esc(&tname),
-                    json_esc(&e.to_string())
-                ));
-            }
-        }
-    }
-    let ok = failed == 0;
-    (
-        ok,
-        format!(
-            "{{\"ok\":{ok},\"file\":\"{}\",\"passed\":{passed},\"failed\":{failed},\"tests\":[{}],\"diagnostics\":[],\"elapsed_ms\":{:.2}}}",
-            json_esc(label),
-            entries.join(","),
-            t0.elapsed().as_secs_f64() * 1000.0
-        ),
-    )
-}
-
 pub fn eval_repair_json(src: &str, path: Option<&str>, apply: bool) -> (bool, String) {
     match repair_source(src) {
         Ok(res) => {
@@ -909,6 +830,22 @@ mod tests {
 
     fn handle_mcp_request(msg: &str) -> Option<String> {
         handle_request(msg, None)
+    }
+
+    #[test]
+    fn mcp_test_accepts_module_suites_and_reports_inline_failures() {
+        let (error, output) = dispatch_tool(
+            "apsis_test",
+            r#"{"path":"std.testing","filter":"testing"}"#,
+            None,
+        );
+        assert!(!error && output.contains("test_testing"), "{output}");
+        let (error, output) = dispatch_tool(
+            "apsis_test",
+            r#"{"source":"import std.testing\n@test fn bad() { assert_eq_i64(1, 2) }"}"#,
+            None,
+        );
+        assert!(error && output.contains("assertion failed"), "{output}");
     }
 
     #[test]

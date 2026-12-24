@@ -189,3 +189,129 @@ fn standalone_cpu_builds_and_runs_use_the_selected_target() {
         Some(42)
     );
 }
+
+#[test]
+fn package_tests_include_integration_files_once_and_skip_dependency_tests() {
+    let ws = Workspace::new("package-tests");
+    for dir in ["src", "tests/nested", "vendor/src", ".apsis/deps"] {
+        fs::create_dir_all(ws.0.join(dir)).unwrap();
+    }
+    ws.write(
+        "apsis.toml",
+        r#"
+        [package]
+        name = "counter"
+        entry = "app.apsis"
+        [dependencies]
+        helper = { path = "vendor" }
+    "#,
+    );
+    ws.write(
+        "vendor/src/lib.apsis",
+        "fn step() -> i64 { return 1 }\n@test fn unrelated() -> bool { return false }",
+    );
+    ws.write(".apsis/deps/bad.apsis", "invalid cached source");
+    ws.write(
+        "src/lib.apsis",
+        r#"
+        import helper
+        fn increment(x: i64) -> i64 { return x + step() }
+        fn call_original() -> bool { return same_name() }
+        @test fn same_name() -> bool { return increment(0) == 1 }
+    "#,
+    );
+    ws.write("app.apsis", "@test fn entry_test() -> bool { return true }");
+    ws.write(
+        "tests/nested/consumer.apsis",
+        r#"
+        import counter
+        import std.testing.{assert_eq_i64}
+        @test fn same_name() { assert(call_original())
+            assert_eq_i64(increment(2), 3) }
+    "#,
+    );
+    for args in [
+        &["test", "--json"][..],
+        &["test", "apsis.toml", "--json"],
+        &["test", ".", "src", "./tests", "app.apsis", "--json"],
+    ] {
+        let out = ws.run(args, true);
+        assert!(out.contains(r#""passed":3"#), "{out}");
+        assert_eq!(out.matches("same_name").count(), 2);
+        assert!(!out.contains("unrelated"));
+    }
+    let out = ws.run(&["test", "tests", "--filter", "same", "--json"], true);
+    assert!(out.contains(r#""passed":1"#), "{out}");
+    let out = ws.run(&["test", "--filter", "missing", "--json"], false);
+    assert!(out.contains("no tests matched"), "{out}");
+}
+
+#[test]
+fn embedded_tests_run_without_a_checkout_and_deduplicate_selections() {
+    let ws = Workspace::new("stdlib-tests");
+    let out = ws.run(&["test", "std", "std.testing", "--json"], true);
+    let count = apsis_core::loader::STD_MODULES.len();
+    assert!(
+        out.contains(&format!(r#""passed":{count},"failed":0"#)),
+        "{out}"
+    );
+    let one = ws.run(&["test", "std.math", "std.math", "--json"], true);
+    assert!(
+        one.contains(r#""passed":1"#) && one.contains("test_math"),
+        "{one}"
+    );
+    assert!(ws
+        .run(&["test", "std.unknown", "--json"], false)
+        .contains("unknown standard library"));
+}
+
+#[test]
+fn unit_tests_execute_dynamic_assertions_and_keep_running_after_failures() {
+    let ws = Workspace::new("runtime-assert");
+    let src = r#"
+        import std.testing
+        fn is_even_test(x: i64) -> bool { return x % 2 == 0 }
+        @test fn dynamic() { assert(is_even_test(3)) }
+        @test fn unequal() { assert_eq_i64(1, 2) }
+        @test fn identical() { assert_ne_i64(2, 2) }
+        @test fn outside() { assert_in_range_i64(-1, 0, 5) }
+        @test fn strings() { assert_eq_str("A", "a") }
+        @test fn tolerance() { assert_near_f64(1.0, 1.5, 0.125) }
+        @test fn negative() { assert_false(true) }
+        @test fn simple() { assert_true(false) }
+        @test fn explicit() -> bool { return false }
+        @test fn invalid_argument(x: i64) { assert_eq_i64(x, 0) }
+        @test fn good() { assert(is_even_test(2)) }
+    "#;
+    ws.write("sample.apsis", src);
+    for args in [
+        &["test", "-e", src, "--json"][..],
+        &["test", "sample.apsis", "--json"],
+    ] {
+        let out = ws.run(args, false);
+        assert!(out.contains(r#""passed":1,"failed":10"#), "{out}");
+        assert!(out.contains("assertion failed in dynamic at 4:"), "{out}");
+        assert!(out.contains("actual=1, expected=2"), "{out}");
+        assert!(out.contains("returned false") && out.contains("no parameters"));
+    }
+    let out = ws.run(
+        &["test", "sample.apsis", "--filter", "good", "--json"],
+        true,
+    );
+    assert!(out.contains(r#""passed":1,"failed":0"#));
+}
+
+#[test]
+fn imported_test_helpers_stay_callable_without_automatic_execution() {
+    let ws = Workspace::new("imported-test");
+    ws.write("runtime.apsis", "@test fn diagnostic() -> i64 { return 7 }");
+    ws.write(
+        "main.apsis",
+        "import runtime\n@test fn probe() -> bool { return diagnostic() == 7 }",
+    );
+    let out = ws.run(&["test", "main.apsis", "--json"], true);
+    assert!(
+        out.contains(r#""passed":1"#) && !out.contains(r#""name":"diagnostic""#),
+        "{out}"
+    );
+}

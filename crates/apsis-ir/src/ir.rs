@@ -390,6 +390,16 @@ fn collect_layout_types(ast: &Module) -> BTreeMap<String, LayoutInfo> {
 }
 
 pub fn lower_module(ast: &Module) -> IrModule {
+    lower_with_assertions(ast, false)
+}
+
+/// Retain executable assertions throughout the call graph for the test VM only.
+/// Normal compilation still erases assertions and all proof-only constructs.
+pub fn lower_test_module(ast: &Module) -> IrModule {
+    lower_with_assertions(ast, true)
+}
+
+fn lower_with_assertions(ast: &Module, runtime_assertions: bool) -> IrModule {
     let layout_types = collect_layout_types(ast);
     let mut distinct_types = BTreeMap::new();
     let mut type_aliases = BTreeMap::new();
@@ -709,6 +719,7 @@ pub fn lower_module(ast: &Module) -> IrModule {
     while let Some(f) = (!pending.is_empty()).then(|| pending.remove(0)) {
         let (func, lifted, errs) = lower_fn(
             &f,
+            runtime_assertions,
             &fn_ret_types,
             &fn_ret_layouts,
             &fn_ret_structs,
@@ -769,6 +780,7 @@ pub fn lower_module(ast: &Module) -> IrModule {
                 let adj_ast = synthesize_adjoint_ast(primal_ast, &adj_name);
                 let (adj_ir, _, errs) = lower_fn(
                     &adj_ast,
+                    runtime_assertions,
                     &fn_ret_types,
                     &fn_ret_layouts,
                     &fn_ret_structs,
@@ -1444,6 +1456,7 @@ pub fn lower_ast_type(te: &TypeExpr) -> IrType {
 type InlineStructRet = (BlockId, Vec<(String, u32, IrType)>, usize);
 
 struct FnBuilder<'a> {
+    runtime_assertions: bool,
     func: IrFunction,
     cur_bb: BlockId,
     locals: BTreeMap<String, (u32, IrType)>,
@@ -1646,6 +1659,7 @@ fn parse_fn_ir_attrs(attrs: &[Attribute]) -> (bool, bool, bool, bool, Option<usi
 #[allow(clippy::too_many_arguments)]
 fn lower_fn(
     f: &FnDecl,
+    runtime_assertions: bool,
     fn_ret_types: &BTreeMap<String, IrType>,
     fn_ret_layouts: &BTreeMap<String, String>,
     fn_ret_structs: &BTreeMap<String, String>,
@@ -1721,6 +1735,7 @@ fn lower_fn(
     collect_str_indexed_vars(&f.body, &mut str_indexed_vars);
 
     let mut b = FnBuilder {
+        runtime_assertions,
         func,
         cur_bb: 0,
         locals: BTreeMap::new(),
@@ -3584,8 +3599,27 @@ fn lower_stmts(b: &mut FnBuilder<'_>, stmts: &[Stmt]) {
                 // 100% zero-op erased from ApsisIR, VM, native, Wasm, and GPU codegen!
             }
             Stmt::Expr { expr, .. } => {
-                if let Expr::Call { callee, .. } = expr.as_ref() {
+                if let Expr::Call {
+                    callee, args, span, ..
+                } = expr.as_ref()
+                {
                     if let Expr::Path { segments, .. } = callee.as_ref() {
+                        if b.runtime_assertions
+                            && segments.as_slice() == ["assert"]
+                            && args.len() == 1
+                        {
+                            let (condition, _) = lower_expr(b, &args[0].expr);
+                            let line = b.const_int(span.line as i64);
+                            let col = b.const_int(span.col as i64);
+                            let index = b.func.calls.len() as u32;
+                            b.func.calls.push(CallExtra {
+                                callee: "@test.assert".into(),
+                                args: vec![condition, line, col],
+                                inout_slots: Vec::new(),
+                            });
+                            b.emit(OpCode::Call, IrType::Void, 0, index, 0);
+                            continue;
+                        }
                         if segments.len() == 1
                             && matches!(
                                 segments[0].as_str(),

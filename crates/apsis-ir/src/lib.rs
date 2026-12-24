@@ -11,10 +11,51 @@ pub use opt::{optimize_module, prune_unreachable_functions, OptStats};
 pub use quantum::QuantumSimulator;
 pub use vm::{Timeline, Val, Vm};
 
+/// Execute each selected test in a fresh VM. Keep assertions in tests and all
+/// their callees while leaving production lowering unchanged.
+pub fn run_tests(
+    ast: &apsis_core::ast::Module,
+    filter: Option<&str>,
+) -> Vec<(String, Result<(), String>)> {
+    let ir = ir::lower_test_module(ast);
+    let mut results = Vec::new();
+    for f in ir.functions.iter().filter(|f| f.is_test) {
+        if filter.is_some_and(|s| !f.name.contains(s)) {
+            continue;
+        }
+        let result = if !f.params.is_empty() {
+            Err("@test functions must have no parameters".into())
+        } else {
+            let mut vm = Vm::new(&ir, Timeline::new_live());
+            match vm.call_fn(&f.name, Vec::new()) {
+                Ok((Val::Bool(false), _)) => Err("returned false".into()),
+                Ok(_) => Ok(()),
+                Err(message) => Err(message),
+            }
+        };
+        results.push((f.name.clone(), result));
+    }
+    results
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use apsis_core::check_source;
+
+    #[test]
+    fn only_test_execution_retains_runtime_assertions() {
+        let (ast, _) = check_source(
+            "fn is_even_test(x: i64) -> bool { return x % 2 == 0 }\n@test fn bad() { assert(is_even_test(3)) }",
+        )
+        .unwrap();
+        assert!(!lower_module(&ast).dump().contains("@test.assert"));
+        assert!(run_tests(&ast, None)[0]
+            .1
+            .as_ref()
+            .unwrap_err()
+            .contains("assertion failed"));
+    }
 
     #[test]
     fn ir_op_is_packed_16_bytes() {
