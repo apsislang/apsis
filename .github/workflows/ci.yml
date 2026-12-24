@@ -49,7 +49,7 @@ jobs:
 
       - name: Prove library sources and contract examples and replay certificates
         run: |
-          for source in crates/apsis-core/src/stdlib/*.apsis examples/7[2-9]_*.apsis examples/8[0-4]_*.apsis; do
+          for source in crates/apsis-core/src/stdlib/*.apsis examples/7[2-9]_*.apsis examples/8[0-6]_*.apsis; do
             cert="$RUNNER_TEMP/$(basename "$source").apc"
             target/debug/apsis prove "$source" --strict --no-cache --cert "$cert"
             target/debug/apsis prove "$source" --no-cache --replay "$cert"

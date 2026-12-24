@@ -128,7 +128,7 @@ fn print_usage() {
          \x20 apsis context [--compact] [--search <query>] [--mcp-config] Emit token-dense LLM/agent cheat-sheet, search embedded `std.*` modules, or print `.mcp.json`\n\
          \x20 apsis replay <trace.apsislog> <file.apsis>                Deterministically replay & verify hash-chained flight log\n\
          \x20 apsis replay --verify <trace.apsislog>                    Verify SHA-256 hash chain integrity of a flight log standalone\n\
-         \x20 apsis build <file.apsis> [-o <out>] [--target <target>] [--cert] [--prove-codegen] [--emit-header] Emit Zero-LLVM binary (`macos-arm64`, `ios-arm64`, `android-arm64`, `linux-arm64`, `linux-x86_64`, `windows-x86_64`, `windows-arm64`, `freestanding-x86_64`, `linux-riscv64`, `freestanding-arm64`, `freestanding-riscv64`, `wasm32`, `wasip1`, `wasm-contract`, `solana-sbpf`, `ebpf`, `evm`, `zkvm-rv64`, `ptx`, `metal`, `spirv`, `wgsl`, `qasm3`, `qir`, `r1cs`) + optional `.apsiscert` & C/Swift/JNI/EVM-ABI\n\
+         \x20 apsis build <file.apsis> [-o <out>] [--target <target>] [--board qemu-virt] [--cert] [--prove-codegen] [--emit-header] Emit Zero-LLVM binary (`macos-arm64`, `ios-arm64`, `android-arm64`, `linux-arm64`, `linux-x86_64`, `windows-x86_64`, `windows-arm64`, `freestanding-x86_64`, `linux-riscv64`, `freestanding-arm64`, `freestanding-riscv64`, `wasm32`, `wasip1`, `wasm-contract`, `solana-sbpf`, `ebpf`, `evm`, `zkvm-rv64`, `ptx`, `metal`, `spirv`, `wgsl`, `qasm3`, `qir`, `r1cs`) + optional `.apsiscert` & C/Swift/JNI/EVM-ABI\n\
          \x20 apsis verify-codegen <file.apsis>                         Prove O3 byte-determinism, stack bounds & multi-input @test/@fuzz ISA equivalence\n\
          \x20 apsis prove <file.apsis> [--cert out.apc] [--compliance] [--strict] Sound deductive verification with kernel-checked proof certificates\n\
          \x20 apsis model <file.apsis> [--actors N] [--faults F] [--json] Exhaustively explore concurrent in-flight retries & interleaving schedules\n\
@@ -136,8 +136,8 @@ fn print_usage() {
          \x20 apsis build <file.apsis> --require-proof                 Refuse to emit a binary unless every check is proved\n\
          \x20 apsis verify-cert <binary> <file.apsiscert>               Verify SHA3-256 Proof-Carrying Binary certificate offline\n\
          \x20 apsis audit [file | dir]... [--tcb] [--json]              Run static security, constant-time, enclave, envelope & TCB boundary audit\n\
-         \x20 apsis bindgen <header.h> [-o <out.apsis>]                 Import C11 header declarations without Clang (`@import_c`)\n\
-         \x20 apsis lift <file.c | binary> [-o <out.apsis>] [--verify]  Lift C11 or Mach-O/ELF64 binary to `.apsis` & prove equivalence against ApsisIR\n\
+         \x20 apsis bindgen <header.h | record.cpy> [-o <out.apsis>]   Import C11 headers or logical COBOL records\n\
+         \x20 apsis lift <file.c | file.cob | file.cbl | binary> [-o <out.apsis>] [--result FIELD] [--verify]   Translate to Apsis and optionally compare samples\n\
          \x20 apsis repair <file.apsis> [--apply]                       Counterexample-guided contract repair & `@synthesize` (auditable diff)\n\
          \x20 apsis diff <old.apsis> <new.apsis>                        Semantic AST/contract/effect diff (ignores whitespace & comments)\n\
          \x20 apsis snap <file.apsis> [-o <out.apsissnap>]              Emit Merkle-tree semantic proof snapshot\n\
@@ -1430,6 +1430,8 @@ fn cmd_build(args: &[String]) -> ExitCode {
     let path = &path_owned;
 
     let mut target = Target::host_default();
+    let mut qemu_virt = false;
+    let mut explicit_target = false;
     let mut out_path: Option<PathBuf> = None;
     let mut emit_cert = false;
     let mut prove_codegen = false;
@@ -1440,6 +1442,14 @@ fn cmd_build(args: &[String]) -> ExitCode {
         match args[i].as_str() {
             "-o" => {
                 out_path = args.get(i + 1).map(PathBuf::from);
+                i += 2;
+            }
+            "--board" => {
+                if args.get(i + 1).map(String::as_str) != Some("qemu-virt") {
+                    eprintln!("error: expected --board qemu-virt");
+                    return ExitCode::FAILURE;
+                }
+                qemu_virt = true;
                 i += 2;
             }
             "--require-proof" => {
@@ -1469,6 +1479,7 @@ fn cmd_build(args: &[String]) -> ExitCode {
                     );
                     return ExitCode::FAILURE;
                 };
+                explicit_target = true;
                 target = parsed;
                 i += 2;
             }
@@ -1476,6 +1487,17 @@ fn cmd_build(args: &[String]) -> ExitCode {
         }
     }
 
+    if qemu_virt {
+        if explicit_target && target != Target::FreestandingRiscv64 {
+            eprintln!("error: --board qemu-virt requires --target freestanding-riscv64");
+            return ExitCode::FAILURE;
+        }
+        if prove_codegen || emit_header {
+            eprintln!("error: --prove-codegen and --emit-header do not cover board firmware");
+            return ExitCode::FAILURE;
+        }
+        target = Target::FreestandingRiscv64;
+    }
     let default_out = {
         let stem = Path::new(path)
             .file_stem()
@@ -1541,7 +1563,12 @@ fn cmd_build(args: &[String]) -> ExitCode {
     };
 
     let ir = lower_module(&ast);
-    let bytes = match emit_target_binary(&ir, target) {
+    let image = if qemu_virt {
+        apsis_codegen::riscv64::emit_qemu_virt(&ir)
+    } else {
+        emit_target_binary(&ir, target)
+    };
+    let bytes = match image {
         Ok(b) => b,
         Err(e) => {
             eprintln!("codegen error: {e}");
@@ -3357,6 +3384,25 @@ fn cmd_fetch(_args: &[String]) -> ExitCode {
     ExitCode::SUCCESS
 }
 
+fn has_extension(path: &str, extensions: &[&str]) -> bool {
+    Path::new(path)
+        .extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|ext| extensions.iter().any(|e| ext.eq_ignore_ascii_case(e)))
+}
+
+fn write_translation(source: &str, output: Option<&Path>) -> ExitCode {
+    if let Some(path) = output {
+        if let Err(e) = fs::write(path, source) {
+            eprintln!("cannot write {}: {e}", path.display());
+            return ExitCode::FAILURE;
+        }
+    } else {
+        print!("{source}");
+    }
+    ExitCode::SUCCESS
+}
+
 fn cmd_bindgen(args: &[String]) -> ExitCode {
     let Some(hdr_path) = args.first() else {
         print_usage();
@@ -3370,11 +3416,20 @@ fn cmd_bindgen(args: &[String]) -> ExitCode {
     let c_src = match fs::read_to_string(hdr_path) {
         Ok(s) => s,
         Err(e) => {
-            eprintln!("error: cannot read C header `{hdr_path}`: {e}");
+            eprintln!("error: cannot read declarations `{hdr_path}`: {e}");
             return ExitCode::FAILURE;
         }
     };
 
+    if has_extension(hdr_path, &["cpy", "copy", "copybook"]) {
+        return match apsis_core::cobol::import_copybook(&c_src) {
+            Ok(src) => write_translation(&src, out_path.as_deref()),
+            Err(e) => {
+                eprintln!("COBOL bindgen error: {e}");
+                ExitCode::FAILURE
+            }
+        };
+    }
     match import_c_header(&c_src) {
         Ok(imported) => {
             if let Some(out) = out_path {
@@ -3871,28 +3926,76 @@ fn verify_c_lift_equivalence(prog: &CProgram, apsis_src: &str) -> Result<usize, 
     Ok(vectors_checked)
 }
 
+fn translate_cobol(path: &str, result: Option<&str>, verify: bool) -> Result<String, String> {
+    let source = fs::read_to_string(path).map_err(|e| e.to_string())?;
+    let lifted = apsis_core::cobol::lift_cobol(&source, result)?;
+    if verify {
+        let (ast, _) =
+            apsis_core::check_source(&lifted.source).map_err(|ds| ds[0].message.clone())?;
+        let ir = lower_module(&ast);
+        for (args, expected) in &lifted.samples {
+            let mut vm = Vm::new(&ir, Timeline::new_live());
+            let (got, _) =
+                vm.call_fn(&lifted.name, args.iter().copied().map(Val::Int).collect())?;
+            if !matches!(got,Val::Int(n) if n==*expected) {
+                return Err(format!(
+                    "{}({args:?}) expected {expected}, got {got:?}",
+                    lifted.name
+                ));
+            }
+        }
+        eprintln!(
+            "COBOL decimal evaluator and Apsis VM agree on {} sample(s)",
+            lifted.samples.len()
+        );
+    }
+    Ok(lifted.source)
+}
+
 fn cmd_lift(args: &[String]) -> ExitCode {
-    let mut input: Option<String> = None;
-    let mut output: Option<String> = None;
+    let mut input = None;
+    let mut output = None;
     let mut verify = false;
-    let mut i = 0;
-    while i < args.len() {
-        match args[i].as_str() {
-            "-o" => {
-                i += 1;
-                if let Some(p) = args.get(i) {
-                    output = Some(p.clone());
+    let mut result = None;
+    let mut args = args.iter().map(String::as_str);
+    while let Some(arg) = args.next() {
+        match arg {
+            "-o" | "--result" => {
+                let Some(value) = args.next().filter(|v| !v.starts_with('-')) else {
+                    eprintln!("error: {arg} requires a value");
+                    return ExitCode::FAILURE;
+                };
+                if arg == "-o" {
+                    output = Some(value.to_owned())
+                } else {
+                    result = Some(value)
                 }
             }
             "--verify" => verify = true,
-            other => input = Some(other.to_string()),
+            file if !file.starts_with('-') && input.is_none() => input = Some(file.to_owned()),
+            _ => {
+                eprintln!("error: unexpected lift argument {arg}");
+                return ExitCode::FAILURE;
+            }
         }
-        i += 1;
     }
     let Some(path) = input else {
-        eprintln!("usage: apsis lift <file.c | binary> [-o <out.apsis>] [--verify]");
+        eprintln!("usage: apsis lift <file.c | file.cob | file.cbl | binary> [-o <out.apsis>] [--result FIELD] [--verify]");
         return ExitCode::FAILURE;
     };
+    if has_extension(&path, &["cob", "cbl", "cobol"]) {
+        return match translate_cobol(&path, result, verify) {
+            Ok(src) => write_translation(&src, output.as_deref().map(Path::new)),
+            Err(e) => {
+                eprintln!("COBOL lift error in {path}: {e}");
+                ExitCode::FAILURE
+            }
+        };
+    }
+    if result.is_some() {
+        eprintln!("--result requires COBOL source");
+        return ExitCode::FAILURE;
+    }
     let raw_bytes = match fs::read(&path) {
         Ok(b) => b,
         Err(e) => {

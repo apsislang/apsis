@@ -338,3 +338,205 @@ fn imported_test_helpers_stay_callable_without_automatic_execution() {
         "{out}"
     );
 }
+
+#[test]
+fn cobol_copybook_import_and_settlement_lift_match_the_runnable_example() {
+    let w = Workspace::new("cobol-lift");
+    w.write(
+        "PAYMENT.CPY",
+        include_str!("../../../examples/cobol/payment.cpy"),
+    );
+    let bindings = w.run(&["bindgen", "PAYMENT.CPY"], true);
+    assert!(bindings.contains("account_id: str") && bindings.contains("AMOUNT-CHF at byte 15"));
+    assert!(bindings.contains("25 source bytes"));
+    apsis_core::check_source(&bindings).unwrap();
+
+    w.write(
+        "settle.cbl",
+        include_str!("../../../examples/cobol/settle.cbl"),
+    );
+    w.run(
+        &[
+            "lift",
+            "settle.cbl",
+            "--result",
+            "closing-chf",
+            "--verify",
+            "-o",
+            "settle.apsis",
+        ],
+        true,
+    );
+    let code = fs::read_to_string(w.0.join("settle.apsis")).unwrap();
+    assert!(include_str!("../../../examples/86_cobol_settlement.apsis").starts_with(&code));
+    w.write(
+        "main.apsis",
+        "import settle.{settle_chf}\nfn main() -> i64 { return settle_chf(50000, 12500, 50) }",
+    );
+    let out = w.run(&["run", "main.apsis", "--target", "all"], true);
+    assert!(out.contains("37450"), "{out}");
+}
+
+#[test]
+fn cobol_decimal_alignment_truncation_and_status_are_executable() {
+    let w = Workspace::new("cobol-decimal");
+    w.write(
+        "value.cob",
+        r#"identification division.
+program-id. compute-value.
+data division.
+working-storage section.
+77 amount-a pic s9(4)v9(2) value -12.34.
+01 scaled-b pic 9(3) value 2.
+01 total-c pic s9(6)v99.
+procedure division.
+    compute total-c = (amount-a + 0.01) * scaled-b
+    if total-c <= -24.5 then
+        add 0.019 to total-c
+    else
+        move zero to total-c
+    end-if
+    move 7 to return-code
+    stop run."#,
+    );
+    for (field, expected) in [("total-c", "-2464"), ("return-code", "7")] {
+        w.run(
+            &[
+                "lift",
+                "value.cob",
+                "--result",
+                field,
+                "--verify",
+                "-o",
+                "converted.apsis",
+            ],
+            true,
+        );
+        let out = w.run(&["run", "converted.apsis", "--target", "all"], true);
+        assert!(out.contains(&format!("-> {expected} ")), "{out}");
+    }
+}
+
+#[test]
+fn cobol_rejects_unsupported_source_before_writing() {
+    let w = Workspace::new("cobol-reject");
+    w.write("keep.apsis", "unchanged");
+    for statement in [
+        "display 1",
+        "perform missing",
+        "compute return-code = 1 / 2",
+        "move 1 to return-code rounded",
+    ] {
+        w.write(
+            "bad.cob",
+            &format!("id division. program-id. bad. procedure division. {statement}."),
+        );
+        w.run(&["lift", "bad.cob", "-o", "keep.apsis"], false);
+    }
+    assert_eq!(
+        fs::read_to_string(w.0.join("keep.apsis")).unwrap(),
+        "unchanged"
+    );
+    w.write("bad.cpy", "01 R. 05 BAD PIC 9(20).");
+    w.run(&["bindgen", "bad.cpy", "-o", "keep.apsis"], false);
+    assert_eq!(
+        fs::read_to_string(w.0.join("keep.apsis")).unwrap(),
+        "unchanged"
+    );
+}
+
+#[test]
+fn qemu_virt_board_is_opt_in_and_rejects_invalid_entries() {
+    let w = Workspace::new("qemu-board");
+    w.write(
+        "model.apsis",
+        include_str!("../../../examples/85_boot_inference.apsis"),
+    );
+    w.run(
+        &[
+            "build",
+            "model.apsis",
+            "--board",
+            "qemu-virt",
+            "--require-proof",
+            "-o",
+            "firmware.bin",
+        ],
+        true,
+    );
+    let image = fs::read(w.0.join("firmware.bin")).unwrap();
+    assert_eq!(image[..4], 0xf140_22f3u32.to_le_bytes());
+    assert!(!image
+        .chunks_exact(4)
+        .any(|word| word == 0x73u32.to_le_bytes()));
+    w.run(
+        &[
+            "build",
+            "model.apsis",
+            "--target",
+            "freestanding-riscv64",
+            "--board",
+            "qemu-virt",
+            "-o",
+            "explicit.bin",
+        ],
+        true,
+    );
+    assert_eq!(image, fs::read(w.0.join("explicit.bin")).unwrap());
+    w.run(
+        &[
+            "build",
+            "model.apsis",
+            "--target",
+            "freestanding-riscv64",
+            "-o",
+            "raw.bin",
+        ],
+        true,
+    );
+    let raw = fs::read(w.0.join("raw.bin")).unwrap();
+    assert!(image.ends_with(&raw[8..]));
+    assert_eq!(raw[4..8], 0x0010_0073u32.to_le_bytes());
+    w.run(
+        &[
+            "build",
+            "model.apsis",
+            "--board",
+            "qemu-virt",
+            "--target",
+            "linux-riscv64",
+        ],
+        false,
+    );
+    w.run(&["build", "model.apsis", "--board", "unknown"], false);
+    w.run(
+        &[
+            "build",
+            "model.apsis",
+            "--board",
+            "qemu-virt",
+            "--prove-codegen",
+        ],
+        false,
+    );
+    for src in [
+        "fn main(x: i64) -> i64 { return x }",
+        "fn main() -> f64 { return 1.0 }",
+        "fn main() -> i64 with !IO { print_i64(42)\n return 0 }",
+        "fn other() -> i64 { return 1 }",
+    ] {
+        w.write("bad.apsis", src);
+        w.run(
+            &[
+                "build",
+                "bad.apsis",
+                "--board",
+                "qemu-virt",
+                "-o",
+                "bad.bin",
+            ],
+            false,
+        );
+        assert!(!w.0.join("bad.bin").exists());
+    }
+}

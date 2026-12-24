@@ -1,5 +1,5 @@
 //! Zero-dependency WebAssembly & C-ABI bridge for the Apsis compiler, SMT verifier,
-//! O3 IR optimizer, 18-target zero-LLVM code generator, and multi-ISA hardware emulators.
+//! O3 IR optimizer, 25-target zero-LLVM code generator, and multi-ISA hardware emulators.
 //!
 //! Compile for browsers with:
 //! `cargo build -p apsis-wasm --target wasm32-unknown-unknown --release`
@@ -134,9 +134,12 @@ fn diagnostics_json(diags: &[apsis_core::diag::Diagnostic]) -> String {
 }
 
 fn hex_digest(bytes: &[u8]) -> String {
-    let d = sha256(bytes);
-    let mut s = String::with_capacity(64);
-    for b in d {
+    hex_bytes(&sha256(bytes))
+}
+
+fn hex_bytes(bytes: &[u8]) -> String {
+    let mut s = String::with_capacity(bytes.len() * 2);
+    for b in bytes {
         use std::fmt::Write;
         let _ = write!(&mut s, "{b:02x}");
     }
@@ -672,6 +675,28 @@ pub unsafe extern "C" fn apsis_test(ptr: *const u8, len: usize) -> u64 {
     pack_json(&test_json(std::str::from_utf8(slice).unwrap_or("")))
 }
 
+/// Compile the current editor contents without executing them. Keep the same
+/// packed JSON ownership convention as the other browser compiler operations.
+///
+/// # Safety
+/// `ptr..ptr+len` must be valid bytes in WASM linear memory.
+#[no_mangle]
+pub unsafe extern "C" fn apsis_qemu_virt(ptr: *const u8, len: usize) -> u64 {
+    let bytes = unsafe { std::slice::from_raw_parts(ptr, len) };
+    pack_json(&firmware_json(std::str::from_utf8(bytes).unwrap_or("")))
+}
+
+fn firmware_json(source: &str) -> String {
+    let (ast, _) = match check_source(source) {
+        Ok(v) => v,
+        Err(ds) => return diagnostics_json(&ds),
+    };
+    match apsis_codegen::riscv64::emit_qemu_virt(&lower_module(&ast)) {
+        Ok(bin) => format!(r#"{{"ok":true,"hex":"{}"}}"#, hex_bytes(&bin)),
+        Err(e) => format!(r#"{{"ok":false,"error":"{}"}}"#, escape_json(&e)),
+    }
+}
+
 /// Return the exact sources used by `apsis test std`, keyed by module name.
 /// The caller frees the packed UTF-8 JSON with `apsis_free`.
 #[no_mangle]
@@ -695,6 +720,19 @@ fn pack_json(json: &str) -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn boot_image_matches_cli_and_reports_invalid_entries() {
+        let source = include_str!("../../../examples/85_boot_inference.apsis");
+        let (ast, _) = check_source(source).unwrap();
+        let image = apsis_codegen::riscv64::emit_qemu_virt(&lower_module(&ast)).unwrap();
+        assert_eq!(
+            firmware_json(source),
+            format!(r#"{{"ok":true,"hex":"{}"}}"#, hex_bytes(&image))
+        );
+        assert!(firmware_json("fn main(x:i64) -> i64 { return x }").contains("parameterless"));
+        assert!(firmware_json("fn main(").contains(r#""ok":false"#));
+    }
 
     #[test]
     fn runs_const_fn_and_contracts_and_emits_all_five_inspector_tabs() {

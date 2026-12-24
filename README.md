@@ -290,7 +290,7 @@ In CI (`proves_stage2_stage3_selfhost_fixed_point_all_25_targets_and_prover`), S
 
 ---
 
-## Mission-Critical Sectors, Enterprise Assurance & Golden Examples (`01`–`84`)
+## Mission-Critical Sectors, Enterprise Assurance & Golden Examples (`01`–`86`)
 
 | Sector & Industry Deployments | Static Guarantees, Certification Profiles & Embedded `std.*` Modules | Canonical Runnable Examples |
 | :--- | :--- | :--- |
@@ -324,6 +324,25 @@ For `windows-arm64` and `freestanding-x86_64`, use a parameterless `fn main() ->
 - `freestanding-x86_64` emits a flat payload for a loader running in 64-bit mode at privilege level 0 with a 16-byte-aligned stack. Enable SSE2 for floating-point code. Jump to byte zero. After `main` returns, the CPU loops on `hlt` with the result in `rax`.
 
 ---
+
+## COBOL migration and OS-free RISC-V
+
+Import a [payment copybook](examples/cobol/payment.cpy) as a logical record and translate a [numeric COBOL subprogram](examples/cobol/settle.cbl) to Apsis. `--verify` compares sampled results against an independent decimal evaluator. A scale of two represents CHF in rappen. Decode packed data before calling the generated function.
+
+```sh
+apsis bindgen examples/cobol/payment.cpy -o payment.apsis
+apsis lift examples/cobol/settle.cbl --result CLOSING-CHF --verify -o settle.apsis
+apsis test examples/86_cobol_settlement.apsis
+```
+
+Boot a small integer inference program on the QEMU RISC-V virt board. Its startup code initializes the stack, calls `main`, prints `102102` over serial and shuts down without a guest OS.
+
+```sh
+apsis build examples/85_boot_inference.apsis --board qemu-virt --require-proof -o apsis-virt.bin
+qemu-system-riscv64 -machine virt -m 128M -nographic -bios apsis-virt.bin
+```
+
+See the [COBOL subset and migration checks](docs/TOUR.md#translating-a-cobol-calculation), [run the settlement tests](https://apsislang.org/playground/#cobol) or [download firmware from the playground](https://apsislang.org/playground/#boot).
 
 ## Complete Subsystem Reference
 
@@ -398,7 +417,7 @@ apsis/
 │   ├── apsis-rt/       # libapsis_rt: CSI-2/VLP-16/V4L2 DMA rings, RoCEv2/IB RDMA collectives & `apsisd`
 │   └── apsis-cli/      # Unified `apsis` CLI binary, project templates & Language Server (`apsis lsp`)
 ├── selfhost/           # Pure-Apsis `apsisc` compiler, prover, 25 backends, Stage-3 runtime, `proof_kernel.apsis` & `protocol_model.apsis` (`Stage-2 == Stage-3`)
-├── examples/           # 84 verified golden `.apsis` programs across every target domain (`01`..`84`)
+├── examples/           # 86 verified golden `.apsis` programs across every target domain (`01`..`86`)
 ├── skills/             # Official AI Agent Skills (`apsis-lang`, `apsis-proofs`)
 ├── Formula/            # Official Homebrew formula (`Formula/apsis.rb`) + root GitHub Action (`action.yml`)
 ├── benches/            # Reproducible native ARM64 benchmark suite vs `clang++ -O3` & `rustc -O`

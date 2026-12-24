@@ -26,6 +26,57 @@ apsis test examples
 
 ---
 
+### Translating a COBOL calculation
+
+[Example 86](https://apsislang.org/playground/#cobol) lifts a [CHF settlement subprogram](https://github.com/apsislang/apsis/blob/main/examples/cobol/settle.cbl) into a callable function. Run these commands from the repository root.
+
+```sh
+apsis bindgen examples/cobol/payment.cpy -o payment.apsis
+apsis lift examples/cobol/settle.cbl --result CLOSING-CHF --verify -o settle.apsis
+apsis check payment.apsis settle.apsis
+apsis test examples/86_cobol_settlement.apsis
+```
+
+Save the following next to `settle.apsis` and run it with `apsis run main.apsis`. A balance of CHF 500.00 minus CHF 125.00 and a CHF 0.50 fee leaves 37,450 rappen.
+
+```apsis
+import settle.{settle_chf}
+
+fn main() -> i64 {
+    return settle_chf(50000, 12500, 50)
+}
+```
+
+**Copybooks.** For a flat level-01 record, `bindgen` emits a logical record type with source byte offsets, widths and scales in comments. `PIC X` becomes a decoded string. A numeric field becomes an integer scaled by its implied decimal point. For example, `S9(9)V99 COMP-3` occupies six source bytes and has scale two. Supply decoded values at the boundary. The generated type does not unpack bytes or transcode EBCDIC. See the [GnuCOBOL data representation guide](https://gnucobol.sourceforge.io/HTML/gnucobpg.html).
+
+**Programs.** Use ASCII fixed-format or free-format source. Fixed format uses columns 8–72. A `>>SOURCE FORMAT FREE` directive removes ambiguity. The translator supports scalar level-01 and level-77 numeric fields with up to 18 digits, `VALUE`, `DISPLAY` storage, `COMP-3`, `MOVE`, `ADD`, `SUBTRACT`, `MULTIPLY`, `COMPUTE` with `+`, `-`, `*` and parentheses, and comparisons with explicit `END-IF`. Expand `COPY` before lifting. File I/O, `CALL`, `PERFORM`, `REDEFINES`, `OCCURS`, edited pictures, rounding and size-error handlers are outside this subset.
+
+A standalone program becomes `main`. A `PROCEDURE DIVISION USING` subprogram becomes a function named after its program ID with up to eight scalar inputs. Each call initializes its own working storage. Use `--result` to select the output or use a `RETURNING` field. The default is `RETURN-CODE`. A selected linkage output must be written before being read on every path. Other arguments are read-only. Source names become lowercase and hyphens become underscores.
+
+**Migration checks.** Arithmetic uses scaled integers. A store truncates excess fractional digits toward zero, drops high digits beyond the receiving picture and drops the sign for unsigned fields. The translator rejects expressions whose inferred bounds exceed its integer range. Review the field widths and overflow policy before reuse. `--verify` compares a wide-integer evaluator with the Apsis VM on sample inputs. It cannot establish full equivalence or check a specific mainframe dialect.
+
+For an independent comparison with GnuCOBOL, run the supplied driver. Its four results correspond to 37450, 50000, −51 and −50 rappen in the Apsis tests. The last case deliberately exceeds the receiving field’s width.
+
+```sh
+cobc -x -free -o probe crates/apsis-cli/tests/fixtures/settle_driver.cob examples/cobol/settle.cbl
+./probe
+```
+
+### Booting a RISC-V image without a guest OS
+
+[Example 85](https://apsislang.org/playground/#boot) embeds a tiny integer model with three token choices. It computes three scores per step, resolves ties deterministically and generates six token IDs. The constants are illustrative weights. The program needs no model file or allocator.
+
+```sh
+apsis build examples/85_boot_inference.apsis --board qemu-virt --require-proof -o apsis-virt.bin
+qemu-system-riscv64 -machine virt -m 128M -nographic -bios apsis-virt.bin
+```
+
+Expect `102102` on the serial console, followed by shutdown. Alternatively, choose **Download RV64 firmware** in the playground and run the QEMU command on the downloaded file. The browser builds the current editor contents. Use the CLI for the optional source proof gate.
+
+The board option selects `freestanding-riscv64` and packages a raw machine-mode image for [QEMU’s virt board](https://www.qemu.org/docs/master/system/riscv/virt.html). It starts at 0x80000000, parks secondary cores, enables floating point and sets a 16-byte-aligned stack. The first MiB is reserved for code, with seven MiB for a statically bounded stack. Use a parameterless `fn main() -> i64` without host I/O. The startup code writes the signed result to the UART and signals completion. The default freestanding payload still expects a loader. Physical boards require their own memory map and startup code.
+
+---
+
 ## 2. Variables, Tuples, Named & Default Arguments
 
 ```apsis

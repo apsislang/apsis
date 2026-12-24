@@ -2,6 +2,7 @@ pub mod ast;
 pub mod c_import;
 pub mod c_lift;
 pub mod checker;
+pub mod cobol;
 pub mod diag;
 pub mod docgen;
 pub mod fmt;

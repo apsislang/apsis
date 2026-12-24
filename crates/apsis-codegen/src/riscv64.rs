@@ -24,7 +24,7 @@ pub fn emit_freestanding_riscv64(module: &IrModule) -> Result<Vec<u8>, String> {
 
     // Bare-metal reset vector at offset 0x0:
     //   jal ra, main
-    //   ebreak (0x0010_0073 — halts QEMU/OpenOCD cleanly with return value in `a0` / `x10`)
+    //   ebreak (0x0010_0073 — returns control to the built-in emulator with return value in `a0` / `x10`)
     let jal_byte_delta = ((2 + main_w) * 4) as i32;
     let mut out = Vec::with_capacity((2 + words.len()) * 4);
     out.extend_from_slice(&enc_jal(1, jal_byte_delta).to_le_bytes());
@@ -33,6 +33,88 @@ pub fn emit_freestanding_riscv64(module: &IrModule) -> Result<Vec<u8>, String> {
         out.extend_from_slice(&w.to_le_bytes());
     }
     Ok(out)
+}
+
+/// QEMU virt loads a raw -bios image at the base of RAM (0x80000000).
+/// Reserve the first MiB for text (JAL reach), then 7 MiB for the stack.
+/// No OpenSBI, syscall handler or preinitialized registers are required.
+pub fn emit_qemu_virt(module: &IrModule) -> Result<Vec<u8>, String> {
+    use crate::Target::FreestandingRiscv64;
+    if let Some(e) = module.lowering_errors.first() {
+        return Err(e.clone());
+    }
+    let mut m = crate::concurrency::lower_structured_concurrency(module)?;
+    apsis_ir::prune_unreachable_functions(&mut m, &["main"]);
+    crate::validate_standalone_entry(&m, FreestandingRiscv64)?;
+    if m.find_fn("main").map(|f| f.ret_ty) != Some(IrType::I64) {
+        return Err("qemu-virt requires fn main() -> i64".into());
+    }
+    let stack = crate::compute_target_stack_usage(&m, FreestandingRiscv64)?;
+    if stack["main"].1 > 7 * 1024 * 1024 {
+        return Err("qemu-virt requires a statically bounded stack of at most 7 MiB".into());
+    }
+    let (body, entries) = compile_rv64_words(&m)?;
+    let main = entries.get("main").ok_or("missing executable main")?;
+    let mut words = vec![
+        0xf140_22f3, // csrr t0, mhartid
+        enc_beq(5, 0, 12),
+        0x1050_0073, // wfi on secondary harts
+        enc_jal(0, -4),
+        0x0000_22b7, // lui t0, 2
+        0x3002_a073, // csrs mstatus, t0 (enable floating-point state)
+    ];
+    emit_li_rv64(&mut words, 2, 0x8080_0000);
+    let call = words.len();
+    words.push(0);
+    emit_decimal_line(&mut words);
+    // t0 points to the first character and the line ends at sp + 32.
+    words.push(enc_addi(6, 2, 32));
+    words.push(0x1000_03b7); // lui t2, 0x10000 (16550 UART)
+    words.push(0x0053_ce03); // lbu t3, 5(t2), line status
+    words.push(0x020e_7e13); // andi t3, t3, 32
+    words.push(enc_beq(28, 0, -8));
+    words.push(0x0002_ce03); // lbu t3, 0(t0)
+    words.push(enc_sb(28, 7, 0));
+    words.push(enc_addi(5, 5, 1));
+    words.push(enc_bne(5, 6, -24));
+    // Signal completion to the virt board's SiFive test device.
+    words.push(0x0010_02b7); // lui t0, 0x100
+    emit_li_rv64(&mut words, 6, 0x5555);
+    words.push(0x0062_a023); // sw t1, 0(t0)
+    words.push(enc_jal(0, 0));
+    if words.len() + body.len() > (1 << 18) {
+        return Err("qemu-virt image exceeds 1 MiB branch range".into());
+    }
+    words[call] = enc_jal(1, ((words.len() + main - call) * 4) as i32);
+    words.extend(body);
+    Ok(words.into_iter().flat_map(u32::to_le_bytes).collect())
+}
+
+/// Format signed a0 plus newline in a fresh 32-byte stack slot, starting at t0.
+/// Unsigned division also handles the magnitude of i64::MIN.
+fn emit_decimal_line(words: &mut Vec<u32>) {
+    words.push(enc_addi(2, 2, -32)); // sp -= 32
+    words.push(enc_addi(5, 2, 31)); // t0 = p = sp + 31
+    words.push(enc_addi(6, 0, 10)); // t1 = '\n'
+    words.push(enc_sb(6, 5, 0)); // *p = '\n'
+    words.push(enc_addi(7, 0, 0)); // t2 = is_neg = 0
+    words.push(enc_r(0x00, 0, 10, 2, 28, 0x33)); // slt t3, a0, x0
+    words.push(enc_beq(28, 0, 12)); // beq t3, x0, +12 (skip 2 insts)
+    words.push(enc_addi(7, 0, 1)); // is_neg = 1
+    words.push(enc_r(0x20, 10, 0, 0, 10, 0x33)); // sub a0, x0, a0
+    words.push(enc_addi(29, 0, 10)); // t4 = 10
+                                     // loop:
+    words.push(enc_r(0x01, 29, 10, 7, 30, 0x33)); // remu t5, a0, t4
+    words.push(enc_r(0x01, 29, 10, 5, 10, 0x33)); // divu a0, a0, t4
+    words.push(enc_addi(30, 30, 48)); // t5 += '0'
+    words.push(enc_addi(5, 5, -1)); // p -= 1
+    words.push(enc_sb(30, 5, 0)); // *p = digit
+    words.push(enc_bne(10, 0, -20)); // bne a0, x0, loop
+                                     // if is_neg:
+    words.push(enc_beq(7, 0, 16)); // beq t2, x0, +16 (skip 3 insts)
+    words.push(enc_addi(30, 0, 45)); // '-'
+    words.push(enc_addi(5, 5, -1)); // p -= 1
+    words.push(enc_sb(30, 5, 0)); // *p = '-'
 }
 
 pub fn emit_linux_riscv64_elf(module: &IrModule) -> Result<Vec<u8>, String> {
@@ -701,29 +783,8 @@ fn compile_fn_rv64(
                         "print_i64" if c.args.len() == 1 => {
                             // Convert signed i64 in a0 to ASCII decimal + '\n' on stack & SYS_write
                             load_val(words, 10, c.args[0]); // a0 = val
-                            words.push(enc_addi(2, 2, -32)); // sp -= 32
-                            words.push(enc_addi(5, 2, 31)); // t0 = p = sp + 31
-                            words.push(enc_addi(6, 0, 10)); // t1 = '\n'
-                            words.push(enc_sb(6, 5, 0)); // *p = '\n'
-                            words.push(enc_addi(7, 0, 0)); // t2 = is_neg = 0
-                            words.push(enc_r(0x00, 0, 10, 2, 28, 0x33)); // slt t3, a0, x0
-                            words.push(enc_beq(28, 0, 12)); // beq t3, x0, +12 (skip 2 insts)
-                            words.push(enc_addi(7, 0, 1)); // is_neg = 1
-                            words.push(enc_r(0x20, 10, 0, 0, 10, 0x33)); // sub a0, x0, a0
-                            words.push(enc_addi(29, 0, 10)); // t4 = 10
-                                                             // loop:
-                            words.push(enc_r(0x01, 29, 10, 7, 30, 0x33)); // remu t5, a0, t4
-                            words.push(enc_r(0x01, 29, 10, 5, 10, 0x33)); // divu a0, a0, t4
-                            words.push(enc_addi(30, 30, 48)); // t5 += '0'
-                            words.push(enc_addi(5, 5, -1)); // p -= 1
-                            words.push(enc_sb(30, 5, 0)); // *p = digit
-                            words.push(enc_bne(10, 0, -20)); // bne a0, x0, loop
-                                                             // if is_neg:
-                            words.push(enc_beq(7, 0, 16)); // beq t2, x0, +16 (skip 3 insts)
-                            words.push(enc_addi(30, 0, 45)); // '-'
-                            words.push(enc_addi(5, 5, -1)); // p -= 1
-                            words.push(enc_sb(30, 5, 0)); // *p = '-'
-                                                          // write(1, p, (sp + 32) - p)
+                            emit_decimal_line(words);
+                            // write(1, p, (sp + 32) - p)
                             words.push(enc_addi(12, 2, 32)); // a2 = sp + 32
                             words.push(enc_r(0x20, 5, 12, 0, 12, 0x33)); // a2 -= p
                             words.push(enc_addi(11, 5, 0)); // a1 = p

@@ -1,0 +1,43 @@
+// A tiny integer next-token model. Two features score three possible tokens.
+// The weights are illustrative constants embedded in the firmware.
+@profile(freestanding)
+import std.inference.{context_fits}
+
+@verified
+fn next_token(x: i64 in -127..=127, y: i64 in -127..=127) -> i64
+    ensures |token| token >= 0 && token <= 2
+{
+    a := 3 * x - y
+    b := x + 2 * y
+    c := -2 * x + y
+    if a >= b && a >= c { return 0 }
+    if b >= c { return 1 }
+    return 2
+}
+
+@test
+fn test_projection() -> bool {
+    return next_token(1, 0) == 0 && next_token(0, 1) == 1 && next_token(-1, 0) == 2
+}
+
+@test
+fn test_tie_and_budget() -> bool {
+    return next_token(0, 0) == 0 && !context_fits(4, 2, 1, 2)
+}
+
+@envelope(max_heap: 0_B, max_stack: 4096_B)
+fn main() -> i64 {
+    mut output: i64 = 0
+    mut previous: i64 = 2
+    for step in 0..6 {
+        if !context_fits(7, 1, step, 1) { return -1 }
+        if output < 0 || output > 99999 { return -1 }
+        // Look up the two features of the previous token.
+        x := if previous == 1 { 1 } else { -1 }
+        y := if previous == 2 { 4 } else { 0 }
+        token := next_token(x, y)
+        previous = token
+        output = output * 10 + token
+    }
+    return output
+}

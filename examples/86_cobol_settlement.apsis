@@ -1,0 +1,33 @@
+// Lifted from SETTLE-CHF. Numeric values are scaled integers.
+// cob_balance_chf = BALANCE-CHF, PIC S9(9)V99 COMP-3, 6 bytes, scale 2
+// cob_closing_chf = CLOSING-CHF, PIC S9(9)V99 COMP-3, 6 bytes, scale 2
+// cob_debit_chf = DEBIT-CHF, PIC 9(9)V99 COMP-3, 6 bytes, scale 2
+// cob_fee_chf = FEE-CHF, PIC 9(5)V99 COMP-3, 4 bytes, scale 2
+// Result: CLOSING-CHF, scale 2
+fn settle_chf(cob_balance_chf: i64 in -99999999999..=99999999999, cob_debit_chf: i64 in 0..=99999999999, cob_fee_chf: i64 in 0..=9999999) -> i64 {
+    mut cob_closing_chf: i64 = 0
+    cob_closing_chf = cob_balance_chf
+    if cob_debit_chf > (0 * 100) {
+        cob_closing_chf = ((cob_closing_chf - cob_debit_chf) % 100000000000)
+        cob_closing_chf = ((cob_closing_chf - cob_fee_chf) % 100000000000)
+    }
+    return cob_closing_chf
+}
+
+// GnuCOBOL comparison cases, expressed in rappen.
+@test
+fn test_settlement() -> bool {
+    return settle_chf(50000, 12500, 50) == 37450 &&
+        settle_chf(50000, 0, 50) == 50000
+}
+
+@test
+fn test_signed_pic() -> bool {
+    // The second case loses high digits on store, as in the original PIC.
+    return settle_chf(0, 1, 50) == -51 &&
+        settle_chf(-99999999999, 1, 50) == -50
+}
+
+fn main() -> i64 {
+    return settle_chf(50000, 12500, 50)
+}
