@@ -712,8 +712,8 @@ fn zos_batch_goff_cards_and_binder_job() {
     ];
     assert!(f.cmd(&args, true).contains("proof gate"));
     let obj = f.get("batch.obj");
-    assert_eq!(obj.len() % 80, 0);
-    let cards: Vec<_> = obj.chunks_exact(80).collect();
+    let (cards, remainder) = obj.as_chunks::<80>();
+    assert!(remainder.is_empty());
     assert!(cards.iter().all(|c| c[0] == 3 && c[2] == 0));
     assert_eq!(cards[0][1], 0xf0);
     assert_eq!(cards.last().unwrap()[1], 0x40);
@@ -901,7 +901,8 @@ fn zos_xplink_leaf_has_consistent_entry_and_le_relocations() {
     ];
     f.cmd(&args, true);
     let obj = f.get("pay.obj");
-    let cards: Vec<_> = obj.chunks_exact(80).collect();
+    let (cards, remainder) = obj.as_chunks::<80>();
+    assert!(remainder.is_empty());
     let word = |c: &[u8], at: usize| u32::from_be_bytes(c[at..at + 4].try_into().unwrap()) as usize;
     let entry = cards
         .iter()
@@ -916,7 +917,7 @@ fn zos_xplink_leaf_has_consistent_entry_and_le_relocations() {
             .collect::<Vec<_>>()
     };
     let code = payload(2);
-    assert_eq!(code.len(), word(cards[2], 24));
+    assert_eq!(code.len(), word(&cards[2], 24));
     assert_eq!(&code[..8], &[0, 0xc3, 0, 0xc5, 0, 0xc5, 0, 0xf1]);
     let ppa1 = word(&code, 8);
     assert_eq!(word(&code, 12), 8);

@@ -466,9 +466,7 @@ fn qemu_virt_board_is_opt_in_and_rejects_invalid_entries() {
     );
     let image = fs::read(w.0.join("firmware.bin")).unwrap();
     assert_eq!(image[..4], 0xf140_22f3u32.to_le_bytes());
-    assert!(!image
-        .chunks_exact(4)
-        .any(|word| word == 0x73u32.to_le_bytes()));
+    assert!(!image.as_chunks::<4>().0.contains(&0x73u32.to_le_bytes()));
     w.run(
         &[
             "build",
