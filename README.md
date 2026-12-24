@@ -328,7 +328,7 @@ For `windows-arm64` and `freestanding-x86_64`, use a parameterless `fn main() ->
 
 ## COBOL migration, z/OS and OS-free RISC-V
 
-[Build a z/OS object in your browser](https://apsislang.org/tour/#zos) or compile [example 88](examples/88_zos_reconcile.apsis) with `apsis build examples/88_zos_reconcile.apsis --target zos-s390x --member APSBATCH --zos-hlq USER.APSIS`. See the [linkage guide](docs/TOUR.md#native-zos-objects) for the batch and callable interfaces, [LP64 C driver](examples/zos/apsdrv64.c) and [CICS posting example](examples/zos/apspost.cbl) with VSAM and Db2 rollback. This experimental Rust backend has not been validated on z/OS.
+[Build a z/OS object in your browser](https://apsislang.org/tour/#zos) or compile [example 88](examples/88_zos_reconcile.apsis) with `apsis build examples/88_zos_reconcile.apsis --target zos-s390x --member APSBATCH --zos-hlq USER.APSIS`. See the [linkage guide](docs/TOUR.md#native-zos-objects) for the batch and callable interfaces, [LP64 C driver](examples/zos/apsdrv64.c) and [CICS posting example](examples/zos/apspost.cbl) with VSAM and Db2 rollback. This experimental Rust backend has not been validated on z/OS. The [host lab](examples/zos/HOST.md) includes a [single batch job](https://apsislang.org/assets/zos/APSTEST.jcl) for the first binder check and a [downloadable kit](https://apsislang.org/assets/zos/apsis-zos-lab.zip) for LE and read-only CICS checks.
 
 Import a [payment copybook](examples/cobol/payment.cpy) as a logical record and translate a [numeric COBOL subprogram](examples/cobol/settle.cbl) to Apsis. `--verify` compares sampled results against an independent decimal evaluator. A scale of two represents CHF in rappen. Decode packed data before calling the generated function.
 

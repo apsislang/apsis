@@ -1,4 +1,4 @@
-/* Compile as LP64 XPLINK and bind the resulting APSDRV64 with APSXP64. */
+/* Compile as LP64 XPLINK. Bind APSDRV64 with APSXP64. */
 #include "APSXP64.h"
 
 int main(void) {

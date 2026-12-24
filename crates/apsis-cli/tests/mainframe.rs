@@ -949,6 +949,7 @@ fn zos_xplink_leaf_has_consistent_entry_and_le_relocations() {
         jcl.contains(" ENTRY CELQSTRT") && jcl.contains("OBJ(APSDRV64)") && !jcl.contains("//RUN")
     );
     let header = String::from_utf8(f.get("pay.obj.h")).unwrap();
+    assert!(header.lines().all(|line| line.len() <= 72));
     assert!(
         header.contains("long long args[3]") && header.contains("int APSXP64(APSXP64_area *area)")
     );

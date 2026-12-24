@@ -44,6 +44,11 @@ jobs:
       - name: Verify golden examples, library sources and the self-hosted compiler
         run: cargo run -p apsis-cli -- check examples crates/apsis-core/src/stdlib selfhost/compiler.apsis
 
+      - name: Build and verify the offline z/OS lab
+        run: |
+          python3 examples/zos/host_kit.py --apsis target/debug/apsis --out target/zos-host
+          python3 examples/zos/host_test.py target/zos-host
+
       - name: Run @test suite across examples
         run: cargo run -p apsis-cli -- test examples
 

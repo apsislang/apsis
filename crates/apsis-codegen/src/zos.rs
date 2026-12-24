@@ -139,7 +139,8 @@ typedef struct {{
     unsigned char reserved[40];
 {args}    unsigned char workspace[{scratch}];
 }} {member}_area;
-typedef char {member}_check[(sizeof({member}_area)=={size} && sizeof(void*)==8) ? 1 : -1];
+typedef char {member}_check[
+    (sizeof({member}_area) == {size} && sizeof(void*) == 8) ? 1 : -1];
 #define {member}_INIT {{ {size}, 1, 0, {zeros} }}
 #ifdef __cplusplus
 extern \"C\"

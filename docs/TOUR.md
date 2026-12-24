@@ -121,6 +121,20 @@ apsis build examples/86_cobol_settlement.apsis --target zos-s390x \
 
 **What runs where.** The compiler writes fixed 80-byte [GOFF records](https://www.ibm.com/docs/en/zos/3.1.0?topic=facilities-generalized-object-file-format-goff) with a single position-independent code section. The [IBM binder](https://www.ibm.com/docs/en/zos-basic-skills?topic=zos-how-load-module-is-created) must build the program object. The CLI and website do not submit these jobs. Local tests check object records and execute the instructions under QEMU and Hercules. IBM binder acceptance, Language Environment interoperability and z/OS execution remain unverified.
 
+#### Test on an IBM host
+
+[Download APSTEST.jcl](https://apsislang.org/assets/zos/APSTEST.jcl) for a first binder check. The job includes the batch object as text and uses temporary data sets. Review the JOB card and the [host instructions](https://github.com/apsislang/apsis/blob/main/examples/zos/HOST.md) before submitting on an authorized system. Keep the four step codes and the binder map. The [full kit](https://apsislang.org/assets/zos/apsis-zos-lab.zip) adds the COBOL and LP64 C callers, VSAM and Db2 setup for synthetic records, and a CICS terminal program that calls APSQUOTE without posting a payment.
+
+[IBM’s three-day ZD&T trial](https://early-access.ibm.com/software/support/trial/cst/welcomepage.wss?siteId=1179&tabId=3094&w=1) offers a prebuilt z/OS environment. Check the [trial rules](https://early-access.ibm.com/software/support/trial/cst/welcomepage.wss?siteId=1658&tabId=4529&w=1), transfer options and installed subsystems before starting. The [IBM Z and LinuxONE Partner Network validation program](https://zlpn.ibm.com/docs/validation/program-description/) is another option for eligible software vendors. Neither route guarantees access to a particular test region.
+
+Rebuild the files locally with Python 3 and the CLI. Add `--native-tools` to the last command to check the decoder with Regina REXX and the terminal program with GnuCOBOL. These checks substitute local file I/O and simulated LINK responses. They cannot verify IBM services.
+
+```sh
+cargo build -p apsis-cli
+python3 examples/zos/host_kit.py --apsis target/debug/apsis --out target/zos-host
+python3 examples/zos/host_test.py target/zos-host
+```
+
 **Try it in a test library**
 
 1. Substitute your own data set prefix for `USER.APSIS`. Each qualifier and member name must start with an uppercase letter and contain 1–8 uppercase letters or digits. Use an existing FB 80 object library and a separate program library (PDSE). Choose unused names. The default member is `APSMAIN`.
