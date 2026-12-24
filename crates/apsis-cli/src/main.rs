@@ -131,7 +131,7 @@ fn print_usage() {
          \x20 apsis replay <trace.apsislog> <file.apsis>                Deterministically replay & verify hash-chained flight log\n\
          \x20 apsis replay --verify <trace.apsislog>                    Verify SHA-256 hash chain integrity of a flight log standalone\n\
          \x20 apsis build <file.apsis> [-o <out>] [--target <target>] [--board qemu-virt] [--rom <image>] [--cert] [--prove-codegen] [--emit-header] Emit Zero-LLVM binary (`macos-arm64`, `ios-arm64`, `android-arm64`, `linux-arm64`, `linux-x86_64`, `windows-x86_64`, `windows-arm64`, `freestanding-x86_64`, `linux-riscv64`, `freestanding-arm64`, `freestanding-riscv64`, `wasm32`, `wasip1`, `wasm-contract`, `solana-sbpf`, `ebpf`, `evm`, `zkvm-rv64`, `ptx`, `metal`, `spirv`, `wgsl`, `qasm3`, `qir`, `r1cs`) + optional `.apsiscert` & C/Swift/JNI/EVM-ABI\n\
-         \x20 apsis build <file.apsis> --target zos-s390x [--member NAME] [--entry fn --emit-header] [--zos-hlq PREFIX]  Experimental AMODE 31 GOFF, optional COBOL copybook and binder JCL\n\
+         \x20 apsis build <file.apsis> --target zos-s390x [--member NAME] [--entry fn --emit-header] [--zos-hlq PREFIX] [--amode 31|64] [--xplink]  GOFF, COBOL, HLASM or C header and binder JCL\n\
          \x20 apsis verify-codegen <file.apsis>                         Prove O3 byte-determinism, stack bounds & multi-input @test/@fuzz ISA equivalence\n\
          \x20 apsis prove <file.apsis> [--cert out.apc] [--compliance] [--strict] Sound deductive verification with kernel-checked proof certificates\n\
          \x20 apsis model <file.apsis> [--actors N] [--faults F] [--json] Exhaustively explore concurrent in-flight retries & interleaving schedules\n\
@@ -1465,6 +1465,8 @@ fn cmd_build(args: &[String]) -> ExitCode {
 
     let mut target = Target::host_default();
     use apsis_codegen::zos;
+    let mut amode = None;
+    let mut xplink = false;
     let (mut zos_entry, mut zos_member, mut zos_hlq) = (None, None, None);
     let mut qemu_virt = false;
     let mut rom_path = None;
@@ -1480,6 +1482,21 @@ fn cmd_build(args: &[String]) -> ExitCode {
             "-o" => {
                 out_path = args.get(i + 1).map(PathBuf::from);
                 i += 2;
+            }
+            "--amode" => {
+                match args.get(i + 1).map(String::as_str) {
+                    Some("31") => amode = Some(31),
+                    Some("64") => amode = Some(64),
+                    _ => {
+                        eprintln!("error: --amode expects 31 or 64");
+                        return ExitCode::FAILURE;
+                    }
+                }
+                i += 2;
+            }
+            "--xplink" => {
+                xplink = true;
+                i += 1;
             }
             flag @ ("--entry" | "--member" | "--zos-hlq") => {
                 let Some(v) = args.get(i + 1).filter(|s| !s.starts_with('-')) else {
@@ -1559,6 +1576,15 @@ fn cmd_build(args: &[String]) -> ExitCode {
         }
         target = Target::FreestandingRiscv64;
     }
+    let linkage = match (amode, xplink) {
+        (Some(64), true) => zos::Linkage::Xplink64,
+        (Some(64), false) => zos::Linkage::Os64,
+        (_, true) => {
+            eprintln!("error: --xplink requires --amode 64 and --entry");
+            return ExitCode::FAILURE;
+        }
+        _ => zos::Linkage::Os31,
+    };
     let member = zos_member.unwrap_or(zos::DEFAULT_MEMBER);
     let mut extras = Vec::new();
     if target == Target::ZosS390x {
@@ -1567,7 +1593,7 @@ fn cmd_build(args: &[String]) -> ExitCode {
             return ExitCode::FAILURE;
         }
         if let Some(hlq) = zos_hlq {
-            match zos::binder_jcl(member, hlq, zos_entry.is_some()) {
+            match zos::binder_jcl_with_linkage(member, hlq, zos_entry.is_some(), linkage) {
                 Ok(jcl) => extras.push(("jcl", jcl)),
                 Err(e) => {
                     eprintln!("error: {e}");
@@ -1575,8 +1601,15 @@ fn cmd_build(args: &[String]) -> ExitCode {
                 }
             }
         }
-    } else if zos_entry.is_some() || zos_member.is_some() || zos_hlq.is_some() {
-        eprintln!("error: --entry, --member and --zos-hlq require --target zos-s390x");
+    } else if amode.is_some()
+        || xplink
+        || zos_entry.is_some()
+        || zos_member.is_some()
+        || zos_hlq.is_some()
+    {
+        eprintln!(
+            "error: --amode, --xplink, --entry, --member and --zos-hlq require --target zos-s390x"
+        );
         return ExitCode::FAILURE;
     }
     let default_out = {
@@ -1645,14 +1678,22 @@ fn cmd_build(args: &[String]) -> ExitCode {
 
     let ir = lower_module(&ast);
     let image = if target == Target::ZosS390x {
-        zos::emit(&ir, zos_entry, member).map(|object| {
-            if let Some(copybook) = object.copybook {
+        zos::emit_with_linkage(&ir, zos_entry, member, linkage).map(|object| {
+            if zos_entry.is_some() {
                 println!(
                     "z/OS callable {member}, {} byte parameter area",
                     object.area_bytes
                 );
                 if emit_header {
-                    extras.push(("cpy", copybook));
+                    if let Some(copybook) = object.copybook {
+                        extras.push(("cpy", copybook));
+                    }
+                    if let Some(dsect) = object.dsect {
+                        extras.push(("dsect", dsect));
+                    }
+                    if let Some(header) = object.c_header {
+                        extras.push(("h", header));
+                    }
                 }
             }
             object.bytes

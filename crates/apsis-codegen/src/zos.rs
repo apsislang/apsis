@@ -1,5 +1,5 @@
-//! Direct z/Architecture AMODE 31 integer code for the z/OS binder.
-//! R1 addresses the work area, R2:R3 form the dividend pair, R4 holds
+//! Direct z/Architecture AMODE 31/64 integer code for the z/OS binder.
+//! R1 addresses the work area, R2:R3 form the dividend pair, R4 (R5 on XPLINK) holds
 //! the right operand and R6 links internal calls. All branches are relative.
 mod goff;
 
@@ -8,9 +8,19 @@ use std::collections::BTreeMap;
 use std::fmt::Write;
 
 pub const DEFAULT_MEMBER: &str = "APSMAIN";
-const HEADER: usize = 56; // length, version, result, full-width saves R2..R6
+const HEADER: usize = 56; // length, version, result, reserved register saves
 const LIMIT: usize = 1 << 19; // positive range of signed RXY displacement
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Linkage {
+    #[default]
+    Os31,
+    Os64,
+    Xplink64,
+}
+
 pub struct Object {
+    pub dsect: Option<String>,
+    pub c_header: Option<String>,
     pub bytes: Vec<u8>,
     pub area_bytes: usize,
     pub copybook: Option<String>,
@@ -25,12 +35,61 @@ pub fn valid_name(name: &str) -> bool {
 }
 
 pub fn binder_jcl(member: &str, hlq: &str, callable: bool) -> Result<String, String> {
+    binder_jcl_with_linkage(member, hlq, callable, Linkage::Os31)
+}
+
+pub fn binder_jcl_with_linkage(
+    member: &str,
+    hlq: &str,
+    callable: bool,
+    linkage: Linkage,
+) -> Result<String, String> {
     if !valid_name(member) || hlq.len() > 39 || !hlq.split('.').all(valid_name) {
         return Err("use uppercase dataset qualifiers and member names of 1-8 alphanumerics starting with a letter".into());
     }
+    if linkage == Linkage::Xplink64 {
+        if !callable || matches!(member, "APSDRV64" | "CELQSTRT") {
+            return Err("XPLINK needs a callable entry and a distinct routine member".into());
+        }
+        // Build a program with a separately compiled LP64 C main, never
+        // enter a leaf routine directly from JES.
+        return Ok(format!(
+            "//APSBIND JOB
+//BIND EXEC PGM=IEWL,
+// PARM='AMODE=64,RENT,DYNAM=DLL,CASE=MIXED,MAP,LIST=NOIMP'
+//SYSPRINT DD SYSOUT=*
+//SYSDEFSD DD DUMMY
+//SYSLMOD DD DSN={hlq}.LOAD,DISP=SHR
+//SYSLIB DD DSN=CEE.SCEEBND2,DISP=SHR
+//SYSLIN DD DSN={hlq}.OBJ(APSDRV64),
+//             DISP=SHR
+//       DD DSN={hlq}.OBJ({member}),
+//             DISP=SHR
+//       DD DSN=CEE.SCEELIB(CELQS003),DISP=SHR
+//       DD *
+ ENTRY CELQSTRT
+ NAME APSDRV64
+/*
+"
+        ));
+    }
     let reuse = if callable { "RENT" } else { "REUS" };
-    let mut text=format!("//APSBIND JOB\n//BIND EXEC PGM=IEWL,PARM='LIST,MAP,AMODE=31,RMODE=ANY,{reuse}'\n//SYSPRINT DD SYSOUT=*\n//SYSUT1 DD UNIT=SYSDA,SPACE=(TRK,(5,5))\n//SYSLMOD DD DSN={hlq}.LOAD,DISP=SHR\n//SYSLIN DD DSN={hlq}.OBJ({member}),\n//             DISP=SHR\n//       DD *\n ENTRY {member}\n NAME {member}\n/*\n");
-    if !callable {
+    let amode = if linkage == Linkage::Os64 { 64 } else { 31 };
+    let mut text = format!(
+        "//APSBIND JOB
+//BIND EXEC PGM=IEWL,PARM='LIST,MAP,AMODE={amode},RMODE=ANY,{reuse}'
+//SYSPRINT DD SYSOUT=*
+//SYSUT1 DD UNIT=SYSDA,SPACE=(TRK,(5,5))
+//SYSLMOD DD DSN={hlq}.LOAD,DISP=SHR
+//SYSLIN DD DSN={hlq}.OBJ({member}),
+//             DISP=SHR
+//       DD *
+ ENTRY {member}
+ NAME {member}
+/*
+"
+    );
+    if !callable && linkage == Linkage::Os31 {
         writeln!(
             text,
             "//RUN EXEC PGM={member},COND=(0,NE,BIND)\n//STEPLIB DD DSN={hlq}.LOAD,DISP=SHR"
@@ -38,6 +97,57 @@ pub fn binder_jcl(member: &str, hlq: &str, callable: bool) -> Result<String, Str
         .unwrap();
     }
     Ok(text)
+}
+
+fn os64_dsect(member: &str, argc: usize, size: usize) -> String {
+    let mut src = format!(
+        "* AMODE 64. R1 -> PLIST (AD) -> {member} area. R13 -> F4SA.
+{member}A DSECT
+{member}L DS F
+{member}V DS F
+{member}R DS D
+         DS XL40
+"
+    );
+    for i in 1..=argc {
+        writeln!(src, "{member}P{i} DS D").unwrap();
+    }
+    writeln!(src, "         DS {}CL1", size - HEADER - 8 * argc).unwrap();
+    writeln!(src, "{member}N EQU *-{member}A").unwrap();
+    src
+}
+
+fn xplink_header(member: &str, argc: usize, size: usize) -> String {
+    let args = if argc == 0 {
+        String::new()
+    } else {
+        format!("    long long args[{argc}];\n")
+    };
+    let scratch = size - HEADER - 8 * argc;
+    let zeros = if argc == 0 {
+        "{0}, {0}"
+    } else {
+        "{0}, {0}, {0}"
+    };
+    format!(
+        "#ifndef APSIS_{member}_H
+#define APSIS_{member}_H
+/* Compile the caller as LP64 XPLINK. One area per invocation. */
+typedef struct {{
+    unsigned int length, version;
+    long long result;
+    unsigned char reserved[40];
+{args}    unsigned char workspace[{scratch}];
+}} {member}_area;
+typedef char {member}_check[(sizeof({member}_area)=={size} && sizeof(void*)==8) ? 1 : -1];
+#define {member}_INIT {{ {size}, 1, 0, {zeros} }}
+#ifdef __cplusplus
+extern \"C\"
+#endif
+int {member}({member}_area *area);
+#endif
+"
+    )
 }
 
 fn copybook(member: &str, argc: usize, size: usize) -> String {
@@ -96,6 +206,7 @@ enum Label {
 
 #[derive(Default)]
 struct Asm {
+    linkage: Linkage,
     code: Vec<u8>,
     labels: BTreeMap<Label, usize>,
     fixes: Vec<(usize, Label)>,
@@ -161,12 +272,27 @@ impl Asm {
         self.constant(0);
     }
     fn entry(&mut self, root: usize, size: usize, callable: bool) {
-        self.put(&[0x90, 0xec, 0xd0, 12]); // STM 14,12,12(13)
+        match self.linkage {
+            Linkage::Os31 => self.put(&[0x90, 0xec, 0xd0, 12]), // STM 14,12,12(13)
+            Linkage::Os64 => self.put(&[0xeb, 0xec, 0xd0, 8, 0, 0x24]), // STMG 14,12,8(13)
+            Linkage::Xplink64 => {} // frameless leaf, direct pointer in R1
+        }
         if callable {
-            self.put(&[0x12, 0x11]); // LTR 1,1
-            self.jump(8, Label::BadArea);
-            self.put(&[0x58, 0x10, 0x10, 0, 0xa5, 0x16, 0x7f, 0xff]); // plist, strip end marker
-            self.put(&[0x12, 0x11]);
+            match self.linkage {
+                Linkage::Os31 => {
+                    self.put(&[0x12, 0x11]);
+                    self.jump(8, Label::BadArea);
+                    self.put(&[0x58, 0x10, 0x10, 0, 0xa5, 0x16, 0x7f, 0xff]);
+                    self.put(&[0x12, 0x11]);
+                }
+                Linkage::Os64 => {
+                    self.put(&[0xb9, 2, 0, 0x11]); // LTGR 1,1
+                    self.jump(8, Label::BadArea);
+                    self.load(1, 0); // one untagged doubleword pointer
+                    self.put(&[0xb9, 2, 0, 0x11]);
+                }
+                Linkage::Xplink64 => self.put(&[0xb9, 2, 0, 0x11]),
+            }
             self.jump(8, Label::BadArea);
             for (off, expected) in [(0, size as u32), (4, 1)] {
                 self.put(&[0x58, 0, 0x10, off, 0xc2, 0x0d]); // L 0,off(1); CFI
@@ -176,37 +302,70 @@ impl Asm {
         } else {
             self.relative(0x10, Label::Storage); // LARL 1,work
         }
-        self.put(&[0xeb, 0x26, 0x10, 16, 0, 0x24]); // STMG 2,6,16(1)
+        match self.linkage {
+            Linkage::Os31 => self.put(&[0xeb, 0x26, 0x10, 16, 0, 0x24]),
+            Linkage::Os64 => {} // already saved in the caller's F4SA
+            Linkage::Xplink64 => self.put(&[0xeb, 0x56, 0x10, 40, 0, 0x24]),
+        }
         self.relative(0x65, Label::Function(root)); // BRASL 6,root
         if callable {
             self.store(3, 8);
-            self.put(&[0xa7, 0xf8, 0, 0]); // LHI 15,0
+            self.status(0);
         } else {
             // A batch result must be representable as a JES step return code.
             self.put(&[0xa7, 0x3f, 0, 0]);
             self.jump(4, Label::Arithmetic);
             self.put(&[0xa7, 0x3f, 15, 255]);
             self.jump(2, Label::Arithmetic);
-            self.put(&[0x18, 0xf3]); // LR 15,3
+            if self.linkage == Linkage::Os64 {
+                self.put(&[0xb9, 4, 0, 0xf3]); // LGR 15,3
+            } else {
+                self.put(&[0x18, 0xf3]); // LR 15,3
+            }
         }
         self.jump(15, Label::Restore);
         self.mark(Label::BadArea);
-        self.put(&[0xa7, 0xf8, 0, 12]);
+        self.status(12);
         self.jump(15, Label::Return);
         self.mark(Label::Arithmetic);
-        self.put(&[0xa7, 0xf8, 0, 16]);
+        self.status(16);
         self.mark(Label::Restore);
-        self.put(&[0xeb, 0x26, 0x10, 16, 0, 4]); // LMG 2,6,16(1)
+        match self.linkage {
+            Linkage::Os31 => self.put(&[0xeb, 0x26, 0x10, 16, 0, 4]),
+            Linkage::Os64 => {}
+            Linkage::Xplink64 => self.put(&[0xeb, 0x56, 0x10, 40, 0, 4]),
+        }
         self.mark(Label::Return);
-        self.put(&[0x98, 0x01, 0xd0, 20, 0x07, 0xfe]); // LM 0,1,20(13); BR 14
+        match self.linkage {
+            Linkage::Os31 => self.put(&[0x98, 0x01, 0xd0, 20, 0x07, 0xfe]),
+            Linkage::Os64 => self.put(&[0xeb, 0x0c, 0xd0, 24, 0, 4, 0x07, 0xfe]), // LMG 0,12; BR 14
+            Linkage::Xplink64 => self.put(&[0x47, 0xf0, 0x70, 2]), // B 2(7), skip linkage NOP
+        }
+    }
+    fn status(&mut self, rc: u8) {
+        let reg_op = match self.linkage {
+            Linkage::Os31 => 0xf8,     // LHI 15
+            Linkage::Os64 => 0xf9,     // LGHI 15
+            Linkage::Xplink64 => 0x39, // LGHI 3
+        };
+        self.put(&[0xa7, reg_op, 0, rc]);
+    }
+    fn rhs(&self) -> u8 {
+        // R4 is the biased XPLINK stack pointer even during an interrupt.
+        if self.linkage == Linkage::Xplink64 {
+            5
+        } else {
+            4
+        }
     }
     fn divide(&mut self, rem: bool) {
-        self.put(&[0xa7, 0x4f, 0, 0]); // CGHI 4,0
+        let op = self.rhs() << 4 | 15;
+        self.put(&[0xa7, op, 0, 0]);
         self.jump(8, Label::Arithmetic);
-        self.put(&[0xa7, 0x4f, 0xff, 0xff, 0xa7, 0x74, 0, 10]); // if divisor != -1 skip overflow test
+        self.put(&[0xa7, op, 0xff, 0xff, 0xa7, 0x74, 0, 10]);
         self.put(&[0xc0, 0x2e, 0x80, 0, 0, 0, 0xb9, 0x20, 0, 0x32]); // LLlHF 2; CGR 3,2
         self.jump(8, Label::Arithmetic);
-        self.put(&[0xb9, 0x0d, 0, 0x24]); // DSGR 2,4
+        self.put(&[0xb9, 0x0d, 0, 0x20 | self.rhs()]); // DSGR
         if rem {
             self.put(&[0xb9, 4, 0, 0x32]);
         }
@@ -261,19 +420,19 @@ impl Asm {
                     Add | Sub | Mul | Div | Rem | BitAnd | BitOr | BitXor | Shl | Shr | And
                     | Or | Eq | NotEq | Lt | LtEq | Gt | GtEq => {
                         self.load(3, a);
-                        self.load(4, frame.value(op.b));
+                        self.load(self.rhs(), frame.value(op.b));
                         match op.opcode {
                             Div | Rem => self.divide(op.opcode == Rem),
                             Shl | Shr => self.put(&[
                                 0xeb,
                                 0x33,
-                                0x40,
+                                self.rhs() << 4,
                                 0,
                                 0,
                                 if op.opcode == Shl { 13 } else { 12 },
                             ]),
                             Eq | NotEq | Lt | LtEq | Gt | GtEq => {
-                                self.put(&[0xb9, 0x20, 0, 0x34]); // CGR 3,4
+                                self.put(&[0xb9, 0x20, 0, 0x30 | self.rhs()]); // CGR
                                 self.bool_cc(match op.opcode {
                                     Eq => 8,
                                     NotEq => 7,
@@ -294,7 +453,7 @@ impl Asm {
                                     BitXor => 0x82,
                                     _ => unreachable!(),
                                 };
-                                self.put(&[0xb9, sub, 0, 0x34]);
+                                self.put(&[0xb9, sub, 0, 0x30 | self.rhs()]);
                             }
                         }
                     }
@@ -350,6 +509,18 @@ impl Asm {
 /// With no entry option, build a parameterless batch main. Explicit entries
 /// always use one BY REFERENCE area, even for zero input parameters.
 pub fn emit(module: &IrModule, entry: Option<&str>, member: &str) -> Result<Object, String> {
+    emit_with_linkage(module, entry, member, Linkage::Os31)
+}
+
+pub fn emit_with_linkage(
+    module: &IrModule,
+    entry: Option<&str>,
+    member: &str,
+    linkage: Linkage,
+) -> Result<Object, String> {
+    if linkage == Linkage::Xplink64 && (entry.is_none() || member == "CELQSTRT") {
+        return Err("XPLINK requires --entry and a member other than CELQSTRT".into());
+    }
     if !valid_name(member) {
         return Err(
             "invalid z/OS member (expected 1-8 uppercase alphanumerics starting with a letter)"
@@ -391,7 +562,10 @@ pub fn emit(module: &IrModule, entry: Option<&str>, member: &str) -> Result<Obje
             return Err("z/OS work area exceeds 512 KiB".into());
         }
     }
-    let mut asm = Asm::default();
+    let mut asm = Asm {
+        linkage,
+        ..Default::default()
+    };
     asm.entry(0, size, callable);
     for idx in 0..m.functions.len() {
         asm.function(idx, &m, &frames)?;
@@ -403,8 +577,13 @@ pub fn emit(module: &IrModule, entry: Option<&str>, member: &str) -> Result<Obje
     }
     let text = asm.resolve()?;
     Ok(Object {
-        bytes: goff::deck(member, &text, callable)?,
+        bytes: goff::deck(member, &text, callable, linkage)?,
+        dsect: (callable && linkage == Linkage::Os64)
+            .then(|| os64_dsect(member, entry.params.len(), size)),
+        c_header: (linkage == Linkage::Xplink64)
+            .then(|| xplink_header(member, entry.params.len(), size)),
         area_bytes: size,
-        copybook: callable.then(|| copybook(member, entry.params.len(), size)),
+        copybook: (callable && linkage == Linkage::Os31)
+            .then(|| copybook(member, entry.params.len(), size)),
     })
 }

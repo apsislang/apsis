@@ -1,0 +1,29 @@
+       IDENTIFICATION DIVISION.
+       PROGRAM-ID. APSSEED.
+      * Initial load only. Use with the new cluster in seed.jcl.
+       ENVIRONMENT DIVISION.
+       INPUT-OUTPUT SECTION.
+       FILE-CONTROL.
+           SELECT ACCOUNTS ASSIGN TO APSACCT
+               ORGANIZATION IS INDEXED ACCESS IS SEQUENTIAL
+               RECORD KEY IS ROW-ID FILE STATUS IS IO-STATUS.
+       DATA DIVISION.
+       FILE SECTION.
+       FD  ACCOUNTS.
+       01  ACCOUNT-ROW.
+           05  ROW-ID            PIC X(5).
+           05  ROW-BALANCE       PIC S9(11) COMP-3.
+       WORKING-STORAGE SECTION.
+       01  IO-STATUS             PIC XX.
+       PROCEDURE DIVISION.
+           MOVE 12 TO RETURN-CODE
+           OPEN OUTPUT ACCOUNTS
+           IF IO-STATUS NOT = '00' GOBACK END-IF
+           MOVE '00042' TO ROW-ID
+           MOVE 50000 TO ROW-BALANCE
+           WRITE ACCOUNT-ROW
+           IF IO-STATUS = '00' MOVE 0 TO RETURN-CODE END-IF
+           CLOSE ACCOUNTS
+           IF IO-STATUS NOT = '00' MOVE 16 TO RETURN-CODE END-IF
+           GOBACK.
+       END PROGRAM APSSEED.

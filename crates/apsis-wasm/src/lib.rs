@@ -734,16 +734,35 @@ fn zos_kit(prefix: &str, example: u32) -> Result<String, String> {
             "APSSETTL",
             Some("settle_chf"),
         ),
+        2 => (
+            include_str!("../../../examples/86_cobol_settlement.apsis"),
+            "APSXP64",
+            Some("settle_chf"),
+        ),
+        3 => (
+            include_str!("../../../examples/86_cobol_settlement.apsis"),
+            "APSOS64",
+            Some("settle_chf"),
+        ),
         _ => return Err("unknown z/OS example".into()),
     };
-    let jcl = zos::binder_jcl(member, prefix, entry.is_some())?;
+    let linkage = if example == 2 {
+        zos::Linkage::Xplink64
+    } else if example == 3 {
+        zos::Linkage::Os64
+    } else {
+        zos::Linkage::Os31
+    };
+    let jcl = zos::binder_jcl_with_linkage(member, prefix, entry.is_some(), linkage)?;
     let (ast, _) = check_source(source).map_err(|_| "invalid bundled source")?;
-    let obj = zos::emit(&lower_module(&ast), entry, member)?;
+    let obj = zos::emit_with_linkage(&lower_module(&ast), entry, member, linkage)?;
     Ok(format!(
-        r#"{{"ok":true,"member":"{member}","hex":"{}","jcl":"{}","copybook":"{}"}}"#,
+        r#"{{"ok":true,"member":"{member}","hex":"{}","jcl":"{}","copybook":"{}","header":"{}","dsect":"{}"}}"#,
         hex_bytes(&obj.bytes),
         escape_json(&jcl),
-        escape_json(obj.copybook.as_deref().unwrap_or(""))
+        escape_json(obj.copybook.as_deref().unwrap_or("")),
+        escape_json(obj.c_header.as_deref().unwrap_or("")),
+        escape_json(obj.dsect.as_deref().unwrap_or(""))
     ))
 }
 

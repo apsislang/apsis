@@ -310,7 +310,7 @@ Every executable container, instruction encoder, sBPF/eBPF/EVM bytecode compiler
 
 | Category | Targets | Automated Verification Level | Key Capabilities |
 | :--- | :--- | :--- | :--- |
-| **IBM Z (experimental)** | `zos-s390x` | GOFF structure tests and [QEMU smoke checks](examples/zos/smoke.py). Host validation pending | AMODE 31 integer batch steps and COBOL-callable routines, [copybooks and binder JCL](docs/TOUR.md#native-zos-objects) |
+| **IBM Z (experimental)** | `zos-s390x` | GOFF structure tests and [QEMU and Hercules smoke checks](examples/zos/smoke.py). Host validation pending | AMODE 31/64 integer code, COBOL, HLASM and XPLINK64 C interfaces, [headers and binder JCL](docs/TOUR.md#native-zos-objects) |
 | **Native Apple / Mobile** | `macos-arm64`, `ios-arm64`, `android-arm64` | **Native Apple Silicon execution** + Mach-O `PLATFORM_IOS` / ELF64 `EM_AARCH64` tests | Ad-hoc signed Mach-O & zero-libc ELF64, linear-scan regalloc, `MADD`/`FMADD`/`UBFX`/`TST`/`CSEL`, 128-bit NEON 2D & `LDP`/`STP`, `!FS` syscalls, `--emit-header` (C11/Swift/JNI) |
 | **Native Linux / Windows** | `linux-arm64`, `linux-x86_64`, `windows-x86_64`, `windows-arm64`, `linux-riscv64` | **In-repo `x86_64`+SSE2, ARM64 & RV64IMFD emulators** + Linux VM differential tests | Zero-linker ELF64 & Windows PE32+ (`.exe`), SSE2 NaN-safe `ucomisd`, `CMOVcc` diamonds, RV64D `FMADD.D`, `~Arena`, `@layout`, `verify_or` |
 | **Bare-Metal & Kernel eBPF** | `freestanding-arm64`, `freestanding-x86_64`, `freestanding-riscv64`, `ebpf` | **In-repo cycle-stepped ARMv8-A, x86_64, RV64IMFD & eBPF verifiers/emulators** | Zero-OS reset vector (`bl main`), `@isr`, MMIO `@layout`, and Linux Kernel `ET_REL` `.o` (`EM_BPF = 247`, static 512 B stack ceiling & XDP `std.bpf`) |
@@ -328,7 +328,7 @@ For `windows-arm64` and `freestanding-x86_64`, use a parameterless `fn main() ->
 
 ## COBOL migration, z/OS and OS-free RISC-V
 
-[Build a z/OS object in your browser](https://apsislang.org/tour/#zos) or compile [example 88](examples/88_zos_reconcile.apsis) with `apsis build examples/88_zos_reconcile.apsis --target zos-s390x --member APSBATCH --zos-hlq USER.APSIS`. See the [linkage guide](docs/TOUR.md#native-zos-objects) for the batch, callable and read-only COBOL integration examples. This experimental Rust backend has not been validated on z/OS.
+[Build a z/OS object in your browser](https://apsislang.org/tour/#zos) or compile [example 88](examples/88_zos_reconcile.apsis) with `apsis build examples/88_zos_reconcile.apsis --target zos-s390x --member APSBATCH --zos-hlq USER.APSIS`. See the [linkage guide](docs/TOUR.md#native-zos-objects) for the batch and callable interfaces, [LP64 C driver](examples/zos/apsdrv64.c) and [CICS posting example](examples/zos/apspost.cbl) with VSAM and Db2 rollback. This experimental Rust backend has not been validated on z/OS.
 
 Import a [payment copybook](examples/cobol/payment.cpy) as a logical record and translate a [numeric COBOL subprogram](examples/cobol/settle.cbl) to Apsis. `--verify` compares sampled results against an independent decimal evaluator. A scale of two represents CHF in rappen. Decode packed data before calling the generated function.
 

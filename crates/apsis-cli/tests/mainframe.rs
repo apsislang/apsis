@@ -839,3 +839,152 @@ fn zos_rejects_unsupported_programs_and_unsafe_deck_names() {
     }
     assert!(!f.0.join("x.obj").exists());
 }
+
+#[test]
+fn zos_amode64_os_save_area_and_dsect() {
+    let f = Fixture::new("goff-os64");
+    f.put(
+        "pay.apsis",
+        include_str!("../../../examples/86_cobol_settlement.apsis"),
+    );
+    let args = [
+        "build",
+        "pay.apsis",
+        "--target",
+        "zos-s390x",
+        "--amode",
+        "64",
+        "--member",
+        "APSOS64",
+        "--zos-hlq",
+        "USER.APSIS",
+    ];
+    f.cmd(
+        &[&args[..], &["--entry", "settle_chf", "--emit-header"]].concat(),
+        true,
+    );
+    let obj = f.get("pay.obj");
+    assert_eq!(obj[3 * 80 + 60], 4);
+    assert_eq!(obj[3 * 80 + 66], 0);
+    assert_eq!(&obj[344..350], &[0xeb, 0xec, 0xd0, 8, 0, 0x24]);
+    let dsect = String::from_utf8(f.get("pay.obj.dsect")).unwrap();
+    assert!(dsect.contains("APSOS64P3 DS D") && dsect.contains("APSOS64N EQU *-APSOS64A"));
+    assert!(!f.0.join("pay.obj.cpy").exists());
+    f.cmd(&args, true);
+    let jcl = String::from_utf8(f.get("pay.obj.jcl")).unwrap();
+    assert!(jcl.contains("AMODE=64") && !jcl.contains("//RUN"));
+}
+
+#[test]
+fn zos_xplink_leaf_has_consistent_entry_and_le_relocations() {
+    let f = Fixture::new("goff-xplink");
+    f.put(
+        "pay.apsis",
+        include_str!("../../../examples/86_cobol_settlement.apsis"),
+    );
+    let args = [
+        "build",
+        "pay.apsis",
+        "--target",
+        "zos-s390x",
+        "--amode",
+        "64",
+        "--xplink",
+        "--entry",
+        "settle_chf",
+        "--member",
+        "APSXP64",
+        "--emit-header",
+        "--zos-hlq",
+        "USER.APSIS",
+        "--require-proof",
+    ];
+    f.cmd(&args, true);
+    let obj = f.get("pay.obj");
+    let cards: Vec<_> = obj.chunks_exact(80).collect();
+    let word = |c: &[u8], at: usize| u32::from_be_bytes(c[at..at + 4].try_into().unwrap()) as usize;
+    let entry = cards
+        .iter()
+        .find(|c| c[1] == 0 && c[3] == 2 && c[65] == 4)
+        .unwrap();
+    assert_eq!((entry[60], entry[66], word(entry, 16)), (4, 32, 16));
+    let payload = |id: u8| {
+        cards
+            .iter()
+            .filter(|c| c[1] == 16 && c[7] == id)
+            .flat_map(|c| c[24..24 + c[23] as usize].iter().copied())
+            .collect::<Vec<_>>()
+    };
+    let code = payload(2);
+    assert_eq!(code.len(), word(cards[2], 24));
+    assert_eq!(&code[..8], &[0, 0xc3, 0, 0xc5, 0, 0xc5, 0, 0xf1]);
+    let ppa1 = word(&code, 8);
+    assert_eq!(word(&code, 12), 8);
+    assert_eq!(&code[ppa1..ppa1 + 2], &[2, 0xce]);
+    assert_eq!(word(&code, ppa1 + 14), ppa1);
+    let ppa2 = ppa1 + word(&code, ppa1 + 4);
+    assert_eq!(word(&payload(4), 4), ppa2);
+    assert_eq!(word(&code, ppa2 + 4) as i32, -(ppa2 as i32));
+    let rlds: Vec<_> = cards.iter().filter(|c| c[1] == 32).collect();
+    assert_eq!(rlds.len(), 2);
+    for (r, field, offset, width, plus, minus) in
+        [(rlds[0], 2, ppa2 + 4, 4, 6, 5), (rlds[1], 4, 0, 8, 5, 6)]
+    {
+        assert_eq!(r[5], 40);
+        for (at, id, sign) in [(6, plus, 0), (26, minus, 2)] {
+            assert_eq!(
+                (
+                    r[at + 2],
+                    r[at + 4],
+                    word(r, at + 8),
+                    word(r, at + 12),
+                    word(r, at + 16)
+                ),
+                (sign, width, id, field, offset)
+            );
+        }
+    }
+    let jcl = String::from_utf8(f.get("pay.obj.jcl")).unwrap();
+    assert!(
+        jcl.contains(" ENTRY CELQSTRT") && jcl.contains("OBJ(APSDRV64)") && !jcl.contains("//RUN")
+    );
+    let header = String::from_utf8(f.get("pay.obj.h")).unwrap();
+    assert!(
+        header.contains("long long args[3]") && header.contains("int APSXP64(APSXP64_area *area)")
+    );
+    f.cmd(&args, true);
+    assert_eq!(obj, f.get("pay.obj"));
+}
+
+#[test]
+fn zos_invalid_linkage_fails_before_emission() {
+    let f = Fixture::new("goff-bad-abi");
+    f.put("x.apsis", "fn main() -> i64 { return 7 }");
+    for flags in [
+        vec!["--amode", "24"],
+        vec!["--amode"],
+        vec!["--xplink"],
+        vec!["--amode", "31", "--xplink", "--entry", "main"],
+        vec!["--amode", "64", "--xplink"],
+        vec![
+            "--amode", "64", "--xplink", "--entry", "main", "--member", "CELQSTRT",
+        ],
+    ] {
+        f.cmd(
+            &[&["build", "x.apsis", "--target", "zos-s390x"][..], &flags].concat(),
+            false,
+        );
+    }
+    f.cmd(
+        &[
+            "build",
+            "x.apsis",
+            "--target",
+            "linux-arm64",
+            "--amode",
+            "64",
+        ],
+        false,
+    );
+    assert!(!f.0.join("x.obj").exists());
+}

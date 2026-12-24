@@ -852,7 +852,7 @@ pub fn render_agent_context(include_std: bool, project_module: Option<(&str, &Mo
          }\n\
          ```\n\n\
          ## 4. 26 Zero-LLVM Compilation Targets (`apsis build <file> --target <t> -o <out>`)\n\
-         - Experimental z/OS: `zos-s390x` (AMODE 31 GOFF, Rust compiler only, needs the IBM binder)\n\
+         - Experimental z/OS: `zos-s390x` (AMODE 31/64 GOFF, optional XPLINK64 leaf with `--amode 64 --xplink --entry fn`, Rust compiler only, needs the IBM binder)\n\
          - Native/Mobile/Bare-Metal CPU: `macos-arm64`, `ios-arm64`, `linux-arm64`, `android-arm64`, `freestanding-arm64`, `linux-x86_64`, `windows-x86_64`, `windows-arm64`, `freestanding-x86_64`, `linux-riscv64`, `freestanding-riscv64`\n\
          - Verifiable On-Chain & Kernel VMs (float-free `E0433` — use `i64` / `Fixed[32, 16]`): `solana-sbpf` (`.so`, 4 KB frame), `ebpf` (`.o`, 512 B stack), `evm` (`.bin` + `--emit-header` Keccak-256 `.abi.json`), `zkvm-rv64` (PolkaVM/SP1/RISC0), `wasm-contract` (Soroban/CosmWasm)\n\
          - Web/WASI, GPU, Quantum & ZK: `wasm32`, `wasip1`, `ptx`, `metal`, `spirv`, `wgsl`, `qasm3`, `qir`, `r1cs`\n",

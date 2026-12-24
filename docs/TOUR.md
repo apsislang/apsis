@@ -107,7 +107,7 @@ The source translator still excludes persistent subprogram storage, `REDEFINES`,
 
 ### Native z/OS objects
 
-The Rust compiler can generate experimental z/Architecture code for a batch step or a COBOL subroutine. [Build sample files in your browser](https://apsislang.org/tour/#zos) or run these commands from the repository root.
+The Rust compiler can generate experimental z/Architecture code for batch steps and COBOL, assembler or LP64 C callers. [Build sample files in your browser](https://apsislang.org/tour/#zos) or run these commands from the repository root.
 
 ```sh
 mkdir -p target/zos
@@ -119,7 +119,7 @@ apsis build examples/86_cobol_settlement.apsis --target zos-s390x \
   --require-proof --emit-header -o target/zos/APSSETTL.obj
 ```
 
-**What runs where.** The compiler writes fixed 80-byte [GOFF records](https://www.ibm.com/docs/en/zos/3.1.0?topic=facilities-generalized-object-file-format-goff) with a single position-independent code section. The [IBM binder](https://www.ibm.com/docs/en/zos-basic-skills?topic=zos-how-load-module-is-created) must build the program object. The CLI and website do not submit these jobs. Local tests check object records and execute the instructions under Linux user-mode QEMU. IBM binder acceptance, Language Environment interoperability and z/OS execution remain unverified.
+**What runs where.** The compiler writes fixed 80-byte [GOFF records](https://www.ibm.com/docs/en/zos/3.1.0?topic=facilities-generalized-object-file-format-goff) with a single position-independent code section. The [IBM binder](https://www.ibm.com/docs/en/zos-basic-skills?topic=zos-how-load-module-is-created) must build the program object. The CLI and website do not submit these jobs. Local tests check object records and execute the instructions under QEMU and Hercules. IBM binder acceptance, Language Environment interoperability and z/OS execution remain unverified.
 
 **Try it in a test library**
 
@@ -128,7 +128,7 @@ apsis build examples/86_cobol_settlement.apsis --target zos-s390x \
 3. Review the JOB card, storage and library names. The binder template uses `ENTRY` and `NAME` without replacement. Inspect the binder map for the intended entry, AMODE 31 and RMODE ANY. The batch template also runs the new member on a zero binder return code. Its parameterless `main` returns the step code in R15. Example 88 expects 0 for CHF 123.50 after three payments. Results outside 0–4095 give RC 16. Batch code uses writable storage in the section and requires serialized use (REUS).
 4. The callable template binds only. Put the generated copybook in your copy library as `APSSETTL`. Compile [the sample driver](https://github.com/apsislang/apsis/blob/main/examples/zos/driver.cbl) with your 31-bit Enterprise COBOL procedure and include the new load library in its search path. The driver calls by program name, checks the status and expects 37,450 rappen. A missing routine gives driver RC 20.
 
-**Calling convention.** An explicit `--entry` (even `--entry main`) selects the callable form. Pass one writable group BY REFERENCE, with a separate copy for each concurrent invocation. The generated copybook and object must come from the same build. The standard non-XPLINK interface expects R1 to point to a 31-bit parameter list, R13 to address a writable 72-byte save area, R14 to contain the return address and R15 the entry address. The last-parameter marker is masked off. The code preserves the full width of R2–R6 and leaves R7–R13 untouched.
+**AMODE 31 calling convention.** An explicit `--entry` (even `--entry main`) selects the callable form. Pass one writable group BY REFERENCE, with a separate copy for each concurrent invocation. The generated copybook and object must come from the same build. The standard non-XPLINK interface expects R1 to point to a 31-bit parameter list, R13 to address a writable 72-byte save area, R14 to contain the return address and R15 the entry address. The last-parameter marker is masked off. The code preserves the full width of R2–R6 and leaves R7–R13 untouched.
 
 | Byte offset | Big-endian field |
 | --- | --- |
@@ -143,7 +143,59 @@ RC 12 signals a null parameter list, null area, wrong declared length or wrong v
 
 Use your installation's CICS translator and Db2 SQL processor, compile with RENT and NODYNAM, and [statically bind](https://www.ibm.com/docs/en/cics-ts/6.x?topic=programs-rules-calling-subprograms) the APSSETTL object into the CICS program with your normal interface modules. Use the CICS program's entry point. The standalone binder job above is for a separate dynamic caller. The program needs an installed file, Db2 package and plan, read access and a CICS program definition. Invoke it via LINK with exactly the 35-byte [COMMAREA](https://github.com/apsislang/apsis/blob/main/examples/zos/apsquote.cpy). A different length returns without touching the caller's storage. Check AQ-STATUS before using AQ-CLOSING. Status 0 means success, 4 a mismatch, 8 a file error, 12 invalid data or picture overflow, 16 a SQL error and 20 a routine error.
 
-**Scope and local tests.** The target accepts integer and boolean operations, branches, loops and nonrecursive internal calls, with a 512 KiB workspace limit. Public inputs and results must be `i64`. It does not supply floating point, general I/O, native subsystem drivers, XPLINK, AMODE 64 or a Language Environment runtime. The COBOL adapter owns host services. The local job runner below is separate. `--require-proof` covers source obligations. Neither `run --target all` nor `--prove-codegen` validates this backend.
+#### AMODE 64 and XPLINK
+
+Both 64-bit interfaces pass the same area layout as the 31-bit example, with 64-bit pointers. An area must belong to one invocation. Never pass an AMODE 31 copybook address directly across addressing modes.
+
+```sh
+apsis build examples/86_cobol_settlement.apsis --target zos-s390x \
+  --amode 64 --entry settle_chf --member APSOS64 --emit-header \
+  --require-proof --zos-hlq USER.APSIS -o target/zos/APSOS64.obj
+
+apsis build examples/86_cobol_settlement.apsis --target zos-s390x \
+  --amode 64 --xplink --entry settle_chf --member APSXP64 \
+  --emit-header --require-proof --zos-hlq USER.APSIS -o target/zos/APSXP64.obj
+```
+
+| Interface | On entry | On return |
+| --- | --- | --- |
+| 64-bit OS linkage | R1 points to a single untagged doubleword area address. R13 points to a doubleword-aligned [144-byte F4SA save area](https://www.ibm.com/docs/en/SSLTBW_3.2.0/pdf/ieaa600_v3r2.pdf#page=42). | R15 holds the status. Return through R14. |
+| XPLINK64 | R1 directly addresses the group. R4 remains the biased stack pointer. The caller supplies the XPLINK environment and return point. | R3 holds the status. Resume at R7 + 2. |
+
+**Assembler caller.** Use the generated `.obj.dsect` as a layout, allocate the indicated length, set the length and version 1 and fill the arguments. Pass the address list to a caller already in AMODE 64. Without `--entry` an OS-linkage member uses internal storage and returns a bounded step code, as in the AMODE 31 batch case. The 64-bit job only binds the member. It does not generate a mode switch, a JES launch step or an LE startup routine.
+
+**LP64 C caller.** Copy the generated `.obj.h` as `APSXP64.h` for [APSDRV64](https://github.com/apsislang/apsis/blob/main/examples/zos/apsdrv64.c). Compile that caller in LP64 XPLINK mode into `USER.APSIS.OBJ(APSDRV64)`. Transfer the Apsis object to `USER.APSIS.OBJ(APSXP64)`. Review the generated JCL, particularly the installed Language Environment libraries. The [64-bit binder job](https://publibz.boulder.ibm.com/epubs/pdf/ceeam160.pdf#page=57) uses `CELQSTRT` and creates `APSDRV64`. A successful run returns 0 after checking the balance and an invalid version. This is a fixed single-pointer, integer-status leaf interface with entry and prolog metadata. It does not implement arbitrary C signatures, variadic calls, callbacks, exception handling, DLL exports or 31-bit XPLINK.
+
+#### Posting through CICS, VSAM and Db2
+
+[APSPOST](https://github.com/apsislang/apsis/blob/main/examples/zos/apspost.cbl) is a writable AMODE 31 Enterprise COBOL example. It calls the same Apsis `APSSETTL` object as APSQUOTE. It locks the VSAM account with READ UPDATE, validates the calculation, inserts a unique request ID into Db2, updates the matching opening balance and rewrites the VSAM record. CICS coordinates the [unit of work](https://www.ibm.com/docs/en/db2-for-zos/12.0.0?topic=recovery-unit-work-in-cics). A failed operation requests rollback. A failed rollback triggers an abend. A repeated request can be rejected without returning the original result.
+
+**Use an isolated test region with synthetic records.** APSPOST issues a [CICS syncpoint](https://www.ibm.com/docs/en/cics-ts/6.x?topic=summary-syncpoint) for the entire task. Give it a dedicated local caller with no other pending work. Do not call it from an existing business transaction. No authorization model, production recovery procedure or audit controls are provided.
+
+1. In a separate schema, review [the sample tables and indexes](https://github.com/apsislang/apsis/blob/main/examples/zos/accounts.sql) and adjust the SQL qualifiers consistently. The two unique indexes are required. Seed account 00042 with 50,000 rappen.
+2. Compile [APSSEED](https://github.com/apsislang/apsis/blob/main/examples/zos/apsseed.cbl). Adapt [seed.jcl](https://github.com/apsislang/apsis/blob/main/examples/zos/seed.jcl) to create a fresh KSDS. The loader opens OUTPUT. Never point it at existing data or restart at SEED. Install the file as a **recoverable**, update-enabled APSACCT under CICS. Configure the CICS Db2 connection and recovery resources before testing.
+3. Translate, precompile, compile and statically bind APSPOST as described for APSQUOTE. Bind its Db2 package and grant the test identity access to the test resources. The program requires the generated APSSETTL copybook and [APSPOST copybook](https://github.com/apsislang/apsis/blob/main/examples/zos/apspost.cpy).
+4. Invoke by local CICS LINK with exactly 51 bytes. Use a fresh 16-digit nonzero request ID, account 00042, debit 12500 and fee 50. A wrong length returns without touching the group. Initialize the status to a failure sentinel. On success check for 37450 in the returned group, the VSAM file and the Db2 mirror, with exactly one posting. Repeat the request and verify neither store changed. Test stale balances and forced write failures on the host.
+
+| AP-STATUS | Meaning |
+| --- | --- |
+| 0 | Syncpoint returned normally. Check host recovery logs for in-doubt work. |
+| 4 / 8 / 12 | Missing or stale mirror, file error, or invalid input or record |
+| 16 / 20 | SQL failure or unexpected settlement result |
+| 24 / 28 | Duplicate posting key or insufficient balance |
+| 32 | CICS reported rollback at syncpoint |
+
+On any uncertain outcome, reconcile the original request ID with both stores before retrying. These are sample native host programs. They do not turn the local job interpreter into a transaction server.
+
+#### Choosing a z/OS test environment
+
+| Goal | Environment |
+| --- | --- |
+| Test the instructions locally | [QEMU](https://www.qemu.org/docs/master/system/target-s390x.html) user mode runs a small s390x Linux harness. [Hercules](https://github.com/SDL-Hercules-390/hyperion) can run the two bare-metal 64-bit checks without an OS image. The harness was exercised with Debian Hercules 3.13. |
+| Bind and run with IBM software | Use an authorized z/OS test LPAR or [IBM Test Accelerator for Z](https://www.ibm.com/docs/en/wazi-aas/1.1.0?topic=release-notes) On-Demand Environments on Linux x86-64 or s390x. IBM identifies it as the successor to Wazi as a Service. [IBM ZD&T](https://www.ibm.com/docs/en/zdt/14.0.x?topic=overview) also supports x86 Linux development labs. Check image, middleware and license availability with the installation. |
+| Work from an Arm Mac | Run local checks in a Linux container and use a remote IBM environment for host tests. [VirtualBox](https://docs.oracle.com/en/virtualization/virtualbox/7.2/user/Introduction.html) alone does not emulate IBM Z. |
+
+**Scope and local tests.** The target accepts integer and boolean operations, branches, loops and nonrecursive internal calls, with a 512 KiB workspace limit. Public inputs and results must be `i64`. It does not supply floating point, general I/O, in-process subsystem drivers or a Language Environment runtime. The COBOL adapter owns host services. The local job runner below is separate. `--require-proof` covers source obligations. Neither `run --target all` nor `--prove-codegen` validates this backend.
 
 After the builds above, use Python 3, GNU SystemZ binutils and user-mode QEMU for the instruction checks. The second command uses GnuCOBOL with simulated responses in place of CICS, SQL and the external routine. It checks adapter decisions only.
 
@@ -152,11 +204,26 @@ python3 examples/zos/smoke.py target/zos
 python3 examples/zos/quote_test.py target/zos/APSSETTL.obj.cpy
 ```
 
-For all 19 instruction checks, generate the additional cases in a fresh directory. If you use a separate Linux test machine, transfer the directory in binary mode and run the second command there with the same test script.
+For the full set of 35 QEMU checks, generate the additional cases in a fresh directory. If you use a separate Linux test machine, transfer the directory in binary mode and run the second command there with the same test script.
 
 ```sh
 python3 examples/zos/smoke.py target/zos-suite --build-only apsis
 python3 examples/zos/smoke.py target/zos-suite
+```
+
+Run the optional tests below with Hercules, GnuCOBOL and Python 3 with SQLite. The posting harness uses the adapter’s SQL statements locally with simulated CICS and settlement responses. This checks control flow and failure handling without submitting a job.
+
+```sh
+python3 examples/zos/smoke.py target/zos-suite --hercules
+python3 examples/zos/post_test.py target/zos-suite/APSSETTL.obj.cpy
+```
+
+For an independent ABI check, compile the supplied caller with Clang 22's SystemZ target as shown. Run the final command on Linux with the QEMU tools. The harness supplies a one-entry function descriptor table for this specific caller. It exercises two real calls above 4 GiB without performing the IBM bind or LE startup. Clang is only used for this optional reference caller.
+
+```sh
+cp target/zos-suite/APSXP64.obj.h target/zos-suite/APSXP64.h
+clang -target s390x-ibm-zos -O2 -I target/zos-suite -c examples/zos/apsdrv64.c -o target/zos-suite/APSDRV64.obj
+python3 examples/zos/smoke.py target/zos-suite --c-driver target/zos-suite/APSDRV64.obj
 ```
 
 ### Mainframe jobs
