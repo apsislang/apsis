@@ -34,3 +34,20 @@ fn spread3_i32(a: i64 in -2147483648..=2147483647, b: i64 in -2147483648..=21474
     if c > hi { return c - lo }
     return hi - lo
 }
+
+/// Mean of the middle two of four signed 32-bit samples, truncated toward zero.
+@verified
+fn median4_i32(
+    a: i64 in -2147483648..=2147483647, b: i64 in -2147483648..=2147483647,
+    c: i64 in -2147483648..=2147483647, d: i64 in -2147483648..=2147483647,
+) -> i64
+    ensures |m| m >= -2147483648 && m <= 2147483647
+{
+    lo1 := if a < b { a } else { b }
+    hi1 := if a > b { a } else { b }
+    lo2 := if c < d { c } else { d }
+    hi2 := if c > d { c } else { d }
+    inner_a := if lo1 > lo2 { lo1 } else { lo2 }
+    inner_b := if hi1 < hi2 { hi1 } else { hi2 }
+    return (inner_a + inner_b) / 2
+}

@@ -117,7 +117,7 @@ fn sorted4_max(a: Array[i64, 4]) -> i64
 
 ---
 
-## 7. Standard Library Modules (50 Modules)
+## 7. Standard Library (50 Modules, 420 Functions)
 
 Importable with `import std.<module>` (with optional Austral capability firewalls `allow !Pure`):
 `std.units`, `std.space`, `std.math`, `std.bits`, `std.core`, `std.stats`, `std.interval`, `std.vec`, `std.ascii`, `std.hex`, `std.utf8`, `std.csv`, `std.decimal`, `std.text` (6.5 GB/s 64-bit SWAR scanners), `std.arena` (proved generational handles), `std.simd`, `std.nn`, `std.optim`, `std.quantum`, `std.crypto`, `std.bytes`, `std.calendar`, `std.time`, `std.io`, `std.sync`, `std.os`, `std.net`, `std.db` (zero-GC MVCC & O(1) live queries), `std.arrow`, `std.dsp`, `std.world`, `std.control`, `std.ui`, `std.chem`, `std.fin`, `std.bio`, `std.dist`, `std.orbit`, `std.safety`, `std.bpf`, `std.chain`, `std.tx`, `std.enterprise`, `std.aviation`, `std.launch`, `std.recovery`, `std.ev`, `std.robotics`, `std.rail`, `std.medical`.
@@ -162,6 +162,73 @@ fn main() -> i64 {
 The clock wraps from 4,294,967,295 to zero. The sample is five ticks old and decodes to −2. [Example 79](../examples/79_selective_imports_and_telemetry.apsis) also checks half-turn ties and UTF-8 continuation counts.
 
 For a small buffer of readings, `vec_sort` performs stable insertion sort in place. On ascending data, `vec_lower_bound` and `vec_upper_bound` give the start and exclusive end of a run of equal values. `vec_binary_search` returns the first match or −1. See [Example 54](../examples/54_fs_vec_and_neon_simd.apsis).
+
+### Following a wrapping encoder
+
+[Example 81](../examples/81_encoder_packet.apsis) reads three redundant encoder values from a simulated packet. [Try it in the playground](https://apsislang.org/playground/#encoder).
+
+1. Use `ccsds_seq_count` to discard the two flag bits. The next sequence count after 16383 is zero.
+2. Decode big-endian byte pairs with `read_be16`. The three readings are 1, 99 and 1. The whole-value majority from `tmr_vote_or` is 1.
+3. Call `encoder_delta16(65534, 1)`. Moving forward three ticks crosses zero. A half-turn tie always returns −32768.
+
+Change the last reading to 2. The three readings now disagree, so the example returns −32769, outside the range of any valid delta.
+
+### New functions by module
+
+Each of the 50 modules now has at least one additional function. Search the [API reference](https://apsislang.org/docs/) for a signature or run `apsis context --search encoder_delta16` locally. To import a single function, write `import std.robotics.{encoder_delta16}`.
+
+| Module | Additions |
+| --- | --- |
+| `std.arena` | `arena_alloc_end` |
+| `std.arrow` | `arrow_clear_valid`, `arrow_word_index` |
+| `std.ascii` | `ascii_is_control`, `ascii_is_hex_digit`, `ascii_eq_ignore_case` |
+| `std.aviation` | `arinc653_window_active` |
+| `std.bio` | `packed_dna_bytes` |
+| `std.bits` | `low_mask_u32`, `extract_u32`, `rotl32`, `rotr32` |
+| `std.bpf` | `packet_range_ok` |
+| `std.bytes` | `read_be_i16`, `read_le_i16` |
+| `std.calendar` | `days_until_month_end` |
+| `std.chain` | `lamports_spendable` |
+| `std.chem` | `mass_grams`, `amount_moles` |
+| `std.control` | `integral_clamped` |
+| `std.core` | `abs_diff_i32`, `saturate_i32` |
+| `std.crypto` | `pkcs7_padding_len` |
+| `std.csv` | `csv_encoded_len` |
+| `std.db` | `wal_header_kind`, `wal_record_bytes` |
+| `std.decimal` | `decimal_u32_len` |
+| `std.dist` | `raft_votes_needed` |
+| `std.dsp` | `dc_block_step`, `moving_average4` |
+| `std.enterprise` | `invoice_share` |
+| `std.ev` | `charge_limit_w` |
+| `std.fin` | `realized_pnl` |
+| `std.hex` | `hex_encoded_len`, `hex_decoded_len` |
+| `std.interval` | `gap_ticks`, `interval_covers` |
+| `std.io` | `varint_first_byte`, `varint_payload`, `varint_has_more` |
+| `std.launch` | `payload_margin_kg` |
+| `std.math` | `floor_div_i64`, `rem_euclid_i64` |
+| `std.medical` | `missing_samples` |
+| `std.net` | `ipv4_header_bytes`, `ipv4_payload_bytes` |
+| `std.nn` | `relu6_f64`, `hard_sigmoid_f64`, `hard_swish_f64` |
+| `std.optim` | `linear_decay_lr`, `ema_weight` |
+| `std.orbit` | `ccsds_apid`, `ccsds_seq_count`, `ccsds_next_seq` |
+| `std.os` | `ring_free`, `ring_prev` |
+| `std.quantum` | `qubit_norm_sq`, `pauli_x_expect`, `pauli_y_expect` |
+| `std.rail` | `arrival_delay_s` |
+| `std.recovery` | `booster_next_slot_min` |
+| `std.robotics` | `encoder_delta16` |
+| `std.safety` | `tmr_has_majority`, `tmr_vote_or` |
+| `std.simd` | `vec4_add`, `vec4_sub`, `vec4_mul`, `vec4_dot` |
+| `std.space` | `distance_sq3`, `point_in_sphere` |
+| `std.stats` | `median4_i32` |
+| `std.sync` | `barrier_remaining` |
+| `std.text` | `json_is_space`, `json_escape_width` |
+| `std.time` | `us_to_ms_ceil` |
+| `std.tx` | `tx_savepoint_valid` |
+| `std.ui` | `rgba_with_alpha`, `ui_center_offset` |
+| `std.units` | `s_to_ms`, `m_to_km`, `kmh_to_mps`, `mps_to_kmh`, `wh_to_j`, `j_to_wh` |
+| `std.utf8` | `utf8_is_scalar`, `utf8_is_boundary` |
+| `std.vec` | `vec_count`, `vec_find_last`, `vec_equal` |
+| `std.world` | `aabb_overlap_2d` |
 
 ---
 

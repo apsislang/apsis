@@ -54,3 +54,15 @@ fn heading_after_mdeg(current: i64 in 0..=359999, turn: i64 in -360000..=360000)
     if raw >= 360000 { return raw - 360000 }
     return raw
 }
+
+/// Shortest signed change of a wrapping 16-bit encoder. A half turn maps to -32768.
+@verified
+fn encoder_delta16(previous: i64 in 0..=65535, current: i64 in 0..=65535) -> i64
+    ensures |d| d >= -32768 && d <= 32767
+    ensures |d| d == current - previous || d == current - previous + 65536 || d == current - previous - 65536
+{
+    delta := current - previous
+    if delta > 32767 { return delta - 65536 }
+    if delta < -32768 { return delta + 65536 }
+    return delta
+}

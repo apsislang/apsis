@@ -48,3 +48,15 @@ fn csv_needs_quote(b: i64 in 0..=255) -> bool
 {
     return b == 34 || b == 44 || b == 10 || b == 13
 }
+
+/// Encoded field length without a delimiter. Count embedded quotes separately.
+/// Set quote_field for commas, line breaks or forced quoting. Invalid counts return -1.
+@verified
+fn csv_encoded_len(bytes: i64 in 0..=4294967295, quotes: i64 in 0..=4294967295, quote_field: bool) -> i64
+    ensures |n| (n == -1) == (quotes > bytes)
+    ensures |n| n == -1 || n == (if quote_field || quotes > 0 { bytes + quotes + 2 } else { bytes })
+{
+    if quotes > bytes { return -1 }
+    if quote_field || quotes > 0 { return bytes + quotes + 2 }
+    return bytes
+}

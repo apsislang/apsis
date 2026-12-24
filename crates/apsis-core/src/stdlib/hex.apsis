@@ -52,3 +52,21 @@ fn hex_low_digit(b: i64 in 0..=255, upper: bool) -> i64
 {
     return hex_digit(b % 16, upper)
 }
+
+/// Number of hex digits needed for a byte buffer without separators or a prefix.
+@verified
+fn hex_encoded_len(bytes: i64 in 0..=4611686018427387903) -> i64
+    ensures |n| n >= 0 && n == bytes * 2
+{
+    return bytes * 2
+}
+
+/// Decoded byte count for contiguous hex digits, or -1 for an incomplete pair.
+@verified
+fn hex_decoded_len(digits: i64 in 0..=9223372036854775807) -> i64
+    ensures |n| n >= -1
+    ensures |n| n == (if digits % 2 == 0 { digits / 2 } else { -1 })
+{
+    if digits % 2 == 0 { return digits / 2 }
+    return -1
+}

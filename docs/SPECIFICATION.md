@@ -278,7 +278,7 @@ Apsis is explicitly designed so that its entire compiler (`apsisc`), multi-level
 
 ## 13. Stage-0 Implementation Status & Extensions
 
-Stage-0 through Stage-3 of this specification are **feature-complete** in the pure-Rust seed toolchain (`apsis-core`, `apsis-ir`, `apsis-codegen`, `apsis-wasm`, `apsis-rt`, `apsis-cli`) and pure-Apsis self-hosted toolchain (`selfhost/*.apsis`) across **80 golden examples**, **50 embedded `std.*` modules**, **10 safety & enterprise certification profiles**, **25 codegen targets**, and **260+ automated tests** (see [THREAT_MODEL.md](THREAT_MODEL.md) for the formal verification scope and Dual-Kernel Trusted Computing Base):
+Stage-0 through Stage-3 of this specification are **feature-complete** in the pure-Rust seed toolchain (`apsis-core`, `apsis-ir`, `apsis-codegen`, `apsis-wasm`, `apsis-rt`, `apsis-cli`) and pure-Apsis self-hosted toolchain (`selfhost/*.apsis`) across **81 golden examples**, **50 embedded `std.*` modules**, **10 safety & enterprise certification profiles**, **25 codegen targets**, and **260+ automated tests** (see [THREAT_MODEL.md](THREAT_MODEL.md) for the formal verification scope and Dual-Kernel Trusted Computing Base):
 
 | Spec Section | Status | Notes |
 | :--- | :---: | :--- |

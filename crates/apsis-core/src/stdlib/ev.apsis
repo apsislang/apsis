@@ -30,3 +30,18 @@ fn unrecovered_energy_j(request: i64 in 0..=1000000000000, recovered: i64 in 0..
 {
     return request - recovered
 }
+
+/// Bottleneck power in watts for a charging simulation using three supplied limits.
+@verified
+fn charge_limit_w(
+    supply: i64 in 0..=2147483647,
+    charger: i64 in 0..=2147483647,
+    pack: i64 in 0..=2147483647,
+) -> i64
+    ensures |w| w >= 0 && w <= supply && w <= charger && w <= pack
+    ensures |w| w == supply || w == charger || w == pack
+{
+    if supply <= charger && supply <= pack { return supply }
+    if charger <= pack { return charger }
+    return pack
+}

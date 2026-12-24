@@ -117,3 +117,21 @@ fn sign_extend32(word: i64 in 0..=4294967295) -> i64
     if word < 2147483648 { return word }
     return word - 4294967296
 }
+
+/// Decode a signed two's-complement 16-bit big-endian field.
+@verified
+fn read_be_i16(first: i64 in 0..=255, second: i64 in 0..=255) -> i64
+    ensures |v| v >= -32768 && v <= 32767
+    ensures |v| v == sign_extend16(read_be16(first, second))
+{
+    return sign_extend16(read_be16(first, second))
+}
+
+/// Decode a signed two's-complement 16-bit little-endian field.
+@verified
+fn read_le_i16(first: i64 in 0..=255, second: i64 in 0..=255) -> i64
+    ensures |v| v >= -32768 && v <= 32767
+    ensures |v| v == sign_extend16(read_le16(first, second))
+{
+    return sign_extend16(read_le16(first, second))
+}

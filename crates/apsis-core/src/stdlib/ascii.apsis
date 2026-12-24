@@ -83,3 +83,27 @@ fn ascii_is_ident_continue(b: i64 in 0..=255) -> bool
 {
     return ascii_is_alnum(b) || b == 95
 }
+
+/// Recognize ASCII control codes, including DEL.
+@verified
+fn ascii_is_control(b: i64 in 0..=255) -> bool
+    ensures |ok| ok == (b < 32 || b == 127)
+{
+    return b < 32 || b == 127
+}
+
+/// Recognize ASCII hex digits in either case.
+@verified
+fn ascii_is_hex_digit(b: i64 in 0..=255) -> bool
+    ensures |ok| ok == ((b >= 48 && b <= 57) || (b >= 65 && b <= 70) || (b >= 97 && b <= 102))
+{
+    return (b >= 48 && b <= 57) || (b >= 65 && b <= 70) || (b >= 97 && b <= 102)
+}
+
+/// Compare two bytes ignoring ASCII letter case. Other bytes compare exactly.
+@verified
+fn ascii_eq_ignore_case(a: i64 in 0..=255, b: i64 in 0..=255) -> bool
+    ensures |ok| ok == (ascii_lower(a) == ascii_lower(b))
+{
+    return ascii_lower(a) == ascii_lower(b)
+}

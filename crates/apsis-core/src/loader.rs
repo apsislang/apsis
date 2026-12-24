@@ -14,33 +14,33 @@ use crate::parse_source;
 
 /// Canonical registry of all embedded `std.*` modules: `(path, category, description)`.
 pub const STD_MODULES: &[(&str, &str, &str)] = &[
-    ("std.core", "Core & Numerics", "Freestanding integer utilities: min, max, abs, sign, clamp, div_ceil, power-of-2 math."),
-    ("std.math", "Core & Numerics", "Pure scalar math primitives: abs, clamp, lerp, square, cube, polynomial helpers."),
-    ("std.bits", "Core & Numerics", "Bit manipulation, masks, rotations, byte-swap, and hardware bitfield helpers."),
-    ("std.stats", "Core & Numerics", "Median, mean and peak-to-peak spread for three integer readings."),
-    ("std.interval", "Core & Numerics", "Half-open interval membership, overlap and intersection length in ticks."),
-    ("std.simd", "Core & Numerics", "Zero-heap 4-lane scalarized Vec4<f64> vector algebra (splat, scale, FMA, sum, norm)."),
+    ("std.core", "Core & Numerics", "Integer min, max, sign, absolute difference, saturation, ceiling division and powers of two."),
+    ("std.math", "Core & Numerics", "Scalar math, interpolation, signed floor division, Euclidean remainder and greatest common divisor."),
+    ("std.bits", "Core & Numerics", "Bit tests, population counts, masks, 32-bit rotations, field extraction and alignment."),
+    ("std.stats", "Core & Numerics", "Three- and four-sample medians, mean and peak-to-peak spread for integer readings."),
+    ("std.interval", "Core & Numerics", "Half-open interval membership, coverage, overlap, intersection length and gap in ticks."),
+    ("std.simd", "Core & Numerics", "Four-lane Vec4 arithmetic, scaling, fused multiply-add, dot product, sum and squared norm."),
     ("std.units", "Physics & Geometry", "SI dimensional units (m, s, kg, N, J, W, Hz, K, rad, ...) and unit conversion helpers."),
     ("std.space", "Physics & Geometry", "3D coordinate spaces (World, Body, Camera, Lidar, Imu), dot/cross products, angle conversions."),
     ("std.orbit", "Aerospace & Safety", "Orbital mechanics (vis-viva, Hohmann transfer, B-dot detumbling, eclipse power) & CCSDS/CRC-16."),
     ("std.safety", "Aerospace & Safety", "Radiation-hardened TMR voting, Hamming(7,4) ECC, Modbus CRC-16, and watchdog timers."),
-    ("std.control", "Aerospace & Safety", "Real-time control loops: PID controller, slew-rate limiter, deadband, and hysteresis."),
+    ("std.control", "Aerospace & Safety", "PID control, integral clamping, slew-rate limiting, deadband and hysteresis."),
     ("std.aviation", "Aerospace & Safety", "DO-178C DAL-A avionics (Boeing AIMS / Airbus FBW / ARINC 653) and DO-278A AL-1 Air Traffic Control (FAA ERAM / Eurocontrol / TCAS)."),
     ("std.launch", "Aerospace & Safety", "ESA/NASA/ULA rocket & spacecraft GN&C (ECSS Cat-B / NASA Class-A, Ariane-5-proof conversions, Canadarm2) & ISO 26262 ASIL-D RSS."),
     ("std.recovery", "Aerospace & Safety", "SpaceX-inspired reusable booster simulation with inspection cycles and depot turnaround."),
     ("std.ev", "Aerospace & Safety", "Tesla-inspired EV simulation with battery headroom and regenerative braking energy budgets."),
-    ("std.robotics", "Aerospace & Safety", "Robot joint travel and slew limits, differential-drive wheel mixing and circular headings."),
+    ("std.robotics", "Aerospace & Safety", "Joint travel, slew limits, differential-drive mixing, headings and wrapping encoder counts."),
     ("std.rail", "Aerospace & Safety", "CENELEC EN 50128 SIL-4 railway interlocking (TGV/SNCF/Siemens/Alstom) and ERTMS/ETCS & London Underground ATO braking curves."),
     ("std.medical", "Aerospace & Safety", "IEC 62304 Class C life-critical medical devices: Therac-25-proof radiation beam interlocks, pacemaker timing, and bolus-capped infusion."),
     ("std.os", "Systems & Bare Metal", "OS kernel primitives: 4K page alignment, lock-free SPSC ring-buffer math, EDF RTOS scheduler."),
     ("std.arena", "Systems & Bare Metal", "Deterministic region sizing, 8-byte alignment, capacity checks, and Blood/Vale-surpassing generational slot handles."),
-    ("std.vec", "Systems & Bare Metal", "Linear ~Arena buffers with reductions, in-place sorting, binary search and insertion bounds."),
+    ("std.vec", "Systems & Bare Metal", "Linear ~Arena buffers with equality, counting, reductions, sorting, search and insertion bounds."),
     ("std.sync", "Systems & Bare Metal", "Freestanding synchronization: seqlock consistency, exponential backoff, and barrier checks."),
     ("std.bytes", "Systems & Bare Metal", "Big- and little-endian 16/24/32-bit wire decoding, sign extension and byte extraction."),
-    ("std.calendar", "Systems & Bare Metal", "Gregorian date validation, leap years and month lengths."),
+    ("std.calendar", "Systems & Bare Metal", "Gregorian date validation, leap years, month lengths and days remaining in a month."),
     ("std.time", "Systems & Bare Metal", "Monotonic ticks, saturating deadlines, sample freshness and wrapping 32-bit clocks."),
-    ("std.io", "Systems & Bare Metal", "Wire-format framing: ZigZag encoding, LEB128 varint lengths, and RFC 1071 16-bit checksums."),
-    ("std.net", "Systems & Bare Metal", "Networking primitives: IPv4 CIDR subnetting, TCP flag masks, and hton16/hton32 byte-order."),
+    ("std.io", "Systems & Bare Metal", "ZigZag encoding, base-128 varint lengths and bytes, and RFC 1071 checksums."),
+    ("std.net", "Systems & Bare Metal", "IPv4 addresses, subnets, header and payload sizes, TCP flags, ephemeral ports and byte order."),
     ("std.dsp", "Systems & Bare Metal", "Real-time digital signal processing: EMA, 3-tap FIR, biquad IIR, RMS, and zero-crossing."),
     ("std.bpf", "Systems & Bare Metal", "Linux kernel eBPF & XDP packet filtering: XDP action verdicts, @layout flow headers, token-bucket rate limiters, and RFC 1071 checksum folding."),
     ("std.tx", "Data & Distributed", "JADE-inspired deterministic transaction helpers paired with linear ~Tx handles."),
@@ -50,11 +50,11 @@ pub const STD_MODULES: &[(&str, &str, &str)] = &[
     ("std.utf8", "Data & Distributed", "Streaming UTF-8 validation, continuation counts, lead bytes and Unicode scalar widths."),
     ("std.csv", "Data & Distributed", "Streaming CSV record and field boundaries, doubled quotes and LF or CRLF endings."),
     ("std.decimal", "Data & Distributed", "Checked unsigned decimal parsing, two-digit ASCII fields and integer formatting."),
-    ("std.text", "Data & Distributed", "64-bit SWAR parallel byte-lane scanning (Mycroft zero-byte mask, newline/quote/delimiter counts) & zero-copy NDJSON field parsing."),
+    ("std.text", "Data & Distributed", "SWAR byte scanning, NDJSON processing, JSON whitespace and escaped string sizing."),
     ("std.arrow", "Data & Distributed", "Columnar memory layout: 64-byte SIMD alignment, validity bitmaps, and slice lengths."),
     ("std.dist", "Data & Distributed", "Distributed consensus & replication: Raft quorum/term checks and CRDT merge primitives."),
     ("std.nn", "AI & Scientific", "Neural network activations, loss primitives, and sub-byte i4/i2 quantization & dequantization."),
-    ("std.optim", "AI & Scientific", "Stateless ML optimizers: SGD, Momentum, AdamW, gradient clipping, and warmup schedules."),
+    ("std.optim", "AI & Scientific", "SGD, momentum, AdamW, gradient clipping, weight averaging and learning rate schedules."),
     ("std.world", "AI & Scientific", "Physics world-model primitives: spring-damper, contact impulse, Coulomb friction, Verlet, AABB."),
     ("std.quantum", "AI & Scientific", "Quantum circuit helpers, Bloch/phase utilities, and state-vector observables."),
     ("std.crypto", "Security & Domains", "Constant-time primitives (ct_select, ct_eq_mask), NIST FIPS 203 ML-KEM NTT, and ~SecretBuf."),
@@ -111,6 +111,24 @@ pub fn builtin_std_module(path: &[String]) -> Option<&'static str> {
             fn kelvin_to_celsius(k: f64) -> f64 {
                 return k - KELVIN_OFFSET
             }
+
+            /// Convert seconds to milliseconds.
+            fn s_to_ms(seconds: f64) -> f64 { return seconds * 1000.0 }
+
+            /// Convert meters to kilometers.
+            fn m_to_km(meters: f64) -> f64 { return meters / 1000.0 }
+
+            /// Convert kilometers per hour to meters per second.
+            fn kmh_to_mps(kmh: f64) -> f64 { return kmh / 3.6 }
+
+            /// Convert meters per second to kilometers per hour.
+            fn mps_to_kmh(mps: f64) -> f64 { return mps * 3.6 }
+
+            /// Convert watt-hours to joules.
+            fn wh_to_j(wh: f64) -> f64 { return wh * 3600.0 }
+
+            /// Convert joules to watt-hours.
+            fn j_to_wh(joules: f64) -> f64 { return joules / 3600.0 }
             "#,
         ),
         "std.tx" => Some(
@@ -133,6 +151,14 @@ pub fn builtin_std_module(path: &[String]) -> Option<&'static str> {
                     return base + delta
                 }
                 return base
+            }
+
+            /// A savepoint can be restored only within its original transaction and retained log prefix.
+            @verified
+            fn tx_savepoint_valid(tx_id: i64, saved_id: i64, mark: i64, log_len: i64) -> bool
+                ensures |ok| ok == (tx_id == saved_id && mark >= 0 && mark <= log_len)
+            {
+                return tx_id == saved_id && mark >= 0 && mark <= log_len
             }
             "#,
         ),
@@ -170,6 +196,26 @@ pub fn builtin_std_module(path: &[String]) -> Option<&'static str> {
             /// Returns the squared Euclidean norm `x^2 + y^2 + z^2 + w^2` of `a`.
             fn vec4_norm_sq(a: Vec4) -> f64 {
                 return a.x * a.x + a.y * a.y + a.z * a.z + a.w * a.w
+            }
+
+            /// Add corresponding lanes of two four-element vectors.
+            fn vec4_add(a: Vec4, b: Vec4) -> Vec4 {
+                return Vec4 { x: a.x + b.x, y: a.y + b.y, z: a.z + b.z, w: a.w + b.w }
+            }
+
+            /// Subtract corresponding lanes.
+            fn vec4_sub(a: Vec4, b: Vec4) -> Vec4 {
+                return Vec4 { x: a.x - b.x, y: a.y - b.y, z: a.z - b.z, w: a.w - b.w }
+            }
+
+            /// Multiply corresponding lanes without reducing the result.
+            fn vec4_mul(a: Vec4, b: Vec4) -> Vec4 {
+                return Vec4 { x: a.x * b.x, y: a.y * b.y, z: a.z * b.z, w: a.w * b.w }
+            }
+
+            /// Four-lane dot product.
+            fn vec4_dot(a: Vec4, b: Vec4) -> f64 {
+                return a.x * b.x + a.y * b.y + a.z * b.z + a.w * b.w
             }
             "#,
         ),
@@ -213,6 +259,17 @@ pub fn builtin_std_module(path: &[String]) -> Option<&'static str> {
             fn lerp_f64(a: f64, b: f64, t: f64) -> f64 {
                 return a + (b - a) * t
             }
+
+            /// Squared Euclidean distance between two points in the same frame.
+            fn distance_sq3(ax: f64, ay: f64, az: f64, bx: f64, by: f64, bz: f64) -> f64 {
+                return norm_sq3(ax - bx, ay - by, az - bz)
+            }
+
+            /// Test a point against a closed sphere in the same frame. Negative radii are invalid.
+            fn point_in_sphere(x: f64, y: f64, z: f64, cx: f64, cy: f64, cz: f64, radius: f64) -> bool {
+                if radius < 0.0 { return false }
+                return distance_sq3(x, y, z, cx, cy, cz) <= radius * radius
+            }
             "#,
         ),
         "std.quantum" => Some(
@@ -242,6 +299,21 @@ pub fn builtin_std_module(path: &[String]) -> Option<&'static str> {
                     i += 1
                 }
                 return 6.283185307179586 / denom
+            }
+
+            /// Total probability of a single qubit given the real and imaginary parts of its amplitudes.
+            fn qubit_norm_sq(ar: f64, ai: f64, br: f64, bi: f64) -> f64 {
+                return born_prob(ar, ai) + born_prob(br, bi)
+            }
+
+            /// Pauli-X expectation for normalized amplitudes a and b.
+            fn pauli_x_expect(ar: f64, ai: f64, br: f64, bi: f64) -> f64 {
+                return 2.0 * (ar * br + ai * bi)
+            }
+
+            /// Pauli-Y expectation for normalized amplitudes a and b.
+            fn pauli_y_expect(ar: f64, ai: f64, br: f64, bi: f64) -> f64 {
+                return 2.0 * (ar * bi - ai * br)
             }
             "#,
         ),
@@ -319,6 +391,23 @@ pub fn builtin_std_module(path: &[String]) -> Option<&'static str> {
             /// Dequantizes an integer weight `q` back to `f64` via `(q - zero_point) * scale`.
             fn dequant_affine_f64(q: i64, scale: f64, zero_point: i64) -> f64 {
                 return i64_to_f64(q - zero_point) * scale
+            }
+
+            /// Bounded rectified linear activation in [0, 6].
+            fn relu6_f64(x: f64) -> f64 {
+                if x <= 0.0 { return 0.0 }
+                if x >= 6.0 { return 6.0 }
+                return x
+            }
+
+            /// Piecewise linear sigmoid with breakpoints at -3 and 3.
+            fn hard_sigmoid_f64(x: f64) -> f64 {
+                return relu6_f64(x + 3.0) / 6.0
+            }
+
+            /// Hard swish activation using the same breakpoints as hard_sigmoid_f64.
+            fn hard_swish_f64(x: f64) -> f64 {
+                return x * hard_sigmoid_f64(x)
             }
             "#,
         ),
@@ -400,6 +489,20 @@ pub fn builtin_std_module(path: &[String]) -> Option<&'static str> {
                 }
                 return x
             }
+
+            /// Floor division by a positive divisor, including for negative coordinates.
+            fn floor_div_i64(n: i64, divisor: i64 in 1..=9223372036854775807) -> i64 {
+                q := n / divisor
+                if n % divisor < 0 { return q - 1 }
+                return q
+            }
+
+            /// Nonnegative remainder for a positive modulus. Useful for wrapping indices.
+            fn rem_euclid_i64(n: i64, modulus: i64 in 1..=9223372036854775807) -> i64 {
+                r := n % modulus
+                if r < 0 { return r + modulus }
+                return r
+            }
             "#,
         ),
         "std.bits" => Some(
@@ -446,6 +549,30 @@ pub fn builtin_std_module(path: &[String]) -> Option<&'static str> {
                 } else {
                     return n + (align - rem)
                 }
+            }
+
+            /// Mask covering the specified number of low bits, including zero and all 32.
+            fn low_mask_u32(width: i64 in 0..=32) -> i64 {
+                return (1 << width) - 1
+            }
+
+            /// Extract a field from the low 32 bits. Bit zero is least significant.
+            fn extract_u32(word: i64, offset: i64 in 0..=31, width: i64 in 0..=32) -> i64
+                requires offset + width <= 32
+            {
+                return (word >> offset) & low_mask_u32(width)
+            }
+
+            /// Rotate the low 32 bits to the left. Counts wrap modulo 32.
+            fn rotl32(word: i64, count: i64) -> i64 {
+                n := count & 31
+                x := word & 4294967295
+                return ((x << n) | (x >> (32 - n))) & 4294967295
+            }
+
+            /// Rotate the low 32 bits to the right. Counts wrap modulo 32.
+            fn rotr32(word: i64, count: i64) -> i64 {
+                return rotl32(word, 32 - (count & 31))
             }
             "#,
         ),
@@ -527,6 +654,14 @@ pub fn builtin_std_module(path: &[String]) -> Option<&'static str> {
                 t := mlkem_mul_q(b, secret(zeta))
                 return mlkem_sub_q(a, t)
             }
+
+            /// PKCS#7 padding byte count for a public message length. Aligned inputs need a full block.
+            @verified
+            fn pkcs7_padding_len(bytes: i64 in 0..=9223372036854775807, block_size: i64 in 1..=255) -> i64
+                ensures |n| n >= 1 && n <= block_size
+            {
+                return block_size - bytes % block_size
+            }
             "#,
         ),
         "std.fin" => Some(
@@ -570,6 +705,20 @@ pub fn builtin_std_module(path: &[String]) -> Option<&'static str> {
             /// Computes simple percentage return `(end_val - start_val) / start_val`.
             fn simple_yield_f64(start_val: f64, end_val: f64) -> f64 {
                 return (end_val - start_val) / start_val
+            }
+
+            /// Realized profit or loss in minor currency units, after both entry and exit fees.
+            @verified
+            fn realized_pnl(
+                cost: i64 in 0..=4294967295,
+                proceeds: i64 in 0..=4294967295,
+                entry_fee: i64 in 0..=4294967295,
+                exit_fee: i64 in 0..=4294967295,
+            ) -> i64
+                ensures |p| p + cost + entry_fee + exit_fee == proceeds
+                ensures |p| p <= proceeds && p >= -12884901885
+            {
+                return proceeds - cost - entry_fee - exit_fee
             }
             "#,
         ),
@@ -625,6 +774,15 @@ pub fn builtin_std_module(path: &[String]) -> Option<&'static str> {
                     i = i + 1
                 }
                 return dist
+            }
+
+            /// Storage bytes for a two-bit sequence, including a partial final byte.
+            @verified
+            fn packed_dna_bytes(count: i64 in 0..=4294967295) -> i64
+                ensures |n| n * 4 >= count && n * 4 <= count + 3
+                ensures |n| n == (count + 3) / 4
+            {
+                return (count + 3) / 4
             }
             "#,
         ),
@@ -687,6 +845,34 @@ pub fn builtin_std_module(path: &[String]) -> Option<&'static str> {
             fn ccsds_pack_seq_word(seq_flags: i64, seq_count: i64) -> i64 {
                 // CCSDS 133.0-B-2 Sequence Control (16 bits): [flags:2 | count:14]
                 return ((seq_flags & 3) << 14) | (seq_count & 16383)
+            }
+
+            /// Extract the 11-bit application identifier from a packed CCSDS packet ID.
+            @verified
+            fn ccsds_apid(word: i64 in 0..=65535) -> i64
+                ensures |id| id >= 0 && id <= 2047
+                ensures |id| id == word % 2048
+            {
+                return word % 2048
+            }
+
+            /// Extract the 14-bit packet sequence count, excluding the segmentation flags.
+            @verified
+            fn ccsds_seq_count(word: i64 in 0..=65535) -> i64
+                ensures |n| n >= 0 && n <= 16383
+                ensures |n| n == word % 16384
+            {
+                return word % 16384
+            }
+
+            /// Advance the 14-bit packet sequence count, wrapping to zero.
+            @verified
+            fn ccsds_next_seq(n: i64 in 0..=16383) -> i64
+                ensures |next| next >= 0 && next <= 16383
+                ensures |next| next == (if n == 16383 { 0 } else { n + 1 })
+            {
+                if n == 16383 { return 0 }
+                return n + 1
             }
             "#,
         ),
@@ -808,6 +994,24 @@ pub fn builtin_std_module(path: &[String]) -> Option<&'static str> {
                 }
                 return cur_state
             }
+
+            /// True when two or more complete readings agree, even if the third differs.
+            @verified
+            fn tmr_has_majority(a: i64, b: i64, c: i64) -> bool
+                ensures |ok| ok == (a == b || a == c || b == c)
+            {
+                return a == b || a == c || b == c
+            }
+
+            /// Return a whole-value majority, or the supplied fallback if all three readings differ.
+            @verified
+            fn tmr_vote_or(a: i64, b: i64, c: i64, fallback: i64) -> i64
+                ensures |v| v == (if a == b || a == c { a } else { if b == c { b } else { fallback } })
+            {
+                if a == b || a == c { return a }
+                if b == c { return b }
+                return fallback
+            }
             "#,
         ),
         "std.control" => Some(
@@ -851,6 +1055,22 @@ pub fn builtin_std_module(path: &[String]) -> Option<&'static str> {
                 }
                 return val >= high
             }
+
+            /// Accumulate one integral increment with a symmetric anti-windup limit.
+            @verified
+            fn integral_clamped(
+                value: i64 in -2147483648..=2147483647,
+                increment: i64 in -2147483648..=2147483647,
+                limit: i64 in 0..=2147483647,
+            ) -> i64
+                ensures |v| v >= -limit && v <= limit
+                ensures |v| v == (if value + increment > limit { limit } else { if value + increment < -limit { -limit } else { value + increment } })
+            {
+                sum := value + increment
+                if sum > limit { return limit }
+                if sum < -limit { return -limit }
+                return sum
+            }
             "#,
         ),
         "std.ui" => Some(
@@ -889,6 +1109,21 @@ pub fn builtin_std_module(path: &[String]) -> Option<&'static str> {
                 dx := px - cx
                 dy := py - cy
                 return (dx * dx + dy * dy) - (r * r)
+            }
+
+            /// Replace just the alpha channel of a packed 0xRRGGBBAA color.
+            fn rgba_with_alpha(color: i64, alpha: i64 in 0..=255) -> i64 {
+                return (color & 4294967040) | alpha
+            }
+
+            /// Offset to center a child within a parent, rounding down and pinning oversized children to zero.
+            @verified
+            fn ui_center_offset(parent: i64 in 0..=2147483647, child: i64 in 0..=2147483647) -> i64
+                ensures |n| n >= 0 && n <= parent
+                ensures |n| n == (if parent <= child { 0 } else { (parent - child) / 2 })
+            {
+                if parent <= child { return 0 }
+                return (parent - child) / 2
             }
             "#,
         ),
@@ -935,6 +1170,17 @@ pub fn builtin_std_module(path: &[String]) -> Option<&'static str> {
                     return val_b
                 }
                 return val_a
+            }
+
+            /// Additional votes needed for a majority of a fixed cluster.
+            @verified
+            fn raft_votes_needed(votes: i64 in 0..=2147483647, cluster_size: i64 in 1..=2147483647) -> i64
+                ensures |n| n >= 0 && n <= cluster_size
+                ensures |n| n == (if votes >= raft_quorum(cluster_size) { 0 } else { raft_quorum(cluster_size) - votes })
+            {
+                quorum := raft_quorum(cluster_size)
+                if votes >= quorum { return 0 }
+                return quorum - votes
             }
             "#,
         ),
@@ -1008,6 +1254,23 @@ pub fn builtin_std_module(path: &[String]) -> Option<&'static str> {
                 }
                 return task_prio
             }
+
+            /// Available entries in a ring reserving one empty slot. Invalid indices return zero.
+            fn ring_free(head: i64, tail: i64, cap: i64) -> i64 {
+                if head < 0 || tail < 0 || head >= cap || tail >= cap { return 0 }
+                return cap - 1 - ring_len(head, tail, cap)
+            }
+
+            /// Previous circular index, wrapping zero to the final slot. Invalid inputs return zero.
+            @verified
+            fn ring_prev(idx: i64, cap: i64) -> i64
+                ensures |p| p >= 0 && (cap <= 0 || p < cap)
+                ensures |p| idx != 0 || cap <= 0 || p == cap - 1
+            {
+                if idx < 0 || idx >= cap { return 0 }
+                if idx == 0 { return cap - 1 }
+                return idx - 1
+            }
             "#,
         ),
         "std.optim" => Some(
@@ -1070,6 +1333,18 @@ pub fn builtin_std_module(path: &[String]) -> Option<&'static str> {
                 }
                 return base_lr * (step / warmup_steps)
             }
+
+            /// Linearly decay a learning rate to its floor. A nonpositive duration finishes immediately.
+            fn linear_decay_lr(step: f64, duration: f64, initial: f64, floor_lr: f64) -> f64 {
+                if duration <= 0.0 || step >= duration { return floor_lr }
+                if step <= 0.0 { return initial }
+                return initial + (floor_lr - initial) * (step / duration)
+            }
+
+            /// Update a shadow parameter with an exponential moving average. Use decay in [0, 1].
+            fn ema_weight(shadow: f64, parameter: f64, decay: f64) -> f64 {
+                return decay * shadow + (1.0 - decay) * parameter
+            }
             "#,
         ),
         "std.world" => Some(
@@ -1117,6 +1392,21 @@ pub fn builtin_std_module(path: &[String]) -> Option<&'static str> {
                     return 1
                 }
                 return 0
+            }
+
+            /// Test two ordered, closed axis-aligned boxes. Edge and corner contact count as overlap.
+            fn aabb_overlap_2d(
+                ax0: f64,
+                ay0: f64,
+                ax1: f64,
+                ay1: f64,
+                bx0: f64,
+                by0: f64,
+                bx1: f64,
+                by1: f64,
+            ) -> i64 {
+                if aabb_overlap_1d(ax0, ax1, bx0, bx1) == 0 { return 0 }
+                return aabb_overlap_1d(ay0, ay1, by0, by1)
             }
             "#,
         ),
@@ -1231,6 +1521,16 @@ pub fn builtin_std_module(path: &[String]) -> Option<&'static str> {
                 }
                 return cur_view_sum
             }
+
+            /// Read the low eight bits identifying the record kind in a packed WAL header.
+            fn wal_header_kind(hdr: i64) -> i64 {
+                return hdr & 255
+            }
+
+            /// Size of a serialized WAL record with an eight-byte header and its declared payload.
+            fn wal_record_bytes(hdr: i64) -> i64 {
+                return 8 + wal_header_len(hdr)
+            }
             "#,
         ),
         "std.ascii" => Some(include_str!("stdlib/ascii.apsis")),
@@ -1299,6 +1599,27 @@ pub fn builtin_std_module(path: &[String]) -> Option<&'static str> {
                 }
                 return total
             }
+
+            /// True for exactly the four whitespace bytes permitted between JSON tokens.
+            @verified
+            fn json_is_space(b: i64 in 0..=255) -> bool
+                ensures |ok| ok == (b == 32 || b == 9 || b == 10 || b == 13)
+            {
+                return b == 32 || b == 9 || b == 10 || b == 13
+            }
+
+            /// Bytes needed for one byte of valid UTF-8 in a JSON string using minimal escapes.
+            /// Excludes surrounding quotes and passes non-ASCII bytes through unchanged.
+            @verified
+            fn json_escape_width(b: i64 in 0..=255) -> i64
+                ensures |n| n == 1 || n == 2 || n == 6
+                ensures |n| (n == 1) == (b >= 32 && b != 34 && b != 92)
+            {
+                if b == 34 || b == 92 { return 2 }
+                if b == 8 || b == 9 || b == 10 || b == 12 || b == 13 { return 2 }
+                if b < 32 { return 6 }
+                return 1
+            }
             "#,
         ),
         "std.arrow" => Some(
@@ -1338,6 +1659,19 @@ pub fn builtin_std_module(path: &[String]) -> Option<&'static str> {
                     return 0
                 }
                 return offset_end - offset_start
+            }
+
+            /// Clear a row's validity bit within its 64-bit word, leaving other rows unchanged.
+            fn arrow_clear_valid(bitmap_word: i64, idx: i64) -> i64 {
+                return bitmap_word & ((1 << (idx & 63)) ^ (-1))
+            }
+
+            /// Index of the 64-bit validity word containing a zero-based row.
+            @verified
+            fn arrow_word_index(row: i64 in 0..=9223372036854775807) -> i64
+                ensures |n| n >= 0 && n == row / 64
+            {
+                return row / 64
             }
             "#,
         ),
@@ -1402,6 +1736,26 @@ pub fn builtin_std_module(path: &[String]) -> Option<&'static str> {
                 }
                 return p
             }
+
+            /// Absolute difference of two signed 32-bit readings, widened before subtraction.
+            @verified
+            fn abs_diff_i32(a: i64 in -2147483648..=2147483647, b: i64 in -2147483648..=2147483647) -> i64
+                ensures |d| d >= 0 && d <= 4294967295 && (d == a - b || d == b - a)
+            {
+                if a < b { return b - a }
+                return a - b
+            }
+
+            /// Narrow a signed integer to the nearest representable signed 32-bit value.
+            @verified
+            fn saturate_i32(n: i64) -> i64
+                ensures |r| r >= -2147483648 && r <= 2147483647
+                ensures |r| (r == n) || (n < r && r == -2147483648) || (n > r && r == 2147483647)
+            {
+                if n < -2147483648 { return -2147483648 }
+                if n > 2147483647 { return 2147483647 }
+                return n
+            }
             "#,
         ),
         "std.chem" => Some(
@@ -1431,6 +1785,18 @@ pub fn builtin_std_module(path: &[String]) -> Option<&'static str> {
             /// Converts pOH to pH at 25 °C (`14.0 - poh`).
             fn ph_from_poh(poh: f64) -> f64 {
                 return 14.0 - poh
+            }
+
+            /// Convert an amount in moles and a molar mass in g/mol to grams.
+            fn mass_grams(moles: f64, grams_per_mol: f64) -> f64 {
+                return moles * grams_per_mol
+            }
+
+            /// Convert a mass in grams to moles given a positive molar mass in g/mol.
+            fn amount_moles(grams: f64, grams_per_mol: f64) -> f64
+                requires grams_per_mol > 0.0
+            {
+                return grams / grams_per_mol
             }
             "#,
         ),
@@ -1464,6 +1830,16 @@ pub fn builtin_std_module(path: &[String]) -> Option<&'static str> {
                     return 1
                 }
                 return 0
+            }
+
+            /// Arrivals still needed to release a barrier, saturating at zero.
+            @verified
+            fn barrier_remaining(arrived: i64 in 0..=2147483647, parties: i64 in 1..=2147483647) -> i64
+                ensures |n| n >= 0 && n <= parties
+                ensures |n| n == (if arrived >= parties { 0 } else { parties - arrived })
+            {
+                if arrived >= parties { return 0 }
+                return parties - arrived
             }
             "#,
         ),
@@ -1585,6 +1961,21 @@ pub fn builtin_std_module(path: &[String]) -> Option<&'static str> {
                 arena_set(inout pool, base + 1, 0)
                 return next_g
             }
+
+            /// First byte after an 8-byte-aligned allocation, or -1 if it would exceed capacity.
+            @verified
+            fn arena_alloc_end(
+                used: i64 in 0..=4294967295,
+                size: i64 in 0..=4294967295,
+                cap: i64 in 0..=4294967295,
+            ) -> i64
+                ensures |end| end == -1 || (end >= used + size && end <= cap)
+                ensures |end| (end == -1) == (((used + 7) / 8) * 8 + size > cap)
+            {
+                after := ((used + 7) / 8) * 8 + size
+                if after > cap { return -1 }
+                return after
+            }
             "#,
         ),
         "std.bytes" => Some(include_str!("stdlib/bytes.apsis")),
@@ -1628,6 +2019,35 @@ pub fn builtin_std_module(path: &[String]) -> Option<&'static str> {
                 }
                 return (s ^ 65535) & 65535
             }
+
+            /// First byte of an unsigned base-128 varint. Continue with value / 128 while the high bit is set.
+            @verified
+            fn varint_first_byte(value: i64 in 0..=9223372036854775807) -> i64
+                ensures |b| b >= 0 && b <= 255
+                ensures |b| (b >= 128) == (value >= 128)
+                ensures |b| b == (if value < 128 { value } else { 128 + value % 128 })
+            {
+                if value < 128 { return value }
+                return 128 + value % 128
+            }
+
+            /// Extract the seven data bits of an unsigned varint byte.
+            @verified
+            fn varint_payload(b: i64 in 0..=255) -> i64
+                ensures |n| n >= 0 && n <= 127
+                ensures |n| n == (if b < 128 { b } else { b - 128 })
+            {
+                if b < 128 { return b }
+                return b - 128
+            }
+
+            /// True when the current varint byte requests another byte.
+            @verified
+            fn varint_has_more(b: i64 in 0..=255) -> bool
+                ensures |ok| ok == (b >= 128)
+            {
+                return b >= 128
+            }
             "#,
         ),
         "std.dsp" => Some(
@@ -1659,6 +2079,16 @@ pub fn builtin_std_module(path: &[String]) -> Option<&'static str> {
             /// Computes the mean-square power `0.5 * (a^2 + b^2)` of a two-sample window.
             fn rms2_sq(a: f64, b: f64) -> f64 {
                 return 0.5 * (a * a + b * b)
+            }
+
+            /// One DC blocker step. Supply the previous input and output and a pole in [0, 1).
+            fn dc_block_step(x: f64, prev_x: f64, prev_y: f64, pole: f64) -> f64 {
+                return x - prev_x + pole * prev_y
+            }
+
+            /// Four-sample boxcar filter with equal weights.
+            fn moving_average4(a: f64, b: f64, c: f64, d: f64) -> f64 {
+                return a * 0.25 + b * 0.25 + c * 0.25 + d * 0.25
             }
             "#,
         ),
@@ -1718,6 +2148,27 @@ pub fn builtin_std_module(path: &[String]) -> Option<&'static str> {
                     return 1
                 }
                 return 0
+            }
+
+            /// Header length in bytes from the IPv4 version/IHL byte. Return zero for invalid fields.
+            @verified
+            fn ipv4_header_bytes(first: i64 in 0..=255) -> i64
+                ensures |n| n == 0 || (n >= 20 && n <= 60)
+                ensures |n| n == (if first < 69 || first > 79 { 0 } else { (first - 64) * 4 })
+            {
+                if first < 69 || first > 79 { return 0 }
+                return (first - 64) * 4
+            }
+
+            /// IPv4 payload bytes, or -1 for an invalid version, IHL or truncated header.
+            @verified
+            fn ipv4_payload_bytes(first: i64 in 0..=255, total: i64 in 0..=65535) -> i64
+                ensures |n| n >= -1 && n <= total
+                ensures |n| n == (if ipv4_header_bytes(first) == 0 || total < ipv4_header_bytes(first) { -1 } else { total - ipv4_header_bytes(first) })
+            {
+                header := ipv4_header_bytes(first)
+                if header == 0 || total < header { return -1 }
+                return total - header
             }
             "#,
         ),
@@ -1850,6 +2301,36 @@ pub fn builtin_std_module(path: &[String]) -> Option<&'static str> {
                 }
                 return acc
             }
+
+            /// Count matching elements without sorting or modifying the arena.
+            fn vec_count(inout buf: ~Arena, target: i64) -> i64 {
+                n := arena_len(buf)
+                mut count: i64 = 0
+                for i in 0..n {
+                    if arena_get(buf, i) == target { count = count + 1 }
+                }
+                return count
+            }
+
+            /// Search from the end. Return -1 for an empty arena or a missing value.
+            fn vec_find_last(inout buf: ~Arena, target: i64) -> i64 {
+                n := arena_len(buf)
+                for i in 0..n {
+                    idx := n - 1 - i
+                    if arena_get(buf, idx) == target { return idx }
+                }
+                return -1
+            }
+
+            /// Compare the length and contents of two arenas in order.
+            fn vec_equal(inout a: ~Arena, inout b: ~Arena) -> bool {
+                n := arena_len(a)
+                if n != arena_len(b) { return false }
+                for i in 0..n {
+                    if arena_get(a, i) != arena_get(b, i) { return false }
+                }
+                return true
+            }
             "#,
         ),
         "std.bpf" => Some(
@@ -1923,6 +2404,18 @@ pub fn builtin_std_module(path: &[String]) -> Option<&'static str> {
                 ensures { result.now >= 0 && result.now <= 65535 }
             {
                 return seq & ring_mask
+            }
+
+            /// Check whether a byte span fits the captured packet, allowing an empty span at the end.
+            @verified
+            fn packet_range_ok(
+                length: i64 in 0..=4294967295,
+                offset: i64 in 0..=4294967295,
+                width: i64 in 0..=4294967295,
+            ) -> bool
+                ensures |ok| ok == (offset + width <= length)
+            {
+                return offset + width <= length
             }
             "#,
         ),
@@ -2015,6 +2508,22 @@ pub fn builtin_std_module(path: &[String]) -> Option<&'static str> {
                     return 1
                 }
                 return 0
+            }
+
+            /// Spendable balance after retaining a reserve and fee. No assets are moved.
+            @verified
+            fn lamports_spendable(
+                balance: i64 in 0..=9223372036854775807,
+                reserve: i64 in 0..=9223372036854775807,
+                fee: i64 in 0..=9223372036854775807,
+            ) -> i64
+                ensures |n| n >= 0 && n <= balance
+                ensures |n| n == (if balance <= reserve || balance - reserve <= fee { 0 } else { balance - reserve - fee })
+            {
+                if balance <= reserve { return 0 }
+                available := balance - reserve
+                if available <= fee { return 0 }
+                return available - fee
             }
             "#,
         ),
@@ -2133,6 +2642,23 @@ pub fn builtin_std_module(path: &[String]) -> Option<&'static str> {
                     return 1
                 }
                 return 1
+            }
+
+            /// Split a nonnegative invoice into integer shares. Earlier zero-based indices get the extra units.
+            /// Return -1 for a missing share.
+            @verified
+            fn invoice_share(
+                total: i64 in 0..=4294967295,
+                parts: i64 in 1..=2147483647,
+                index: i64 in 0..=2147483647,
+            ) -> i64
+                ensures |n| n >= -1 && n <= 4294967295
+                ensures |n| (n == -1) == (index >= parts)
+            {
+                if index >= parts { return -1 }
+                base := total / parts
+                if index < total % parts { return base + 1 }
+                return base
             }
             "#,
         ),
@@ -2263,6 +2789,18 @@ pub fn builtin_std_module(path: &[String]) -> Option<&'static str> {
                 }
                 return msg_id > last_applied_id
             }
+
+            /// Test membership in a half-open partition slot within a simulated frame, in microseconds.
+            @verified
+            fn arinc653_window_active(
+                tick: i64 in 0..=2147483647,
+                start: i64 in 0..=2147483647,
+                duration: i64 in 0..=2147483647,
+            ) -> bool
+                ensures |ok| ok == (tick >= start && tick < start + duration)
+            {
+                return tick >= start && tick < start + duration
+            }
             "#,
         ),
         "std.launch" => Some(
@@ -2361,6 +2899,19 @@ pub fn builtin_std_module(path: &[String]) -> Option<&'static str> {
                 }
                 return frame_seq == expected_vr
             }
+
+            /// Signed mass budget in kg for a simulated manifest, including the payload adapter.
+            @verified
+            fn payload_margin_kg(
+                capacity: i64 in 0..=2147483647,
+                payload: i64 in 0..=2147483647,
+                adapter: i64 in 0..=2147483647,
+            ) -> i64
+                ensures |m| m + payload + adapter == capacity
+                ensures |m| m <= capacity && m >= -4294967294
+            {
+                return capacity - payload - adapter
+            }
             "#,
         ),
         "std.recovery" => Some(include_str!("stdlib/recovery.apsis")),
@@ -2443,6 +2994,15 @@ pub fn builtin_std_module(path: &[String]) -> Option<&'static str> {
                     return cur_ma_cm
                 }
                 return retry_ma_cm
+            }
+
+            /// Signed timetable deviation in seconds. Negative values indicate an early arrival.
+            @verified
+            fn arrival_delay_s(scheduled: i64 in 0..=4294967295, actual: i64 in 0..=4294967295) -> i64
+                ensures |d| scheduled + d == actual
+                ensures |d| (d < 0) == (actual < scheduled)
+            {
+                return actual - scheduled
             }
             "#,
         ),
@@ -2549,6 +3109,16 @@ pub fn builtin_std_module(path: &[String]) -> Option<&'static str> {
                     return single_bolus_max_ul
                 }
                 return requested_ul
+            }
+
+            /// Count gaps between monotone sample indices in a recording. Ignore repeats and resets.
+            @verified
+            fn missing_samples(previous: i64 in 0..=4294967295, current: i64 in 0..=4294967295) -> i64
+                ensures |n| n >= 0 && n <= current
+                ensures |n| n == (if current <= previous { 0 } else { current - previous - 1 })
+            {
+                if current <= previous { return 0 }
+                return current - previous - 1
             }
             "#,
         ),

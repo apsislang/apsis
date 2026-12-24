@@ -57,3 +57,14 @@ fn deadline_reached32(now: i64 in 0..=4294967295, deadline: i64 in 0..=429496729
 {
     return ticks_elapsed32(now, deadline) < 2147483648
 }
+
+/// Convert a nonnegative microsecond timeout to milliseconds, rounding up without overflow.
+@verified
+fn us_to_ms_ceil(micros: i64 in 0..=9223372036854775807) -> i64
+    ensures |ms| ms >= 0 && ms <= 9223372036854776
+    ensures |ms| ms == micros / 1000 + (if micros % 1000 == 0 { 0 } else { 1 })
+{
+    whole := micros / 1000
+    if micros % 1000 == 0 { return whole }
+    return whole + 1
+}

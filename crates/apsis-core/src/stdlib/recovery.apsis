@@ -27,3 +27,18 @@ fn booster_turnaround_min(engine: i64 in 0..=2147483647, structure: i64 in 0..=2
     if engine > structure { return engine + integration }
     return structure + integration
 }
+
+/// Earliest simulated slot in minutes from now, allowing for transport and pad availability.
+@verified
+fn booster_next_slot_min(
+    ready: i64 in 0..=2147483647,
+    transport: i64 in 0..=2147483647,
+    pad_free: i64 in 0..=2147483647,
+) -> i64
+    ensures |t| t >= ready + transport && t >= pad_free
+    ensures |t| t == ready + transport || t == pad_free
+{
+    arrival := ready + transport
+    if arrival < pad_free { return pad_free }
+    return arrival
+}

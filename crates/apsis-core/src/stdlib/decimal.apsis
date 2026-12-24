@@ -40,3 +40,29 @@ fn decimal_prefix(value: i64 in 0..=4294967295) -> i64
 {
     return value / 10
 }
+
+/// Decimal digit count of an unsigned 32-bit value without leading zeros.
+@verified
+fn decimal_u32_len(value: i64 in 0..=4294967295) -> i64
+    ensures |n| n >= 1 && n <= 10
+    ensures |n| (n <= 1) == (value < 10)
+    ensures |n| (n <= 2) == (value < 100)
+    ensures |n| (n <= 3) == (value < 1000)
+    ensures |n| (n <= 4) == (value < 10000)
+    ensures |n| (n <= 5) == (value < 100000)
+    ensures |n| (n <= 6) == (value < 1000000)
+    ensures |n| (n <= 7) == (value < 10000000)
+    ensures |n| (n <= 8) == (value < 100000000)
+    ensures |n| (n <= 9) == (value < 1000000000)
+{
+    if value < 10 { return 1 }
+    if value < 100 { return 2 }
+    if value < 1000 { return 3 }
+    if value < 10000 { return 4 }
+    if value < 100000 { return 5 }
+    if value < 1000000 { return 6 }
+    if value < 10000000 { return 7 }
+    if value < 100000000 { return 8 }
+    if value < 1000000000 { return 9 }
+    return 10
+}
