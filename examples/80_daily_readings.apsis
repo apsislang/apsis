@@ -1,0 +1,70 @@
+// Summarize a sensor record for 2024-02-29 at 09:00.
+// The CSV payload is "21,99,23" followed by LF. The median rejects one spike.
+
+import std.calendar.{date_valid, days_in_month}
+import std.csv.{csv_step, csv_complete, csv_needs_quote}
+import std.decimal.{decimal_pair, decimal_u32_step}
+import std.interval.{interval_contains, intervals_overlap, overlap_ticks}
+import std.stats.{median3_i64, mean3_i32, spread3_i32}
+
+/// Each column in this record has two ASCII digits followed by a comma or final LF.
+/// Return -1 if the digits or field boundary are malformed.
+@verified
+fn reading(hi: i64 in 0..=255, lo: i64 in 0..=255, separator: i64 in 0..=255, last: bool) -> i64
+    ensures |n| n >= -1 && n <= 99
+    ensures |n| n == (if separator == (if last { 10 } else { 44 }) { decimal_pair(hi, lo) } else { -1 })
+{
+    // In this fixed-width format each separator follows two plain digits.
+    expected := if last { 5 } else { 0 }
+    if csv_step(1, separator) != expected { return -1 }
+    return decimal_pair(hi, lo)
+}
+
+@test
+fn test_dates_and_windows() {
+    assert(date_valid(2000, 2, 29))
+    assert(!date_valid(1900, 2, 29))
+    assert(!date_valid(2024, 4, 31))
+    assert(days_in_month(2024, 13) == 0)
+    assert(interval_contains(480, 720, 480))
+    assert(!interval_contains(480, 720, 720))
+    assert(!intervals_overlap(480, 720, 720, 780))
+    assert(overlap_ticks(480, 720, 690, 750) == 30)
+}
+
+@test
+fn test_csv_and_decimal() {
+    assert(csv_needs_quote(44))
+    assert(csv_step(2, 44) == 2)
+    assert(!csv_complete(2))
+    assert(csv_step(3, 34) == 2)
+    assert(csv_step(4, 10) == 5)
+    assert(csv_step(4, 65) == -1)
+    assert(decimal_pair(48, 55) == 7)
+    assert(decimal_pair(45, 55) == -1)
+    assert(decimal_u32_step(429496729, 53) == 4294967295)
+    assert(decimal_u32_step(429496729, 54) == -1)
+}
+
+@test
+fn test_three_readings() {
+    assert(median3_i64(21, 99, 23) == 23)
+    assert(median3_i64(21, 21, -1) == 21)
+    assert(mean3_i32(-4, 0, 0) == -1)
+    assert(spread3_i32(-2147483648, 0, 2147483647) == 4294967295)
+}
+
+fn main() -> i64 {
+    if days_in_month(2024, 2) != 29 { return -1 }
+    if !interval_contains(480, 720, 540) { return -1 }
+    a := reading(50, 49, 44, false)
+    b := reading(57, 57, 44, false)
+    c := reading(50, 51, 10, true)
+    if a < 0 || b < 0 || c < 0 { return -1 }
+    return median3_i64(a, b, c)
+}
+
+@test
+fn test_daily_record() -> bool {
+    return main() == 23 && reading(50, 49, 44, true) == -1 && reading(50, 49, 10, false) == -1
+}

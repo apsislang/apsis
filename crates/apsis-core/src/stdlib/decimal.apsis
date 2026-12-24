@@ -1,0 +1,42 @@
+/// Append one ASCII digit to an unsigned 32-bit decimal value, starting at zero.
+/// Require at least one input byte. A non-digit or overflow returns a sticky -1.
+@verified
+fn decimal_u32_step(value: i64 in -1..=4294967295, b: i64 in 0..=255) -> i64
+    ensures |n| n >= -1 && n <= 4294967295
+    ensures |n| (n == -1) == (value < 0 || b < 48 || b > 57 || value * 10 + b - 48 > 4294967295)
+    ensures |n| n == -1 || n == value * 10 + b - 48
+{
+    if value < 0 || b < 48 || b > 57 { return -1 }
+    next := value * 10 + b - 48
+    if next > 4294967295 { return -1 }
+    return next
+}
+
+/// Decode a two-digit ASCII field such as a month or day. Return -1 on invalid input.
+@verified
+fn decimal_pair(tens: i64 in 0..=255, ones: i64 in 0..=255) -> i64
+    ensures |n| n >= -1 && n <= 99
+    ensures |n| (n == -1) == (tens < 48 || tens > 57 || ones < 48 || ones > 57)
+    ensures |n| n == -1 || n == (tens - 48) * 10 + ones - 48
+{
+    if tens < 48 || tens > 57 || ones < 48 || ones > 57 { return -1 }
+    return (tens - 48) * 10 + ones - 48
+}
+
+/// ASCII byte for the rightmost decimal digit of a nonnegative 32-bit integer.
+@verified
+fn decimal_last_digit(value: i64 in 0..=4294967295) -> i64
+    ensures |b| b >= 48 && b <= 57
+    ensures |b| b == 48 + value % 10
+{
+    return 48 + value % 10
+}
+
+/// Drop the rightmost decimal digit. Pair with decimal_last_digit to format from right to left.
+@verified
+fn decimal_prefix(value: i64 in 0..=4294967295) -> i64
+    ensures |prefix| prefix >= 0 && prefix < 429496730
+    ensures |prefix| prefix == value / 10
+{
+    return value / 10
+}

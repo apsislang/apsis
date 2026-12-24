@@ -1,0 +1,50 @@
+// Byte-wise comma-separated records with LF or CRLF endings and doubled quotes.
+// Start at 0. A comma outside quotes returns 0. A completed record returns 5.
+// 1 = plain field, 2 = quoted field, 3 = closing or doubled quote, 4 = pending CR.
+// Carry state between chunks. A malformed sequence stays at -1 until reset.
+
+/// Consume one CSV byte. Start at 0, keep state across chunks and check csv_complete at EOF.
+/// Returns 0 after a separator, 5 after a record, 1..4 inside a record or -1 on error.
+@verified
+fn csv_step(state: i64 in -1..=5, b: i64 in 0..=255) -> i64
+    ensures |s| s >= -1 && s <= 5
+    ensures |s| (s == 0) == (state >= 0 && state != 2 && state != 4 && b == 44)
+    ensures |s| (s == 1) == ((state == 0 || state == 1 || state == 5) && b != 34 && b != 44 && b != 10 && b != 13)
+    ensures |s| (s == 2) == ((state == 2 && b != 34) || ((state == 0 || state == 3 || state == 5) && b == 34))
+    ensures |s| (s == 3) == (state == 2 && b == 34)
+    ensures |s| (s == 4) == (state >= 0 && state != 2 && state != 4 && b == 13)
+    ensures |s| (s == 5) == (state >= 0 && state != 2 && b == 10)
+{
+    if state < 0 { return -1 }
+    if state == 2 {
+        if b == 34 { return 3 }
+        return 2
+    }
+    if b == 10 { return 5 }
+    if state == 4 { return -1 }
+    if b == 13 { return 4 }
+    if b == 44 { return 0 }
+    if b == 34 {
+        if state == 1 { return -1 }
+        return 2
+    }
+    if state == 3 { return -1 }
+    return 1
+}
+
+/// Accept end of input after a field or record, including an empty final field.
+/// Reject malformed input, an open quote or a CR without its following LF.
+@verified
+fn csv_complete(state: i64 in -1..=5) -> bool
+    ensures |ok| ok == (state == 0 || state == 1 || state == 3 || state == 5)
+{
+    return state == 0 || state == 1 || state == 3 || state == 5
+}
+
+/// A field containing this byte needs quotes. Double each embedded quote when writing.
+@verified
+fn csv_needs_quote(b: i64 in 0..=255) -> bool
+    ensures |quote| quote == (b == 34 || b == 44 || b == 10 || b == 13)
+{
+    return b == 34 || b == 44 || b == 10 || b == 13
+}

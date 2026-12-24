@@ -1,0 +1,33 @@
+// Half-open intervals [start, end). An empty or reversed interval contains no values.
+
+/// Test membership with an inclusive start and exclusive end.
+@verified
+fn interval_contains(start: i64, end: i64, value: i64) -> bool
+    ensures |inside| inside == (start <= value && value < end)
+{
+    return start <= value && value < end
+}
+
+/// True if two half-open intervals share a value. Adjacent intervals do not overlap.
+@verified
+fn intervals_overlap(a_start: i64, a_end: i64, b_start: i64, b_end: i64) -> bool
+    ensures |overlap| overlap == (a_start < a_end && b_start < b_end && a_start < b_end && b_start < a_end)
+{
+    return a_start < a_end && b_start < b_end && a_start < b_end && b_start < a_end
+}
+
+/// Length of the intersection of two nonnegative tick ranges. Return zero for an empty intersection.
+@verified
+fn overlap_ticks(
+    a_start: i64 in 0..=9223372036854775807, a_end: i64 in 0..=9223372036854775807,
+    b_start: i64 in 0..=9223372036854775807, b_end: i64 in 0..=9223372036854775807,
+) -> i64
+    ensures |n| n >= 0
+    ensures |n| (n > 0) == intervals_overlap(a_start, a_end, b_start, b_end)
+    ensures |n| n == 0 || n == (if a_end < b_end { a_end } else { b_end }) - (if a_start > b_start { a_start } else { b_start })
+{
+    lo := if a_start > b_start { a_start } else { b_start }
+    hi := if a_end < b_end { a_end } else { b_end }
+    if hi <= lo { return 0 }
+    return hi - lo
+}

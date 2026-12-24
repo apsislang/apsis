@@ -1,0 +1,52 @@
+/// Leap-year test for a zero-based Gregorian 400-year cycle. Year zero is divisible by 400.
+@verified
+fn leap_in_cycle(y: i64 in 0..=399) -> bool
+    ensures |leap| leap == (y % 4 == 0 && y != 100 && y != 200 && y != 300)
+{
+    return y % 4 == 0 && y != 100 && y != 200 && y != 300
+}
+
+/// Gregorian leap-year rule for years 1 through 9999.
+@verified
+fn is_leap_year(year: i64 in 1..=9999) -> bool
+    ensures |leap| leap == leap_in_cycle(year % 400)
+{
+    return leap_in_cycle(year % 400)
+}
+
+/// Number of days in a Gregorian year.
+@verified
+fn days_in_year(year: i64 in 1..=9999) -> i64
+    ensures |n| n == (if is_leap_year(year) { 366 } else { 365 })
+{
+    if is_leap_year(year) { return 366 }
+    return 365
+}
+
+/// Length of a one-based Gregorian month. Return zero for an invalid month.
+@verified
+fn days_in_month(year: i64 in 1..=9999, month: i64) -> i64
+    ensures |n| n >= 0 && n <= 31
+    ensures |n| (n == 0) == (month < 1 || month > 12)
+    ensures |n| (n == 30) == (month == 4 || month == 6 || month == 9 || month == 11)
+    ensures |n| (n == 28 || n == 29) == (month == 2)
+    ensures |n| month != 2 || n == (if is_leap_year(year) { 29 } else { 28 })
+    ensures |n| n == 0 || n >= 28
+{
+    if month < 1 || month > 12 { return 0 }
+    if month == 2 {
+        if is_leap_year(year) { return 29 }
+        return 28
+    }
+    if month == 4 || month == 6 || month == 9 || month == 11 { return 30 }
+    return 31
+}
+
+/// Validate a proleptic Gregorian date, rejecting out-of-range years, months and days.
+@verified
+fn date_valid(year: i64, month: i64, day: i64) -> bool
+    ensures |valid| valid == (year >= 1 && year <= 9999 && day >= 1 && day <= days_in_month(year, month))
+{
+    if year < 1 || year > 9999 { return false }
+    return day >= 1 && day <= days_in_month(year, month)
+}

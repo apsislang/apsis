@@ -1,0 +1,36 @@
+/// Middle of three signed readings, without adding them or risking overflow.
+@verified
+fn median3_i64(a: i64, b: i64, c: i64) -> i64
+    ensures |m| m == a || m == b || m == c
+    ensures |m| (m >= a && m >= b) || (m >= a && m >= c) || (m >= b && m >= c)
+    ensures |m| (m <= a && m <= b) || (m <= a && m <= c) || (m <= b && m <= c)
+{
+    lo := if a < b { a } else { b }
+    hi := if a > b { a } else { b }
+    if c < lo { return lo }
+    if c > hi { return hi }
+    return c
+}
+
+/// Arithmetic mean of three signed 32-bit readings, rounding toward zero.
+@verified
+fn mean3_i32(a: i64 in -2147483648..=2147483647, b: i64 in -2147483648..=2147483647, c: i64 in -2147483648..=2147483647) -> i64
+    ensures |m| m >= -2147483648 && m <= 2147483647
+    ensures |m| m == (a + b + c) / 3
+{
+    return (a + b + c) / 3
+}
+
+/// Peak-to-peak range of three signed 32-bit readings, widened to 64 bits.
+@verified
+fn spread3_i32(a: i64 in -2147483648..=2147483647, b: i64 in -2147483648..=2147483647, c: i64 in -2147483648..=2147483647) -> i64
+    ensures |n| n >= 0 && n <= 4294967295
+    ensures |n| n >= a - b && n >= b - a && n >= a - c && n >= c - a && n >= b - c && n >= c - b
+    ensures |n| n == a - b || n == b - a || n == a - c || n == c - a || n == b - c || n == c - b
+{
+    lo := if a < b { a } else { b }
+    hi := if a > b { a } else { b }
+    if c < lo { return hi - c }
+    if c > hi { return c - lo }
+    return hi - lo
+}

@@ -17,6 +17,8 @@ pub const STD_MODULES: &[(&str, &str, &str)] = &[
     ("std.core", "Core & Numerics", "Freestanding integer utilities: min, max, abs, sign, clamp, div_ceil, power-of-2 math."),
     ("std.math", "Core & Numerics", "Pure scalar math primitives: abs, clamp, lerp, square, cube, polynomial helpers."),
     ("std.bits", "Core & Numerics", "Bit manipulation, masks, rotations, byte-swap, and hardware bitfield helpers."),
+    ("std.stats", "Core & Numerics", "Median, mean and peak-to-peak spread for three integer readings."),
+    ("std.interval", "Core & Numerics", "Half-open interval membership, overlap and intersection length in ticks."),
     ("std.simd", "Core & Numerics", "Zero-heap 4-lane scalarized Vec4<f64> vector algebra (splat, scale, FMA, sum, norm)."),
     ("std.units", "Physics & Geometry", "SI dimensional units (m, s, kg, N, J, W, Hz, K, rad, ...) and unit conversion helpers."),
     ("std.space", "Physics & Geometry", "3D coordinate spaces (World, Body, Camera, Lidar, Imu), dot/cross products, angle conversions."),
@@ -35,6 +37,7 @@ pub const STD_MODULES: &[(&str, &str, &str)] = &[
     ("std.vec", "Systems & Bare Metal", "Linear ~Arena buffers with reductions, in-place sorting, binary search and insertion bounds."),
     ("std.sync", "Systems & Bare Metal", "Freestanding synchronization: seqlock consistency, exponential backoff, and barrier checks."),
     ("std.bytes", "Systems & Bare Metal", "Big- and little-endian 16/24/32-bit wire decoding, sign extension and byte extraction."),
+    ("std.calendar", "Systems & Bare Metal", "Gregorian date validation, leap years and month lengths."),
     ("std.time", "Systems & Bare Metal", "Monotonic ticks, saturating deadlines, sample freshness and wrapping 32-bit clocks."),
     ("std.io", "Systems & Bare Metal", "Wire-format framing: ZigZag encoding, LEB128 varint lengths, and RFC 1071 16-bit checksums."),
     ("std.net", "Systems & Bare Metal", "Networking primitives: IPv4 CIDR subnetting, TCP flag masks, and hton16/hton32 byte-order."),
@@ -45,6 +48,8 @@ pub const STD_MODULES: &[(&str, &str, &str)] = &[
     ("std.ascii", "Data & Distributed", "ASCII byte classification, identifier parsing, decimal digits and case conversion."),
     ("std.hex", "Data & Distributed", "Hexadecimal encoding and decoding of digits and byte pairs, including leading zeros."),
     ("std.utf8", "Data & Distributed", "Streaming UTF-8 validation, continuation counts, lead bytes and Unicode scalar widths."),
+    ("std.csv", "Data & Distributed", "Streaming CSV record and field boundaries, doubled quotes and LF or CRLF endings."),
+    ("std.decimal", "Data & Distributed", "Checked unsigned decimal parsing, two-digit ASCII fields and integer formatting."),
     ("std.text", "Data & Distributed", "64-bit SWAR parallel byte-lane scanning (Mycroft zero-byte mask, newline/quote/delimiter counts) & zero-copy NDJSON field parsing."),
     ("std.arrow", "Data & Distributed", "Columnar memory layout: 64-byte SIMD alignment, validity bitmaps, and slice lengths."),
     ("std.dist", "Data & Distributed", "Distributed consensus & replication: Raft quorum/term checks and CRDT merge primitives."),
@@ -131,6 +136,8 @@ pub fn builtin_std_module(path: &[String]) -> Option<&'static str> {
             }
             "#,
         ),
+        "std.stats" => Some(include_str!("stdlib/stats.apsis")),
+        "std.interval" => Some(include_str!("stdlib/interval.apsis")),
         "std.simd" => Some(
             r#"
             type Vec4 = { x: f64, y: f64, z: f64, w: f64 }
@@ -1229,6 +1236,8 @@ pub fn builtin_std_module(path: &[String]) -> Option<&'static str> {
         "std.ascii" => Some(include_str!("stdlib/ascii.apsis")),
         "std.hex" => Some(include_str!("stdlib/hex.apsis")),
         "std.utf8" => Some(include_str!("stdlib/utf8.apsis")),
+        "std.csv" => Some(include_str!("stdlib/csv.apsis")),
+        "std.decimal" => Some(include_str!("stdlib/decimal.apsis")),
         "std.text" => Some(
             r#"
             // 64-bit SWAR (SIMD Within A Register) parallel 8-byte lane scanner & zero-copy NDJSON primitives
@@ -1579,6 +1588,7 @@ pub fn builtin_std_module(path: &[String]) -> Option<&'static str> {
             "#,
         ),
         "std.bytes" => Some(include_str!("stdlib/bytes.apsis")),
+        "std.calendar" => Some(include_str!("stdlib/calendar.apsis")),
         "std.time" => Some(include_str!("stdlib/time.apsis")),
         "std.io" => Some(
             r#"

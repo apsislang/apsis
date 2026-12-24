@@ -117,10 +117,10 @@ fn sorted4_max(a: Array[i64, 4]) -> i64
 
 ---
 
-## 7. Standard Library Modules (45 Modules)
+## 7. Standard Library Modules (50 Modules)
 
 Importable with `import std.<module>` (with optional Austral capability firewalls `allow !Pure`):
-`std.units`, `std.space`, `std.math`, `std.bits`, `std.core`, `std.vec`, `std.ascii`, `std.hex`, `std.utf8`, `std.text` (6.5 GB/s 64-bit SWAR scanners), `std.arena` (proved generational handles), `std.simd`, `std.nn`, `std.optim`, `std.quantum`, `std.crypto`, `std.bytes`, `std.time`, `std.io`, `std.sync`, `std.os`, `std.net`, `std.db` (zero-GC MVCC & O(1) live queries), `std.arrow`, `std.dsp`, `std.world`, `std.control`, `std.ui`, `std.chem`, `std.fin`, `std.bio`, `std.dist`, `std.orbit`, `std.safety`, `std.bpf`, `std.chain`, `std.tx`, `std.enterprise`, `std.aviation`, `std.launch`, `std.recovery`, `std.ev`, `std.robotics`, `std.rail`, `std.medical`.
+`std.units`, `std.space`, `std.math`, `std.bits`, `std.core`, `std.stats`, `std.interval`, `std.vec`, `std.ascii`, `std.hex`, `std.utf8`, `std.csv`, `std.decimal`, `std.text` (6.5 GB/s 64-bit SWAR scanners), `std.arena` (proved generational handles), `std.simd`, `std.nn`, `std.optim`, `std.quantum`, `std.crypto`, `std.bytes`, `std.calendar`, `std.time`, `std.io`, `std.sync`, `std.os`, `std.net`, `std.db` (zero-GC MVCC & O(1) live queries), `std.arrow`, `std.dsp`, `std.world`, `std.control`, `std.ui`, `std.chem`, `std.fin`, `std.bio`, `std.dist`, `std.orbit`, `std.safety`, `std.bpf`, `std.chain`, `std.tx`, `std.enterprise`, `std.aviation`, `std.launch`, `std.recovery`, `std.ev`, `std.robotics`, `std.rail`, `std.medical`.
 
 [Example 77](../examples/77_booster_ev_robotics.apsis) combines byte decoding and monotonic timestamps with reusable booster maintenance, EV energy budgets and a simulated robot arm. Run its boundary tests and check the contracts with the proof kernel.
 
@@ -130,6 +130,18 @@ apsis prove examples/77_booster_ev_robotics.apsis --strict
 ```
 
 [Example 78](../examples/78_hex_utf8_stream.apsis) decodes mixed-case hex digits with `hex_byte`. Start `utf8_step` at zero and carry its result across chunks. A positive state means the character needs more bytes. A negative state signals invalid input. Call `utf8_complete` at the end to catch a truncated character.
+
+### Reading a daily sensor log
+
+[Example 80](../examples/80_daily_readings.apsis) reads `21,99,23` and returns the median, `23`. It combines five standard modules.
+
+| Module | What to use |
+| --- | --- |
+| `std.calendar` | Use `date_valid` for Gregorian dates in years 1–9999. February 29 is valid in 2000 and invalid in 1900. |
+| `std.interval` | Test whether a timestamp falls inside a window with `interval_contains`. The start is inclusive and the end exclusive, so adjacent windows never count a reading twice. |
+| `std.csv` | Start `csv_step` at zero and carry its state across chunks. A separator returns zero, a record ending returns five and malformed input returns −1. Check `csv_complete` at end of input. |
+| `std.decimal` | Use `decimal_pair` for two ASCII digits. For longer unsigned fields, start `decimal_u32_step` at zero, require a nonempty field and reject −1 for invalid digits or overflow. |
+| `std.stats` | Use `median3_i64` for the middle reading, `mean3_i32` for a mean rounded toward zero and `spread3_i32` for the difference between maximum and minimum. |
 
 ### Selecting individual functions
 
