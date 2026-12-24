@@ -103,7 +103,7 @@
       <text x="210" y="49" text-anchor="middle" fill="#cbd5e1" font-size="10.5">Direct Codegen</text>
 
       <rect x="288" y="0" width="132" height="64" rx="12" fill="#0f172a" stroke="#34d399" stroke-opacity="0.38" />
-      <text x="354" y="29" text-anchor="middle" fill="#34d399" font-size="22" font-weight="800">25</text>
+      <text x="354" y="29" text-anchor="middle" fill="#34d399" font-size="22" font-weight="800">26</text>
       <text x="354" y="49" text-anchor="middle" fill="#cbd5e1" font-size="10.5">Direct Targets</text>
 
       <rect x="432" y="0" width="132" height="64" rx="12" fill="#0f172a" stroke="#a78bfa" stroke-opacity="0.38" />

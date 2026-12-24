@@ -10,7 +10,7 @@
     <a href="https://github.com/apsislang/apsis/actions"><img src="https://img.shields.io/github/actions/workflow/status/apsislang/apsis/ci.yml?branch=main&style=flat-square&label=CI%20%26%20Prover" alt="CI & Prover" /></a>
     <a href="https://apsislang.org/playground/"><img src="https://img.shields.io/badge/playground-Godbolt%20%2B%20SMT%20Live-a78bfa?style=flat-square" alt="Live WebAssembly Playground" /></a>
     <a href="docs/SPECIFICATION.md"><img src="https://img.shields.io/badge/dependencies-0%20crates%20%C2%B7%200%20LLVM-f59e0b?style=flat-square" alt="Zero External Dependencies & Zero LLVM" /></a>
-    <a href="#25-direct-compilation-targets"><img src="https://img.shields.io/badge/targets-25%20(CPU%20%C2%B7%20BPF%20%C2%B7%20Solana%20%C2%B7%20EVM%20%C2%B7%20GPU%20%C2%B7%20QPU%20%C2%B7%20ZK)-34d399?style=flat-square" alt="25 Targets" /></a>
+    <a href="#26-direct-compilation-targets"><img src="https://img.shields.io/badge/targets-26%20(CPU%20%C2%B7%20BPF%20%C2%B7%20Solana%20%C2%B7%20EVM%20%C2%B7%20GPU%20%C2%B7%20QPU%20%C2%B7%20ZK)-34d399?style=flat-square" alt="26 Targets" /></a>
     <a href="LICENSE"><img src="https://img.shields.io/badge/license-Apache--2.0%20WITH%20LLVM--exception-64748b?style=flat-square" alt="License" /></a>
   </p>
 
@@ -61,7 +61,7 @@ In orbital mechanics, an **apsis** marks the two extreme points of a single orbi
 - **Periapsis (Bare Silicon)** — `@profile(freestanding)`, bit-exact `@layout` MMIO hardware registers, zero-heap `~Arena` regions, interrupt service routines (`@isr`), and static `@envelope(wcet, max_heap, max_stack, watts)` cycle/stack/power bounds.
 - **Apoapsis (Verified Compute)** — compile-time SI `unit` algebra, chain-canceling 3D `Pose[A -> B]` coordinate frames, shape-checked `Tensor` algebra with stateless 1st- and 2nd-order `value_and_grad` autodiff, linear `~Qubit` quantum circuits, and `Claim[T]` epistemic safety gates.
 
-Apsis checks both under **one type system and contract prover**—and compiles directly to **25 native CPU, Solana sBPF, Linux Kernel eBPF, Ethereum EVM, PolkaVM/zkVM, GPU, Quantum, WebAssembly, and Zero-Knowledge targets** with **zero external Rust crates, zero C++, zero LLVM, zero Clang, zero NVCC, and zero system linker dependency**.
+Apsis checks both under **one type system and contract prover**—and compiles directly to **26 native CPU, Solana sBPF, Linux Kernel eBPF, Ethereum EVM, PolkaVM/zkVM, GPU, Quantum, WebAssembly, and Zero-Knowledge targets** with **zero external Rust crates, zero C++, zero LLVM, zero Clang, zero NVCC, and zero system linker dependency**.
 
 ```apsis
 import std.units
@@ -149,7 +149,7 @@ Apsis is engineered so Ada/SPARK is no longer the sole technology capable of dep
 | **Multiple Dispatch & WCET Safety** | **`@multimethod`** compile-time monomorphic dispatch (**0 vtables**, DO-178C WCET-safe, per-overload proved) | Tagged types (single dispatch) | Single dispatch | Runtime multiple dispatch | Functional pipelines | Single trait dispatch | Single trait dispatch / `comptime` |
 | **Data, DB & Text Throughput** | **6.5 GB/s SWAR NDJSON** (`std.ascii`, `std.hex`, `std.utf8`, `std.text`, 19.7 ms / 128 MB), **0-GC MVCC live-query `std.db`**, **~33 KB binary** | Manual buffers, external DB | Sequence boxing overhead | `bjq`/`bgrep` CLI focus, LLVM backend | Built-in reactive DB, ~12 MB runtime | No built-in DB / SWAR stdlib | External crates (`simd-json`, `sqlite`), multi-MB |
 | **Concurrent Retries & Fleet Skew** | **Built-in `apsis model`** (5-domain in-flight retry fencing BFS: Space/ATC/Rail/Medical/EFT) & **`apsis impact`** (rolling-deploy `v1<->v2` Liskov skew) | Ravenscar static concurrency only; no cross-service skew | Single-program proofs | Algebraic effects only | Single-node transactions | Single-program proofs | External TLA+ / staging environments |
-| **Physical Units, 3D Frames, AI & Targets** | **SI `unit`s, `Pose[A->B]`, `Tensor` `value_and_grad`, `Claim[T]` gates, 25 zero-LLVM targets** | Scalar ranges only; GCC/LLVM | No physical units, GPU, or bare-metal MMIO | CPU/LLVM only | CPU VM only | CPU only; no SI units/GPU/QPU | External crates + LLVM |
+| **Physical Units, 3D Frames, AI & Targets** | **SI `unit`s, `Pose[A->B]`, `Tensor` `value_and_grad`, `Claim[T]` gates, 26 zero-LLVM targets** | Scalar ranges only; GCC/LLVM | No physical units, GPU, or bare-metal MMIO | CPU/LLVM only | CPU VM only | CPU only; no SI units/GPU/QPU | External crates + LLVM |
 
 ---
 
@@ -286,11 +286,11 @@ Unlike toy self-hosting demos that shell out to C, `ld`, `codesign`, or LLVM, th
 - **Tier-1 Unifier & `omega`/`cc`/`grind` Prover:** [`selfhost/unifier.apsis`](selfhost/unifier.apsis) (SI units `E0204`, `Pose[A -> B]` frames `E0205`, `Tensor` `matmul` shapes `E0211`, MVS `inout` `E0304`, linear `~T` `E0302`, effects `E0401`/`E0433`, `@shard` `E0424`, `@isr` `E0427`, `@perceive` `E0428`, `Claim`/`Secret`) and [`selfhost/smt.apsis`](selfhost/smt.apsis) (weighted-DBM `omega` + congruence closure `cc` + `grind` + `@lemma` + `ghost calc` `E0519` + `@total` `decreases` `E0512` + SPARK AoRTE `E0501`–`E0509`).
 - **16-Byte `ApsisIR`, Crypto, All 25 Backends & Stage-3 Runtime:** [`selfhost/ir.apsis`](selfhost/ir.apsis) (IR lowerer + pure-Apsis `SHA-256` & `Keccak-256`/`SHA3-256`), [`selfhost/codegen_arm64.apsis`](selfhost/codegen_arm64.apsis), [`selfhost/codegen_x86_rv64.apsis`](selfhost/codegen_x86_rv64.apsis), [`selfhost/codegen_wasm_chain.apsis`](selfhost/codegen_wasm_chain.apsis), [`selfhost/codegen_accel.apsis`](selfhost/codegen_accel.apsis), and [`selfhost/runtime.apsis`](selfhost/runtime.apsis) (CSI-2 SEC-DED ECC/CRC-16 & VLP-16 zero-copy DMA rings, RoCEv2/InfiniBand RC queue-pair RDMA all-reduce with loss recovery, and epoch-RCU `@crystallize` split/online-conformal drift engine).
 
-In CI (`proves_stage2_stage3_selfhost_fixed_point_all_25_targets_and_prover`), Stage-0 builds `apsisc_stage1`, `apsisc_stage1` compiles all 11 `selfhost/*.apsis` modules into pure-Apsis `apsisc_stage2`, `apsisc_stage2` compiles itself into `apsisc_stage3` with **byte-identical `SHA-256(apsisc_stage2) == SHA-256(apsisc_stage3)`**, and `apsisc_stage2` emits and verifies artifacts across **all 25 compilation targets**, formal proof suites, and `perceive`/`shard`/`daemon` Stage-3 workloads.
+In CI (`proves_stage2_stage3_selfhost_fixed_point_all_25_targets_and_prover`), Stage-0 builds `apsisc_stage1`, `apsisc_stage1` compiles all 11 `selfhost/*.apsis` modules into pure-Apsis `apsisc_stage2`, `apsisc_stage2` compiles itself into `apsisc_stage3` with **byte-identical `SHA-256(apsisc_stage2) == SHA-256(apsisc_stage3)`**, and `apsisc_stage2` emits and verifies artifacts across **all 25 self-hosted compilation targets**, formal proof suites, and `perceive`/`shard`/`daemon` Stage-3 workloads.
 
 ---
 
-## Mission-Critical Sectors, Enterprise Assurance & Golden Examples (`01`–`87`)
+## Mission-Critical Sectors, Enterprise Assurance & Golden Examples (`01`–`88`)
 
 | Sector & Industry Deployments | Static Guarantees, Certification Profiles & Embedded `std.*` Modules | Canonical Runnable Examples |
 | :--- | :--- | :--- |
@@ -304,12 +304,13 @@ In CI (`proves_stage2_stage3_selfhost_fixed_point_all_25_targets_and_prover`), S
 
 ---
 
-## 25 Direct Compilation Targets
+## 26 Direct Compilation Targets
 
-Every executable container, instruction encoder, sBPF/eBPF/EVM bytecode compiler, shader backend, and circuit emitter lives directly inside [`crates/apsis-codegen`](crates/apsis-codegen) with **zero external assembler or linker**:
+Every executable container, instruction encoder, sBPF/eBPF/EVM bytecode compiler, shader backend, and circuit emitter lives directly inside [`crates/apsis-codegen`](crates/apsis-codegen) and emits its artifact without an external assembler or linker. The experimental z/OS object requires a separate IBM binder step before execution.
 
 | Category | Targets | Automated Verification Level | Key Capabilities |
 | :--- | :--- | :--- | :--- |
+| **IBM Z (experimental)** | `zos-s390x` | GOFF structure tests and [QEMU smoke checks](examples/zos/smoke.py). Host validation pending | AMODE 31 integer batch steps and COBOL-callable routines, [copybooks and binder JCL](docs/TOUR.md#native-zos-objects) |
 | **Native Apple / Mobile** | `macos-arm64`, `ios-arm64`, `android-arm64` | **Native Apple Silicon execution** + Mach-O `PLATFORM_IOS` / ELF64 `EM_AARCH64` tests | Ad-hoc signed Mach-O & zero-libc ELF64, linear-scan regalloc, `MADD`/`FMADD`/`UBFX`/`TST`/`CSEL`, 128-bit NEON 2D & `LDP`/`STP`, `!FS` syscalls, `--emit-header` (C11/Swift/JNI) |
 | **Native Linux / Windows** | `linux-arm64`, `linux-x86_64`, `windows-x86_64`, `windows-arm64`, `linux-riscv64` | **In-repo `x86_64`+SSE2, ARM64 & RV64IMFD emulators** + Linux VM differential tests | Zero-linker ELF64 & Windows PE32+ (`.exe`), SSE2 NaN-safe `ucomisd`, `CMOVcc` diamonds, RV64D `FMADD.D`, `~Arena`, `@layout`, `verify_or` |
 | **Bare-Metal & Kernel eBPF** | `freestanding-arm64`, `freestanding-x86_64`, `freestanding-riscv64`, `ebpf` | **In-repo cycle-stepped ARMv8-A, x86_64, RV64IMFD & eBPF verifiers/emulators** | Zero-OS reset vector (`bl main`), `@isr`, MMIO `@layout`, and Linux Kernel `ET_REL` `.o` (`EM_BPF = 247`, static 512 B stack ceiling & XDP `std.bpf`) |
@@ -325,7 +326,9 @@ For `windows-arm64` and `freestanding-x86_64`, use a parameterless `fn main() ->
 
 ---
 
-## COBOL migration and OS-free RISC-V
+## COBOL migration, z/OS and OS-free RISC-V
+
+[Build a z/OS object in your browser](https://apsislang.org/tour/#zos) or compile [example 88](examples/88_zos_reconcile.apsis) with `apsis build examples/88_zos_reconcile.apsis --target zos-s390x --member APSBATCH --zos-hlq USER.APSIS`. See the [linkage guide](docs/TOUR.md#native-zos-objects) for the batch, callable and read-only COBOL integration examples. This experimental Rust backend has not been validated on z/OS.
 
 Import a [payment copybook](examples/cobol/payment.cpy) as a logical record and translate a [numeric COBOL subprogram](examples/cobol/settle.cbl) to Apsis. `--verify` compares sampled results against an independent decimal evaluator. A scale of two represents CHF in rappen. Decode packed data before calling the generated function.
 
@@ -435,7 +438,7 @@ apsis/
 │   ├── apsis-rt/       # libapsis_rt: CSI-2/VLP-16/V4L2 DMA rings, RoCEv2/IB RDMA collectives & `apsisd`
 │   └── apsis-cli/      # Unified `apsis` CLI binary, project templates & Language Server (`apsis lsp`)
 ├── selfhost/           # Pure-Apsis `apsisc` compiler, prover, 25 backends, Stage-3 runtime, `proof_kernel.apsis` & `protocol_model.apsis` (`Stage-2 == Stage-3`)
-├── examples/           # 87 verified golden `.apsis` programs across every target domain (`01`..`87`)
+├── examples/           # 88 verified golden `.apsis` programs across every target domain (`01`..`88`)
 ├── skills/             # Official AI Agent Skills (`apsis-lang`, `apsis-proofs`)
 ├── Formula/            # Official Homebrew formula (`Formula/apsis.rb`) + root GitHub Action (`action.yml`)
 ├── benches/            # Reproducible native ARM64 benchmark suite vs `clang++ -O3` & `rustc -O`

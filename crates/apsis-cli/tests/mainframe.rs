@@ -691,3 +691,151 @@ if result-amt <> 374.50 move 8 to return-code end-if goback.",
     assert!(calls.contains("zos-jobs submit local-file "));
     assert!(calls.ends_with("job.jcl --wait-for-output\n"));
 }
+
+#[test]
+fn zos_batch_goff_cards_and_binder_job() {
+    let f = Fixture::new("goff-batch");
+    f.put(
+        "batch.apsis",
+        include_str!("../../../examples/88_zos_reconcile.apsis"),
+    );
+    let args = [
+        "build",
+        "batch.apsis",
+        "--target",
+        "zos-s390x",
+        "--member",
+        "APSBATCH",
+        "--zos-hlq",
+        "USER.APSIS",
+        "--require-proof",
+    ];
+    assert!(f.cmd(&args, true).contains("proof gate"));
+    let obj = f.get("batch.obj");
+    assert_eq!(obj.len() % 80, 0);
+    let cards: Vec<_> = obj.chunks_exact(80).collect();
+    assert!(cards.iter().all(|c| c[0] == 3 && c[2] == 0));
+    assert_eq!(cards[0][1], 0xf0);
+    assert_eq!(cards.last().unwrap()[1], 0x40);
+    for (i, c) in cards[1..4].iter().enumerate() {
+        assert_eq!(
+            (c[1], c[3], c[7], c[11]),
+            (0, i as u8, i as u8 + 1, i as u8)
+        );
+    }
+    assert_eq!(cards[2][61], 3);
+    assert_eq!(cards[3][60], 2);
+    assert_eq!(
+        &cards[3][72..],
+        &[0xc1, 0xd7, 0xe2, 0xc2, 0xc1, 0xe3, 0xc3, 0xc8]
+    );
+    let mut text = vec![];
+    for card in &cards[4..cards.len() - 1] {
+        assert_eq!((card[1], card[7]), (0x10, 2));
+        assert_eq!(&card[12..16], &(text.len() as u32).to_be_bytes());
+        let n = card[23] as usize;
+        assert!((1..=56).contains(&n));
+        text.extend_from_slice(&card[24..24 + n]);
+        assert!(card[24 + n..].iter().all(|&b| b == 0));
+    }
+    assert_eq!(&cards[2][24..28], &(text.len() as u32).to_be_bytes());
+    assert_eq!(&text[..4], &[0x90, 0xec, 0xd0, 12]);
+    let jcl = String::from_utf8(f.get("batch.obj.jcl")).unwrap();
+    assert!(jcl.contains("USER.APSIS.OBJ(APSBATCH)") && jcl.contains(" NAME APSBATCH\n"));
+    assert!(jcl.contains("PGM=APSBATCH,COND=(0,NE,BIND)") && jcl.contains("REUS"));
+    f.cmd(&args, true);
+    assert_eq!(obj, f.get("batch.obj"));
+}
+
+#[test]
+fn zos_callable_copybook_and_read_only_text() {
+    let f = Fixture::new("goff-call");
+    f.put(
+        "pay.apsis",
+        include_str!("../../../examples/86_cobol_settlement.apsis"),
+    );
+    let report = f.cmd(
+        &[
+            "build",
+            "pay.apsis",
+            "--target",
+            "s390x-ibm-zos",
+            "--member",
+            "APSSETTL",
+            "--entry",
+            "settle_chf",
+            "--emit-header",
+            "--zos-hlq",
+            "USER.APSIS",
+            "-o",
+            "settle",
+        ],
+        true,
+    );
+    let cpy = String::from_utf8(f.get("settle.cpy")).unwrap();
+    assert!(cpy.lines().all(|l| l.len() <= 72));
+    assert_eq!(cpy.matches("-ARG-").count(), 3);
+    assert!(cpy.contains("APSSETTL-VERSION PIC S9(9) COMP-5 VALUE 1."));
+    let len = cpy
+        .lines()
+        .nth(1)
+        .unwrap()
+        .split_whitespace()
+        .last()
+        .unwrap()
+        .trim_end_matches('.');
+    assert!(report.contains(&format!("{len} byte parameter area")));
+    assert_eq!(f.get("settle")[160 + 63], 10);
+    let jcl = String::from_utf8(f.get("settle.jcl")).unwrap();
+    assert!(jcl.contains("RENT") && !jcl.contains("//RUN"));
+}
+
+#[test]
+fn zos_rejects_unsupported_programs_and_unsafe_deck_names() {
+    let f = Fixture::new("goff-errors");
+    f.put("x.apsis", "fn main() -> i64 { return 7 }");
+    let build = ["build", "x.apsis", "--target", "zos-s390x"];
+    for opts in [
+        vec!["--member", "9ABC"],
+        vec!["--member", "TOOLONGXX"],
+        vec!["--zos-hlq", "A..B"],
+        vec!["--zos-hlq", "A\n//BAD"],
+        vec!["--entry", "missing"],
+        vec!["--emit-header"],
+        vec!["--prove-codegen"],
+    ] {
+        f.cmd(&[&build[..], &opts].concat(), false);
+    }
+    f.cmd(
+        &[
+            "build",
+            "x.apsis",
+            "--target",
+            "linux-arm64",
+            "--member",
+            "PAY",
+        ],
+        false,
+    );
+    assert!(f
+        .cmd(
+            &[
+                "run",
+                "-e",
+                "fn main() -> i64 { return 7 }",
+                "--target",
+                "zos-s390x"
+            ],
+            false
+        )
+        .contains("binder"));
+    for src in [
+        "fn main(a:i64) -> i64 {return a}",
+        "fn main() -> f64 {return 1.0}",
+        "fn main() -> i64 {return main()}",
+    ] {
+        f.put("x.apsis", src);
+        f.cmd(&build, false);
+    }
+    assert!(!f.0.join("x.obj").exists());
+}

@@ -1,5 +1,5 @@
 //! Zero-dependency WebAssembly & C-ABI bridge for the Apsis compiler, SMT verifier,
-//! O3 IR optimizer, 25-target zero-LLVM code generator, and multi-ISA hardware emulators.
+//! O3 IR optimizer, 26-target zero-LLVM code generator, and multi-ISA hardware emulators.
 //!
 //! Compile for browsers with:
 //! `cargo build -p apsis-wasm --target wasm32-unknown-unknown --release`
@@ -706,6 +706,45 @@ pub extern "C" fn apsis_std_test_sources() -> u64 {
         .map(|(name, source)| format!(r#""{}":"{}""#, escape_json(name), escape_json(source)))
         .collect();
     pack_json(&format!("{{{}}}", entries.join(",")))
+}
+
+/// Build a sample object and its binder inputs entirely in browser memory.
+///
+/// # Safety
+/// `ptr` must address `len` readable bytes for the duration of this call.
+#[no_mangle]
+pub unsafe extern "C" fn apsis_zos_kit(ptr: *const u8, len: usize, example: u32) -> u64 {
+    let bytes = unsafe { std::slice::from_raw_parts(ptr, len) };
+    match zos_kit(std::str::from_utf8(bytes).unwrap_or(""), example) {
+        Ok(json) => pack_json(&json),
+        Err(e) => pack_json(&format!(r#"{{"ok":false,"error":"{}"}}"#, escape_json(&e))),
+    }
+}
+
+fn zos_kit(prefix: &str, example: u32) -> Result<String, String> {
+    use apsis_codegen::zos;
+    let (source, member, entry) = match example {
+        0 => (
+            include_str!("../../../examples/88_zos_reconcile.apsis"),
+            "APSBATCH",
+            None,
+        ),
+        1 => (
+            include_str!("../../../examples/86_cobol_settlement.apsis"),
+            "APSSETTL",
+            Some("settle_chf"),
+        ),
+        _ => return Err("unknown z/OS example".into()),
+    };
+    let jcl = zos::binder_jcl(member, prefix, entry.is_some())?;
+    let (ast, _) = check_source(source).map_err(|_| "invalid bundled source")?;
+    let obj = zos::emit(&lower_module(&ast), entry, member)?;
+    Ok(format!(
+        r#"{{"ok":true,"member":"{member}","hex":"{}","jcl":"{}","copybook":"{}"}}"#,
+        hex_bytes(&obj.bytes),
+        escape_json(&jcl),
+        escape_json(obj.copybook.as_deref().unwrap_or(""))
+    ))
 }
 
 /// Run only the bundled, in-memory accounts deck. The browser has no

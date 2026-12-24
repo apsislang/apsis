@@ -131,6 +131,7 @@ fn print_usage() {
          \x20 apsis replay <trace.apsislog> <file.apsis>                Deterministically replay & verify hash-chained flight log\n\
          \x20 apsis replay --verify <trace.apsislog>                    Verify SHA-256 hash chain integrity of a flight log standalone\n\
          \x20 apsis build <file.apsis> [-o <out>] [--target <target>] [--board qemu-virt] [--rom <image>] [--cert] [--prove-codegen] [--emit-header] Emit Zero-LLVM binary (`macos-arm64`, `ios-arm64`, `android-arm64`, `linux-arm64`, `linux-x86_64`, `windows-x86_64`, `windows-arm64`, `freestanding-x86_64`, `linux-riscv64`, `freestanding-arm64`, `freestanding-riscv64`, `wasm32`, `wasip1`, `wasm-contract`, `solana-sbpf`, `ebpf`, `evm`, `zkvm-rv64`, `ptx`, `metal`, `spirv`, `wgsl`, `qasm3`, `qir`, `r1cs`) + optional `.apsiscert` & C/Swift/JNI/EVM-ABI\n\
+         \x20 apsis build <file.apsis> --target zos-s390x [--member NAME] [--entry fn --emit-header] [--zos-hlq PREFIX]  Experimental AMODE 31 GOFF, optional COBOL copybook and binder JCL\n\
          \x20 apsis verify-codegen <file.apsis>                         Prove O3 byte-determinism, stack bounds & multi-input @test/@fuzz ISA equivalence\n\
          \x20 apsis prove <file.apsis> [--cert out.apc] [--compliance] [--strict] Sound deductive verification with kernel-checked proof certificates\n\
          \x20 apsis model <file.apsis> [--actors N] [--faults F] [--json] Exhaustively explore concurrent in-flight retries & interleaving schedules\n\
@@ -976,6 +977,12 @@ fn cmd_run(args: &[String]) -> ExitCode {
         i += 1;
     }
 
+    if target_name.as_deref().and_then(Target::parse) == Some(Target::ZosS390x) {
+        eprintln!(
+            "error: use apsis build --target zos-s390x and the z/OS binder to run a GOFF object"
+        );
+        return ExitCode::FAILURE;
+    }
     match extract_inline_or_stdin(args) {
         Ok(Some((label, src))) => {
             let tgt = target_name.as_deref().unwrap_or("vm");
@@ -1457,6 +1464,8 @@ fn cmd_build(args: &[String]) -> ExitCode {
     let path = &path_owned;
 
     let mut target = Target::host_default();
+    use apsis_codegen::zos;
+    let (mut zos_entry, mut zos_member, mut zos_hlq) = (None, None, None);
     let mut qemu_virt = false;
     let mut rom_path = None;
     let mut explicit_target = false;
@@ -1470,6 +1479,18 @@ fn cmd_build(args: &[String]) -> ExitCode {
         match args[i].as_str() {
             "-o" => {
                 out_path = args.get(i + 1).map(PathBuf::from);
+                i += 2;
+            }
+            flag @ ("--entry" | "--member" | "--zos-hlq") => {
+                let Some(v) = args.get(i + 1).filter(|s| !s.starts_with('-')) else {
+                    eprintln!("error: {flag} requires a value");
+                    return ExitCode::FAILURE;
+                };
+                match flag {
+                    "--entry" => zos_entry = Some(v.as_str()),
+                    "--member" => zos_member = Some(v.as_str()),
+                    _ => zos_hlq = Some(v.as_str()),
+                }
                 i += 2;
             }
             "--rom" => {
@@ -1511,7 +1532,7 @@ fn cmd_build(args: &[String]) -> ExitCode {
                 };
                 let Some(parsed) = Target::parse(tname) else {
                     eprintln!(
-                        "error: unknown target `{tname}` (supported: `macos-arm64`, `ios-arm64`, `android-arm64`, `linux-arm64`, `linux-x86_64`, `windows-x86_64`, `windows-arm64`, `freestanding-x86_64`, `linux-riscv64`, `freestanding-arm64`, `freestanding-riscv64`, `wasm32`, `wasip1`, `wasm-contract`, `solana-sbpf`, `ebpf`, `evm`, `zkvm-rv64`, `ptx`, `metal`, `spirv`, `wgsl`, `qasm3`, `qir`, `r1cs`)"
+                        "error: unknown target `{tname}` (supported: `zos-s390x`, `macos-arm64`, `ios-arm64`, `android-arm64`, `linux-arm64`, `linux-x86_64`, `windows-x86_64`, `windows-arm64`, `freestanding-x86_64`, `linux-riscv64`, `freestanding-arm64`, `freestanding-riscv64`, `wasm32`, `wasip1`, `wasm-contract`, `solana-sbpf`, `ebpf`, `evm`, `zkvm-rv64`, `ptx`, `metal`, `spirv`, `wgsl`, `qasm3`, `qir`, `r1cs`)"
                     );
                     return ExitCode::FAILURE;
                 };
@@ -1537,6 +1558,26 @@ fn cmd_build(args: &[String]) -> ExitCode {
             return ExitCode::FAILURE;
         }
         target = Target::FreestandingRiscv64;
+    }
+    let member = zos_member.unwrap_or(zos::DEFAULT_MEMBER);
+    let mut extras = Vec::new();
+    if target == Target::ZosS390x {
+        if prove_codegen || emit_header && zos_entry.is_none() {
+            eprintln!("error: --prove-codegen is unavailable on z/OS and --emit-header requires a callable --entry");
+            return ExitCode::FAILURE;
+        }
+        if let Some(hlq) = zos_hlq {
+            match zos::binder_jcl(member, hlq, zos_entry.is_some()) {
+                Ok(jcl) => extras.push(("jcl", jcl)),
+                Err(e) => {
+                    eprintln!("error: {e}");
+                    return ExitCode::FAILURE;
+                }
+            }
+        }
+    } else if zos_entry.is_some() || zos_member.is_some() || zos_hlq.is_some() {
+        eprintln!("error: --entry, --member and --zos-hlq require --target zos-s390x");
+        return ExitCode::FAILURE;
     }
     let default_out = {
         let stem = Path::new(path)
@@ -1603,7 +1644,20 @@ fn cmd_build(args: &[String]) -> ExitCode {
     };
 
     let ir = lower_module(&ast);
-    let image = if qemu_virt {
+    let image = if target == Target::ZosS390x {
+        zos::emit(&ir, zos_entry, member).map(|object| {
+            if let Some(copybook) = object.copybook {
+                println!(
+                    "z/OS callable {member}, {} byte parameter area",
+                    object.area_bytes
+                );
+                if emit_header {
+                    extras.push(("cpy", copybook));
+                }
+            }
+            object.bytes
+        })
+    } else if qemu_virt {
         match rom_path {
             None => apsis_codegen::riscv64::emit_qemu_virt(&ir),
             Some(path) => fs::read(path)
@@ -1669,7 +1723,15 @@ fn cmd_build(args: &[String]) -> ExitCode {
         );
     }
 
-    if emit_header {
+    for (ext, content) in extras {
+        let file = format!("{}.{ext}", out.display());
+        if let Err(e) = fs::write(&file, content) {
+            eprintln!("error writing {file}: {e}");
+            return ExitCode::FAILURE;
+        }
+        println!("Emitted {file}");
+    }
+    if emit_header && target != Target::ZosS390x {
         if target == Target::Evm {
             let abi_path = PathBuf::from(format!("{}.abi.json", out.display()));
             let abi_text = apsis_codegen::evm::emit_evm_abi_json(&ir);
@@ -3117,7 +3179,7 @@ fn cmd_init(args: &[String]) -> ExitCode {
              - Test inline snippet without temp files: `apsis run -e 'fn main() -> i64 {{ 42 }}' --json`\n\
              - Self-heal missing `std.*` imports, `inout`/`take` call modes & `ensures` bounds: `apsis repair src/main.apsis --apply`\n\
              - Search all embedded `std.*` modules: `apsis context --search <keyword>`\n\
-             - Full syntax & 25-target cheat-sheet: `apsis context`\n\n\
+             - Full syntax & 26-target cheat-sheet: `apsis context`\n\n\
              ## Key Apsis Rules\n\
              - Generics use `[T]` (`Option[i64]`, `Result[i64, i64]`, `Slice[i64]`, `Fixed[32, 16]`).\n\
              - Mutable Value Semantics: pass `inout x` to mutate in place (`mut x := ...`) and `take r` to move linear `~T` resources (`~Lamports`, `~Tx`, `~Arena`, `~Qubit`).\n\

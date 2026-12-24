@@ -1,0 +1,72 @@
+       IDENTIFICATION DIVISION.
+       PROGRAM-ID. APSQUOTE.
+      * Read-only quote for a CICS LINK caller. All amounts in rappen.
+       DATA DIVISION.
+       WORKING-STORAGE SECTION.
+       COPY APSSETTL.
+       01  FILE-RESPONSE         PIC S9(9) COMP-5.
+       01  ROW-LENGTH            PIC S9(4) COMP-5.
+       01  ACCOUNT-ROW.
+           05  FILE-ACCOUNT      PIC X(5).
+           05  FILE-BALANCE      PIC S9(11) COMP-3.
+       EXEC SQL INCLUDE SQLCA END-EXEC.
+       EXEC SQL BEGIN DECLARE SECTION END-EXEC.
+       01  DB-ACCOUNT            PIC X(5).
+       01  DB-BALANCE            PIC S9(11) COMP-3.
+       EXEC SQL END DECLARE SECTION END-EXEC.
+       LINKAGE SECTION.
+       COPY APSQUOTE.
+       PROCEDURE DIVISION.
+           IF EIBCALEN NOT = LENGTH OF DFHCOMMAREA
+               EXEC CICS RETURN END-EXEC
+           END-IF
+           MOVE 12 TO AQ-STATUS
+           MOVE 0 TO AQ-CLOSING
+           IF AQ-ACCOUNT IS NUMERIC AND AQ-DEBIT IS NUMERIC
+               AND AQ-FEE IS NUMERIC
+               PERFORM GET-QUOTE
+           END-IF
+           EXEC CICS RETURN END-EXEC.
+       GET-QUOTE.
+           MOVE LENGTH OF ACCOUNT-ROW TO ROW-LENGTH
+           EXEC CICS READ FILE('APSACCT')
+               RIDFLD(AQ-ACCOUNT) INTO(ACCOUNT-ROW)
+               LENGTH(ROW-LENGTH) RESP(FILE-RESPONSE)
+           END-EXEC
+           IF FILE-RESPONSE NOT = DFHRESP(NORMAL)
+               MOVE 8 TO AQ-STATUS
+               EXIT PARAGRAPH
+           END-IF
+           IF ROW-LENGTH NOT = LENGTH OF ACCOUNT-ROW OR
+               FILE-ACCOUNT NOT = AQ-ACCOUNT OR
+               FILE-BALANCE IS NOT NUMERIC
+               EXIT PARAGRAPH
+           END-IF
+           MOVE AQ-ACCOUNT TO DB-ACCOUNT
+           EXEC SQL SELECT BALANCE_RP INTO :DB-BALANCE
+               FROM APSIS.ACCOUNTS WHERE ACCT_ID = :DB-ACCOUNT
+           END-EXEC
+           IF SQLCODE NOT = 0
+               MOVE 16 TO AQ-STATUS
+               EXIT PARAGRAPH
+           END-IF
+           IF DB-BALANCE NOT = FILE-BALANCE
+               MOVE 4 TO AQ-STATUS
+               EXIT PARAGRAPH
+           END-IF
+      * Keep the result inside the original signed picture.
+           IF AQ-DEBIT > 0 AND
+               DB-BALANCE - AQ-DEBIT - AQ-FEE < -99999999999
+               EXIT PARAGRAPH
+           END-IF
+           MOVE DB-BALANCE TO APSSETTL-ARG-1
+           MOVE AQ-DEBIT TO APSSETTL-ARG-2
+           MOVE AQ-FEE TO APSSETTL-ARG-3
+           CALL 'APSSETTL' USING BY REFERENCE APSSETTL-AREA
+           IF RETURN-CODE NOT = 0
+               MOVE 20 TO AQ-STATUS
+               EXIT PARAGRAPH
+           END-IF
+           MOVE APSSETTL-RESULT TO AQ-CLOSING
+           MOVE 0 TO AQ-STATUS.
+       END PROGRAM APSQUOTE.

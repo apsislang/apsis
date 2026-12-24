@@ -1,0 +1,28 @@
+// AMODE 31 batch smoke test. Return a job step status, not a balance.
+// Monetary inputs and the control total are in rappen.
+fn reconcile(opening: i64, payment: i64, count: i64, expected: i64) -> i64 {
+    if count < 0 || count > 1000 || payment < 0 { return 12 }
+    mut balance := opening
+    for i in 0..count {
+        if payment > balance { return 8 }
+        balance -= payment
+    }
+    if balance != expected { return 4 }
+    return 0
+}
+
+fn main() -> i64 {
+    return reconcile(50000, 12550, 3, 12350)
+}
+
+@test
+fn test_batch_status() -> bool {
+    return main() == 0 && reconcile(50000, 12550, 3, 12351) == 4 &&
+        reconcile(50000, 12550, 4, 0) == 8
+}
+
+@test
+fn test_batch_limits() -> bool {
+    return reconcile(1, 0, 1000, 1) == 0 &&
+        reconcile(1, 0, 1001, 1) == 12 && reconcile(1, -1, 1, 2) == 12
+}

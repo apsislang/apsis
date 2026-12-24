@@ -1,6 +1,6 @@
 # Tour of Apsis
 
-**Apsis** is a zero-dependency, memory-safe, formally verified systems programming language that compiles directly to **25 native CPU, Solana sBPF, Linux Kernel eBPF, Ethereum EVM, PolkaVM/zkVM, GPU, WebAssembly, Quantum, and Zero-Knowledge targets** — with no LLVM, no C toolchain, and zero external crate dependencies, backed by dual independent `.apc` proof-certificate kernels.
+**Apsis** is a zero-dependency, memory-safe, formally verified systems programming language that compiles directly to **26 native CPU, Solana sBPF, Linux Kernel eBPF, Ethereum EVM, PolkaVM/zkVM, GPU, WebAssembly, Quantum, and Zero-Knowledge targets** — with no LLVM, no C toolchain, and zero external crate dependencies, backed by dual independent `.apc` proof-certificate kernels.
 
 ---
 
@@ -104,6 +104,60 @@ Expect one processed record and bytes `f0 f0 f0 f0 f1 00 00 00 37 45 0c`. Liftin
 - [Text and packed record example](../examples/cobol/copytext.cbl) uses `MOVE` between `PIC X` fields. Bytes are preserved, right-truncated or space-padded to the receiving width. No character set conversion occurs inside the record.
 
 The source translator still excludes persistent subprogram storage, `REDEFINES`, `OCCURS`, edited pictures, rounding and size-error handlers, and variable-length files. For keyed files and transactions use the job runner below.
+
+### Native z/OS objects
+
+The Rust compiler can generate experimental z/Architecture code for a batch step or a COBOL subroutine. [Build sample files in your browser](https://apsislang.org/tour/#zos) or run these commands from the repository root.
+
+```sh
+mkdir -p target/zos
+apsis build examples/88_zos_reconcile.apsis --target zos-s390x \
+  --member APSBATCH --zos-hlq USER.APSIS --require-proof \
+  -o target/zos/APSBATCH.obj
+apsis build examples/86_cobol_settlement.apsis --target zos-s390x \
+  --entry settle_chf --member APSSETTL --zos-hlq USER.APSIS \
+  --require-proof --emit-header -o target/zos/APSSETTL.obj
+```
+
+**What runs where.** The compiler writes fixed 80-byte [GOFF records](https://www.ibm.com/docs/en/zos/3.1.0?topic=facilities-generalized-object-file-format-goff) with a single position-independent code section. The [IBM binder](https://www.ibm.com/docs/en/zos-basic-skills?topic=zos-how-load-module-is-created) must build the program object. The CLI and website do not submit these jobs. Local tests check object records and execute the instructions under Linux user-mode QEMU. IBM binder acceptance, Language Environment interoperability and z/OS execution remain unverified.
+
+**Try it in a test library**
+
+1. Substitute your own data set prefix for `USER.APSIS`. Each qualifier and member name must start with an uppercase letter and contain 1–8 uppercase letters or digits. Use an existing FB 80 object library and a separate program library (PDSE). Choose unused names. The default member is `APSMAIN`.
+2. Transfer each `.obj` as **binary**, with no line endings or character conversion, to the matching member such as `USER.APSIS.OBJ(APSBATCH)`. Transfer the `.obj.jcl` and `.obj.cpy` sidecars as **text** using the installation's source encoding. Browser files use the shorter endings `.jcl` and `.cpy`.
+3. Review the JOB card, storage and library names. The binder template uses `ENTRY` and `NAME` without replacement. Inspect the binder map for the intended entry, AMODE 31 and RMODE ANY. The batch template also runs the new member on a zero binder return code. Its parameterless `main` returns the step code in R15. Example 88 expects 0 for CHF 123.50 after three payments. Results outside 0–4095 give RC 16. Batch code uses writable storage in the section and requires serialized use (REUS).
+4. The callable template binds only. Put the generated copybook in your copy library as `APSSETTL`. Compile [the sample driver](https://github.com/apsislang/apsis/blob/main/examples/zos/driver.cbl) with your 31-bit Enterprise COBOL procedure and include the new load library in its search path. The driver calls by program name, checks the status and expects 37,450 rappen. A missing routine gives driver RC 20.
+
+**Calling convention.** An explicit `--entry` (even `--entry main`) selects the callable form. Pass one writable group BY REFERENCE, with a separate copy for each concurrent invocation. The generated copybook and object must come from the same build. The standard non-XPLINK interface expects R1 to point to a 31-bit parameter list, R13 to address a writable 72-byte save area, R14 to contain the return address and R15 the entry address. The last-parameter marker is masked off. The code preserves the full width of R2–R6 and leaves R7–R13 untouched.
+
+| Byte offset | Big-endian field |
+| --- | --- |
+| 0, 4 | Two 32-bit integers with the exact generated group length and version 1 |
+| 8 | Signed 64-bit result, valid only on RC 0 |
+| 16–55 | Register saves, reserved |
+| 56 onward | Signed 64-bit arguments in declaration order followed by private workspace |
+
+RC 12 signals a null parameter list, null area, wrong declared length or wrong version. RC 16 signals division or remainder by zero or signed minimum divided by −1. Callers must provide accessible storage, validate refinements and convert decimal amounts to the right scale. The length field cannot establish actual buffer capacity. Treat the whole group as sensitive scratch storage.
+
+**CICS, VSAM and Db2 example.** [APSQUOTE](https://github.com/apsislang/apsis/blob/main/examples/zos/apsquote.cbl) is a read-only host adapter. It uses [CICS READ](https://www.ibm.com/docs/en/cics-ts/6.x?topic=records-direct-reading-using-read-command) against a test KSDS named `APSACCT` (five EBCDIC digits at offset 0 followed by six bytes of signed packed rappen). A singleton SELECT checks the same balance in `APSIS.ACCOUNTS` with unique `ACCT_ID CHAR(5)` and non-null `BALANCE_RP DECIMAL(11,0)`. It calls the Apsis routine only when the two balances agree. These two reads do not guarantee a consistent snapshot. The example never posts a transaction.
+
+Use your installation's CICS translator and Db2 SQL processor, compile with RENT and NODYNAM, and [statically bind](https://www.ibm.com/docs/en/cics-ts/6.x?topic=programs-rules-calling-subprograms) the APSSETTL object into the CICS program with your normal interface modules. Use the CICS program's entry point. The standalone binder job above is for a separate dynamic caller. The program needs an installed file, Db2 package and plan, read access and a CICS program definition. Invoke it via LINK with exactly the 35-byte [COMMAREA](https://github.com/apsislang/apsis/blob/main/examples/zos/apsquote.cpy). A different length returns without touching the caller's storage. Check AQ-STATUS before using AQ-CLOSING. Status 0 means success, 4 a mismatch, 8 a file error, 12 invalid data or picture overflow, 16 a SQL error and 20 a routine error.
+
+**Scope and local tests.** The target accepts integer and boolean operations, branches, loops and nonrecursive internal calls, with a 512 KiB workspace limit. Public inputs and results must be `i64`. It does not supply floating point, general I/O, native subsystem drivers, XPLINK, AMODE 64 or a Language Environment runtime. The COBOL adapter owns host services. The local job runner below is separate. `--require-proof` covers source obligations. Neither `run --target all` nor `--prove-codegen` validates this backend.
+
+After the builds above, use Python 3, GNU SystemZ binutils and user-mode QEMU for the instruction checks. The second command uses GnuCOBOL with simulated responses in place of CICS, SQL and the external routine. It checks adapter decisions only.
+
+```sh
+python3 examples/zos/smoke.py target/zos
+python3 examples/zos/quote_test.py target/zos/APSSETTL.obj.cpy
+```
+
+For all 19 instruction checks, generate the additional cases in a fresh directory. If you use a separate Linux test machine, transfer the directory in binary mode and run the second command there with the same test script.
+
+```sh
+python3 examples/zos/smoke.py target/zos-suite --build-only apsis
+python3 examples/zos/smoke.py target/zos-suite
+```
 
 ### Mainframe jobs
 

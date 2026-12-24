@@ -18,6 +18,7 @@ pub mod sha256;
 pub mod wasm;
 pub mod x86_64;
 pub mod x86_64_emu;
+pub mod zos;
 
 use apsis_ir::IrModule;
 
@@ -48,11 +49,13 @@ pub enum Target {
     Evm,
     ZkvmRiscv64,
     WasmContract,
+    ZosS390x,
 }
 
 impl Target {
     pub fn parse(s: &str) -> Option<Self> {
         match s {
+            "zos-s390x" | "s390x-ibm-zos" => Some(Self::ZosS390x),
             "macos-arm64" | "aarch64-apple-darwin" | "native" => Some(Self::MacosArm64),
             "ios-arm64" | "aarch64-apple-ios" | "ios" => Some(Self::IosArm64),
             "android-arm64" | "aarch64-linux-android" | "android" => Some(Self::AndroidArm64),
@@ -123,6 +126,7 @@ impl Target {
             Self::Evm => "evm.bin",
             Self::ZkvmRiscv64 => "zkvm.elf",
             Self::WasmContract => "contract.wasm",
+            Self::ZosS390x => "obj",
         }
     }
 
@@ -280,6 +284,7 @@ fn compute_fn_own_stack_bytes(f: &apsis_ir::IrFunction, target: Target) -> Resul
             let qwords = 2 + saved + (f.num_locals as usize) + spills + arr_elems + arena_qwords;
             Ok(qwords.div_ceil(2) * 16)
         }
+        Target::ZosS390x => Ok(zos::frame_bytes(f)),
         Target::SolanaSbpf | Target::LinuxEbpf => bpf::compute_bpf_fn_frame_bytes(f),
         _ => Ok(0),
     }
@@ -504,6 +509,7 @@ pub fn emit_target_binary(module: &IrModule, target: Target) -> Result<Vec<u8>, 
             compute_target_stack_usage(&m, target)?;
             riscv64::emit_zkvm_riscv64_elf(&m)
         }
+        Target::ZosS390x => zos::emit(module, None, zos::DEFAULT_MEMBER).map(|o| o.bytes),
         Target::WasmContract => {
             let m = concurrency::lower_structured_concurrency(module)?;
             wasm::emit_wasm_contract_module(&m)
