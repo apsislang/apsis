@@ -1,0 +1,44 @@
+/// Forward distance in a wrapping 16-bit sample counter.
+@verified
+fn sequence_delta16(previous: i64 in 0..=65535, current: i64 in 0..=65535) -> i64
+    ensures |r| r == (if current >= previous { current - previous } else { 65536 - previous + current })
+{
+    return if current >= previous { current - previous } else { 65536 - previous + current }
+}
+
+/// Missing samples between ordered observations within one turn. Repeats imply zero.
+@verified
+fn dropped_samples16(previous: i64 in 0..=65535, current: i64 in 0..=65535) -> i64
+    ensures |r| r == (if current == previous { 0 } else { if current > previous { current - previous - 1 } else { 65535 - previous + current } })
+    ensures |r| r >= 0 && r <= 65534
+{
+    delta := sequence_delta16(previous, current)
+    if delta == 0 { return 0 }
+    return delta - 1
+}
+
+/// Accept a sample within the inclusive past and future tolerances in the same clock domain.
+@verified
+fn timestamp_in_window(
+    now: i64 in 0..=4294967295,
+    stamp: i64 in 0..=4294967295,
+    past: i64 in 0..=4294967295,
+    future: i64 in 0..=4294967295,
+) -> bool
+    ensures |r| r == (stamp >= now - past && stamp <= now + future)
+{
+    return stamp >= now - past && stamp <= now + future
+}
+
+/// Check a fixed-width batch against a byte capacity, requiring a nonzero sample width.
+@verified
+fn batch_fits(
+    header: i64 in 0..=4294967295,
+    count: i64 in 0..=65535,
+    sample_bytes: i64 in 0..=65535,
+    capacity: i64 in 0..=4294967295,
+) -> bool
+    ensures |r| r == (sample_bytes > 0 && header + count * sample_bytes <= capacity)
+{
+    return sample_bytes > 0 && header + count * sample_bytes <= capacity
+}

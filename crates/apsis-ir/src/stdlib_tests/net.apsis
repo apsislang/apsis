@@ -1,0 +1,61 @@
+import std.net
+
+@test
+fn test_ipv4_pack() -> bool {
+    return ipv4_pack(1, 2, 3, 4) == 16909060 &&
+        ipv4_pack(255, 255, 255, 255) == 4294967295
+}
+
+@test
+fn test_ipv4_octet() -> bool {
+    return ipv4_octet(16909060, 0) == 1 &&
+        ipv4_octet(16909060, 3) == 4
+}
+
+@test
+fn test_ipv4_in_subnet() -> bool {
+    return ipv4_in_subnet(257, 256, 24) == 1 &&
+        ipv4_in_subnet(257, 256, 32) == 0 &&
+        ipv4_in_subnet(257, 0, 0) == 1
+}
+
+@test
+fn test_tcp_flags_has() -> bool {
+    return tcp_flags_has(18, 2) == 1 &&
+        tcp_flags_has(2, 18) == 0
+}
+
+@test
+fn test_hton16() -> bool {
+    return hton16(258) == 513 &&
+        hton16(0) == 0
+}
+
+@test
+fn test_hton32() -> bool {
+    return hton32(16909060) == 67305985 &&
+        hton32(4294967295) == 4294967295
+}
+
+@test
+fn test_port_is_ephemeral() -> bool {
+    return port_is_ephemeral(49151) == 0 &&
+        port_is_ephemeral(49152) == 1 &&
+        port_is_ephemeral(65535) == 1 &&
+        port_is_ephemeral(65536) == 0
+}
+
+@test
+fn test_ipv4_header_bytes() -> bool {
+    return ipv4_header_bytes(69) == 20 &&
+        ipv4_header_bytes(79) == 60 &&
+        ipv4_header_bytes(68) == 0
+}
+
+@test
+fn test_ipv4_payload_bytes() -> bool {
+    return ipv4_payload_bytes(96, 60) == -1 &&
+        ipv4_payload_bytes(70, 20) == -1 &&
+        ipv4_payload_bytes(69, 20) == 0 &&
+        ipv4_payload_bytes(70, 44) == 20
+}

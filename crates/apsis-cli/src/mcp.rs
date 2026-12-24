@@ -836,10 +836,10 @@ mod tests {
     fn mcp_test_accepts_module_suites_and_reports_inline_failures() {
         let (error, output) = dispatch_tool(
             "apsis_test",
-            r#"{"path":"std.testing","filter":"testing"}"#,
+            r#"{"path":"std.testing","filter":"assert_eq_i64"}"#,
             None,
         );
-        assert!(!error && output.contains("test_testing"), "{output}");
+        assert!(!error && output.contains("test_assert_eq_i64"), "{output}");
         let (error, output) = dispatch_tool(
             "apsis_test",
             r#"{"source":"import std.testing\n@test fn bad() { assert_eq_i64(1, 2) }"}"#,

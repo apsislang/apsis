@@ -1,0 +1,65 @@
+import std.utf8
+
+@test
+fn test_utf8_width() -> bool {
+    return utf8_width(127) == 1 &&
+        utf8_width(128) == 2 &&
+        utf8_width(55296) == 0 &&
+        utf8_width(1114111) == 4 &&
+        utf8_width(1114112) == 0
+}
+
+@test
+fn test_utf8_step() -> bool {
+    return utf8_step(0, 65) == 0 &&
+        utf8_step(0, 128) == -1 &&
+        utf8_step(0, 194) == 1 &&
+        utf8_step(1, 128) == 0 &&
+        utf8_step(-1, 65) == -1
+}
+
+@test
+fn test_utf8_complete() -> bool {
+    return utf8_complete(0) &&
+        !utf8_complete(-1) &&
+        !utf8_complete(1)
+}
+
+@test
+fn test_utf8_is_continuation() -> bool {
+    return !utf8_is_continuation(127) &&
+        utf8_is_continuation(128) &&
+        utf8_is_continuation(191) &&
+        !utf8_is_continuation(192)
+}
+
+@test
+fn test_utf8_lead_width() -> bool {
+    return utf8_lead_width(65) == 1 &&
+        utf8_lead_width(192) == 0 &&
+        utf8_lead_width(244) == 4 &&
+        utf8_lead_width(245) == 0
+}
+
+@test
+fn test_utf8_remaining() -> bool {
+    return utf8_remaining(0) == 0 &&
+        utf8_remaining(1) == 1 &&
+        utf8_remaining(3) == 3 &&
+        utf8_remaining(-1) == -1
+}
+
+@test
+fn test_utf8_is_scalar() -> bool {
+    return utf8_is_scalar(1114111) &&
+        !utf8_is_scalar(1114112) &&
+        !utf8_is_scalar(55296) &&
+        !utf8_is_scalar(57343) &&
+        utf8_is_scalar(57344)
+}
+
+@test
+fn test_utf8_is_boundary() -> bool {
+    return utf8_is_boundary(240) &&
+        !utf8_is_boundary(191)
+}

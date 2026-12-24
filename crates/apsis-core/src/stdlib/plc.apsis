@@ -1,0 +1,36 @@
+/// True for one low-to-high transition.
+@verified
+fn rising_edge(previous: bool, current: bool) -> bool
+    ensures |r| r == (!previous && current)
+{
+    return !previous && current
+}
+
+/// True for one high-to-low transition.
+@verified
+fn falling_edge(previous: bool, current: bool) -> bool
+    ensures |r| r == (previous && !current)
+{
+    return previous && !current
+}
+
+/// Next state of a reset-dominant latch when both inputs may change in a scan.
+@verified
+fn reset_dominant(latched: bool, set_input: bool, reset_input: bool) -> bool
+    ensures |r| r == (!reset_input && (latched || set_input))
+{
+    return !reset_input && (latched || set_input)
+}
+
+/// Accumulate elapsed ticks up to the preset, resetting on a disabled scan.
+@verified
+fn on_delay_elapsed(
+    enabled: bool,
+    previous: i64 in 0..=4294967295,
+    scan: i64 in 0..=4294967295,
+    preset: i64 in 0..=4294967295,
+) -> i64
+    ensures |r| r == (if !enabled { 0 } else { if previous + scan >= preset { preset } else { previous + scan } })
+{
+    return if !enabled { 0 } else { if previous + scan >= preset { preset } else { previous + scan } }
+}

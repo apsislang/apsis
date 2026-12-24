@@ -1,0 +1,50 @@
+import std.aviation
+
+@test
+fn test_arinc653_window_ok() -> bool {
+    return arinc653_window_ok(98, 2, 100) &&
+        !arinc653_window_ok(99, 2, 100)
+}
+
+@test
+fn test_fbw_pitch_envelope_clamp() -> bool {
+    return fbw_pitch_envelope_clamp(20, 5, 5000, -10, 10) == 10 &&
+        fbw_pitch_envelope_clamp(20, 5000, 5000, -10, 10) == 0 &&
+        fbw_pitch_envelope_clamp(-20, 5, 5000, -10, 10) == -10
+}
+
+@test
+fn test_fbw_triplex_mid_value() -> bool {
+    return fbw_triplex_mid_value(3, 9, 1) == 3 &&
+        fbw_triplex_mid_value(4, 4, 8) == 4 &&
+        fbw_triplex_mid_value(8, 3, 7) == 7
+}
+
+@test
+fn test_atc_rvsm_separation_ok() -> bool {
+    return atc_rvsm_separation_ok(3, 4, 0, 5, 10) &&
+        !atc_rvsm_separation_ok(3, 3, 0, 5, 10) &&
+        atc_rvsm_separation_ok(0, 0, -10, 5, 10)
+}
+
+@test
+fn test_tcas_coordinated_ra() -> bool {
+    return tcas_coordinated_ra(200, 100, 1, 2) == 1 &&
+        tcas_coordinated_ra(100, 100, 1, 2) == -1 &&
+        tcas_coordinated_ra(100, 100, 2, 1) == 1
+}
+
+@test
+fn test_cpdlc_uplink_fenced_accept() -> bool {
+    return cpdlc_uplink_fenced_accept(2, 1, false) &&
+        !cpdlc_uplink_fenced_accept(1, 1, false) &&
+        !cpdlc_uplink_fenced_accept(2, 1, true)
+}
+
+@test
+fn test_arinc653_window_active() -> bool {
+    return !arinc653_window_active(9, 10, 4) &&
+        arinc653_window_active(10, 10, 4) &&
+        !arinc653_window_active(14, 10, 4) &&
+        !arinc653_window_active(10, 10, 0)
+}

@@ -1,0 +1,49 @@
+/// Token slots still available after the prompt and reserved output allowance.
+@verified
+fn context_remaining(
+    window: i64 in 0..=4294967295,
+    prompt: i64 in 0..=4294967295,
+    reserved: i64 in 0..=4294967295,
+) -> i64
+    ensures |r| r == (if prompt + reserved >= window { 0 } else { window - prompt - reserved })
+{
+    return if prompt + reserved >= window { 0 } else { window - prompt - reserved }
+}
+
+/// Test a generation request including tokens already generated.
+@verified
+fn context_fits(
+    window: i64 in 0..=4294967295,
+    prompt: i64 in 0..=4294967295,
+    generated: i64 in 0..=4294967295,
+    requested: i64 in 0..=4294967295,
+) -> bool
+    ensures |r| r == (prompt + generated + requested <= window)
+{
+    return prompt + generated + requested <= window
+}
+
+/// Dense key and value storage per token, excluding metadata. Supply the number of KV heads.
+@verified
+fn kv_bytes_per_token(
+    layers: i64 in 1..=4096,
+    kv_heads: i64 in 1..=4096,
+    head_dim: i64 in 1..=65536,
+    element_bytes: i64 in 1..=8,
+) -> i64
+    ensures |r| r == (2 * layers * kv_heads * head_dim * element_bytes)
+{
+    return 2 * layers * kv_heads * head_dim * element_bytes
+}
+
+/// Padding for a rectangular batch. Return -1 if the valid token count exceeds its size.
+@verified
+fn padding_tokens(
+    batch: i64 in 0..=65535,
+    longest: i64 in 0..=65535,
+    valid: i64 in 0..=4294967295,
+) -> i64
+    ensures |r| r == (if valid > batch * longest { -1 } else { batch * longest - valid })
+{
+    return if valid > batch * longest { -1 } else { batch * longest - valid }
+}

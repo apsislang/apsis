@@ -1,0 +1,48 @@
+import std.hex
+
+@test
+fn test_hex_value() -> bool {
+    return hex_value(65) == 10 &&
+        hex_value(102) == 15 &&
+        hex_value(103) == -1
+}
+
+@test
+fn test_hex_digit() -> bool {
+    return hex_digit(0, true) == 48 &&
+        hex_digit(10, false) == 97 &&
+        hex_digit(15, true) == 70
+}
+
+@test
+fn test_hex_byte() -> bool {
+    return hex_byte(65, 102) == 175 &&
+        hex_byte(48, 48) == 0 &&
+        hex_byte(71, 48) == -1
+}
+
+@test
+fn test_hex_high_digit() -> bool {
+    return hex_high_digit(175, false) == 97 &&
+        hex_high_digit(15, true) == 48
+}
+
+@test
+fn test_hex_low_digit() -> bool {
+    return hex_low_digit(175, true) == 70 &&
+        hex_low_digit(0, false) == 48
+}
+
+@test
+fn test_hex_encoded_len() -> bool {
+    return hex_encoded_len(32) == 64 &&
+        hex_encoded_len(0) == 0 &&
+        hex_encoded_len(4611686018427387903) == 9223372036854775806
+}
+
+@test
+fn test_hex_decoded_len() -> bool {
+    return hex_decoded_len(64) == 32 &&
+        hex_decoded_len(3) == -1 &&
+        hex_decoded_len(0) == 0
+}

@@ -1,0 +1,32 @@
+import std.modbus
+
+@test
+fn test_register_span_valid() -> bool {
+    return register_span_valid(0, 1) &&
+        register_span_valid(65535, 1) &&
+        !register_span_valid(65535, 2) &&
+        !register_span_valid(0, 0)
+}
+
+@test
+fn test_holding_read_valid() -> bool {
+    return holding_read_valid(0, 125) &&
+        !holding_read_valid(0, 126) &&
+        !holding_read_valid(1, 0) &&
+        !holding_read_valid(65535, 2)
+}
+
+@test
+fn test_register_bytes() -> bool {
+    return register_bytes(1) == 2 &&
+        register_bytes(3) == 6 &&
+        register_bytes(125) == 250
+}
+
+@test
+fn test_holding_reply_valid() -> bool {
+    return holding_reply_valid(3, 6, 6) &&
+        !holding_reply_valid(3, 6, 5) &&
+        !holding_reply_valid(3, 4, 4) &&
+        !holding_reply_valid(0, 0, 0)
+}

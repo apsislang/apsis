@@ -1,0 +1,67 @@
+import std.units
+
+@test
+fn test_ms_to_s() -> bool {
+    return ms_to_s(250.0) == 0.25 &&
+        ms_to_s(0.0) == 0.0
+}
+
+@test
+fn test_us_to_s() -> bool {
+    return us_to_s(500000.0) == 0.5 &&
+        us_to_s(0.0) == 0.0
+}
+
+@test
+fn test_km_to_m() -> bool {
+    return km_to_m(1.5) == 1500.0 &&
+        km_to_m(0.0) == 0.0
+}
+
+@test
+fn test_celsius_to_kelvin() -> bool {
+    return celsius_to_kelvin(0.0) == 273.15 &&
+        celsius_to_kelvin(-273.15) == 0.0
+}
+
+@test
+fn test_kelvin_to_celsius() -> bool {
+    return kelvin_to_celsius(273.15) == 0.0 &&
+        kelvin_to_celsius(0.0) == -273.15
+}
+
+@test
+fn test_s_to_ms() -> bool {
+    return s_to_ms(1.5) == 1500.0 &&
+        s_to_ms(0.0) == 0.0
+}
+
+@test
+fn test_m_to_km() -> bool {
+    return m_to_km(500.0) == 0.5 &&
+        m_to_km(0.0) == 0.0
+}
+
+@test
+fn test_kmh_to_mps() -> bool {
+    return kmh_to_mps(72.0) == 20.0 &&
+        kmh_to_mps(0.0) == 0.0
+}
+
+@test
+fn test_mps_to_kmh() -> bool {
+    return mps_to_kmh(10.0) == 36.0 &&
+        mps_to_kmh(-5.0) == -18.0
+}
+
+@test
+fn test_wh_to_j() -> bool {
+    return wh_to_j(2.0) == 7200.0 &&
+        wh_to_j(0.0) == 0.0
+}
+
+@test
+fn test_j_to_wh() -> bool {
+    return j_to_wh(1800.0) == 0.5 &&
+        j_to_wh(0.0) == 0.0
+}

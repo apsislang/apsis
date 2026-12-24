@@ -1,0 +1,42 @@
+import std.launch
+
+@test
+fn test_ariane_safe_bias_i16() -> bool {
+    return ariane_safe_bias_i16(42) == 42 &&
+        ariane_safe_bias_i16(-32769) == -32768 &&
+        ariane_safe_bias_i16(32768) == 32767
+}
+
+@test
+fn test_gnc_tvc_gimbal_mdeg() -> bool {
+    return gnc_tvc_gimbal_mdeg(100, 10, 20, 80) == 30 &&
+        gnc_tvc_gimbal_mdeg(100, 70, 20, 80) == 80 &&
+        gnc_tvc_gimbal_mdeg(-100, -70, 20, 80) == -80
+}
+
+@test
+fn test_canadarm_joint_safe() -> bool {
+    return canadarm_joint_safe(-50, 50, 5, 5) &&
+        !canadarm_joint_safe(51, 50, 5, 5) &&
+        !canadarm_joint_safe(1, 50, 4, 5)
+}
+
+@test
+fn test_rss_longitudinal_safe_dist_cm() -> bool {
+    return rss_longitudinal_safe_dist_cm(100, 0, 1000, 100, 100) == 150 &&
+        rss_longitudinal_safe_dist_cm(0, 100, 1000, 100, 100) == 0
+}
+
+@test
+fn test_ccsds_farm1_accept() -> bool {
+    return ccsds_farm1_accept(0, 0, false, false) &&
+        !ccsds_farm1_accept(1, 0, false, false) &&
+        !ccsds_farm1_accept(0, 0, true, false) &&
+        !ccsds_farm1_accept(0, 0, false, true)
+}
+
+@test
+fn test_payload_margin_kg() -> bool {
+    return payload_margin_kg(500, 455, 45) == 0 &&
+        payload_margin_kg(500, 490, 20) == -10
+}

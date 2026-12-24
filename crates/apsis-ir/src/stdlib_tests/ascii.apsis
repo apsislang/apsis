@@ -1,0 +1,92 @@
+import std.ascii
+
+@test
+fn test_ascii_is_space() -> bool {
+    return ascii_is_space(32) &&
+        ascii_is_space(9) &&
+        !ascii_is_space(65)
+}
+
+@test
+fn test_ascii_is_alpha() -> bool {
+    return ascii_is_alpha(65) &&
+        ascii_is_alpha(122) &&
+        !ascii_is_alpha(91)
+}
+
+@test
+fn test_ascii_digit() -> bool {
+    return ascii_digit(48) == 0 &&
+        ascii_digit(57) == 9 &&
+        ascii_digit(58) == -1
+}
+
+@test
+fn test_ascii_lower() -> bool {
+    return ascii_lower(65) == 97 &&
+        ascii_lower(97) == 97 &&
+        ascii_lower(255) == 255
+}
+
+@test
+fn test_ascii_upper() -> bool {
+    return ascii_upper(122) == 90 &&
+        ascii_upper(90) == 90 &&
+        ascii_upper(123) == 123
+}
+
+@test
+fn test_ascii_is_digit() -> bool {
+    return !ascii_is_digit(47) &&
+        ascii_is_digit(48) &&
+        ascii_is_digit(57) &&
+        !ascii_is_digit(58)
+}
+
+@test
+fn test_ascii_is_alnum() -> bool {
+    return ascii_is_alnum(48) &&
+        ascii_is_alnum(65) &&
+        !ascii_is_alnum(95)
+}
+
+@test
+fn test_ascii_is_printable() -> bool {
+    return !ascii_is_printable(31) &&
+        ascii_is_printable(32) &&
+        ascii_is_printable(126) &&
+        !ascii_is_printable(127)
+}
+
+@test
+fn test_ascii_is_ident_start() -> bool {
+    return ascii_is_ident_start(95) &&
+        !ascii_is_ident_start(48) &&
+        ascii_is_ident_start(97)
+}
+
+@test
+fn test_ascii_is_ident_continue() -> bool {
+    return ascii_is_ident_continue(48) &&
+        ascii_is_ident_continue(95) &&
+        !ascii_is_ident_continue(45)
+}
+
+@test
+fn test_ascii_is_control() -> bool {
+    return ascii_is_control(127) &&
+        !ascii_is_control(32)
+}
+
+@test
+fn test_ascii_is_hex_digit() -> bool {
+    return ascii_is_hex_digit(70) &&
+        ascii_is_hex_digit(97) &&
+        !ascii_is_hex_digit(71)
+}
+
+@test
+fn test_ascii_eq_ignore_case() -> bool {
+    return ascii_eq_ignore_case(90, 122) &&
+        !ascii_eq_ignore_case(91, 123)
+}

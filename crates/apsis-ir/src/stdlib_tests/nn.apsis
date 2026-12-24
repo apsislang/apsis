@@ -1,0 +1,89 @@
+import std.nn
+
+@test
+fn test_relu_f64() -> bool {
+    return relu_f64(1.0) == 1.0 &&
+        relu_f64(-2.0) == 0.0 &&
+        relu_f64(0.0) == 0.0
+}
+
+@test
+fn test_leaky_relu_f64() -> bool {
+    return leaky_relu_f64(-4.0, 0.25) == -1.0 &&
+        leaky_relu_f64(3.0, 0.0) == 3.0
+}
+
+@test
+fn test_mse_scalar_f64() -> bool {
+    return mse_scalar_f64(3.0, 5.0) == 4.0 &&
+        mse_scalar_f64(2.0, 2.0) == 0.0
+}
+
+@test
+fn test_huber_loss_f64() -> bool {
+    return huber_loss_f64(2.0, 4.0, 2.0) == 2.0 &&
+        huber_loss_f64(5.0, 1.0, 2.0) == 6.0
+}
+
+@test
+fn test_fast_sigmoid_f64() -> bool {
+    return fast_sigmoid_f64(-1.0) == 0.25 &&
+        fast_sigmoid_f64(0.0) == 0.5 &&
+        fast_sigmoid_f64(1.0) == 0.75
+}
+
+@test
+fn test_quant_i4_pack2() -> bool {
+    return quant_i4_pack2(-8, 7) == 120 &&
+        quant_i4_pack2(-1, -1) == 255
+}
+
+@test
+fn test_quant_i4_unpack_lo() -> bool {
+    return quant_i4_unpack_lo(120) == -8 &&
+        quant_i4_unpack_lo(7) == 7
+}
+
+@test
+fn test_quant_i4_unpack_hi() -> bool {
+    return quant_i4_unpack_hi(120) == 7 &&
+        quant_i4_unpack_hi(128) == -8
+}
+
+@test
+fn test_quant_i2_pack4() -> bool {
+    return quant_i2_pack4(0, 1, -2, -1) == 228 &&
+        quant_i2_pack4(0, 0, 0, 0) == 0
+}
+
+@test
+fn test_quant_i2_unpack() -> bool {
+    return quant_i2_unpack(228, 0) == 0 &&
+        quant_i2_unpack(228, 2) == -2 &&
+        quant_i2_unpack(228, 3) == -1
+}
+
+@test
+fn test_dequant_affine_f64() -> bool {
+    return dequant_affine_f64(7, 0.5, 3) == 2.0 &&
+        dequant_affine_f64(3, 0.5, 3) == 0.0
+}
+
+@test
+fn test_relu6_f64() -> bool {
+    return relu6_f64(-1.0) == 0.0 &&
+        relu6_f64(12.0) == 6.0
+}
+
+@test
+fn test_hard_sigmoid_f64() -> bool {
+    return hard_sigmoid_f64(0.0) == 0.5 &&
+        hard_sigmoid_f64(-3.0) == 0.0 &&
+        hard_sigmoid_f64(3.0) == 1.0
+}
+
+@test
+fn test_hard_swish_f64() -> bool {
+    return hard_swish_f64(1.5) == 1.125 &&
+        hard_swish_f64(4.0) == 4.0
+}

@@ -1,0 +1,30 @@
+import std.inference
+
+@test
+fn test_context_remaining() -> bool {
+    return context_remaining(4096, 1024, 512) == 2560 &&
+        context_remaining(8, 6, 2) == 0 &&
+        context_remaining(8, 9, 0) == 0
+}
+
+@test
+fn test_context_fits() -> bool {
+    return context_fits(8, 3, 4, 1) &&
+        !context_fits(8, 3, 4, 2) &&
+        context_fits(0, 0, 0, 0)
+}
+
+@test
+fn test_kv_bytes_per_token() -> bool {
+    return kv_bytes_per_token(32, 8, 128, 2) == 131072 &&
+        kv_bytes_per_token(1, 1, 1, 1) == 2 &&
+        kv_bytes_per_token(4096, 4096, 65536, 8) == 17592186044416
+}
+
+@test
+fn test_padding_tokens() -> bool {
+    return padding_tokens(3, 8, 17) == 7 &&
+        padding_tokens(3, 8, 24) == 0 &&
+        padding_tokens(3, 8, 25) == -1 &&
+        padding_tokens(0, 0, 0) == 0
+}

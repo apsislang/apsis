@@ -1,0 +1,27 @@
+import std.tx
+
+@test
+fn test_tx_version_bump() -> bool {
+    return tx_version_bump(0) == 1 &&
+        tx_version_bump(99) == 100
+}
+
+@test
+fn test_tx_isolation_ok() -> bool {
+    return tx_isolation_ok(3, 3) == 1 &&
+        tx_isolation_ok(3, 4) == 0
+}
+
+@test
+fn test_tx_stage_delta() -> bool {
+    return tx_stage_delta(10, -2, 1) == 8 &&
+        tx_stage_delta(10, -2, 0) == 10
+}
+
+@test
+fn test_tx_savepoint_valid() -> bool {
+    return tx_savepoint_valid(1, 1, 3, 3) &&
+        !tx_savepoint_valid(1, 2, 2, 3) &&
+        !tx_savepoint_valid(1, 1, 4, 3) &&
+        !tx_savepoint_valid(1, 1, -1, 3)
+}

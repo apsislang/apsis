@@ -1,0 +1,31 @@
+/// Check a nonempty run of zero-based registers within a 16-bit address space.
+@verified
+fn register_span_valid(first: i64 in 0..=4294967295, count: i64 in 0..=4294967295) -> bool
+    ensures |r| r == (count > 0 && first + count <= 65536)
+{
+    return count > 0 && first + count <= 65536
+}
+
+/// Validate the address and quantity fields of a function 03 read.
+@verified
+fn holding_read_valid(first: i64 in 0..=4294967295, count: i64 in 0..=4294967295) -> bool
+    ensures |r| r == (count <= 125 && register_span_valid(first, count))
+{
+    return count <= 125 && register_span_valid(first, count)
+}
+
+/// Data bytes in a successful function 03 response, excluding function and byte count.
+@verified
+fn register_bytes(count: i64 in 1..=125) -> i64
+    ensures |r| r == (count * 2)
+{
+    return count * 2
+}
+
+/// Match the requested register count to advertised and received payload bytes.
+@verified
+fn holding_reply_valid(requested: i64 in 0..=65535, advertised: i64, received: i64) -> bool
+    ensures |r| r == (requested >= 1 && requested <= 125 && advertised == 2 * requested && received == advertised)
+{
+    return requested >= 1 && requested <= 125 && advertised == 2 * requested && received == advertised
+}

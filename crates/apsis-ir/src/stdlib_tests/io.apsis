@@ -1,0 +1,50 @@
+import std.io
+
+@test
+fn test_zigzag_encode() -> bool {
+    return zigzag_encode(0) == 0 &&
+        zigzag_encode(-1) == 1 &&
+        zigzag_encode(2) == 4
+}
+
+@test
+fn test_zigzag_decode() -> bool {
+    return zigzag_decode(0) == 0 &&
+        zigzag_decode(1) == -1 &&
+        zigzag_decode(4) == 2
+}
+
+@test
+fn test_varint_encoded_len() -> bool {
+    return varint_encoded_len(0) == 1 &&
+        varint_encoded_len(127) == 1 &&
+        varint_encoded_len(128) == 2 &&
+        varint_encoded_len(16384) == 3
+}
+
+@test
+fn test_net_checksum_fold16() -> bool {
+    return net_checksum_fold16(0) == 65535 &&
+        net_checksum_fold16(65535) == 0 &&
+        net_checksum_fold16(65536) == 65534
+}
+
+@test
+fn test_varint_first_byte() -> bool {
+    return varint_first_byte(127) == 127 &&
+        varint_first_byte(128) == 128 &&
+        varint_first_byte(300) == 172
+}
+
+@test
+fn test_varint_payload() -> bool {
+    return varint_payload(172) == 44 &&
+        varint_payload(0) == 0 &&
+        varint_payload(255) == 127
+}
+
+@test
+fn test_varint_has_more() -> bool {
+    return varint_has_more(172) &&
+        !varint_has_more(127)
+}

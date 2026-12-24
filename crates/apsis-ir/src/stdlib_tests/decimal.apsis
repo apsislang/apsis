@@ -1,0 +1,37 @@
+import std.decimal
+
+@test
+fn test_decimal_u32_step() -> bool {
+    return decimal_u32_step(12, 51) == 123 &&
+        decimal_u32_step(429496729, 53) == 4294967295 &&
+        decimal_u32_step(429496729, 54) == -1 &&
+        decimal_u32_step(-1, 48) == -1
+}
+
+@test
+fn test_decimal_pair() -> bool {
+    return decimal_pair(49, 50) == 12 &&
+        decimal_pair(48, 48) == 0 &&
+        decimal_pair(45, 48) == -1
+}
+
+@test
+fn test_decimal_last_digit() -> bool {
+    return decimal_last_digit(123) == 51 &&
+        decimal_last_digit(0) == 48
+}
+
+@test
+fn test_decimal_prefix() -> bool {
+    return decimal_prefix(123) == 12 &&
+        decimal_prefix(9) == 0
+}
+
+@test
+fn test_decimal_u32_len() -> bool {
+    return decimal_u32_len(0) == 1 &&
+        decimal_u32_len(99) == 2 &&
+        decimal_u32_len(100) == 3 &&
+        decimal_u32_len(999999999) == 9 &&
+        decimal_u32_len(4294967295) == 10
+}

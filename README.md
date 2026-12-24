@@ -178,7 +178,7 @@ cd vault-amm
 # apsis add github.com/org/apsis-math
 apsis check . --lock
 apsis test                     # Package unit and integration tests
-apsis test std                 # All 51 embedded module suites
+apsis test std                 # All 64 embedded module suites
 apsis test std.math --json     # One module
 apsis run src/main.apsis --target solana-sbpf
 ```
@@ -290,7 +290,7 @@ In CI (`proves_stage2_stage3_selfhost_fixed_point_all_25_targets_and_prover`), S
 
 ---
 
-## Mission-Critical Sectors, Enterprise Assurance & Golden Examples (`01`–`82`)
+## Mission-Critical Sectors, Enterprise Assurance & Golden Examples (`01`–`84`)
 
 | Sector & Industry Deployments | Static Guarantees, Certification Profiles & Embedded `std.*` Modules | Canonical Runnable Examples |
 | :--- | :--- | :--- |
@@ -359,15 +359,18 @@ All subsystems in [`docs/SPECIFICATION.md`](docs/SPECIFICATION.md) (§1–§13) 
 </details>
 
 <details>
-<summary><strong>4. 51 Embedded Standard Library Modules (430 Functions), Git Package Manager &amp; Sovereign CLI Tooling (<code>apsis-cli</code>)</strong></summary>
+<summary><strong>4. 64 Embedded Standard Library Modules (483 Functions), Git Package Manager &amp; Sovereign CLI Tooling (<code>apsis-cli</code>)</strong></summary>
 
-- **51 Zero-Dependency `std.*` Modules:** `std.core`, `std.testing`, `std.stats`, `std.interval`, `std.math`, `std.bits`, `std.simd`, `std.ascii`, `std.hex`, `std.utf8`, `std.csv`, `std.decimal`, `std.text`, `std.units`, `std.space`, `std.orbit`, `std.safety`, `std.control`, `std.aviation`, `std.launch`, `std.recovery`, `std.ev`, `std.robotics`, `std.rail`, `std.medical`, `std.enterprise`, `std.dsp`, `std.bpf`, `std.os`, `std.arena`, `std.vec`, `std.sync`, `std.bytes`, `std.calendar`, `std.time`, `std.io`, `std.net`, `std.tx`, `std.nn`, `std.optim`, `std.world`, `std.quantum`, `std.crypto`, `std.chain`, `std.dist`, `std.db`, `std.arrow`, `std.ui`, `std.fin`, `std.bio`, `std.chem`.
+- **64 Zero-Dependency `std.*` Modules:** `std.core`, `std.testing`, `std.bank`, `std.qrbill`, `std.ledger`, `std.fx`, `std.risk`, `std.security`, `std.audit`, `std.can`, `std.modbus`, `std.plc`, `std.energy`, `std.telemetry`, `std.inference`, `std.stats`, `std.interval`, `std.math`, `std.bits`, `std.simd`, `std.ascii`, `std.hex`, `std.utf8`, `std.csv`, `std.decimal`, `std.text`, `std.units`, `std.space`, `std.orbit`, `std.safety`, `std.control`, `std.aviation`, `std.launch`, `std.recovery`, `std.ev`, `std.robotics`, `std.rail`, `std.medical`, `std.enterprise`, `std.dsp`, `std.bpf`, `std.os`, `std.arena`, `std.vec`, `std.sync`, `std.bytes`, `std.calendar`, `std.time`, `std.io`, `std.net`, `std.tx`, `std.nn`, `std.optim`, `std.world`, `std.quantum`, `std.crypto`, `std.chain`, `std.dist`, `std.db`, `std.arrow`, `std.ui`, `std.fin`, `std.bio`, `std.chem`.
 - [Example 77](examples/77_booster_ev_robotics.apsis) decodes maintenance records with `std.bytes`, models SpaceX-inspired booster turnaround with `std.recovery`, and checks Tesla-inspired braking energy accounting with `std.ev`. It also uses `std.time` and `std.robotics` to hold a simulated robot arm still on stale commands. These independent simulations use illustrative limits and have no vendor or hardware integration.
 - [Example 78](examples/78_hex_utf8_stream.apsis) combines `std.ascii`, `std.hex` and `std.utf8` to validate a hex stream split in the middle of a four-byte Unicode character.
 - [Example 79](examples/79_selective_imports_and_telemetry.apsis) imports individual functions for signed 24-bit samples, wrapping timestamps, and robot headings. [Example 54](examples/54_fs_vec_and_neon_simd.apsis) sorts an arena in place and finds the full range of duplicate readings.
 - [Example 80](examples/80_daily_readings.apsis) reads three CSV fields, checks the date and recording window, and finds the median even when one reading spikes. [Run it in the playground](https://apsislang.org/playground/#readings).
 - [Example 81](examples/81_encoder_packet.apsis) decodes a packet, checks sequence continuity and votes on three encoder readings across a counter wrap. [Run it in the playground](https://apsislang.org/playground/#encoder) or [browse the 90 new functions by module](docs/TOUR.md#new-functions-by-module).
 - [Example 82](examples/82_unit_tests.apsis) uses [`std.testing`](https://apsislang.org/docs/#std.testing) for equality, range, string and floating-point checks. [Run the tests in your browser](https://apsislang.org/playground/#testing).
+- [Example 83](examples/83_swiss_payment.apsis) reviews a simulated CHF payment in rappen. [Try changing the approver](https://apsislang.org/playground/#banking) or [run the bank tests](https://apsislang.org/playground/#std.bank).
+- [Example 84](examples/84_meter_batch.apsis) checks a Modbus read, a meter rollover and a CAN FD frame. [Run the gateway simulation](https://apsislang.org/playground/#meter).
+- Each of the 483 functions has a named unit test with multiple inputs. Run `apsis test std` for all 64 suites or `apsis test std.security --filter grant_active` for a single test. The [API reference](https://apsislang.org/docs/) links to the same test sources in the playground.
 - **CLI, Zero-Server Git Packages, CI Action & Editor Suite:** `apsis prove [--cert | --replay | --check-cert | --compliance | --sarif | --strict]`, `model [--actors | --faults]`, `impact <base> <head> [--fleet | --mermaid]`, `new [--template]`, `add <github.com/org/pkg[@rev]>` & `fetch` (`SHA3-256` Merkle-pinned Git packages `E0024`), `check [--lock | --frozen]`, `test`, `bench`, `fuzz`, `run [--native | --target all]`, `build [--require-proof | --cert | --prove-codegen | --emit-header]`, `verify-cert`, `verify-codegen`, `repair [--apply]`, `smt`, `ir`, `lift`, `bindgen`, `fmt`, `doc`, `audit [--tcb] [--json]`, `snap`, `diff`, `mcp`, `context`, `repl`, `watch`, `playground`, and `lsp`, plus [`action.yml`](action.yml), [`Formula/apsis.rb`](Formula/apsis.rb), [`skills/apsis-lang`](skills/apsis-lang/SKILL.md), [`skills/apsis-proofs`](skills/apsis-proofs/SKILL.md), and [`editors/vscode`](editors/vscode/).
 
 </details>
@@ -395,7 +398,7 @@ apsis/
 │   ├── apsis-rt/       # libapsis_rt: CSI-2/VLP-16/V4L2 DMA rings, RoCEv2/IB RDMA collectives & `apsisd`
 │   └── apsis-cli/      # Unified `apsis` CLI binary, project templates & Language Server (`apsis lsp`)
 ├── selfhost/           # Pure-Apsis `apsisc` compiler, prover, 25 backends, Stage-3 runtime, `proof_kernel.apsis` & `protocol_model.apsis` (`Stage-2 == Stage-3`)
-├── examples/           # 82 verified golden `.apsis` programs across every target domain (`01`..`82`)
+├── examples/           # 84 verified golden `.apsis` programs across every target domain (`01`..`84`)
 ├── skills/             # Official AI Agent Skills (`apsis-lang`, `apsis-proofs`)
 ├── Formula/            # Official Homebrew formula (`Formula/apsis.rb`) + root GitHub Action (`action.yml`)
 ├── benches/            # Reproducible native ARM64 benchmark suite vs `clang++ -O3` & `rustc -O`

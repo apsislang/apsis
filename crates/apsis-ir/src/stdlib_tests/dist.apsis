@@ -1,0 +1,49 @@
+import std.dist
+
+@test
+fn test_raft_quorum() -> bool {
+    return raft_quorum(1) == 1 &&
+        raft_quorum(4) == 3 &&
+        raft_quorum(5) == 3
+}
+
+@test
+fn test_raft_has_quorum() -> bool {
+    return !raft_has_quorum(2, 4) &&
+        raft_has_quorum(3, 4)
+}
+
+@test
+fn test_raft_log_up_to_date() -> bool {
+    return raft_log_up_to_date(2, 1, 1, 4) &&
+        raft_log_up_to_date(2, 4, 2, 4) &&
+        !raft_log_up_to_date(2, 3, 2, 4)
+}
+
+@test
+fn test_crdt_gcounter_merge() -> bool {
+    return crdt_gcounter_merge(4, 5) == 5 &&
+        crdt_gcounter_merge(5, 4) == 5 &&
+        crdt_gcounter_merge(2, 2) == 2
+}
+
+@test
+fn test_crdt_pncounter_value() -> bool {
+    return crdt_pncounter_value(4, 6) == -2 &&
+        crdt_pncounter_value(5, 5) == 0
+}
+
+@test
+fn test_crdt_lww_merge_val() -> bool {
+    return crdt_lww_merge_val(1, 5, 2, 4) == 4 &&
+        crdt_lww_merge_val(2, 5, 1, 4) == 5 &&
+        crdt_lww_merge_val(1, 5, 1, 4) == 5
+}
+
+@test
+fn test_raft_votes_needed() -> bool {
+    return raft_votes_needed(0, 1) == 1 &&
+        raft_votes_needed(2, 4) == 1 &&
+        raft_votes_needed(3, 5) == 0 &&
+        raft_votes_needed(5, 5) == 0
+}

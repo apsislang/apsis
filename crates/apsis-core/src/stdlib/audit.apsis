@@ -1,0 +1,40 @@
+/// Check consecutive sequence numbers in a non-wrapping event log.
+@verified
+fn audit_successor(previous: i64 in 0..=4294967295, current: i64 in 0..=4294967295) -> bool
+    ensures |r| r == (current == previous + 1)
+{
+    return current == previous + 1
+}
+
+/// Allow a backwards timestamp only within the configured skew in ticks.
+@verified
+fn audit_time_ok(
+    previous: i64 in 0..=9223372036854775807,
+    current: i64 in 0..=9223372036854775807,
+    max_skew: i64 in 0..=4294967295,
+) -> bool
+    ensures |r| r == (current >= previous - max_skew)
+{
+    return current >= previous - max_skew
+}
+
+/// Whether the supplied retention period has elapsed without a legal hold. Day counts share an epoch.
+@verified
+fn retention_elapsed(
+    created: i64 in 0..=4294967295,
+    now: i64 in 0..=4294967295,
+    keep_days: i64 in 0..=4294967295,
+    legal_hold: bool,
+) -> bool
+    ensures |r| r == (!legal_hold && now >= created + keep_days)
+{
+    return !legal_hold && now >= created + keep_days
+}
+
+/// Release only classified, allowlisted fields marked non-sensitive.
+@verified
+fn log_field_allowed(classified: bool, sensitive: bool, allowlisted: bool) -> bool
+    ensures |r| r == (classified && !sensitive && allowlisted)
+{
+    return classified && !sensitive && allowlisted
+}

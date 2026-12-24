@@ -1,0 +1,115 @@
+import std.db
+
+@test
+fn test_db_hash_i64() -> bool {
+    return db_hash_i64(2166136261) == 0 &&
+        db_hash_i64(2166136260) == 5364745905576871
+}
+
+@test
+fn test_db_hash_combine() -> bool {
+    return db_hash_combine(2, 5) == 67 &&
+        db_hash_combine(0, 0) == 0
+}
+
+@test
+fn test_btree_max_keys() -> bool {
+    return btree_max_keys(100, 10, 8) == 11 &&
+        btree_max_keys(10, 10, 2) == 0 &&
+        btree_max_keys(100, 10, 0) == 0
+}
+
+@test
+fn test_mvcc_is_visible() -> bool {
+    return mvcc_is_visible(3, 3, 4) == 1 &&
+        mvcc_is_visible(4, 3, 4) == 0 &&
+        mvcc_is_visible(2, 3, 0) == 0
+}
+
+@test
+fn test_wal_header_pack() -> bool {
+    return wal_header_pack(1, 2, 3) == 16777731 &&
+        wal_header_pack(0, 0, 256) == 0
+}
+
+@test
+fn test_wal_header_lsn() -> bool {
+    return wal_header_lsn(16777731) == 1 &&
+        wal_header_lsn(0) == 0
+}
+
+@test
+fn test_wal_header_len() -> bool {
+    return wal_header_len(16777731) == 2 &&
+        wal_header_len(0) == 0
+}
+
+@test
+fn test_bloom_bit_index() -> bool {
+    return bloom_bit_index(2166136261, 0, 32) == 0 &&
+        bloom_bit_index(8, 3, 0) == 0
+}
+
+@test
+fn test_db_table_insert() -> bool {
+    mut a := arena_new(8)
+    defer arena_free(take a)
+    one := db_table_insert(inout a, 3, 10, 1)
+    two := db_table_insert(inout a, 3, 15, 2)
+    return one == 1 &&
+        two == 2 &&
+        arena_get(a, 4) == 15
+}
+
+@test
+fn test_db_table_rows() -> bool {
+    mut a := arena_new(8)
+    defer arena_free(take a)
+    empty := db_table_rows(inout a)
+    db_table_insert(inout a, 3, 10, 1)
+    db_table_insert(inout a, 3, 15, 2)
+    return empty == 0 &&
+        db_table_rows(inout a) == 2
+}
+
+@test
+fn test_db_table_get_latest() -> bool {
+    mut a := arena_new(8)
+    defer arena_free(take a)
+    db_table_insert(inout a, 3, 10, 1)
+    db_table_insert(inout a, 3, 15, 2)
+    return db_table_get_latest(inout a, 3, 1, -1) == 10 &&
+        db_table_get_latest(inout a, 3, 2, -1) == 15 &&
+        db_table_get_latest(inout a, 4, 2, -1) == -1
+}
+
+@test
+fn test_db_live_sum_above() -> bool {
+    mut a := arena_new(8)
+    defer arena_free(take a)
+    db_table_insert(inout a, 3, 10, 1)
+    db_table_insert(inout a, 3, 15, 2)
+    return db_live_sum_above(inout a, 10, 2) == 25 &&
+        db_live_sum_above(inout a, 11, 1) == 0
+}
+
+@test
+fn test_db_live_delta_maintain() -> bool {
+    return db_live_delta_maintain(4, 8, 7) == 12 &&
+        db_live_delta_maintain(4, 7, 7) == 11 &&
+        db_live_delta_maintain(4, 6, 7) == 4
+}
+
+@test
+fn test_wal_header_kind() -> bool {
+    return wal_header_kind(16777731) == 3 &&
+        wal_header_kind(0) == 0 &&
+        wal_header_kind(257) == 1
+}
+
+@test
+fn test_wal_record_bytes() -> bool {
+    return wal_record_bytes(16777731) == 10 &&
+        wal_record_bytes(0) == 8 &&
+        wal_record_bytes(16776960) == 65543
+}

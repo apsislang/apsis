@@ -1,0 +1,34 @@
+// Model a meter gateway with a wrapping counter and a CAN FD output queue.
+import std.energy.{meter_delta, tariff_micro_units}
+import std.telemetry.{dropped_samples16, batch_fits}
+import std.modbus.{holding_read_valid, holding_reply_valid}
+import std.can.{can_fd_dlc, can_fd_bytes}
+import std.plc.{rising_edge, on_delay_elapsed}
+
+@test
+fn test_counter_wrap() {
+    assert(meter_delta(9998, 3, 9999) == 5)
+    assert(meter_delta(10000, 0, 9999) == -1)
+    assert(dropped_samples16(65535, 0) == 0)
+    assert(dropped_samples16(65535, 1) == 1)
+}
+
+@test
+fn test_frame_limits() {
+    assert(can_fd_dlc(13) == 10)
+    assert(can_fd_bytes(10) == 16)
+    assert(!batch_fits(4, 5, 3, 16))
+    assert(!holding_read_valid(65535, 2))
+}
+
+fn main() -> i64 {
+    if !rising_edge(false, true) || on_delay_elapsed(true, 8, 2, 10) != 10 { return -1 }
+    if !holding_read_valid(100, 2) || !holding_reply_valid(2, 4, 4) { return -1 }
+    if dropped_samples16(65535, 0) != 0 { return -1 }
+    // A four-byte header and three three-byte samples fit in a padded frame.
+    bytes := can_fd_bytes(can_fd_dlc(13))
+    if !batch_fits(4, 3, 3, bytes) { return -1 }
+    used := meter_delta(9998, 3, 9999)
+    if used < 0 || used > 9999 { return -1 }
+    return tariff_micro_units(used, 250000)
+}

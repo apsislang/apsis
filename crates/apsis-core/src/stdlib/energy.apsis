@@ -1,0 +1,45 @@
+/// Consumption across at most one rollover of an inclusive meter. Out-of-range readings yield -1.
+@verified
+fn meter_delta(
+    previous: i64 in 0..=4294967295,
+    current: i64 in 0..=4294967295,
+    maximum: i64 in 0..=4294967295,
+) -> i64
+    ensures |r| r == (if previous > maximum || current > maximum { -1 } else { if current >= previous { current - previous } else { maximum - previous + 1 + current } })
+    ensures |r| r >= -1 && r <= maximum
+    ensures |r| (r == -1) == (previous > maximum || current > maximum)
+{
+    if previous > maximum || current > maximum { return -1 }
+    if current >= previous { return current - previous }
+    return maximum - previous + 1 + current
+}
+
+/// Signed net watt-hours. Net exports are negative.
+@verified
+fn grid_net_wh(imported: i64 in 0..=4294967295, exported: i64 in 0..=4294967295) -> i64
+    ensures |r| r == (imported - exported)
+{
+    return imported - exported
+}
+
+/// Integrate constant signed power over whole seconds.
+@verified
+fn interval_joules(
+    watts: i64 in -2147483648..=2147483647,
+    seconds: i64 in 0..=4294967295,
+) -> i64
+    ensures |r| r == (watts * seconds)
+{
+    return watts * seconds
+}
+
+/// Usage charge in millionths of a currency unit, rounding down per interval.
+@verified
+fn tariff_micro_units(
+    watt_hours: i64 in 0..=4294967295,
+    micro_per_kwh: i64 in 0..=1000000000,
+) -> i64
+    ensures |r| r == ((watt_hours * micro_per_kwh) / 1000)
+{
+    return (watt_hours * micro_per_kwh) / 1000
+}

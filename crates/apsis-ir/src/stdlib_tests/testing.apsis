@@ -1,0 +1,70 @@
+import std.testing
+
+@test
+fn test_equal_i64() -> bool {
+    return equal_i64(0, 0) &&
+        !equal_i64(-1, 1)
+}
+
+@test
+fn test_in_range_i64() -> bool {
+    return in_range_i64(3, 3, 5) &&
+        in_range_i64(5, 3, 5) &&
+        !in_range_i64(0, 1, 0)
+}
+
+@test
+fn test_approx_eq_f64() -> bool {
+    return approx_eq_f64(0.0, 0.5, 0.5) &&
+        !approx_eq_f64(1.0, 1.0, -0.5) &&
+        !approx_eq_f64(2.0, 2.5, 0.1)
+}
+
+@test
+fn test_assert_true() -> bool {
+    assert_true(true)
+    assert_true(1 == 1)
+    return true
+}
+
+@test
+fn test_assert_false() -> bool {
+    assert_false(false)
+    assert_false(1 > 1)
+    return true
+}
+
+@test
+fn test_assert_eq_i64() -> bool {
+    assert_eq_i64(-5, -5)
+    assert_eq_i64(0, 0)
+    return true
+}
+
+@test
+fn test_assert_ne_i64() -> bool {
+    assert_ne_i64(-1, 0)
+    assert_ne_i64(0, 1)
+    return true
+}
+
+@test
+fn test_assert_in_range_i64() -> bool {
+    assert_in_range_i64(2, 1, 2)
+    assert_in_range_i64(0, 0, 0)
+    return true
+}
+
+@test
+fn test_assert_eq_str() -> bool {
+    assert_eq_str("A", "A")
+    assert_eq_str("", "")
+    return true
+}
+
+@test
+fn test_assert_near_f64() -> bool {
+    assert_near_f64(1.0, 1.5, 0.5)
+    assert_near_f64(0.0, 0.0, 0.0)
+    return true
+}

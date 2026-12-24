@@ -1,0 +1,29 @@
+import std.stats
+
+@test
+fn test_median3_i64() -> bool {
+    return median3_i64(5, 7, 2) == 5 &&
+        median3_i64(3, 3, 7) == 3 &&
+        median3_i64(-5, 12, 22) == 12
+}
+
+@test
+fn test_mean3_i32() -> bool {
+    return mean3_i32(1, 2, 3) == 2 &&
+        mean3_i32(-4, 0, 0) == -1 &&
+        mean3_i32(2147483647, 2147483647, 2147483647) == 2147483647
+}
+
+@test
+fn test_spread3_i32() -> bool {
+    return spread3_i32(2, 10, 5) == 8 &&
+        spread3_i32(1, 1, 1) == 0 &&
+        spread3_i32(-2147483648, 0, 2147483647) == 4294967295
+}
+
+@test
+fn test_median4_i32() -> bool {
+    return median4_i32(90, 2, 4, -90) == 3 &&
+        median4_i32(-9, -3, -2, -1) == -2 &&
+        median4_i32(7, 7, 7, 7) == 7
+}

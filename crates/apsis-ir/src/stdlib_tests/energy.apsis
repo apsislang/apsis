@@ -1,0 +1,30 @@
+import std.energy
+
+@test
+fn test_meter_delta() -> bool {
+    return meter_delta(9, 13, 99) == 4 &&
+        meter_delta(98, 2, 99) == 4 &&
+        meter_delta(99, 0, 99) == 1 &&
+        meter_delta(100, 0, 99) == -1
+}
+
+@test
+fn test_grid_net_wh() -> bool {
+    return grid_net_wh(30, 8) == 22 &&
+        grid_net_wh(8, 30) == -22 &&
+        grid_net_wh(5, 5) == 0
+}
+
+@test
+fn test_interval_joules() -> bool {
+    return interval_joules(50, 60) == 3000 &&
+        interval_joules(-100, 2) == -200 &&
+        interval_joules(500, 0) == 0
+}
+
+@test
+fn test_tariff_micro_units() -> bool {
+    return tariff_micro_units(1500, 250000) == 375000 &&
+        tariff_micro_units(1, 999) == 0 &&
+        tariff_micro_units(0, 500) == 0
+}

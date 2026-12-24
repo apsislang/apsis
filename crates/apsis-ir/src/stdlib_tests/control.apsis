@@ -1,0 +1,36 @@
+import std.control
+
+@test
+fn test_pid_step_f64() -> bool {
+    return pid_step_f64(3.0, 1.0, 4.0, 2.0, 0.5, 1.0, 2.0) == 9.0 &&
+        pid_step_f64(0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0) == 0.0
+}
+
+@test
+fn test_rate_limit_i64() -> bool {
+    return rate_limit_i64(5, 10, 2) == 7 &&
+        rate_limit_i64(5, 0, 2) == 3 &&
+        rate_limit_i64(5, 7, 0) == 5 &&
+        rate_limit_i64(5, 6, 2) == 6
+}
+
+@test
+fn test_deadband_i64() -> bool {
+    return deadband_i64(1, 2) == 0 &&
+        deadband_i64(-2, 2) == -2 &&
+        deadband_i64(2, 2) == 2
+}
+
+@test
+fn test_hysteresis_bool() -> bool {
+    return hysteresis_bool(5, 4, 6, true) &&
+        !hysteresis_bool(5, 4, 6, false) &&
+        hysteresis_bool(6, 4, 6, false)
+}
+
+@test
+fn test_integral_clamped() -> bool {
+    return integral_clamped(10, 4, 11) == 11 &&
+        integral_clamped(-10, -4, 11) == -11 &&
+        integral_clamped(10, -2, 11) == 8
+}

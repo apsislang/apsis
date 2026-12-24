@@ -1,0 +1,33 @@
+import std.telemetry
+
+@test
+fn test_sequence_delta16() -> bool {
+    return sequence_delta16(5, 8) == 3 &&
+        sequence_delta16(65535, 0) == 1 &&
+        sequence_delta16(0, 0) == 0 &&
+        sequence_delta16(1, 0) == 65535
+}
+
+@test
+fn test_dropped_samples16() -> bool {
+    return dropped_samples16(3, 6) == 2 &&
+        dropped_samples16(65534, 1) == 2 &&
+        dropped_samples16(2, 2) == 0 &&
+        dropped_samples16(65535, 0) == 0
+}
+
+@test
+fn test_timestamp_in_window() -> bool {
+    return timestamp_in_window(10, 8, 2, 1) &&
+        timestamp_in_window(10, 11, 2, 1) &&
+        !timestamp_in_window(10, 12, 2, 1) &&
+        timestamp_in_window(0, 0, 2, 1)
+}
+
+@test
+fn test_batch_fits() -> bool {
+    return batch_fits(4, 3, 8, 28) &&
+        !batch_fits(4, 3, 8, 27) &&
+        batch_fits(4, 0, 8, 4) &&
+        !batch_fits(4, 3, 0, 4)
+}

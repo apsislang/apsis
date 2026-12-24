@@ -1,0 +1,43 @@
+import std.fin
+
+@test
+fn test_apply_bps() -> bool {
+    return apply_bps(10000, 25) == 25 &&
+        apply_bps(99, 1) == 0
+}
+
+@test
+fn test_net_after_fee_bps() -> bool {
+    return net_after_fee_bps(10000, 25) == 9975 &&
+        net_after_fee_bps(20, 0) == 20
+}
+
+@test
+fn test_compound_bps() -> bool {
+    return compound_bps(10000, 100, 2) == 10201 &&
+        compound_bps(50, 500, 0) == 50
+}
+
+@test
+fn test_call_payoff_f64() -> bool {
+    return call_payoff_f64(12.0, 10.0) == 2.0 &&
+        call_payoff_f64(10.0, 10.0) == 0.0
+}
+
+@test
+fn test_put_payoff_f64() -> bool {
+    return put_payoff_f64(8.0, 10.0) == 2.0 &&
+        put_payoff_f64(11.0, 10.0) == 0.0
+}
+
+@test
+fn test_simple_yield_f64() -> bool {
+    return simple_yield_f64(8.0, 10.0) == 0.25 &&
+        simple_yield_f64(8.0, 8.0) == 0.0
+}
+
+@test
+fn test_realized_pnl() -> bool {
+    return realized_pnl(100, 110, 2, 3) == 5 &&
+        realized_pnl(100, 100, 2, 3) == -5
+}

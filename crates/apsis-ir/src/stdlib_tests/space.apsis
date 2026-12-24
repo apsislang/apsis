@@ -1,0 +1,61 @@
+import std.space
+
+@test
+fn test_dot3() -> bool {
+    return dot3(1.0, 2.0, 3.0, 2.0, 3.0, 4.0) == 20.0 &&
+        dot3(1.0, 0.0, 0.0, 0.0, 1.0, 0.0) == 0.0
+}
+
+@test
+fn test_norm_sq3() -> bool {
+    return norm_sq3(-3.0, 4.0, 0.0) == 25.0 &&
+        norm_sq3(0.0, 0.0, 0.0) == 0.0
+}
+
+@test
+fn test_cross_x() -> bool {
+    return cross_x(1.0, 0.0, 0.0, 1.0) == 1.0 &&
+        cross_x(1.0, 2.0, 1.0, 2.0) == 0.0
+}
+
+@test
+fn test_cross_y() -> bool {
+    return cross_y(1.0, 0.0, 0.0, 1.0) == -1.0 &&
+        cross_y(1.0, 2.0, 1.0, 2.0) == 0.0
+}
+
+@test
+fn test_cross_z() -> bool {
+    return cross_z(1.0, 0.0, 0.0, 1.0) == 1.0 &&
+        cross_z(1.0, 2.0, 1.0, 2.0) == 0.0
+}
+
+@test
+fn test_deg_to_rad() -> bool {
+    return deg_to_rad(180.0) == 3.141592653589793 &&
+        deg_to_rad(0.0) == 0.0
+}
+
+@test
+fn test_rad_to_deg() -> bool {
+    return rad_to_deg(3.141592653589793) == 180.0 &&
+        rad_to_deg(0.0) == 0.0
+}
+
+@test
+fn test_lerp_f64() -> bool {
+    return lerp_f64(-4.0, 4.0, 0.5) == 0.0 &&
+        lerp_f64(-4.0, 4.0, 0.0) == -4.0
+}
+
+@test
+fn test_distance_sq3() -> bool {
+    return distance_sq3(2.0, 3.0, 1.0, 5.0, 7.0, 1.0) == 25.0 &&
+        distance_sq3(1.0, 1.0, 1.0, 1.0, 1.0, 1.0) == 0.0
+}
+
+@test
+fn test_point_in_sphere() -> bool {
+    return point_in_sphere(2.0, 3.0, 1.0, 5.0, 7.0, 1.0, 5.0) &&
+        !point_in_sphere(0.0,0.0,0.0,0.0,0.0,0.0,-1.0)
+}

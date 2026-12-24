@@ -1,0 +1,37 @@
+import std.robotics
+
+@test
+fn test_joint_step_mdeg() -> bool {
+    return joint_step_mdeg(10, 30, 0, 100, 4) == 14 &&
+        joint_step_mdeg(10, -30, 0, 100, 20) == 0 &&
+        joint_step_mdeg(10, 90, 0, 100, 0) == 10
+}
+
+@test
+fn test_wheel_permille() -> bool {
+    return wheel_permille(300, 100, true) == 200 &&
+        wheel_permille(900, 500, false) == 1000 &&
+        wheel_permille(-900, 500, true) == -1000
+}
+
+@test
+fn test_heading_delta_mdeg() -> bool {
+    return heading_delta_mdeg(359900, 100) == 200 &&
+        heading_delta_mdeg(0, 180000) == -180000 &&
+        heading_delta_mdeg(10, 0) == -10
+}
+
+@test
+fn test_heading_after_mdeg() -> bool {
+    return heading_after_mdeg(359900, 100) == 0 &&
+        heading_after_mdeg(0, -1) == 359999 &&
+        heading_after_mdeg(10, 5) == 15
+}
+
+@test
+fn test_encoder_delta16() -> bool {
+    return encoder_delta16(65535, 1) == 2 &&
+        encoder_delta16(1, 65535) == -2 &&
+        encoder_delta16(0, 32768) == -32768 &&
+        encoder_delta16(32768, 0) == -32768
+}

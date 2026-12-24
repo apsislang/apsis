@@ -1,0 +1,44 @@
+/// Signed closing balance of an account where credits increase the balance.
+@verified
+fn closing_minor(
+    opening: i64 in -2147483648..=2147483647,
+    credits: i64 in 0..=4294967295,
+    debits: i64 in 0..=4294967295,
+) -> i64
+    ensures |r| r == (opening + credits - debits)
+{
+    return opening + credits - debits
+}
+
+/// Require at least two journal lines and matching nonzero debit and credit totals.
+@verified
+fn journal_balanced(
+    debits: i64 in 0..=1000000000000,
+    credits: i64 in 0..=1000000000000,
+    lines: i64 in 0..=4294967295,
+) -> bool
+    ensures |r| r == (lines >= 2 && debits > 0 && debits == credits)
+{
+    return lines >= 2 && debits > 0 && debits == credits
+}
+
+/// Signed statement balance after outstanding deposits and withdrawals, less book balance.
+@verified
+fn reconciliation_gap(
+    statement: i64 in -2147483648..=2147483647,
+    books: i64 in -2147483648..=2147483647,
+    outstanding_in: i64 in 0..=4294967295,
+    outstanding_out: i64 in 0..=4294967295,
+) -> i64
+    ensures |r| r == (statement + outstanding_in - outstanding_out - books)
+{
+    return statement + outstanding_in - outstanding_out - books
+}
+
+/// Test an inclusive range of accounting day numbers with a period lock.
+@verified
+fn posting_period_open(day: i64, first: i64, last: i64, locked: bool) -> bool
+    ensures |r| r == (!locked && day >= first && day <= last)
+{
+    return !locked && day >= first && day <= last
+}

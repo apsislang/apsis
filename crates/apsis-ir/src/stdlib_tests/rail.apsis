@@ -1,0 +1,37 @@
+import std.rail
+
+@test
+fn test_etcs_braking_margin_ok() -> bool {
+    return etcs_braking_margin_ok(10, 0, 10, 5) &&
+        !etcs_braking_margin_ok(10, 0, 10, 4) &&
+        etcs_braking_margin_ok(10, 10, 10, 0)
+}
+
+@test
+fn test_ato_command_accel() -> bool {
+    return ato_command_accel(10, 20, 10, 5, 2) == 2 &&
+        ato_command_accel(10, 10, 10, 50, 2) == -10 &&
+        ato_command_accel(10, 20, 10, 4, 2) == -10
+}
+
+@test
+fn test_rail_interlock_route_grant() -> bool {
+    return rail_interlock_route_grant(false, true, false, true) &&
+        !rail_interlock_route_grant(true, true, false, true) &&
+        !rail_interlock_route_grant(false, false, false, true) &&
+        !rail_interlock_route_grant(false, true, true, true) &&
+        !rail_interlock_route_grant(false, true, false, false)
+}
+
+@test
+fn test_etcs_ma_fenced_limit_cm() -> bool {
+    return etcs_ma_fenced_limit_cm(50, 80, 2, 1, false) == 80 &&
+        etcs_ma_fenced_limit_cm(50, 80, 1, 1, false) == 50 &&
+        etcs_ma_fenced_limit_cm(50, 80, 2, 1, true) == 0
+}
+
+@test
+fn test_arrival_delay_s() -> bool {
+    return arrival_delay_s(600, 580) == -20 &&
+        arrival_delay_s(600, 601) == 1
+}

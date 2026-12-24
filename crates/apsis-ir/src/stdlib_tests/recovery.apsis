@@ -1,0 +1,29 @@
+import std.recovery
+
+@test
+fn test_booster_cycles_left() -> bool {
+    return booster_cycles_left(3, 10) == 7 &&
+        booster_cycles_left(10, 10) == 0 &&
+        booster_cycles_left(11, 10) == 0
+}
+
+@test
+fn test_booster_review_due() -> bool {
+    return !booster_review_due(true, false, 1) &&
+        booster_review_due(true, false, 0) &&
+        booster_review_due(false, false, 1) &&
+        booster_review_due(true, true, 1)
+}
+
+@test
+fn test_booster_turnaround_min() -> bool {
+    return booster_turnaround_min(2, 5, 1) == 6 &&
+        booster_turnaround_min(8, 4, 1) == 9 &&
+        booster_turnaround_min(0, 0, 0) == 0
+}
+
+@test
+fn test_booster_next_slot_min() -> bool {
+    return booster_next_slot_min(60, 30, 80) == 90 &&
+        booster_next_slot_min(60, 30, 120) == 120
+}

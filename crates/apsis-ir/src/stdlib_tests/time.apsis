@@ -1,0 +1,49 @@
+import std.time
+
+@test
+fn test_ticks_remaining() -> bool {
+    return ticks_remaining(3, 10) == 7 &&
+        ticks_remaining(10, 10) == 0 &&
+        ticks_remaining(11, 10) == 0
+}
+
+@test
+fn test_sample_fresh() -> bool {
+    return sample_fresh(10, 5, 5) &&
+        !sample_fresh(11, 5, 5) &&
+        !sample_fresh(3, 4, 10)
+}
+
+@test
+fn test_deadline_after() -> bool {
+    return deadline_after(10, 5) == 15 &&
+        deadline_after(9223372036854775806, 2) == 9223372036854775807
+}
+
+@test
+fn test_ticks_elapsed() -> bool {
+    return ticks_elapsed(5, 2) == 3 &&
+        ticks_elapsed(1, 2) == 0
+}
+
+@test
+fn test_ticks_elapsed32() -> bool {
+    return ticks_elapsed32(10, 3) == 7 &&
+        ticks_elapsed32(0, 4294967295) == 1
+}
+
+@test
+fn test_deadline_reached32() -> bool {
+    return deadline_reached32(1, 1) &&
+        deadline_reached32(0, 4294967295) &&
+        !deadline_reached32(2147483648, 0)
+}
+
+@test
+fn test_us_to_ms_ceil() -> bool {
+    return us_to_ms_ceil(0) == 0 &&
+        us_to_ms_ceil(999) == 1 &&
+        us_to_ms_ceil(1000) == 1 &&
+        us_to_ms_ceil(1001) == 2 &&
+        us_to_ms_ceil(9223372036854775807) == 9223372036854776
+}

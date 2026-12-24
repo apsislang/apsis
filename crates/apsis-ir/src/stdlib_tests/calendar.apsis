@@ -1,0 +1,47 @@
+import std.calendar
+
+@test
+fn test_leap_in_cycle() -> bool {
+    return leap_in_cycle(0) &&
+        !leap_in_cycle(100) &&
+        leap_in_cycle(396) &&
+        !leap_in_cycle(399)
+}
+
+@test
+fn test_is_leap_year() -> bool {
+    return !is_leap_year(1900) &&
+        is_leap_year(2000) &&
+        is_leap_year(2024) &&
+        !is_leap_year(9999)
+}
+
+@test
+fn test_days_in_year() -> bool {
+    return days_in_year(1900) == 365 &&
+        days_in_year(2000) == 366
+}
+
+@test
+fn test_days_in_month() -> bool {
+    return days_in_month(2024, 2) == 29 &&
+        days_in_month(2023, 2) == 28 &&
+        days_in_month(2024, 13) == 0 &&
+        days_in_month(2024, 4) == 30
+}
+
+@test
+fn test_date_valid() -> bool {
+    return date_valid(2024, 2, 29) &&
+        !date_valid(2023, 2, 29) &&
+        !date_valid(0, 1, 1) &&
+        date_valid(9999, 12, 31)
+}
+
+@test
+fn test_days_until_month_end() -> bool {
+    return days_until_month_end(2000, 2, 28) == 1 &&
+        days_until_month_end(1900, 2, 28) == 0 &&
+        days_until_month_end(1900, 2, 29) == -1 &&
+        days_until_month_end(2024, 13, 1) == -1
+}

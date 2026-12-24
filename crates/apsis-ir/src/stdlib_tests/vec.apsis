@@ -1,0 +1,192 @@
+import std.vec
+
+@test
+fn test_vec_fill() -> bool {
+    mut a := arena_new(8)
+    defer arena_free(take a)
+    vec_fill(inout a, 0, 8)
+    vec_fill(inout a, 3, 5)
+    return arena_len(a) == 3 &&
+        arena_get(a, 2) == 5
+}
+
+@test
+fn test_vec_sum() -> bool {
+    mut a := arena_new(8)
+    defer arena_free(take a)
+    empty := vec_sum(inout a)
+    arena_push(inout a, 4)
+    arena_push(inout a, -2)
+    arena_push(inout a, 4)
+    return empty == 0 &&
+        vec_sum(inout a) == 6
+}
+
+@test
+fn test_vec_max() -> bool {
+    mut a := arena_new(8)
+    defer arena_free(take a)
+    empty := vec_max(inout a)
+    arena_push(inout a, 4)
+    arena_push(inout a, -2)
+    arena_push(inout a, 4)
+    return empty == 0 &&
+        vec_max(inout a) == 4
+}
+
+@test
+fn test_vec_min() -> bool {
+    mut a := arena_new(8)
+    defer arena_free(take a)
+    empty := vec_min(inout a)
+    arena_push(inout a, 4)
+    arena_push(inout a, -2)
+    arena_push(inout a, 4)
+    return empty == 0 &&
+        vec_min(inout a) == -2
+}
+
+@test
+fn test_vec_find() -> bool {
+    mut a := arena_new(8)
+    defer arena_free(take a)
+    empty := vec_find(inout a, 4)
+    arena_push(inout a, 4)
+    arena_push(inout a, -2)
+    arena_push(inout a, 4)
+    return empty == -1 &&
+        vec_find(inout a, 4) == 0
+}
+
+@test
+fn test_vec_is_sorted() -> bool {
+    mut a := arena_new(8)
+    defer arena_free(take a)
+    empty := vec_is_sorted(inout a)
+    arena_push(inout a, 4)
+    arena_push(inout a, -2)
+    arena_push(inout a, 4)
+    return empty == true &&
+        vec_is_sorted(inout a) == false
+}
+
+@test
+fn test_vec_sort() -> bool {
+    mut a := arena_new(8)
+    defer arena_free(take a)
+    vec_sort(inout a)
+    arena_push(inout a, 4)
+    arena_push(inout a, -2)
+    arena_push(inout a, 4)
+    vec_sort(inout a)
+    return arena_get(a, 0) == -2 &&
+        arena_get(a, 1) == 4 &&
+        arena_get(a, 2) == 4
+}
+
+@test
+fn test_vec_lower_bound() -> bool {
+    mut a := arena_new(8)
+    defer arena_free(take a)
+    empty := vec_lower_bound(inout a, 4)
+    arena_push(inout a, -2)
+    arena_push(inout a, 4)
+    arena_push(inout a, 4)
+    return empty == 0 &&
+        vec_lower_bound(inout a, 4) == 1 &&
+        vec_lower_bound(inout a, 9) == 3
+}
+
+@test
+fn test_vec_upper_bound() -> bool {
+    mut a := arena_new(8)
+    defer arena_free(take a)
+    empty := vec_upper_bound(inout a, 4)
+    arena_push(inout a, -2)
+    arena_push(inout a, 4)
+    arena_push(inout a, 4)
+    return empty == 0 &&
+        vec_upper_bound(inout a, 4) == 3 &&
+        vec_upper_bound(inout a, 9) == 3
+}
+
+@test
+fn test_vec_binary_search() -> bool {
+    mut a := arena_new(8)
+    defer arena_free(take a)
+    empty := vec_binary_search(inout a, 4)
+    arena_push(inout a, -2)
+    arena_push(inout a, 4)
+    arena_push(inout a, 4)
+    return empty == -1 &&
+        vec_binary_search(inout a, 4) == 1 &&
+        vec_binary_search(inout a, 9) == -1
+}
+
+@test
+fn test_vec_reverse() -> bool {
+    mut a := arena_new(8)
+    defer arena_free(take a)
+    vec_reverse(inout a)
+    arena_push(inout a, 1)
+    arena_push(inout a, 2)
+    arena_push(inout a, 3)
+    vec_reverse(inout a)
+    return arena_get(a, 0) == 3 &&
+        arena_get(a, 1) == 2 &&
+        arena_get(a, 2) == 1
+}
+
+@test
+fn test_vec_dot() -> bool {
+    mut a := arena_new(8)
+    defer arena_free(take a)
+    mut b := arena_new(4)
+    defer arena_free(take b)
+    arena_push(inout a, 3)
+    arena_push(inout a, 5)
+    empty := vec_dot(inout a, inout b)
+    arena_push(inout b, 4)
+    return empty == 0 &&
+        vec_dot(inout a, inout b) == 12
+}
+
+@test
+fn test_vec_count() -> bool {
+    mut a := arena_new(8)
+    defer arena_free(take a)
+    empty := vec_count(inout a, 4)
+    arena_push(inout a, 4)
+    arena_push(inout a, -2)
+    arena_push(inout a, 4)
+    return empty == 0 &&
+        vec_count(inout a, 4) == 2
+}
+
+@test
+fn test_vec_find_last() -> bool {
+    mut a := arena_new(8)
+    defer arena_free(take a)
+    empty := vec_find_last(inout a, 4)
+    arena_push(inout a, 4)
+    arena_push(inout a, -2)
+    arena_push(inout a, 4)
+    return empty == -1 &&
+        vec_find_last(inout a, 4) == 2
+}
+
+@test
+fn test_vec_equal() -> bool {
+    mut a := arena_new(8)
+    defer arena_free(take a)
+    mut b := arena_new(4)
+    defer arena_free(take b)
+    arena_push(inout a, 3)
+    shorter := vec_equal(inout a, inout b)
+    arena_push(inout b, 3)
+    same := vec_equal(inout a, inout b)
+    arena_set(inout b, 0, 4)
+    return !shorter &&
+        same &&
+        !vec_equal(inout a, inout b)
+}

@@ -1,0 +1,76 @@
+import std.chain
+
+@test
+fn test_lamports_mint() -> bool {
+    a := lamports_mint(9)
+    b := lamports_mint(0)
+    x := lamports_settle(take a)
+    y := lamports_settle(take b)
+    return x == 9 &&
+        y == 0
+}
+
+@test
+fn test_lamports_merge() -> bool {
+    a := lamports_mint(5)
+    b := lamports_mint(3)
+    z := lamports_mint(0)
+    both := lamports_merge(take a, take b)
+    all := lamports_merge(take both, take z)
+    return lamports_settle(take all) == 8
+}
+
+@test
+fn test_lamports_split() -> bool {
+    mut vault := lamports_mint(5)
+    a := lamports_split(inout vault, 6)
+    b := lamports_split(inout vault, 5)
+    x := lamports_settle(take a)
+    y := lamports_settle(take b)
+    z := lamports_settle(take vault)
+    return x == 0 &&
+        y == 5 &&
+        z == 0
+}
+
+@test
+fn test_lamports_settle() -> bool {
+    a := lamports_mint(0)
+    b := lamports_mint(17)
+    x := lamports_settle(take a)
+    y := lamports_settle(take b)
+    return x + y == 17 &&
+        x == 0
+}
+
+@test
+fn test_solana_rent_exempt_min() -> bool {
+    return solana_rent_exempt_min(0) == 890880 &&
+        solana_rent_exempt_min(1) == 897840
+}
+
+@test
+fn test_chain_fee_bps() -> bool {
+    return chain_fee_bps(100, 500) == 5 &&
+        chain_fee_bps(99, 1) == 0
+}
+
+@test
+fn test_amm_quote_out() -> bool {
+    return amm_quote_out(100, 200, 100, 0) == 100 &&
+        amm_quote_out(100, 200, 0, 10) == 0
+}
+
+@test
+fn test_verify_account_gate() -> bool {
+    return verify_account_gate(9, 9, 1, 7, 7) == 1 &&
+        verify_account_gate(9, 9, 0, 7, 7) == 0 &&
+        verify_account_gate(9, 8, 1, 7, 7) == 0
+}
+
+@test
+fn test_lamports_spendable() -> bool {
+    return lamports_spendable(100, 10, 5) == 85 &&
+        lamports_spendable(5, 4, 2) == 0 &&
+        lamports_spendable(5, 10, 9223372036854775807) == 0
+}

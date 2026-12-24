@@ -1,0 +1,40 @@
+import std.security
+
+@test
+fn test_access_allowed() -> bool {
+    return access_allowed(true, true, false) &&
+        !access_allowed(true, true, true) &&
+        !access_allowed(true, false, false) &&
+        !access_allowed(false, true, false) &&
+        !access_allowed(false, false, false) &&
+        !access_allowed(false, true, true) &&
+        !access_allowed(true, false, true) &&
+        !access_allowed(false, false, true)
+}
+
+@test
+fn test_tenant_matches() -> bool {
+    return tenant_matches(1, 1) &&
+        !tenant_matches(1, 2) &&
+        !tenant_matches(0, 0) &&
+        !tenant_matches(-1, -1)
+}
+
+@test
+fn test_grant_active() -> bool {
+    return grant_active(10, 10, 20, false) &&
+        !grant_active(20, 10, 20, false) &&
+        grant_active(19, 10, 20, false) &&
+        !grant_active(9, 10, 20, false) &&
+        !grant_active(0, -1, 1, false) &&
+        !grant_active(10, 10, 20, true) &&
+        !grant_active(10, 10, 10, false)
+}
+
+@test
+fn test_policy_current() -> bool {
+    return policy_current(3, 3) &&
+        !policy_current(2, 3) &&
+        !policy_current(4, 3) &&
+        !policy_current(0, 0)
+}

@@ -1,0 +1,31 @@
+/// An explicit denial wins over a grant. Missing authentication or grant denies access.
+@verified
+fn access_allowed(authenticated: bool, granted: bool, denied: bool) -> bool
+    ensures |r| r == (authenticated && granted && !denied)
+{
+    return authenticated && granted && !denied
+}
+
+/// Compare tenant IDs from trusted context. Reject missing or nonpositive IDs.
+@verified
+fn tenant_matches(subject_tenant: i64, object_tenant: i64) -> bool
+    ensures |r| r == (subject_tenant > 0 && subject_tenant == object_tenant)
+{
+    return subject_tenant > 0 && subject_tenant == object_tenant
+}
+
+/// Check a nonnegative half-open validity window, honoring revocation.
+@verified
+fn grant_active(now: i64, start: i64, expires: i64, revoked: bool) -> bool
+    ensures |r| r == (!revoked && start >= 0 && now >= start && now < expires)
+{
+    return !revoked && start >= 0 && now >= start && now < expires
+}
+
+/// Reject stale or unrecognized policy versions, including zero.
+@verified
+fn policy_current(evaluated_version: i64, required_version: i64) -> bool
+    ensures |r| r == (required_version > 0 && evaluated_version == required_version)
+{
+    return required_version > 0 && evaluated_version == required_version
+}

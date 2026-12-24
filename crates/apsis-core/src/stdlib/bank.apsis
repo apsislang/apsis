@@ -1,0 +1,45 @@
+/// Available minor units after holds and a required reserve. Clamp deficits to zero.
+@verified
+fn available_minor(
+    posted: i64 in 0..=1000000000000,
+    holds: i64 in 0..=1000000000000,
+    reserve: i64 in 0..=1000000000000,
+) -> i64
+    ensures |r| r == (if posted <= holds + reserve { 0 } else { posted - holds - reserve })
+{
+    return if posted <= holds + reserve { 0 } else { posted - holds - reserve }
+}
+
+/// Remaining daily allowance after completed and pending outgoing payments.
+@verified
+fn daily_remaining_minor(
+    limit: i64 in 0..=1000000000000,
+    spent: i64 in 0..=1000000000000,
+    pending: i64 in 0..=1000000000000,
+) -> i64
+    ensures |r| r == (if spent + pending >= limit { 0 } else { limit - spent - pending })
+{
+    return if spent + pending >= limit { 0 } else { limit - spent - pending }
+}
+
+/// Require funds for amount plus fee. Only the principal counts toward this daily limit.
+@verified
+fn debit_allowed(
+    amount: i64 in 0..=1000000000000,
+    fee: i64 in 0..=1000000000000,
+    available: i64 in 0..=1000000000000,
+    remaining: i64 in 0..=1000000000000,
+    frozen: bool,
+) -> bool
+    ensures |r| r == (!frozen && amount > 0 && amount + fee <= available && amount <= remaining)
+{
+    return !frozen && amount > 0 && amount + fee <= available && amount <= remaining
+}
+
+/// Require explicit approval by a different, positive operator ID. Authenticate both IDs upstream.
+@verified
+fn independent_approval(maker: i64, checker: i64, approved: bool) -> bool
+    ensures |r| r == (approved && maker > 0 && checker > 0 && maker != checker)
+{
+    return approved && maker > 0 && checker > 0 && maker != checker
+}

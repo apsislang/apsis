@@ -117,10 +117,10 @@ fn sorted4_max(a: Array[i64, 4]) -> i64
 
 ---
 
-## 7. Standard Library (51 Modules, 430 Functions)
+## 7. Standard Library (64 Modules, 483 Functions)
 
 Importable with `import std.<module>` (with optional Austral capability firewalls `allow !Pure`):
-`std.units`, `std.space`, `std.math`, `std.bits`, `std.core`, `std.testing`, `std.stats`, `std.interval`, `std.vec`, `std.ascii`, `std.hex`, `std.utf8`, `std.csv`, `std.decimal`, `std.text` (6.5 GB/s 64-bit SWAR scanners), `std.arena` (proved generational handles), `std.simd`, `std.nn`, `std.optim`, `std.quantum`, `std.crypto`, `std.bytes`, `std.calendar`, `std.time`, `std.io`, `std.sync`, `std.os`, `std.net`, `std.db` (zero-GC MVCC & O(1) live queries), `std.arrow`, `std.dsp`, `std.world`, `std.control`, `std.ui`, `std.chem`, `std.fin`, `std.bio`, `std.dist`, `std.orbit`, `std.safety`, `std.bpf`, `std.chain`, `std.tx`, `std.enterprise`, `std.aviation`, `std.launch`, `std.recovery`, `std.ev`, `std.robotics`, `std.rail`, `std.medical`.
+`std.units`, `std.space`, `std.math`, `std.bits`, `std.core`, `std.testing`, `std.bank`, `std.qrbill`, `std.ledger`, `std.fx`, `std.risk`, `std.security`, `std.audit`, `std.can`, `std.modbus`, `std.plc`, `std.energy`, `std.telemetry`, `std.inference`, `std.stats`, `std.interval`, `std.vec`, `std.ascii`, `std.hex`, `std.utf8`, `std.csv`, `std.decimal`, `std.text` (6.5 GB/s 64-bit SWAR scanners), `std.arena` (proved generational handles), `std.simd`, `std.nn`, `std.optim`, `std.quantum`, `std.crypto`, `std.bytes`, `std.calendar`, `std.time`, `std.io`, `std.sync`, `std.os`, `std.net`, `std.db` (zero-GC MVCC & O(1) live queries), `std.arrow`, `std.dsp`, `std.world`, `std.control`, `std.ui`, `std.chem`, `std.fin`, `std.bio`, `std.dist`, `std.orbit`, `std.safety`, `std.bpf`, `std.chain`, `std.tx`, `std.enterprise`, `std.aviation`, `std.launch`, `std.recovery`, `std.ev`, `std.robotics`, `std.rail`, `std.medical`.
 
 [Example 77](../examples/77_booster_ev_robotics.apsis) combines byte decoding and monotonic timestamps with reusable booster maintenance, EV energy budgets and a simulated robot arm. Run its boundary tests and check the contracts with the proof kernel.
 
@@ -191,6 +191,33 @@ Each selected test gets a fresh VM. A failed runtime assertion, a returned `fals
 
 [`std.testing`](https://apsislang.org/docs/#std.testing) offers `assert_true`, `assert_false`, `assert_eq_i64`, `assert_ne_i64`, `assert_in_range_i64`, `assert_eq_str` and `assert_near_f64`. Range endpoints and absolute tolerance are inclusive. The predicates `equal_i64`, `in_range_i64` and `approx_eq_f64` return booleans. Normal builds erase assertion statements. Use `apsis test` for runtime checks and `apsis prove` for proof obligations.
 
+Each of the 483 library functions has a named `@test` with multiple inputs. The CLI and playground use the [same test sources](https://github.com/apsislang/apsis/tree/main/crates/apsis-ir/src/stdlib_tests). Run a suite locally or open it from the module page in the [reference](https://apsislang.org/docs/).
+
+```sh
+apsis test std.bank std.security
+apsis test std.qrbill --filter qr_digit_step --json
+```
+
+### Reviewing a Swiss payment
+
+[Example 83](../examples/83_swiss_payment.apsis) starts with CHF 500.00. A CHF 125.00 debit plus a CHF 0.50 fee leaves 37,450 rappen. Holds and reserves reduce the available balance. Only the principal counts toward this example’s daily limit. [Change the checker ID from 9 to 7](https://apsislang.org/playground/#banking) in the call to `review` in `main`. The two operators now match, so the example returns −1.
+
+- [`std.bank`](https://apsislang.org/docs/#std.bank) checks funds, limits and independent approval. `std.ledger` checks journal totals and reconciles balances. `std.fx` quotes target minor units per million source minor units and exposes the remainder after truncation. `std.risk` checks exposure and collateral using caller-supplied limits.
+- [`std.qrbill`](https://apsislang.org/docs/#std.qrbill) checks selected [SIX QR-bill fields](https://www.six-group.com/en/products-services/banking-services/payment-standardization/downloads-faq/faq.html). CHF and EUR are accepted. A QRR reference pairs a QR-IID from 30000 through 31999 with 27 digits. To check the final digit, start at zero and pass each of the first 26 digits to `qr_digit_step`. Compare `qr_check_digit` of the resulting carry to digit 27. [Run the tests](https://apsislang.org/playground/#std.qrbill) for a [published SIX example](https://www.six-group.com/dam/download/banking-services/standardization/qr-bill/ig-qr-bill-v2.3-en.pdf#page=61).
+- [`std.security`](https://apsislang.org/docs/#std.security) follows the [OWASP deny-by-default principle](https://cheatsheetseries.owasp.org/cheatsheets/Authorization_Cheat_Sheet.html). An explicit denial wins. Test tenant membership, policy version and grant lifetime separately. `std.audit` checks event sequences, retention holds and which fields can be logged.
+
+These helpers evaluate caller-supplied values. The application remains responsible for authentication, complete payment validation, settlement, durable logging and regulatory compliance.
+
+### Sizing a meter batch
+
+[Example 84](../examples/84_meter_batch.apsis) simulates an industrial gateway. [Run it](https://apsislang.org/playground/#meter) and change the batch count from 3 to 5 to exceed the frame capacity.
+
+1. `std.plc` models an input edge and timer. `std.modbus` checks the register span and response size for a [Read Holding Registers request](https://www.modbus.org/docs/Modbus_Application_Protocol_V1_1b3.pdf#page=15).
+2. `std.telemetry` counts missing samples across a 16-bit rollover. A four-byte header and three three-byte samples need 13 bytes. `std.can` selects [CAN FD length code 10](https://onlinedocs.microchip.com/oxy/GUID-8EEC42D5-8494-4492-9C61-54942C8844FE-en-US-1/GUID-CE852E97-DBB4-4862-A073-B3CDDCA2AE13.html), which carries 16 bytes.
+3. `std.energy` counts five watt-hours from 9998 to 3 on a meter that wraps after 9999. At 250,000 micro-units per kWh the charge is 1,250 micro-units.
+
+For token batches, [`std.inference`](https://apsislang.org/docs/#std.inference) checks context capacity, estimates dense key/value storage and calculates padding. [Try the boundary cases](https://apsislang.org/playground/#std.inference).
+
 ### Following a wrapping encoder
 
 [Example 81](../examples/81_encoder_packet.apsis) reads three redundant encoder values from a simulated packet. [Try it in the playground](https://apsislang.org/playground/#encoder).
@@ -203,10 +230,23 @@ Change the last reading to 2. The three readings now disagree, so the example re
 
 ### New functions by module
 
-The table lists the additions to the 50 existing modules. See [Unit and package tests](#unit-and-package-tests) for the new testing module. Search the [API reference](https://apsislang.org/docs/) for a signature or run `apsis context --search encoder_delta16` locally. To import a single function, write `import std.robotics.{encoder_delta16}`.
+The table lists selected additions across the library. See [Unit and package tests](#unit-and-package-tests) for assertion helpers. Search the [API reference](https://apsislang.org/docs/) for a signature or run `apsis context --search encoder_delta16` locally. To import a single function, write `import std.robotics.{encoder_delta16}`.
 
 | Module | Additions |
 | --- | --- |
+| `std.bank` | `available_minor`, `daily_remaining_minor`, `debit_allowed`, `independent_approval` |
+| `std.qrbill` | `qr_iid`, `qr_currency`, `qr_reference_shape`, `qr_digit_step`, `qr_check_digit` |
+| `std.ledger` | `closing_minor`, `journal_balanced`, `reconciliation_gap`, `posting_period_open` |
+| `std.fx` | `quote_valid`, `spread_ticks`, `convert_minor`, `fx_remainder` |
+| `std.risk` | `exposure_fits`, `concentration_fits`, `collateral_after_haircut`, `margin_shortfall` |
+| `std.security` | `access_allowed`, `tenant_matches`, `grant_active`, `policy_current` |
+| `std.audit` | `audit_successor`, `audit_time_ok`, `retention_elapsed`, `log_field_allowed` |
+| `std.can` | `can_id_valid`, `can_payload_valid`, `can_fd_bytes`, `can_fd_dlc` |
+| `std.modbus` | `register_span_valid`, `holding_read_valid`, `register_bytes`, `holding_reply_valid` |
+| `std.plc` | `rising_edge`, `falling_edge`, `reset_dominant`, `on_delay_elapsed` |
+| `std.energy` | `meter_delta`, `grid_net_wh`, `interval_joules`, `tariff_micro_units` |
+| `std.telemetry` | `sequence_delta16`, `dropped_samples16`, `timestamp_in_window`, `batch_fits` |
+| `std.inference` | `context_remaining`, `context_fits`, `kv_bytes_per_token`, `padding_tokens` |
 | `std.arena` | `arena_alloc_end` |
 | `std.arrow` | `arrow_clear_valid`, `arrow_word_index` |
 | `std.ascii` | `ascii_is_control`, `ascii_is_hex_digit`, `ascii_eq_ignore_case` |

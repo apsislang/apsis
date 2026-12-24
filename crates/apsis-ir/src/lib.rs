@@ -3,6 +3,7 @@ pub mod crystallize;
 pub mod ir;
 pub mod opt;
 pub mod quantum;
+pub mod stdlib_tests;
 pub mod vm;
 
 pub use crystallize::{CrystallizeTable, DistilledKernel};

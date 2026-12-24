@@ -1,0 +1,45 @@
+import std.dsp
+
+@test
+fn test_ema_filter() -> bool {
+    return ema_filter(2.0, 6.0, 0.5) == 4.0 &&
+        ema_filter(2.0, 6.0, 0.0) == 2.0 &&
+        ema_filter(2.0, 6.0, 1.0) == 6.0
+}
+
+@test
+fn test_fir3_step() -> bool {
+    return fir3_step(1.0, 2.0, 3.0, 4.0, 5.0, 6.0) == 32.0 &&
+        fir3_step(1.0, 2.0, 3.0, 0.0, 0.0, 0.0) == 0.0
+}
+
+@test
+fn test_biquad_step() -> bool {
+    return biquad_step(1.0, 2.0, 3.0, 4.0, 5.0, 2.0, 1.0, 0.0, 0.5, 1.0) == -3.0 &&
+        biquad_step(1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0) == 1.0
+}
+
+@test
+fn test_zero_crossing() -> bool {
+    return zero_crossing(-1.0, 0.0) == 1 &&
+        zero_crossing(0.0, 1.0) == 0 &&
+        zero_crossing(0.0, -1.0) == 1
+}
+
+@test
+fn test_rms2_sq() -> bool {
+    return rms2_sq(-3.0, 4.0) == 12.5 &&
+        rms2_sq(0.0, 0.0) == 0.0
+}
+
+@test
+fn test_dc_block_step() -> bool {
+    return dc_block_step(5.0, 5.0, 2.0, 0.5) == 1.0 &&
+        dc_block_step(2.0, 1.0, 0.0, 0.0) == 1.0
+}
+
+@test
+fn test_moving_average4() -> bool {
+    return moving_average4(1.0, 2.0, 3.0, 4.0) == 2.5 &&
+        moving_average4(-2.0, 2.0, -3.0, 3.0) == 0.0
+}

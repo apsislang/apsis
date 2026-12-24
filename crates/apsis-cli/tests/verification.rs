@@ -250,14 +250,37 @@ fn package_tests_include_integration_files_once_and_skip_dependency_tests() {
 fn embedded_tests_run_without_a_checkout_and_deduplicate_selections() {
     let ws = Workspace::new("stdlib-tests");
     let out = ws.run(&["test", "std", "std.testing", "--json"], true);
-    let count = apsis_core::loader::STD_MODULES.len();
+    let count: usize = apsis_ir::stdlib_tests::SUITES
+        .iter()
+        .map(|(_, src)| {
+            apsis_core::parse_source(src)
+                .unwrap()
+                .items
+                .iter()
+                .filter(|item| {
+                    matches!(item, apsis_core::ast::Item::FnDecl(f)
+                    if f.attrs.iter().any(|attr| attr.name == "test"))
+                })
+                .count()
+        })
+        .sum();
     assert!(
         out.contains(&format!(r#""passed":{count},"failed":0"#)),
         "{out}"
     );
-    let one = ws.run(&["test", "std.math", "std.math", "--json"], true);
+    let one = ws.run(
+        &[
+            "test",
+            "std.math",
+            "std.math",
+            "--filter",
+            "floor_div_i64",
+            "--json",
+        ],
+        true,
+    );
     assert!(
-        one.contains(r#""passed":1"#) && one.contains("test_math"),
+        one.contains(r#""passed":1"#) && one.contains("test_floor_div_i64"),
         "{one}"
     );
     assert!(ws

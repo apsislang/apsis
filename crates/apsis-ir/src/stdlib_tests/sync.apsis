@@ -1,0 +1,35 @@
+import std.sync
+
+@test
+fn test_seq_lock_is_writing() -> bool {
+    return seq_lock_is_writing(3) == 1 &&
+        seq_lock_is_writing(0) == 0
+}
+
+@test
+fn test_seq_lock_consistent() -> bool {
+    return seq_lock_consistent(2, 2) == 1 &&
+        seq_lock_consistent(1, 1) == 0 &&
+        seq_lock_consistent(2, 4) == 0
+}
+
+@test
+fn test_backoff_steps() -> bool {
+    return backoff_steps(3, 10) == 8 &&
+        backoff_steps(4, 10) == 10 &&
+        backoff_steps(0, 10) == 1
+}
+
+@test
+fn test_barrier_ready() -> bool {
+    return barrier_ready(4, 4) == 1 &&
+        barrier_ready(3, 4) == 0 &&
+        barrier_ready(0, 0) == 0
+}
+
+@test
+fn test_barrier_remaining() -> bool {
+    return barrier_remaining(0, 4) == 4 &&
+        barrier_remaining(4, 4) == 0 &&
+        barrier_remaining(5, 4) == 0
+}

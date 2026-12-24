@@ -1,0 +1,60 @@
+import std.text
+
+@test
+fn test_swar_broadcast_u8() -> bool {
+    return swar_broadcast_u8(1) == 72340172838076673 &&
+        swar_broadcast_u8(0) == 0
+}
+
+@test
+fn test_swar_has_zero_lane() -> bool {
+    return swar_has_zero_lane(0) == -9187201950435737472 &&
+        swar_has_zero_lane(72340172838076673) == 0
+}
+
+@test
+fn test_swar_match_ascii_mask() -> bool {
+    return swar_match_ascii_mask(0, 0) == -9187201950435737472 &&
+        swar_match_ascii_mask(0, 1) == 0 &&
+        swar_match_ascii_mask(256, 0) == -9187201950435770240
+}
+
+@test
+fn test_swar_count_matches_word() -> bool {
+    return swar_count_matches_word(0, 0) == 8 &&
+        swar_count_matches_word(0, 1) == 0 &&
+        swar_count_matches_word(256, 0) == 7
+}
+
+@test
+fn test_swar_parse_4digits_le() -> bool {
+    return swar_parse_4digits_le(49, 50, 51, 52) == 1234 &&
+        swar_parse_4digits_le(48, 48, 48, 48) == 0
+}
+
+@test
+fn test_ndjson_scan_arena_words() -> bool {
+    mut a := arena_new(8)
+    defer arena_free(take a)
+    empty := ndjson_scan_arena_words(inout a, 10)
+    arena_push(inout a, 723401728380766730)
+    arena_push(inout a, 256)
+    return empty == 0 &&
+        ndjson_scan_arena_words(inout a, 10) == 8 &&
+        ndjson_scan_arena_words(inout a, 0) == 7
+}
+
+@test
+fn test_json_is_space() -> bool {
+    return json_is_space(10) &&
+        !json_is_space(12)
+}
+
+@test
+fn test_json_escape_width() -> bool {
+    return json_escape_width(0) == 6 &&
+        json_escape_width(10) == 2 &&
+        json_escape_width(34) == 2 &&
+        json_escape_width(92) == 2 &&
+        json_escape_width(47) == 1
+}

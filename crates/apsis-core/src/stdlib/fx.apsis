@@ -1,0 +1,31 @@
+/// Check for positive, uncrossed bid and ask quotes in the same scale.
+@verified
+fn quote_valid(bid: i64, ask: i64) -> bool
+    ensures |r| r == (bid > 0 && ask >= bid)
+{
+    return bid > 0 && ask >= bid
+}
+
+/// Signed ask minus bid in ticks. Crossed quotes have negative spread.
+@verified
+fn spread_ticks(bid: i64 in 0..=4294967295, ask: i64 in 0..=4294967295) -> i64
+    ensures |r| r == (ask - bid)
+{
+    return ask - bid
+}
+
+/// Target minor units rounded down. Rate is target minor units per million source minor units.
+@verified
+fn convert_minor(amount: i64 in 0..=4294967295, rate_ppm: i64 in 0..=1000000000) -> i64
+    ensures |r| r == ((amount * rate_ppm) / 1000000)
+{
+    return (amount * rate_ppm) / 1000000
+}
+
+/// Fraction left by convert_minor in millionths of a target minor unit.
+@verified
+fn fx_remainder(amount: i64 in 0..=4294967295, rate_ppm: i64 in 0..=1000000000) -> i64
+    ensures |r| r == ((amount * rate_ppm) % 1000000)
+{
+    return (amount * rate_ppm) % 1000000
+}

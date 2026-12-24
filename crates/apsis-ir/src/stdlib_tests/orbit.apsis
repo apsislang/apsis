@@ -1,0 +1,74 @@
+import std.orbit
+
+@test
+fn test_hohmann_semi_major() -> bool {
+    return hohmann_semi_major(2.0, 4.0) == 3.0 &&
+        hohmann_semi_major(3.0, 3.0) == 3.0
+}
+
+@test
+fn test_orbit_eccentricity() -> bool {
+    return orbit_eccentricity(1.0, 3.0) == 0.5 &&
+        orbit_eccentricity(2.0, 2.0) == 0.0
+}
+
+@test
+fn test_vis_viva_speed_sq() -> bool {
+    return vis_viva_speed_sq(8.0, 2.0, 2.0) == 4.0 &&
+        vis_viva_speed_sq(2.0, 2.0, 1.0) == 0.0
+}
+
+@test
+fn test_orbital_period_sq() -> bool {
+    return orbital_period_sq(1.0, 1.0) == 39.47841760435743 &&
+        orbital_period_sq(2.0, 8.0) == 39.47841760435743
+}
+
+@test
+fn test_detumble_bdot_torque() -> bool {
+    return detumble_bdot_torque(1.0, 3.0, 2.0, 4.0) == -4.0 &&
+        detumble_bdot_torque(1.0, 1.0, 1.0, 4.0) == 0.0
+}
+
+@test
+fn test_solar_power_budget_ok() -> bool {
+    return solar_power_budget_ok(5, 5, 0, 30) &&
+        !solar_power_budget_ok(4, 5, 29, 30) &&
+        solar_power_budget_ok(4, 5, 30, 30)
+}
+
+@test
+fn test_crc16_ccitt_step() -> bool {
+    return crc16_ccitt_step(0, 1) == 4129 &&
+        crc16_ccitt_step(0, 0) == 0
+}
+
+@test
+fn test_ccsds_pack_id_word() -> bool {
+    return ccsds_pack_id_word(1, 1, 2047) == 8191 &&
+        ccsds_pack_id_word(0, 0, 2048) == 0
+}
+
+@test
+fn test_ccsds_pack_seq_word() -> bool {
+    return ccsds_pack_seq_word(3, 16383) == 65535 &&
+        ccsds_pack_seq_word(0, 16384) == 0
+}
+
+@test
+fn test_ccsds_apid() -> bool {
+    return ccsds_apid(6149) == 5 &&
+        ccsds_apid(65535) == 2047
+}
+
+@test
+fn test_ccsds_seq_count() -> bool {
+    return ccsds_seq_count(65535) == 16383 &&
+        ccsds_seq_count(49152) == 0
+}
+
+@test
+fn test_ccsds_next_seq() -> bool {
+    return ccsds_next_seq(16383) == 0 &&
+        ccsds_next_seq(7) == 8
+}

@@ -1,0 +1,49 @@
+/// Whether a five-digit institution identifier belongs to the Swiss QR-IID range.
+@verified
+fn qr_iid(iid: i64) -> bool
+    ensures |r| r == (iid >= 30000 && iid <= 31999)
+{
+    return iid >= 30000 && iid <= 31999
+}
+
+/// Accept exactly the three uppercase ASCII bytes for CHF or EUR.
+@verified
+fn qr_currency(a: i64 in 0..=255, b: i64 in 0..=255, c: i64 in 0..=255) -> bool
+    ensures |r| r == ((a == 67 && b == 72 && c == 70) || (a == 69 && b == 85 && c == 82))
+{
+    return (a == 67 && b == 72 && c == 70) || (a == 69 && b == 85 && c == 82)
+}
+
+/// Check QR-IID and digit count for a numeric QRR reference. Check the digits separately.
+@verified
+fn qr_reference_shape(iid: i64, digits: i64) -> bool
+    ensures |r| r == (qr_iid(iid) && digits == 27)
+{
+    return qr_iid(iid) && digits == 27
+}
+
+/// Fold one decimal digit into a QR reference. Start at zero and process the 26 payload digits.
+@verified
+fn qr_digit_step(carry: i64 in 0..=9, digit: i64 in 0..=9) -> i64
+    ensures |r| r >= 0 && r <= 9
+{
+    index := (carry + digit) % 10
+    if index == 0 { return 0 }
+    if index == 1 { return 9 }
+    if index == 2 { return 4 }
+    if index == 3 { return 6 }
+    if index == 4 { return 8 }
+    if index == 5 { return 2 }
+    if index == 6 { return 7 }
+    if index == 7 { return 1 }
+    if index == 8 { return 3 }
+    return 5
+}
+
+/// The final recursive Modulo 10 check digit after folding the payload.
+@verified
+fn qr_check_digit(carry: i64 in 0..=9) -> i64
+    ensures |r| r == (if carry == 0 { 0 } else { 10 - carry })
+{
+    return if carry == 0 { 0 } else { 10 - carry }
+}

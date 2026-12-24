@@ -65,12 +65,38 @@ pub const STD_MODULES: &[(&str, &str, &str)] = &[
     ("std.chain", "Security & Domains", "Solana sBPF, EVM & zkVM smart-contract primitives: linear ~Lamports conservation, rent-exemption math, basis-point fees, constant-product AMM quotes, and signer/owner gates."),
     ("std.enterprise", "Enterprise & Banking", "Enterprise business & PostFinance-grade EFT: banker's half-even rounding, double-entry conservation, linear ~IdempotencyLease + fencing tokens, IBAN mod-97, tenant RBAC, and circuit breakers."),
     ("std.testing", "Testing", "Unit test assertions for integers, booleans, strings, closed ranges and floating-point tolerances."),
+    ("std.bank", "Finance & Payments", "Account availability, debit checks, daily payment limits and independent approvals in minor units."),
+    ("std.qrbill", "Finance & Payments", "Swiss QR-bill field checks and recursive Modulo 10 reference digits for CH and LI payments."),
+    ("std.ledger", "Finance & Payments", "Single-currency journal balances, closing amounts and statement reconciliation."),
+    ("std.fx", "Finance & Payments", "Fixed-point exchange quotes, spread and explicit fractional remainders."),
+    ("std.risk", "Finance & Payments", "User-supplied exposure limits, concentration bounds, collateral haircuts and margin shortfall."),
+    ("std.security", "Security & Governance", "Deny-by-default authorization predicates for trusted identity, tenant, time and policy inputs."),
+    ("std.audit", "Security & Governance", "Event sequence continuity, clock ordering, retention holds and log field disclosure policy."),
+    ("std.can", "Industrial & Energy", "Classical CAN and CAN FD identifier and payload layout checks."),
+    ("std.modbus", "Industrial & Energy", "Modbus holding-register address spans, request quantities and response sizes."),
+    ("std.plc", "Industrial & Energy", "Discrete scan-cycle simulation with edge detection, reset priority and elapsed timers."),
+    ("std.energy", "Industrial & Energy", "Meter rollover, net grid exchange, interval energy and integer tariff accounting."),
+    ("std.telemetry", "Systems & Bare Metal", "Wrapping sample counters, bounded batches and two-sided sensor timestamp checks."),
+    ("std.inference", "AI & Scientific", "Inference planning for context windows, dense key/value caches and padded token batches."),
 ];
 
 /// Returns built-in Apsis source text for embedded `std.*` modules.
 pub fn builtin_std_module(path: &[String]) -> Option<&'static str> {
     let key = path.join(".");
     match key.as_str() {
+        "std.bank" => Some(include_str!("stdlib/bank.apsis")),
+        "std.qrbill" => Some(include_str!("stdlib/qrbill.apsis")),
+        "std.ledger" => Some(include_str!("stdlib/ledger.apsis")),
+        "std.fx" => Some(include_str!("stdlib/fx.apsis")),
+        "std.risk" => Some(include_str!("stdlib/risk.apsis")),
+        "std.security" => Some(include_str!("stdlib/security.apsis")),
+        "std.audit" => Some(include_str!("stdlib/audit.apsis")),
+        "std.can" => Some(include_str!("stdlib/can.apsis")),
+        "std.modbus" => Some(include_str!("stdlib/modbus.apsis")),
+        "std.plc" => Some(include_str!("stdlib/plc.apsis")),
+        "std.energy" => Some(include_str!("stdlib/energy.apsis")),
+        "std.telemetry" => Some(include_str!("stdlib/telemetry.apsis")),
+        "std.inference" => Some(include_str!("stdlib/inference.apsis")),
         "std.testing" => Some(
             r#"
             /// Compare signed integers exactly, including both i64 endpoints.
@@ -600,9 +626,11 @@ pub fn builtin_std_module(path: &[String]) -> Option<&'static str> {
                 }
                 return count
             }
-            /// Rounds `n` up to the next multiple of `align`.
+            /// Round up to a multiple of align. A nonpositive alignment leaves n unchanged.
             fn align_up(n: i64, align: i64) -> i64 {
+                if align <= 1 { return n }
                 rem := n % align
+                if rem < 0 { return n - rem }
                 if rem == 0 {
                     return n
                 } else {
@@ -951,7 +979,7 @@ pub fn builtin_std_module(path: &[String]) -> Option<&'static str> {
             }
             /// Returns `true` if non-negative elapsed time since `last_kick_ms` is within `timeout_ms` (overflow-safe for all `i64` inputs).
             fn watchdog_ok(now_ms: i64, last_kick_ms: i64, timeout_ms: i64) -> bool {
-                if now_ms < 0 || last_kick_ms < 0 || timeout_ms < 0 {
+                if now_ms < last_kick_ms || last_kick_ms < 0 || timeout_ms < 0 {
                     return false
                 }
                 return (now_ms - last_kick_ms) <= timeout_ms
@@ -1615,18 +1643,20 @@ pub fn builtin_std_module(path: &[String]) -> Option<&'static str> {
                 return b * 72340172838076673
             }
 
-            /// Mycroft's branchless 8-byte parallel zero-lane detector: sets bit 7 (`0x80`) of every zero byte lane in `word`.
+            /// Set bit 7 of each zero byte. Clearing the high bits before adding
+            /// 0x7f per lane prevents carries between adjacent bytes.
             fn swar_has_zero_lane(word: i64) -> i64 {
-                return (word -% 72340172838076673) & ((-1 ^ word) & (-9187201950435737472))
+                low := 9187201950435737471
+                nonzero := ((word & low) +% low) | word | low
+                return nonzero ^ (-1)
             }
 
-            /// Branchlessly tests 8 ASCII bytes in parallel for `needle_ascii`, setting bit 7 (`0x80`) in each matching lane.
+            /// Set bit 7 of every lane matching the ASCII byte.
             fn swar_match_ascii_mask(word: i64, needle_ascii: i64 in 0..=127) -> i64 {
-                xored := word ^ (needle_ascii * 72340172838076673)
-                return (xored -% 72340172838076673) & ((-1 ^ xored) & (-9187201950435737472))
+                return swar_has_zero_lane(word ^ swar_broadcast_u8(needle_ascii))
             }
 
-            /// Counts how many of the 8 bytes in `word` equal `needle_ascii` (`0..=8`) in 6 branchless ALU ops (zero loops).
+            /// Count matching bytes in a packed 64-bit word without a loop.
             fn swar_count_matches_word(word: i64, needle_ascii: i64 in 0..=127) -> i64 {
                 mask := swar_match_ascii_mask(word, needle_ascii)
                 lanes01 := (mask >> 7) & 72340172838076673
@@ -1648,13 +1678,9 @@ pub fn builtin_std_module(path: &[String]) -> Option<&'static str> {
             /// Scans a linear `~Arena` of 64-bit packed text/NDJSON words at 8 bytes per iteration, counting occurrences of `needle_ascii`.
             fn ndjson_scan_arena_words(inout words: ~Arena, needle_ascii: i64 in 0..=127) -> i64 {
                 n := arena_len(words)
-                pat := needle_ascii * 72340172838076673
                 mut total := 0
                 for i in 0..n {
-                    xored := arena_get(words, i) ^ pat
-                    mask := (xored -% 72340172838076673) & ((-1 ^ xored) & (-9187201950435737472))
-                    lanes01 := (mask >> 7) & 72340172838076673
-                    total += ((lanes01 *% 72340172838076673) >> 56) & 15
+                    total += swar_count_matches_word(arena_get(words, i), needle_ascii)
                 }
                 return total
             }
@@ -1772,7 +1798,9 @@ pub fn builtin_std_module(path: &[String]) -> Option<&'static str> {
                 if b <= 0 {
                     return 0
                 }
-                return (a + b - 1) / b
+                quotient := a / b
+                if a % b > 0 { return quotient + 1 }
+                return quotient
             }
             /// Returns `1` if `x` is a positive power of two (`x > 0 && (x & (x - 1)) == 0`), else `0`.
             fn is_pow2_i64(x: i64) -> i64 {
@@ -1781,7 +1809,7 @@ pub fn builtin_std_module(path: &[String]) -> Option<&'static str> {
                 }
                 return 0
             }
-            /// Returns the smallest power of two greater than or equal to `x` (returns `1` for `x <= 1`).
+            /// Round up to a power of two, clamped to the representable range from 1 to 2^62.
             fn next_pow2_i64(x: i64) -> i64 {
                 if x <= 1 {
                     return 1

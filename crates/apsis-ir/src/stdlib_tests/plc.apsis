@@ -1,0 +1,33 @@
+import std.plc
+
+@test
+fn test_rising_edge() -> bool {
+    return rising_edge(false, true) &&
+        !rising_edge(true, true) &&
+        !rising_edge(true, false) &&
+        !rising_edge(false, false)
+}
+
+@test
+fn test_falling_edge() -> bool {
+    return falling_edge(true, false) &&
+        !falling_edge(false, false) &&
+        !falling_edge(false, true) &&
+        !falling_edge(true, true)
+}
+
+@test
+fn test_reset_dominant() -> bool {
+    return reset_dominant(false, true, false) &&
+        reset_dominant(true, false, false) &&
+        !reset_dominant(true, true, true) &&
+        !reset_dominant(false, false, false)
+}
+
+@test
+fn test_on_delay_elapsed() -> bool {
+    return on_delay_elapsed(true, 3, 4, 10) == 7 &&
+        on_delay_elapsed(true, 9, 3, 10) == 10 &&
+        on_delay_elapsed(false, 9, 3, 10) == 0 &&
+        on_delay_elapsed(true, 1, 1, 0) == 0
+}

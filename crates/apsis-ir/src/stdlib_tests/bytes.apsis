@@ -1,0 +1,94 @@
+import std.bytes
+
+@test
+fn test_read_be16() -> bool {
+    return read_be16(1, 2) == 258 &&
+        read_be16(255, 255) == 65535
+}
+
+@test
+fn test_read_le16() -> bool {
+    return read_le16(1, 2) == 513 &&
+        read_le16(0, 0) == 0
+}
+
+@test
+fn test_high_byte16() -> bool {
+    return high_byte16(258) == 1 &&
+        high_byte16(65535) == 255
+}
+
+@test
+fn test_low_byte16() -> bool {
+    return low_byte16(258) == 2 &&
+        low_byte16(0) == 0
+}
+
+@test
+fn test_read_be24() -> bool {
+    return read_be24(1, 2, 3) == 66051 &&
+        read_be24(255, 255, 255) == 16777215
+}
+
+@test
+fn test_read_le24() -> bool {
+    return read_le24(1, 2, 3) == 197121 &&
+        read_le24(0, 0, 0) == 0
+}
+
+@test
+fn test_read_be32() -> bool {
+    return read_be32(1, 2, 3, 4) == 16909060 &&
+        read_be32(255, 255, 255, 255) == 4294967295
+}
+
+@test
+fn test_read_le32() -> bool {
+    return read_le32(1, 2, 3, 4) == 67305985 &&
+        read_le32(0, 0, 0, 128) == 2147483648
+}
+
+@test
+fn test_high_word32() -> bool {
+    return high_word32(65538) == 1 &&
+        high_word32(4294967295) == 65535
+}
+
+@test
+fn test_low_word32() -> bool {
+    return low_word32(65538) == 2 &&
+        low_word32(0) == 0
+}
+
+@test
+fn test_sign_extend16() -> bool {
+    return sign_extend16(32767) == 32767 &&
+        sign_extend16(32768) == -32768 &&
+        sign_extend16(65535) == -1
+}
+
+@test
+fn test_sign_extend24() -> bool {
+    return sign_extend24(8388607) == 8388607 &&
+        sign_extend24(8388608) == -8388608 &&
+        sign_extend24(16777215) == -1
+}
+
+@test
+fn test_sign_extend32() -> bool {
+    return sign_extend32(2147483647) == 2147483647 &&
+        sign_extend32(2147483648) == -2147483648 &&
+        sign_extend32(4294967295) == -1
+}
+
+@test
+fn test_read_be_i16() -> bool {
+    return read_be_i16(128, 0) == -32768 &&
+        read_be_i16(127, 255) == 32767
+}
+
+@test
+fn test_read_le_i16() -> bool {
+    return read_le_i16(255, 255) == -1 &&
+        read_le_i16(1, 128) == -32767
+}

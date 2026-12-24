@@ -1,0 +1,29 @@
+import std.ledger
+
+@test
+fn test_closing_minor() -> bool {
+    return closing_minor(50, 20, 10) == 60 &&
+        closing_minor(0, 0, 5) == -5 &&
+        closing_minor(-2147483648, 0, 4294967295) == -6442450943
+}
+
+@test
+fn test_journal_balanced() -> bool {
+    return journal_balanced(5, 5, 2) &&
+        !journal_balanced(0, 0, 2) &&
+        !journal_balanced(5, 5, 1) &&
+        !journal_balanced(5, 6, 2)
+}
+
+@test
+fn test_reconciliation_gap() -> bool {
+    return reconciliation_gap(100, 110, 15, 5) == 0 &&
+        reconciliation_gap(80, 95, 0, 0) == -15
+}
+
+@test
+fn test_posting_period_open() -> bool {
+    return posting_period_open(2, 1, 2, false) &&
+        !posting_period_open(1, 1, 2, true) &&
+        !posting_period_open(1, 2, 1, false)
+}

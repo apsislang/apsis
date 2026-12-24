@@ -1,0 +1,34 @@
+import std.csv
+
+@test
+fn test_csv_step() -> bool {
+    return csv_step(0, 34) == 2 &&
+        csv_step(2, 34) == 3 &&
+        csv_step(3, 34) == 2 &&
+        csv_step(4, 10) == 5 &&
+        csv_step(4, 65) == -1
+}
+
+@test
+fn test_csv_complete() -> bool {
+    return csv_complete(3) &&
+        !csv_complete(2) &&
+        !csv_complete(4) &&
+        !csv_complete(-1)
+}
+
+@test
+fn test_csv_needs_quote() -> bool {
+    return csv_needs_quote(44) &&
+        csv_needs_quote(34) &&
+        csv_needs_quote(10) &&
+        !csv_needs_quote(65)
+}
+
+@test
+fn test_csv_encoded_len() -> bool {
+    return csv_encoded_len(5, 0, false) == 5 &&
+        csv_encoded_len(5, 2, false) == 9 &&
+        csv_encoded_len(0, 0, true) == 2 &&
+        csv_encoded_len(1, 2, true) == -1
+}

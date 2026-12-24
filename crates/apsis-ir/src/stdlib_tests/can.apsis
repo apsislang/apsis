@@ -1,0 +1,56 @@
+import std.can
+
+@test
+fn test_can_id_valid() -> bool {
+    return can_id_valid(2047, false) &&
+        !can_id_valid(2048, false) &&
+        can_id_valid(536870911, true) &&
+        !can_id_valid(536870912, true) &&
+        !can_id_valid(-1, true)
+}
+
+@test
+fn test_can_payload_valid() -> bool {
+    return can_payload_valid(8, false) &&
+        !can_payload_valid(12, false) &&
+        !can_payload_valid(9, true) &&
+        can_payload_valid(12, true) &&
+        can_payload_valid(64, true) &&
+        !can_payload_valid(65, true)
+}
+
+@test
+fn test_can_fd_bytes() -> bool {
+    return can_fd_bytes(0) == 0 &&
+        can_fd_bytes(8) == 8 &&
+        can_fd_bytes(9) == 12 &&
+        can_fd_bytes(10) == 16 &&
+        can_fd_bytes(11) == 20 &&
+        can_fd_bytes(12) == 24 &&
+        can_fd_bytes(13) == 32 &&
+        can_fd_bytes(14) == 48 &&
+        can_fd_bytes(15) == 64
+}
+
+@test
+fn test_can_fd_dlc() -> bool {
+    // Check minimal padding across every representable payload size.
+    mut first: i64 = 0
+    for code in 0..16 {
+        capacity := can_fd_bytes(code)
+        for size in first..(capacity + 1) {
+            if can_fd_dlc(size) != code { return false }
+        }
+        first = capacity + 1
+    }
+    return can_fd_dlc(0) == 0 &&
+        can_fd_dlc(8) == 8 &&
+        can_fd_dlc(9) == 9 &&
+        can_fd_dlc(12) == 9 &&
+        can_fd_dlc(13) == 10 &&
+        can_fd_dlc(24) == 12 &&
+        can_fd_dlc(25) == 13 &&
+        can_fd_dlc(33) == 14 &&
+        can_fd_dlc(49) == 15 &&
+        can_fd_dlc(64) == 15
+}

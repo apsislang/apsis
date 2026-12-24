@@ -1,5 +1,5 @@
 //! Shared test discovery and execution for the CLI and the MCP server.
-mod stdlib;
+use apsis_ir::stdlib_tests::SUITES;
 
 use crate::{collect_apsis_files, mcp::json_esc, parallel_map};
 use apsis_core::{check_file, check_source, loader::find_workspace_manifest};
@@ -32,7 +32,7 @@ fn discover(paths: &[String]) -> Result<Vec<Input>, String> {
             matches!(target.as_str(), "--std" | "std.*") || (target == "std" && !path.exists());
         if all || (target.starts_with("std.") && !path.exists()) {
             let mut found = false;
-            for &(name, source) in stdlib::SUITES {
+            for &(name, source) in SUITES {
                 if all || target == name {
                     found = true;
                     if seen_std.insert(name) {

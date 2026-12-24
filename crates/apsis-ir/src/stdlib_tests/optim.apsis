@@ -1,0 +1,58 @@
+import std.optim
+
+@test
+fn test_clip_grad() -> bool {
+    return clip_grad(-5.0, 2.0) == -2.0 &&
+        clip_grad(5.0, 2.0) == 2.0 &&
+        clip_grad(1.0, 2.0) == 1.0
+}
+
+@test
+fn test_sgd_step() -> bool {
+    return sgd_step(3.0, 4.0, 0.5) == 1.0 &&
+        sgd_step(3.0, 4.0, 0.0) == 3.0
+}
+
+@test
+fn test_momentum_v() -> bool {
+    return momentum_v(4.0, 1.0, 0.5) == 3.0 &&
+        momentum_v(4.0, 1.0, 0.0) == 1.0
+}
+
+@test
+fn test_adamw_m() -> bool {
+    return adamw_m(4.0, 2.0, 0.5) == 3.0 &&
+        adamw_m(4.0, 2.0, 1.0) == 4.0
+}
+
+@test
+fn test_adamw_v() -> bool {
+    return adamw_v(2.0, -2.0, 0.5) == 3.0 &&
+        adamw_v(2.0, 0.0, 0.0) == 0.0
+}
+
+@test
+fn test_adamw_step() -> bool {
+    return adamw_step(4.0, 2.0, 1.0, 0.5, 0.5, 1.0) == 2.5 &&
+        adamw_step(4.0, 0.0, 0.0, 0.5, 0.0, 1.0) == 4.0
+}
+
+@test
+fn test_warmup_lr() -> bool {
+    return warmup_lr(5.0, 10.0, 1.0) == 0.5 &&
+        warmup_lr(0.0, 10.0, 1.0) == 0.0 &&
+        warmup_lr(1.0, 0.0, 1.0) == 1.0
+}
+
+@test
+fn test_linear_decay_lr() -> bool {
+    return linear_decay_lr(5.0, 10.0, 1.0, 0.5) == 0.75 &&
+        linear_decay_lr(12.0, 10.0, 1.0, 0.5) == 0.5 &&
+        linear_decay_lr(0.0, 0.0, 1.0, 0.5) == 0.5
+}
+
+@test
+fn test_ema_weight() -> bool {
+    return ema_weight(2.0, 6.0, 0.75) == 3.0 &&
+        ema_weight(2.0, 6.0, 1.0) == 2.0
+}

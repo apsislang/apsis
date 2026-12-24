@@ -1,0 +1,80 @@
+import std.safety
+
+@test
+fn test_tmr_vote_i64() -> bool {
+    return tmr_vote_i64(1, 2, 3) == 3 &&
+        tmr_vote_i64(0, 0, 7) == 0
+}
+
+@test
+fn test_tmr_disagreement_mask() -> bool {
+    return tmr_disagreement_mask(7, 5, 7) == 2 &&
+        tmr_disagreement_mask(1, 1, 1) == 0
+}
+
+@test
+fn test_watchdog_ok() -> bool {
+    return !watchdog_ok(4, 5, 5) &&
+        watchdog_ok(10, 5, 5) &&
+        !watchdog_ok(11, 5, 5) &&
+        !watchdog_ok(-1, 0, 5)
+}
+
+@test
+fn test_crc16_modbus_step() -> bool {
+    return crc16_modbus_step(0, 1) == 49345 &&
+        crc16_modbus_step(0, 0) == 0
+}
+
+@test
+fn test_ecc_hamming74_encode() -> bool {
+    return ecc_hamming74_encode(0) == 0 &&
+        ecc_hamming74_encode(1) == 7 &&
+        ecc_hamming74_encode(15) == 127
+}
+
+@test
+fn test_ecc_hamming74_decode() -> bool {
+    return ecc_hamming74_decode(7) == 1 &&
+        ecc_hamming74_decode(6) == 1 &&
+        ecc_hamming74_decode(127) == 15
+}
+
+@test
+fn test_replay_window_accept() -> bool {
+    return replay_window_accept(11, 10, 3) &&
+        !replay_window_accept(10, 10, 3) &&
+        !replay_window_accept(7, 10, 3) &&
+        replay_window_accept(8, 10, 3)
+}
+
+@test
+fn test_monotonic_epoch_accept() -> bool {
+    return monotonic_epoch_accept(2, 2) &&
+        !monotonic_epoch_accept(1, 2) &&
+        !monotonic_epoch_accept(0, 0)
+}
+
+@test
+fn test_retry_deadline_allows() -> bool {
+    return retry_deadline_allows(7, 3, 10) &&
+        !retry_deadline_allows(7, 4, 10)
+}
+
+@test
+fn test_idempotent_cmd_apply() -> bool {
+    return idempotent_cmd_apply(3, 7, 5, 4) == 7 &&
+        idempotent_cmd_apply(3, 7, 4, 4) == 3
+}
+
+@test
+fn test_tmr_has_majority() -> bool {
+    return tmr_has_majority(1, 2, 2) &&
+        !tmr_has_majority(1, 2, 4)
+}
+
+@test
+fn test_tmr_vote_or() -> bool {
+    return tmr_vote_or(1, 2, 4, -1) == -1 &&
+        tmr_vote_or(3, 8, 8, -1) == 8
+}

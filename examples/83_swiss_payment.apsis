@@ -1,0 +1,43 @@
+// Simulated CHF payment review. Amounts are in rappen.
+// Trusted service inputs are fixtures here. No funds are transferred.
+import std.bank.{available_minor, daily_remaining_minor, debit_allowed, independent_approval}
+import std.qrbill.{qr_currency, qr_reference_shape}
+import std.security.{access_allowed, tenant_matches, grant_active}
+import std.ledger.{journal_balanced, closing_minor}
+import std.audit.{audit_successor}
+
+@verified
+fn review(maker: i64, checker: i64, now: i64, revoked: bool) -> bool
+    ensures |ok| ok == (grant_active(now, 900, 1200, revoked) && independent_approval(maker, checker, true))
+{
+    if !grant_active(now, 900, 1200, revoked) { return false }
+    return independent_approval(maker, checker, true)
+}
+
+@test
+fn test_two_people() {
+    assert(review(7, 9, 900, false))
+    assert(!review(7, 7, 900, false))
+    assert(!review(7, 9, 1200, false))
+    assert(!review(7, 9, 900, true))
+}
+
+@test
+fn test_payment_limits() {
+    assert(debit_allowed(1000, 5, 1005, 1000, false))
+    assert(!debit_allowed(1000, 5, 1004, 1000, false))
+    assert(!debit_allowed(1000, 5, 1005, 1000, true))
+}
+
+fn main() -> i64 {
+    // Check selected fields only. Validate the full QR reference separately.
+    if !qr_currency(67, 72, 70) || !qr_reference_shape(30001, 27) { return -1 }
+    if !access_allowed(true, true, false) || !tenant_matches(42, 42) { return -1 }
+    if !review(7, 9, 950, false) { return -1 }
+
+    available := available_minor(50000, 3000, 2000)
+    remaining := daily_remaining_minor(20000, 4000, 1000)
+    if !debit_allowed(12500, 50, available, remaining, false) { return -1 }
+    if !journal_balanced(12550, 12550, 3) || !audit_successor(41, 42) { return -1 }
+    return closing_minor(50000, 0, 12550)
+}

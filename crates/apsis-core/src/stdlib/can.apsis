@@ -1,0 +1,43 @@
+/// Validate the raw 11-bit or 29-bit identifier without flags.
+@verified
+fn can_id_valid(identifier: i64, extended: bool) -> bool
+    ensures |r| r == (identifier >= 0 && (identifier <= 2047 || (extended && identifier <= 536870911)))
+{
+    return identifier >= 0 && (identifier <= 2047 || (extended && identifier <= 536870911))
+}
+
+/// Accept exact representable payload lengths. CAN FD supports seven additional sizes.
+@verified
+fn can_payload_valid(bytes: i64, fd: bool) -> bool
+    ensures |r| r == ((bytes >= 0 && bytes <= 8) || (fd && (bytes == 12 || bytes == 16 || bytes == 20 || bytes == 24 || bytes == 32 || bytes == 48 || bytes == 64)))
+{
+    return (bytes >= 0 && bytes <= 8) || (fd && (bytes == 12 || bytes == 16 || bytes == 20 || bytes == 24 || bytes == 32 || bytes == 48 || bytes == 64))
+}
+
+/// Decode the four-bit CAN FD data length code.
+@verified
+fn can_fd_bytes(dlc: i64 in 0..=15) -> i64
+    ensures |r| r == (if dlc <= 8 { dlc } else { if dlc <= 12 { (dlc - 6) * 4 } else { (dlc - 11) * 16 } })
+    ensures |r| r >= 0 && r >= dlc && r <= 64
+{
+    if dlc <= 8 { return dlc }
+    if dlc <= 12 { return (dlc - 6) * 4 }
+    return (dlc - 11) * 16
+}
+
+/// Smallest CAN FD length code that fits the requested payload. Pad to can_fd_bytes before encoding.
+@verified
+fn can_fd_dlc(bytes: i64 in 0..=64) -> i64
+    ensures |r| r >= 0 && r <= 15
+    ensures |r| can_fd_bytes(r) >= bytes
+    ensures |r| r == 0 || can_fd_bytes(r - 1) < bytes
+{
+    if bytes <= 8 { return bytes }
+    if bytes <= 12 { return 9 }
+    if bytes <= 16 { return 10 }
+    if bytes <= 20 { return 11 }
+    if bytes <= 24 { return 12 }
+    if bytes <= 32 { return 13 }
+    if bytes <= 48 { return 14 }
+    return 15
+}

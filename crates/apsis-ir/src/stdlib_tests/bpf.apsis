@@ -1,0 +1,36 @@
+import std.bpf
+
+@test
+fn test_xdp_filter_port() -> bool {
+    return xdp_filter_port(2048, 80, 81) == 2 &&
+        xdp_filter_port(34525, 80, 80) == 1 &&
+        xdp_filter_port(0, 80, 81) == 1
+}
+
+@test
+fn test_bpf_token_bucket_step() -> bool {
+    return bpf_token_bucket_step(5, 4, 7, 3) == 4 &&
+        bpf_token_bucket_step(3, 0, 7, 3) == 0 &&
+        bpf_token_bucket_step(2, 0, 7, 3) == -1
+}
+
+@test
+fn test_bpf_csum_fold16() -> bool {
+    return bpf_csum_fold16(65536) == 65534 &&
+        bpf_csum_fold16(0) == 65535 &&
+        bpf_csum_fold16(65535) == 0
+}
+
+@test
+fn test_bpf_ring_slot() -> bool {
+    return bpf_ring_slot(11, 7) == 3 &&
+        bpf_ring_slot(8, 7) == 0
+}
+
+@test
+fn test_packet_range_ok() -> bool {
+    return packet_range_ok(10, 8, 2) &&
+        packet_range_ok(10, 10, 0) &&
+        !packet_range_ok(10, 11, 0) &&
+        !packet_range_ok(4294967295, 4294967295, 1)
+}

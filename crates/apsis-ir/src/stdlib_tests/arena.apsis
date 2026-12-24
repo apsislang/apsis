@@ -1,0 +1,118 @@
+import std.arena
+
+@test
+fn test_arena_align8() -> bool {
+    return arena_align8(9) == 16 &&
+        arena_align8(8) == 8 &&
+        arena_align8(0) == 0
+}
+
+@test
+fn test_arena_can_fit() -> bool {
+    return arena_can_fit(3, 4, 12) == 1 &&
+        arena_can_fit(3, 4, 11) == 0 &&
+        arena_can_fit(1, -1, 100) == 0
+}
+
+@test
+fn test_arena_remaining_bytes() -> bool {
+    return arena_remaining_bytes(3, 10) == 7 &&
+        arena_remaining_bytes(10, 10) == 0 &&
+        arena_remaining_bytes(11, 10) == 0
+}
+
+@test
+fn test_arena_utilization_pct() -> bool {
+    return arena_utilization_pct(3, 4) == 75 &&
+        arena_utilization_pct(1, 0) == 0 &&
+        arena_utilization_pct(1, 3) == 33
+}
+
+@test
+fn test_gen_pack() -> bool {
+    return gen_pack(0, 1) == 4294967296 &&
+        gen_pack(5, 2) == 8589934597
+}
+
+@test
+fn test_gen_slot() -> bool {
+    return gen_slot(8589934597) == 5 &&
+        gen_slot(4294967296) == 0
+}
+
+@test
+fn test_gen_epoch() -> bool {
+    return gen_epoch(8589934597) == 2 &&
+        gen_epoch(4294967296) == 1
+}
+
+@test
+fn test_gen_is_alive() -> bool {
+    return gen_is_alive(1, 1) == 1 &&
+        gen_is_alive(1, 2) == 0 &&
+        gen_is_alive(1048575, 1048576) == 0
+}
+
+@test
+fn test_gen_retire_epoch() -> bool {
+    return gen_retire_epoch(1) == 2 &&
+        gen_retire_epoch(1048575) == 1048576
+}
+
+@test
+fn test_gen_pool_init() -> bool {
+    mut a := arena_new(8)
+    defer arena_free(take a)
+    gen_pool_init(inout a, 0)
+    before := arena_len(a)
+    gen_pool_init(inout a, 2)
+    return before == 0 &&
+        arena_len(a) == 4 &&
+        arena_get(a, 2) == 1 &&
+        arena_get(a, 3) == 0
+}
+
+@test
+fn test_gen_pool_read() -> bool {
+    mut a := arena_new(8)
+    defer arena_free(take a)
+    gen_pool_init(inout a, 1)
+    h := gen_pack(0, 1)
+    arena_set(inout a, 1, 42)
+    return gen_pool_read(inout a, h, -1) == 42 &&
+        gen_pool_read(inout a, gen_pack(0, 2), -1) == -1 &&
+        gen_pool_read(inout a, gen_pack(1, 1), -1) == -1
+}
+
+@test
+fn test_gen_pool_write() -> bool {
+    mut a := arena_new(8)
+    defer arena_free(take a)
+    gen_pool_init(inout a, 1)
+    h := gen_pack(0, 1)
+    ok := gen_pool_write(inout a, h, 99)
+    stale := gen_pool_write(inout a, gen_pack(0, 2), 8)
+    return ok == 1 &&
+        stale == 0 &&
+        arena_get(a, 1) == 99
+}
+
+@test
+fn test_gen_pool_free() -> bool {
+    mut a := arena_new(8)
+    defer arena_free(take a)
+    gen_pool_init(inout a, 1)
+    h := gen_pack(0, 1)
+    first := gen_pool_free(inout a, h)
+    again := gen_pool_free(inout a, h)
+    return first == 2 &&
+        again == 0 &&
+        gen_pool_read(inout a, h, -1) == -1
+}
+
+@test
+fn test_arena_alloc_end() -> bool {
+    return arena_alloc_end(3, 4, 12) == 12 &&
+        arena_alloc_end(3, 4, 11) == -1 &&
+        arena_alloc_end(8, 0, 8) == 8
+}

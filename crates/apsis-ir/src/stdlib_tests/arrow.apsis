@@ -1,0 +1,47 @@
+import std.arrow
+
+@test
+fn test_arrow_padded_len_64() -> bool {
+    return arrow_padded_len_64(65) == 128 &&
+        arrow_padded_len_64(64) == 64 &&
+        arrow_padded_len_64(0) == 0
+}
+
+@test
+fn test_arrow_bitmap_bytes() -> bool {
+    return arrow_bitmap_bytes(9) == 2 &&
+        arrow_bitmap_bytes(8) == 1 &&
+        arrow_bitmap_bytes(0) == 0
+}
+
+@test
+fn test_arrow_is_valid() -> bool {
+    return arrow_is_valid(5, 2) == 1 &&
+        arrow_is_valid(5, 1) == 0 &&
+        arrow_is_valid(5, 64) == 1
+}
+
+@test
+fn test_arrow_set_valid() -> bool {
+    return arrow_set_valid(1, 2) == 5 &&
+        arrow_set_valid(1, 0) == 1
+}
+
+@test
+fn test_arrow_slice_len() -> bool {
+    return arrow_slice_len(2, 5) == 3 &&
+        arrow_slice_len(3, 3) == 0 &&
+        arrow_slice_len(4, 3) == 0
+}
+
+@test
+fn test_arrow_clear_valid() -> bool {
+    return arrow_clear_valid(7, 65) == 5 &&
+        arrow_clear_valid(arrow_set_valid(3, 63), 63) == 3
+}
+
+@test
+fn test_arrow_word_index() -> bool {
+    return arrow_word_index(63) == 0 &&
+        arrow_word_index(64) == 1
+}

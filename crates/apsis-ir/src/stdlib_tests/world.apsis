@@ -1,0 +1,45 @@
+import std.world
+
+@test
+fn test_spring_damper() -> bool {
+    return spring_damper(1.0, 2.0, 4.0, 2.0, 1.0) == 4.0 &&
+        spring_damper(1.0, 0.0, 1.0, 2.0, 3.0) == 0.0
+}
+
+@test
+fn test_contact_impulse() -> bool {
+    return contact_impulse(2.0, 1.0, 3.0, 1.0) == 5.0 &&
+        contact_impulse(0.0, -1.0, 3.0, 1.0) == 0.0 &&
+        contact_impulse(1.0, 5.0, 1.0, 1.0) == 0.0
+}
+
+@test
+fn test_coulomb_friction() -> bool {
+    return coulomb_friction(1.0, 10.0, 0.5) == -5.0 &&
+        coulomb_friction(-1.0, 10.0, 0.5) == 5.0 &&
+        coulomb_friction(0.0, 10.0, 0.5) == 0.0
+}
+
+@test
+fn test_verlet_pos() -> bool {
+    return verlet_pos(1.0, 2.0, 4.0, 1.0) == 5.0 &&
+        verlet_pos(1.0, 2.0, 4.0, 0.0) == 1.0
+}
+
+@test
+fn test_verlet_vel() -> bool {
+    return verlet_vel(1.0, 2.0, 4.0, 1.0) == 4.0 &&
+        verlet_vel(1.0, 2.0, 4.0, 0.0) == 1.0
+}
+
+@test
+fn test_aabb_overlap_1d() -> bool {
+    return aabb_overlap_1d(0.0, 1.0, 1.0, 2.0) == 1 &&
+        aabb_overlap_1d(0.0, 1.0, 2.0, 3.0) == 0
+}
+
+@test
+fn test_aabb_overlap_2d() -> bool {
+    return aabb_overlap_2d(0.0, 0.0, 1.0, 1.0, 1.0, 1.0, 2.0, 2.0) == 1 &&
+        aabb_overlap_2d(0.0, 0.0, 1.0, 1.0, 0.0, 2.0, 1.0, 3.0) == 0
+}

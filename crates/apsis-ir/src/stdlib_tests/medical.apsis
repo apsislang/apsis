@@ -1,0 +1,36 @@
+import std.medical
+
+@test
+fn test_radiation_beam_interlock_mgy() -> bool {
+    return radiation_beam_interlock_mgy(4, 8, 10, false, true, true) == 2 &&
+        radiation_beam_interlock_mgy(4, 0, 10, true, false, true) == 0 &&
+        radiation_beam_interlock_mgy(4, 0, 10, false, true, false) == 0
+}
+
+@test
+fn test_pacemaker_pace_due() -> bool {
+    return pacemaker_pace_due(1000, false, 200, 1000) &&
+        !pacemaker_pace_due(999, false, 200, 1000) &&
+        !pacemaker_pace_due(1000, true, 200, 1000)
+}
+
+@test
+fn test_infusion_safe_bolus_ul() -> bool {
+    return infusion_safe_bolus_ul(9, 2, 10, 5) == 5 &&
+        infusion_safe_bolus_ul(9, 8, 10, 5) == 2 &&
+        infusion_safe_bolus_ul(9, 10, 10, 5) == 0
+}
+
+@test
+fn test_bolus_retry_safe_ul() -> bool {
+    return bolus_retry_safe_ul(9, 2, 1, 10, 10, 5) == 5 &&
+        bolus_retry_safe_ul(9, 1, 1, 10, 10, 5) == 0 &&
+        bolus_retry_safe_ul(9, 2, 1, 9, 10, 5) == 0
+}
+
+@test
+fn test_missing_samples() -> bool {
+    return missing_samples(1, 4) == 2 &&
+        missing_samples(2, 3) == 0 &&
+        missing_samples(3, 1) == 0
+}

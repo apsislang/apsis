@@ -1,0 +1,28 @@
+import std.ev
+
+@test
+fn test_pack_headroom_j() -> bool {
+    return pack_headroom_j(8, 20) == 12 &&
+        pack_headroom_j(20, 20) == 0 &&
+        pack_headroom_j(25, 20) == 0
+}
+
+@test
+fn test_regen_energy_j() -> bool {
+    return regen_energy_j(2, 8, 7) == 2 &&
+        regen_energy_j(5, 4, 8) == 4 &&
+        regen_energy_j(5, 8, 0) == 0
+}
+
+@test
+fn test_unrecovered_energy_j() -> bool {
+    return unrecovered_energy_j(10, 3) == 7 &&
+        unrecovered_energy_j(10, 10) == 0
+}
+
+@test
+fn test_charge_limit_w() -> bool {
+    return charge_limit_w(100, 200, 300) == 100 &&
+        charge_limit_w(200, 100, 300) == 100 &&
+        charge_limit_w(200, 200, 0) == 0
+}

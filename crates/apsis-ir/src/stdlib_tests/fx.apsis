@@ -1,0 +1,30 @@
+import std.fx
+
+@test
+fn test_quote_valid() -> bool {
+    return quote_valid(100, 101) &&
+        quote_valid(99, 99) &&
+        !quote_valid(0, 2) &&
+        !quote_valid(3, 2)
+}
+
+@test
+fn test_spread_ticks() -> bool {
+    return spread_ticks(100, 101) == 1 &&
+        spread_ticks(100, 100) == 0 &&
+        spread_ticks(102, 100) == -2
+}
+
+@test
+fn test_convert_minor() -> bool {
+    return convert_minor(100, 910000) == 91 &&
+        convert_minor(1, 999999) == 0 &&
+        convert_minor(0, 3000000) == 0
+}
+
+@test
+fn test_fx_remainder() -> bool {
+    return fx_remainder(5, 1500000) == 500000 &&
+        fx_remainder(10, 1500000) == 0 &&
+        fx_remainder(1, 999999) == 999999
+}

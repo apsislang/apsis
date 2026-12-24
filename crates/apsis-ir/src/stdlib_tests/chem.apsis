@@ -1,0 +1,37 @@
+import std.chem
+
+@test
+fn test_mol_weight_chno() -> bool {
+    return mol_weight_chno(1, 0, 0, 0) == 12.011 &&
+        mol_weight_chno(0, 0, 0, 0) == 0.0
+}
+
+@test
+fn test_lipinski_ro5_pass() -> bool {
+    return lipinski_ro5_pass(500.0, 5.0, 5, 10) == 1 &&
+        lipinski_ro5_pass(501.0, 5.0, 5, 10) == 0
+}
+
+@test
+fn test_ideal_gas_pressure() -> bool {
+    return ideal_gas_pressure(1.0, 1.0, 1.0) == 8.314462618 &&
+        ideal_gas_pressure(1.0, 1.0, 0.0) == 0.0
+}
+
+@test
+fn test_ph_from_poh() -> bool {
+    return ph_from_poh(7.0) == 7.0 &&
+        ph_from_poh(14.0) == 0.0
+}
+
+@test
+fn test_mass_grams() -> bool {
+    return mass_grams(0.5, 18.0) == 9.0 &&
+        mass_grams(0.0, 2.0) == 0.0
+}
+
+@test
+fn test_amount_moles() -> bool {
+    return amount_moles(9.0, 18.0) == 0.5 &&
+        amount_moles(0.0, 2.0) == 0.0
+}

@@ -1,0 +1,81 @@
+import std.enterprise
+
+@test
+fn test_lease_mint() -> bool {
+    a := lease_mint(9, 0)
+    b := lease_mint(9, 7)
+    x := lease_release(take a)
+    y := lease_release(take b)
+    return x == 0 &&
+        y == 7
+}
+
+@test
+fn test_lease_release() -> bool {
+    a := lease_mint(9, 1)
+    b := lease_mint(9, 7)
+    x := lease_release(take a)
+    y := lease_release(take b)
+    return x == 1 &&
+        y == 7
+}
+
+@test
+fn test_round_half_even_bps() -> bool {
+    return round_half_even_bps(5, 5000) == 2 &&
+        round_half_even_bps(7, 5000) == 4 &&
+        round_half_even_bps(4, 5000) == 2
+}
+
+@test
+fn test_double_entry_balanced() -> bool {
+    return double_entry_balanced(10, 9, 1) &&
+        !double_entry_balanced(10, 10, 1)
+}
+
+@test
+fn test_fencing_token_valid() -> bool {
+    return fencing_token_valid(3, 3) &&
+        !fencing_token_valid(2, 3) &&
+        !fencing_token_valid(0, 0)
+}
+
+@test
+fn test_iban_mod97_step() -> bool {
+    return iban_mod97_step(0, 97) == 0 &&
+        iban_mod97_step(1, 0) == 3 &&
+        iban_mod97_step(96, 99) == 96
+}
+
+@test
+fn test_tenant_access_allow() -> bool {
+    return tenant_access_allow(5, 5, 2, 2) &&
+        !tenant_access_allow(0, 0, 2, 2) &&
+        !tenant_access_allow(5, 6, 2, 2) &&
+        !tenant_access_allow(5, 5, 1, 2)
+}
+
+@test
+fn test_circuit_breaker_next() -> bool {
+    return circuit_breaker_next(0, 2, 3, false) == 0 &&
+        circuit_breaker_next(0, 3, 3, false) == 1 &&
+        circuit_breaker_next(2, 0, 3, true) == 0 &&
+        circuit_breaker_next(2, 0, 3, false) == 1
+}
+
+@test
+fn test_invoice_share() -> bool {
+    for parts in 1..12 {
+        mut sum: i64 = 0
+        for i in 0..parts {
+            share := invoice_share(101, parts, i)
+            if share < 0 { return false }
+            sum = sum + share
+        }
+        if sum != 101 { return false }
+    }
+    return invoice_share(100, 3, 0) == 34 &&
+        invoice_share(100, 3, 2) == 33 &&
+        invoice_share(2, 3, 2) == 0 &&
+        invoice_share(2, 3, 3) == -1
+}

@@ -1,0 +1,69 @@
+import std.os
+
+@test
+fn test_align_up() -> bool {
+    return align_up(9, 4) == 12 &&
+        align_up(8, 4) == 8 &&
+        align_up(9, 0) == 9
+}
+
+@test
+fn test_align_down() -> bool {
+    return align_down(9, 4) == 8 &&
+        align_down(8, 4) == 8 &&
+        align_down(9, 1) == 9
+}
+
+@test
+fn test_ring_next() -> bool {
+    return ring_next(1, 4) == 2 &&
+        ring_next(3, 4) == 0 &&
+        ring_next(0, 0) == 0
+}
+
+@test
+fn test_ring_len() -> bool {
+    return ring_len(2, 1, 4) == 1 &&
+        ring_len(0, 1, 4) == 3 &&
+        ring_len(1, 1, 4) == 0
+}
+
+@test
+fn test_ring_is_empty() -> bool {
+    return ring_is_empty(1, 1) == 1 &&
+        ring_is_empty(1, 0) == 0
+}
+
+@test
+fn test_ring_is_full() -> bool {
+    return ring_is_full(3, 0, 4) == 1 &&
+        ring_is_full(0, 0, 4) == 0
+}
+
+@test
+fn test_edf_earlier() -> bool {
+    return edf_earlier(10, 5) == 1 &&
+        edf_earlier(5, 5) == 0
+}
+
+@test
+fn test_priority_ceiling() -> bool {
+    return priority_ceiling(4, 9) == 9 &&
+        priority_ceiling(9, 4) == 9 &&
+        priority_ceiling(4, 4) == 4
+}
+
+@test
+fn test_ring_free() -> bool {
+    return ring_free(1, 3, 8) == 1 &&
+        ring_free(2, 3, 8) == 0 &&
+        ring_free(3, 3, 8) == 7 &&
+        ring_free(8, 0, 8) == 0
+}
+
+@test
+fn test_ring_prev() -> bool {
+    return ring_prev(0, 4) == 3 &&
+        ring_prev(3, 4) == 2 &&
+        ring_prev(0, 0) == 0
+}

@@ -1,0 +1,105 @@
+import std.simd
+
+@test
+fn test_vec4() -> bool {
+    one := vec4(1.0, 2.0, 3.0, 4.0)
+    zero := vec4(0.0, 0.0, 0.0, 0.0)
+    return one.x == 1.0 &&
+        one.w == 4.0 &&
+        zero.x == 0.0 &&
+        zero.w == 0.0
+}
+
+@test
+fn test_vec4_splat() -> bool {
+    one := vec4_splat(2.0)
+    zero := vec4_splat(0.0)
+    return one.x == 2.0 &&
+        one.w == 2.0 &&
+        zero.x == 0.0 &&
+        zero.w == 0.0
+}
+
+@test
+fn test_vec4_scale() -> bool {
+    a := vec4(1.0, 2.0, 3.0, 4.0)
+    one := vec4_scale(a, -2.0)
+    zero := vec4_scale(a, 0.0)
+    return one.x == -2.0 &&
+        one.w == -8.0 &&
+        zero.x == 0.0 &&
+        zero.w == 0.0
+}
+
+@test
+fn test_vec4_fma_scalar() -> bool {
+    a := vec4(1.0, 2.0, 3.0, 4.0)
+    one := vec4_fma_scalar(a, 2.0, 1.0)
+    zero := vec4_fma_scalar(a, 0.0, 0.0)
+    return one.x == 3.0 &&
+        one.w == 9.0 &&
+        zero.x == 0.0 &&
+        zero.w == 0.0
+}
+
+@test
+fn test_vec4_sum() -> bool {
+    a := vec4(1.0, 2.0, 3.0, 4.0)
+    z := vec4_splat(0.0)
+    return vec4_sum(a) == 10.0 &&
+        vec4_sum(z) == 0.0
+}
+
+@test
+fn test_vec4_norm_sq() -> bool {
+    a := vec4(1.0, 2.0, 3.0, 4.0)
+    z := vec4_splat(0.0)
+    return vec4_norm_sq(a) == 30.0 &&
+        vec4_norm_sq(z) == 0.0
+}
+
+@test
+fn test_vec4_add() -> bool {
+    a := vec4(1.0, 2.0, 3.0, 4.0)
+    b := vec4_splat(2.0)
+    z := vec4_splat(0.0)
+    one := vec4_add(a, b)
+    zero := vec4_add(z, z)
+    return one.x == 3.0 &&
+        one.w == 6.0 &&
+        zero.x == 0.0 &&
+        zero.w == 0.0
+}
+
+@test
+fn test_vec4_sub() -> bool {
+    a := vec4(1.0, 2.0, 3.0, 4.0)
+    b := vec4_splat(2.0)
+    one := vec4_sub(a, b)
+    zero := vec4_sub(a, a)
+    return one.x == -1.0 &&
+        one.w == 2.0 &&
+        zero.x == 0.0 &&
+        zero.w == 0.0
+}
+
+@test
+fn test_vec4_mul() -> bool {
+    a := vec4(1.0, 2.0, 3.0, 4.0)
+    b := vec4_splat(2.0)
+    z := vec4_splat(0.0)
+    one := vec4_mul(a, b)
+    zero := vec4_mul(a, z)
+    return one.x == 2.0 &&
+        one.w == 8.0 &&
+        zero.x == 0.0 &&
+        zero.w == 0.0
+}
+
+@test
+fn test_vec4_dot() -> bool {
+    a := vec4(1.0, 2.0, 3.0, 4.0)
+    z := vec4_splat(0.0)
+    return vec4_dot(a, a) == 30.0 &&
+        vec4_dot(z, a) == 0.0
+}

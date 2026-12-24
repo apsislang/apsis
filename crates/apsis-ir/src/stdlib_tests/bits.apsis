@@ -1,0 +1,80 @@
+import std.bits
+
+@test
+fn test_is_even() -> bool {
+    return is_even(-2) &&
+        is_even(0) &&
+        !is_even(1)
+}
+
+@test
+fn test_is_odd() -> bool {
+    return is_odd(-3) &&
+        !is_odd(0)
+}
+
+@test
+fn test_get_bit() -> bool {
+    return get_bit(4, 2) == 1 &&
+        get_bit(0, 0) == 0 &&
+        get_bit(-1, 63) == 1
+}
+
+@test
+fn test_set_bit() -> bool {
+    return set_bit(2, 0) == 3 &&
+        set_bit(4, 2) == 4
+}
+
+@test
+fn test_clear_bit() -> bool {
+    return clear_bit(7, 1) == 5 &&
+        clear_bit(0, 0) == 0
+}
+
+@test
+fn test_toggle_bit() -> bool {
+    return toggle_bit(2, 1) == 0 &&
+        toggle_bit(0, 2) == 4
+}
+
+@test
+fn test_popcount_u64() -> bool {
+    return popcount_u64(13) == 3 &&
+        popcount_u64(0) == 0 &&
+        popcount_u64(-1) == 64
+}
+
+@test
+fn test_align_up() -> bool {
+    return align_up(-9, 8) == -8 &&
+        align_up(9, 0) == 9 &&
+        align_up(9, 8) == 16 &&
+        align_up(8, 8) == 8 &&
+        align_up(0, 1) == 0
+}
+
+@test
+fn test_low_mask_u32() -> bool {
+    return low_mask_u32(0) == 0 &&
+        low_mask_u32(32) == 4294967295
+}
+
+@test
+fn test_extract_u32() -> bool {
+    return extract_u32(240, 4, 4) == 15 &&
+        extract_u32(-1, 31, 1) == 1 &&
+        extract_u32(4, 0, 0) == 0
+}
+
+@test
+fn test_rotl32() -> bool {
+    return rotl32(2147483649, 1) == 3 &&
+        rotl32(1, 32) == 1
+}
+
+@test
+fn test_rotr32() -> bool {
+    return rotr32(3, 33) == 2147483649 &&
+        rotr32(1, 1) == 2147483648
+}

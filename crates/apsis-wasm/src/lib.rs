@@ -672,6 +672,17 @@ pub unsafe extern "C" fn apsis_test(ptr: *const u8, len: usize) -> u64 {
     pack_json(&test_json(std::str::from_utf8(slice).unwrap_or("")))
 }
 
+/// Return the exact sources used by `apsis test std`, keyed by module name.
+/// The caller frees the packed UTF-8 JSON with `apsis_free`.
+#[no_mangle]
+pub extern "C" fn apsis_std_test_sources() -> u64 {
+    let entries: Vec<_> = apsis_ir::stdlib_tests::SUITES
+        .iter()
+        .map(|(name, source)| format!(r#""{}":"{}""#, escape_json(name), escape_json(source)))
+        .collect();
+    pack_json(&format!("{{{}}}", entries.join(",")))
+}
+
 fn pack_json(json: &str) -> u64 {
     let bytes = json.as_bytes();
     let out = apsis_alloc(bytes.len());

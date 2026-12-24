@@ -1,0 +1,47 @@
+/// Include pending commitments in the exposure limit.
+@verified
+fn exposure_fits(
+    current: i64 in 0..=1000000000000,
+    pending: i64 in 0..=1000000000000,
+    proposed: i64 in 0..=1000000000000,
+    limit: i64 in 0..=1000000000000,
+) -> bool
+    ensures |r| r == (current + pending + proposed <= limit)
+{
+    return current + pending + proposed <= limit
+}
+
+/// Compare against a portfolio share in basis points without division. Reject empty portfolios.
+@verified
+fn concentration_fits(
+    position: i64 in 0..=1000000000000,
+    portfolio: i64 in 0..=1000000000000,
+    max_bps: i64 in 0..=10000,
+) -> bool
+    ensures |r| r == (portfolio > 0 && position * 10000 <= portfolio * max_bps)
+{
+    return portfolio > 0 && position * 10000 <= portfolio * max_bps
+}
+
+/// Eligible collateral after a caller-supplied haircut, rounded down in minor units.
+@verified
+fn collateral_after_haircut(
+    value: i64 in 0..=1000000000000,
+    haircut_bps: i64 in 0..=10000,
+) -> i64
+    ensures |r| r >= 0 && r <= 1000000000000
+    ensures |r| haircut_bps != 10000 || r == 0
+{
+    return (value * (10000 - haircut_bps)) / 10000
+}
+
+/// Additional collateral needed to meet the supplied requirement.
+@verified
+fn margin_shortfall(
+    required: i64 in 0..=1000000000000,
+    posted: i64 in 0..=1000000000000,
+) -> i64
+    ensures |r| r == (if posted >= required { 0 } else { required - posted })
+{
+    return if posted >= required { 0 } else { required - posted }
+}

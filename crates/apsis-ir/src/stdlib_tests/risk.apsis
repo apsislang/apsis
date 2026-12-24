@@ -1,0 +1,30 @@
+import std.risk
+
+@test
+fn test_exposure_fits() -> bool {
+    return exposure_fits(4, 2, 3, 9) &&
+        !exposure_fits(4, 2, 4, 9) &&
+        exposure_fits(0, 0, 0, 0)
+}
+
+@test
+fn test_concentration_fits() -> bool {
+    return concentration_fits(1, 4, 2500) &&
+        !concentration_fits(1, 4, 2499) &&
+        !concentration_fits(0, 0, 0)
+}
+
+@test
+fn test_collateral_after_haircut() -> bool {
+    return collateral_after_haircut(101, 5000) == 50 &&
+        collateral_after_haircut(500, 10000) == 0 &&
+        collateral_after_haircut(123, 0) == 123 &&
+        collateral_after_haircut(1000000000000, 1) == 999900000000
+}
+
+@test
+fn test_margin_shortfall() -> bool {
+    return margin_shortfall(10, 3) == 7 &&
+        margin_shortfall(10, 10) == 0 &&
+        margin_shortfall(10, 12) == 0
+}

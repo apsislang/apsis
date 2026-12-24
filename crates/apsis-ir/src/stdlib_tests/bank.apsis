@@ -1,0 +1,34 @@
+import std.bank
+
+@test
+fn test_available_minor() -> bool {
+    return available_minor(1000, 100, 50) == 850 &&
+        available_minor(100, 90, 10) == 0 &&
+        available_minor(30, 30, 1) == 0
+}
+
+@test
+fn test_daily_remaining_minor() -> bool {
+    return daily_remaining_minor(500, 200, 100) == 200 &&
+        daily_remaining_minor(500, 200, 300) == 0 &&
+        daily_remaining_minor(100, 200, 1) == 0
+}
+
+@test
+fn test_debit_allowed() -> bool {
+    return debit_allowed(95, 5, 100, 95, false) &&
+        !debit_allowed(95, 6, 100, 95, false) &&
+        !debit_allowed(95, 0, 100, 94, false) &&
+        !debit_allowed(0, 0, 0, 0, false) &&
+        !debit_allowed(1, 0, 1, 1, true) &&
+        !debit_allowed(1000000000000, 1, 1000000000000, 1000000000000, false)
+}
+
+@test
+fn test_independent_approval() -> bool {
+    return independent_approval(5, 8, true) &&
+        !independent_approval(5, 5, true) &&
+        !independent_approval(0, 1, true) &&
+        !independent_approval(1, 0, true) &&
+        !independent_approval(1, 2, false)
+}

@@ -1,0 +1,49 @@
+import std.qrbill
+
+@test
+fn test_qr_iid() -> bool {
+    return qr_iid(30000) &&
+        qr_iid(31999) &&
+        !qr_iid(29999) &&
+        !qr_iid(32000)
+}
+
+@test
+fn test_qr_currency() -> bool {
+    return qr_currency(67, 72, 70) &&
+        qr_currency(69, 85, 82) &&
+        !qr_currency(85, 83, 68) &&
+        !qr_currency(99, 104, 102)
+}
+
+@test
+fn test_qr_reference_shape() -> bool {
+    return qr_reference_shape(30000, 27) &&
+        !qr_reference_shape(31999, 26) &&
+        !qr_reference_shape(30000, 28) &&
+        !qr_reference_shape(32000, 27)
+}
+
+@test
+fn test_qr_digit_step() -> bool {
+    // SIX Swiss Implementation Guidelines, QR reference example.
+    digits := "210000000003139471430009017"
+    mut carry: i64 = 0
+    for i in 0..26 {
+        carry = qr_digit_step(carry, str_byte_at(digits, i) - 48)
+    }
+    return qr_check_digit(carry) == 7 &&
+        qr_digit_step(carry, 7) == 0 &&
+        qr_digit_step(carry, 8) != 0 &&
+        qr_digit_step(0, 0) == 0 &&
+        qr_digit_step(0, 2) == 4 &&
+        qr_digit_step(4, 1) == 2 &&
+        qr_digit_step(9, 9) == 3
+}
+
+@test
+fn test_qr_check_digit() -> bool {
+    return qr_check_digit(0) == 0 &&
+        qr_check_digit(3) == 7 &&
+        qr_check_digit(9) == 1
+}
