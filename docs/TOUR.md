@@ -121,6 +121,29 @@ apsis build examples/86_cobol_settlement.apsis --target zos-s390x \
 
 **What runs where.** The compiler writes fixed 80-byte [GOFF records](https://www.ibm.com/docs/en/zos/3.1.0?topic=facilities-generalized-object-file-format-goff) with a single position-independent code section. The [IBM binder](https://www.ibm.com/docs/en/zos-basic-skills?topic=zos-how-load-module-is-created) must build the program object. The CLI and website do not submit these jobs. Local tests check object records and execute the instructions under QEMU and Hercules. IBM binder acceptance, Language Environment interoperability and z/OS execution remain unverified.
 
+#### Run locally with Apsis ZLab
+
+[Try the browser lab](https://apsislang.org/tour/#zlab) or install [Apsis ZLab](https://github.com/apsislang/apsis-zlab) from a sibling checkout. From the Apsis repository, use the objects built above.
+
+```sh
+cargo install --path ../apsis-zlab
+zlab job target/zos/APSBATCH.obj.jcl target/zos/APSBATCH.obj
+zlab run target/zos/APSSETTL.obj 50000 12500 50
+zlab payment target/zos/APSSETTL.obj 12500
+zlab payment target/zos/APSSETTL.obj 12500 syncpoint
+```
+
+The settlement returns 37,450 rappen. The last command deliberately exits with status 32. Both balances stay at 50,000 and the postings table stays empty. Each invocation starts a fresh simulation.
+
+ZLab binds the Apsis GOFF subset and interprets integer instructions. It models OS and XPLINK leaf calls, selected JCL steps and the CICS, VSAM and Db2 operations used by these examples. For an independent instruction check, run the Hercules script in the ZLab repository. Only an authorized IBM environment can verify the actual host integrations.
+
+To test fresh compiler output, build the CLI and run the cross-repository checks with Python 3.
+
+```sh
+cargo build -p apsis-cli
+python3 examples/zos/zlab_test.py --apsis target/debug/apsis --zlab "$(command -v zlab)"
+```
+
 #### Test on an IBM host
 
 [Download APSTEST.jcl](https://apsislang.org/assets/zos/APSTEST.jcl) for a first binder check. The job includes the batch object as text and uses temporary data sets. Review the JOB card and the [host instructions](https://github.com/apsislang/apsis/blob/main/examples/zos/HOST.md) before submitting on an authorized system. Keep the four step codes and the binder map. The [full kit](https://apsislang.org/assets/zos/apsis-zos-lab.zip) adds the COBOL and LP64 C callers, VSAM and Db2 setup for synthetic records, and a CICS terminal program that calls APSQUOTE without posting a payment.
